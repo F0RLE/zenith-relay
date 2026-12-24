@@ -84,9 +84,7 @@ impl OAuthClientKind {
 
     pub const fn scope(self) -> &'static str {
         match self {
-            Self::Codex => {
-                "openid profile email offline_access api.connectors.read api.connectors.invoke"
-            }
+            Self::Codex => "openid email profile offline_access",
             Self::ExcelBps => "openid offline_access email profile organization.read",
             Self::Siwc => {
                 "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"

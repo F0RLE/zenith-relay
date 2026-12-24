@@ -1,14 +1,11 @@
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
-use std::{
-    env,
-    sync::{LazyLock, RwLock},
-};
+use std::sync::{LazyLock, RwLock};
 
 // Relay-owned OAuth calls start on the last verified stable Rust Codex release
 // and may advance only to a newer stable release fetched from the official
 // release feed. API-key routes preserve the downstream client's identity
 // headers instead.
-pub const CODEX_STABLE_FALLBACK_VERSION: &str = "0.160.0";
+pub const CODEX_STABLE_FALLBACK_VERSION: &str = "0.179.0";
 pub const CODEX_CLIENT_VERSION: &str = CODEX_STABLE_FALLBACK_VERSION;
 pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 
@@ -51,6 +48,7 @@ pub struct CodexIdentityEnvelope {
     user_agent: HeaderValue,
     version: HeaderValue,
     client_version: String,
+    device_identity: Option<super::AccountDeviceIdentity>,
 }
 
 impl CodexIdentityEnvelope {
@@ -69,8 +67,11 @@ impl CodexIdentityEnvelope {
         let mut account_id = HeaderValue::from_str(account_id)
             .map_err(|_| "ChatGPT account id contains invalid header characters")?;
         account_id.set_sensitive(true);
-        let user_agent = HeaderValue::from_str(&codex_user_agent_for_current_host(client_version))
-            .map_err(|_| "Codex user agent is invalid")?;
+        let user_agent = HeaderValue::from_str(&codex_user_agent_for_device(
+            &super::AccountDeviceIdentity::new("codex-default"),
+            client_version,
+        ))
+        .map_err(|_| "Codex user agent is invalid")?;
         let version =
             HeaderValue::from_str(client_version).map_err(|_| "Codex client version is invalid")?;
         Ok(Self {
@@ -79,7 +80,26 @@ impl CodexIdentityEnvelope {
             user_agent,
             version,
             client_version: client_version.to_string(),
+            device_identity: None,
         })
+    }
+
+    pub fn for_account_device(
+        account_id: &str,
+        client_version: &str,
+        device_identity: super::AccountDeviceIdentity,
+    ) -> Result<Self, &'static str> {
+        let mut identity = Self::new(account_id, client_version)?;
+        identity.user_agent = HeaderValue::from_str(&codex_user_agent(
+            client_version,
+            device_identity.os_name(),
+            device_identity.os_version(),
+            device_identity.architecture(),
+            device_identity.terminal(),
+        ))
+        .map_err(|_| "Codex user agent is invalid")?;
+        identity.device_identity = Some(device_identity);
+        Ok(identity)
     }
 
     pub fn client_version(&self) -> &str {
@@ -87,12 +107,14 @@ impl CodexIdentityEnvelope {
     }
 
     pub fn with_client_version(&self, client_version: &str) -> Result<Self, &'static str> {
-        Self::new(
-            self.account_id
-                .to_str()
-                .map_err(|_| "ChatGPT account id is invalid")?,
-            client_version,
-        )
+        let account_id = self
+            .account_id
+            .to_str()
+            .map_err(|_| "ChatGPT account id is invalid")?;
+        match &self.device_identity {
+            Some(device) => Self::for_account_device(account_id, client_version, device.clone()),
+            None => Self::new(account_id, client_version),
+        }
     }
 
     /// Rebuilds the envelope with the current process release while retaining
@@ -114,17 +136,18 @@ impl CodexIdentityEnvelope {
     /// Preserve a complete client profile as one unit. An incomplete profile
     /// uses the entire Relay envelope, never a mixture of the two clients.
     pub fn insert(&self, headers: &mut HeaderMap) {
-        let complete_profile = [USER_AGENT.as_str(), "version", "originator"]
-            .iter()
-            .all(|name| {
-                let mut values = headers.get_all(*name).iter();
-                values.next().is_some_and(|value| {
-                    value
-                        .to_str()
-                        .ok()
-                        .is_some_and(|value| !value.trim().is_empty() && value.len() <= 1024)
-                }) && values.next().is_none()
-            })
+        let complete_profile = self.device_identity.is_none()
+            && [USER_AGENT.as_str(), "version", "originator"]
+                .iter()
+                .all(|name| {
+                    let mut values = headers.get_all(*name).iter();
+                    values.next().is_some_and(|value| {
+                        value
+                            .to_str()
+                            .ok()
+                            .is_some_and(|value| !value.trim().is_empty() && value.len() <= 1024)
+                    }) && values.next().is_none()
+                })
             && headers["version"]
                 .to_str()
                 .ok()
@@ -135,6 +158,13 @@ impl CodexIdentityEnvelope {
             headers.insert(
                 HeaderName::from_static("originator"),
                 self.originator.clone(),
+            );
+        }
+        if let Some(device) = &self.device_identity {
+            headers.insert(
+                HeaderName::from_static("x-codex-installation-id"),
+                HeaderValue::from_str(device.installation_id())
+                    .expect("validated account installation id"),
             );
         }
         for name in [
@@ -155,25 +185,36 @@ impl CodexIdentityEnvelope {
     }
 }
 
+/// Official Codex CLI User-Agent for the configured release and the synthetic
+/// account device profile. Used by OAuth/refresh and other account-level
+/// requests that do not yet carry a ChatGPT account binding header.
+pub fn codex_user_agent_default() -> String {
+    codex_user_agent_for_device(
+        &super::AccountDeviceIdentity::new("codex-oauth-default"),
+        &configured_codex_client_version(),
+    )
+}
+
+/// Official Codex CLI User-Agent for one account's saved device profile.
+pub fn codex_user_agent_for_device(
+    device: &super::AccountDeviceIdentity,
+    client_version: &str,
+) -> String {
+    codex_user_agent(
+        client_version,
+        device.os_name(),
+        device.os_version(),
+        device.architecture(),
+        device.terminal(),
+    )
+}
+
 pub fn valid_codex_client_version(client_version: &str) -> bool {
     !client_version.is_empty()
         && client_version.len() <= 64
         && client_version
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'))
-}
-
-/// Matches the official Rust Codex User-Agent shape while using only local,
-/// non-identifying platform and terminal information.
-fn codex_user_agent_for_current_host(client_version: &str) -> String {
-    let os = os_info::get();
-    codex_user_agent(
-        client_version,
-        &os.os_type().to_string(),
-        &os.version().to_string(),
-        os.architecture().unwrap_or("unknown"),
-        &codex_terminal_token(),
-    )
 }
 
 fn codex_user_agent(
@@ -188,26 +229,7 @@ fn codex_user_agent(
     )
 }
 
-fn codex_terminal_token() -> String {
-    if let Some(program) = environment_user_agent_token("TERM_PROGRAM") {
-        return match environment_user_agent_token("TERM_PROGRAM_VERSION") {
-            Some(version) => format!("{program}/{version}"),
-            None => program,
-        };
-    }
-    if env::var_os("WT_SESSION").is_some_and(|session_value| !session_value.is_empty()) {
-        return "WindowsTerminal".to_string();
-    }
-    environment_user_agent_token("TERM").unwrap_or_else(|| "unknown".to_string())
-}
-
-fn environment_user_agent_token(environment_variable_name: &str) -> Option<String> {
-    env::var(environment_variable_name)
-        .ok()
-        .map(|environment_value| sanitize_user_agent_token(&environment_value))
-        .filter(|sanitized_value| !sanitized_value.is_empty())
-}
-
+#[cfg(test)]
 fn sanitize_user_agent_token(user_agent_token: &str) -> String {
     user_agent_token
         .trim()
@@ -255,7 +277,7 @@ mod tests {
                 "x86_64",
                 "WindowsTerminal"
             ),
-            "codex_cli_rs/0.160.0 (Windows 10.0; x86_64) WindowsTerminal"
+            "codex_cli_rs/0.179.0 (Windows 10.0; x86_64) WindowsTerminal"
         );
     }
 
@@ -278,14 +300,14 @@ mod tests {
 
     #[test]
     fn newer_verified_release_never_downgrades_process_identity() {
-        assert!(is_newer_official_release("0.161.0", CODEX_CLIENT_VERSION));
-        assert!(!is_newer_official_release(CODEX_CLIENT_VERSION, "0.161.0"));
+        assert!(is_newer_official_release("0.180.0", CODEX_CLIENT_VERSION));
+        assert!(!is_newer_official_release(CODEX_CLIENT_VERSION, "0.180.0"));
         assert!(!is_newer_official_release(
             CODEX_CLIENT_VERSION,
             CODEX_CLIENT_VERSION
         ));
         assert!(!is_newer_official_release(
-            "0.161.0-alpha.1",
+            "0.180.0-alpha.1",
             CODEX_CLIENT_VERSION
         ));
         assert!(!is_newer_official_release(
@@ -328,6 +350,44 @@ mod tests {
         assert_eq!(headers["originator"], "ChatGPT Desktop");
         assert_eq!(headers["version"], "9.9.9");
         assert_eq!(headers["chatgpt-account-id"], "selected-account");
+    }
+
+    #[test]
+    fn account_device_replaces_forwarded_client_identity() {
+        let device = super::super::AccountDeviceIdentity::new("synthetic-local-account");
+        let identity = CodexIdentityEnvelope::for_account_device(
+            "selected-account",
+            CODEX_CLIENT_VERSION,
+            device.clone(),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("client/9.9"));
+        headers.insert(
+            HeaderName::from_static("originator"),
+            HeaderValue::from_static("client-originator"),
+        );
+        headers.insert(
+            HeaderName::from_static("version"),
+            HeaderValue::from_static("9.9.9"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-installation-id"),
+            HeaderValue::from_static("client-installation"),
+        );
+
+        identity.insert(&mut headers);
+
+        assert_eq!(headers["x-codex-installation-id"], device.installation_id());
+        assert_eq!(headers["originator"], CODEX_ORIGINATOR);
+        assert_eq!(headers["version"], CODEX_CLIENT_VERSION);
+        assert!(
+            headers[USER_AGENT]
+                .to_str()
+                .unwrap()
+                .contains(device.os_name())
+        );
+        assert!(!headers[USER_AGENT].to_str().unwrap().contains("client/9.9"));
     }
 
     #[test]

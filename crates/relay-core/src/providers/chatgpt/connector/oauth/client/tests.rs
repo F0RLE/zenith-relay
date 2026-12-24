@@ -14,14 +14,9 @@ async fn both_oauth_clients_refresh_through_the_selected_normalized_proxy() {
             let headers = request.headers().clone();
             let body = axum::body::to_bytes(request.into_body(), 16 * 1024).await.unwrap();
             let content_type = headers.get("content-type").unwrap().to_str().unwrap();
-            let payload: serde_json::Value = if content_type.starts_with("application/json") {
-                serde_json::from_slice(&body).unwrap()
-            } else {
-                assert!(content_type.starts_with("application/x-www-form-urlencoded"));
-                let fields: std::collections::HashMap<String, String> =
-                    url::form_urlencoded::parse(&body).into_owned().collect();
-                serde_json::to_value(fields).unwrap()
-            };
+            assert!(content_type.starts_with("application/x-www-form-urlencoded"));
+            let payload: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&body).into_owned().collect();
             captured.lock().unwrap().push((uri, headers, payload));
             Json(json!({"access_token":"synthetic-access","expires_in":3600,"token_type":"Bearer"}))
         }
@@ -68,10 +63,9 @@ async fn both_oauth_clients_refresh_through_the_selected_normalized_proxy() {
         } else {
             OAuthClientKind::ExcelBps
         };
-        let content_type = headers.get("content-type").unwrap().to_str().unwrap();
         assert_eq!(
-            content_type.starts_with("application/json"),
-            kind == OAuthClientKind::Codex
+            payload.get("scope").map(String::as_str),
+            (kind == OAuthClientKind::Codex).then_some("openid profile email")
         );
         assert_eq!(
             uri.query_pairs()

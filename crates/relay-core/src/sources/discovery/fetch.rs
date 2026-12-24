@@ -15,9 +15,9 @@ pub(super) async fn discover_protocol_bindings_with_client(
     model_filters: &BTreeMap<SourceProtocolBindingKey, CatalogModelFilter>,
     hints: &SourceReadHints,
     scope: &ManagementHttpScope,
+    model_key_for: fn(&str) -> String,
 ) -> Result<SourceDiscovery> {
     let bindings = source.protocol_bindings();
-    let mut last_error = None;
     let mut resolved_connector = None;
     let mut discovered_models = Vec::new();
     let mut discovered_model_keys = HashSet::new();
@@ -66,14 +66,18 @@ pub(super) async fn discover_protocol_bindings_with_client(
     }
     let resolved_base_url = resolved_connector
         .map(|resolved| resolved.base_url.as_str().trim_end_matches('/').to_string());
-    if resolved_base_url.is_some() && reads.iter().any(Result::is_err) {
-        return Err(reads
-            .into_iter()
-            .rev()
-            .find_map(Result::err)
-            .unwrap_or(Error::ManagementHttpUnavailable));
-    }
     let partial = reads.iter().any(Result::is_err);
+    if partial && (resolved_base_url.is_some() || reads.iter().all(Result::is_err)) {
+        // A changed root requires a complete snapshot. Never blame the last
+        // protocol when several independent checks failed differently.
+        let mut errors = reads.into_iter().filter_map(Result::err);
+        let first = errors.next().expect("at least one failed catalog read");
+        let issue = super::SourceCatalogIssue::from_error(&first);
+        if errors.any(|e| super::SourceCatalogIssue::from_error(&e) != issue) {
+            return Err(Error::MultipleCatalogFailures);
+        }
+        return Err(first);
+    }
     let mut failures = Vec::new();
     let mut catalog_models = BTreeMap::<_, Vec<String>>::new();
     for (binding, read) in bindings.iter().zip(reads) {
@@ -81,7 +85,6 @@ pub(super) async fn discover_protocol_bindings_with_client(
             Ok(catalog) => catalog,
             Err(error) => {
                 failures.push(SourceCatalogFailure::new(binding, &error));
-                last_error = Some(error);
                 continue;
             }
         };
@@ -97,7 +100,7 @@ pub(super) async fn discover_protocol_bindings_with_client(
         let mut binding_models = Vec::new();
         let mut binding_keys = HashSet::new();
         for (model, price) in catalog.models {
-            let model_key = crate::model_id_key(&model);
+            let model_key = model_key_for(&model);
             if let Some(observed) = &mut raw_inventory {
                 observed.push(model.clone());
             }
@@ -109,7 +112,7 @@ pub(super) async fn discover_protocol_bindings_with_client(
                     &mut detected_model_prices,
                     &mut conflicting_model_prices,
                     &model_key,
-                    price,
+                    *price,
                 );
             }
             if filter.is_none_or(|filter| filter.includes(&model_key))
@@ -129,9 +132,9 @@ pub(super) async fn discover_protocol_bindings_with_client(
     }
 
     if discovered_bindings.is_empty() {
-        return Err(last_error.unwrap_or(Error::InvalidUpstreamResponse(
+        return Err(Error::InvalidUpstreamResponse(
             "source did not return a valid model catalog",
-        )));
+        ));
     }
     Ok(SourceDiscovery {
         models: discovered_models,
@@ -168,10 +171,13 @@ fn record_discovered_model_price(
     }
 }
 
+// A full price schedule is several KiB. Do not reserve it for every plain ID.
+pub(super) type CatalogModel = (String, Option<Box<ApiModelPriceOverride>>);
+
 pub(super) fn parse_upstream_models(
     protocol: UpstreamProtocol,
     catalog_payload: &Value,
-) -> Option<Vec<(String, Option<ApiModelPriceOverride>)>> {
+) -> Option<Vec<CatalogModel>> {
     let model_records: &[Value] = match protocol {
         UpstreamProtocol::GeminiGenerateContent | UpstreamProtocol::GeminiInteractions => {
             match catalog_payload
@@ -196,7 +202,6 @@ pub(super) fn parse_upstream_models(
             .or_else(|| catalog_payload.get("models"))?
             .as_array()?,
     };
-    let mut seen_model_ids = HashSet::new();
     let mut models = Vec::new();
     for model_record in model_records {
         let raw_model_id = match protocol {
@@ -232,9 +237,12 @@ pub(super) fn parse_upstream_models(
         {
             continue;
         }
-        if seen_model_ids.insert(crate::model_id_key(model_id)) {
-            models.push((model_id.to_string(), detected_model_price(model_record)));
-        }
+        // Deduplicate at the binding boundary. Discarding repeats here used
+        // to hide conflicting same-page rates and case-distinct Hosted IDs.
+        models.push((
+            model_id.to_string(),
+            detected_model_price(model_record).map(Box::new),
+        ));
     }
     Some(models)
 }

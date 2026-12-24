@@ -1,8 +1,11 @@
-use super::{CodexIdentityEnvelope, is_agent_identity_task_invalid_response};
+use super::{
+    CodexIdentityEnvelope, codex_user_agent_default, codex_user_agent_for_device,
+    configured_codex_client_version, is_agent_identity_task_invalid_response,
+};
 use crate::ProxyConfig;
 use crate::scheduler::refresh::http::ManagementHttpScope;
 use reqwest::{
-    header::{AUTHORIZATION, HeaderValue},
+    header::{AUTHORIZATION, HeaderValue, USER_AGENT},
     redirect::Policy,
 };
 use std::time::Duration;
@@ -40,21 +43,19 @@ pub struct AccountModelsClient {
     endpoint_is_custom: bool,
     scope: ManagementHttpScope,
     client_kind: super::OAuthClientKind,
+    device_identity: super::AccountDeviceIdentity,
 }
 
 impl AccountModelsClient {
     pub fn new_with_proxy(proxy: Option<&ProxyConfig>) -> Result<Self, ModelDiscoveryFailure> {
-        Self::new_with_proxy_and_timeout_and_user_agent(
-            proxy,
-            Duration::from_secs(20),
-            "Zenith Relay",
-        )
+        let user_agent = codex_user_agent_default();
+        Self::new_with_proxy_and_timeout_and_user_agent(proxy, Duration::from_secs(20), &user_agent)
     }
 
     pub fn new_with_proxy_and_timeout_and_user_agent(
         proxy: Option<&ProxyConfig>,
         request_timeout: Duration,
-        user_agent: &'static str,
+        user_agent: &str,
     ) -> Result<Self, ModelDiscoveryFailure> {
         let endpoint = Url::parse(CODEX_MODELS_ENDPOINT)
             .map_err(|_| ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidEndpoint))?;
@@ -68,11 +69,12 @@ impl AccountModelsClient {
 
     #[cfg(test)]
     pub fn with_endpoint(endpoint: Url) -> Result<Self, ModelDiscoveryFailure> {
+        let user_agent = codex_user_agent_default();
         let mut client = Self::with_endpoint_proxy_timeout_and_user_agent(
             endpoint,
             None,
             Duration::from_secs(10),
-            "Zenith Relay",
+            &user_agent,
         )?;
         client.endpoint_is_custom = true;
         Ok(client)
@@ -82,7 +84,7 @@ impl AccountModelsClient {
         endpoint: Url,
         proxy: Option<&ProxyConfig>,
         request_timeout: Duration,
-        user_agent: &'static str,
+        user_agent: &str,
     ) -> Result<Self, ModelDiscoveryFailure> {
         parse::validate_endpoint(&endpoint)?;
         let builder = reqwest::Client::builder()
@@ -101,6 +103,7 @@ impl AccountModelsClient {
             endpoint_is_custom: false,
             scope: ManagementHttpScope::default(),
             client_kind: super::OAuthClientKind::Codex,
+            device_identity: super::AccountDeviceIdentity::new("unbound-model-discovery"),
         })
     }
 
@@ -114,6 +117,14 @@ impl AccountModelsClient {
             .expect("constant HTTPS endpoint");
         }
         self.client_kind = kind;
+        self
+    }
+
+    pub fn with_account_device_identity(
+        mut self,
+        device_identity: super::AccountDeviceIdentity,
+    ) -> Self {
+        self.device_identity = device_identity;
         self
     }
 
@@ -181,16 +192,27 @@ impl AccountModelsClient {
             .header(AUTHORIZATION, authorization);
         let request = if basis_points {
             request
-                .headers(super::basis_points_headers(chatgpt_account_id, None, None))
+                .headers(super::basis_points_headers(
+                    chatgpt_account_id,
+                    None,
+                    None,
+                    Some(&self.device_identity),
+                ))
                 .timeout(Duration::from_secs(5))
         } else if siwc {
-            request
+            let user_agent = codex_user_agent_for_device(
+                &self.device_identity,
+                &configured_codex_client_version(),
+            );
+            request.header(USER_AGENT, user_agent)
         } else {
-            CodexIdentityEnvelope::new(chatgpt_account_id, client_version)
-                .map_err(|_| {
-                    ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccountId)
-                })?
-                .apply(request)
+            CodexIdentityEnvelope::for_account_device(
+                chatgpt_account_id,
+                client_version,
+                self.device_identity.clone(),
+            )
+            .map_err(|_| ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccountId))?
+            .apply(request)
         };
         let (status, retry_after_ms, models_response_body) =
             self.read_response(request, basis_points).await?;

@@ -36,25 +36,34 @@ pub enum ProtocolFeature {
     Text,
     Streaming,
     Images,
+    /// Inputs beyond text/image, or output beyond text.
+    OtherModalities,
     FunctionTools,
     ToolChoice,
+    /// A single turn can request independent calls with distinct IDs.
+    ParallelToolCalls,
     StructuredOutput,
     Reasoning,
     InterleavedSystem,
     MessageThreads,
+    /// Messages custom client search results, not provider-hosted search.
+    ToolReferences,
 }
 
 impl ProtocolFeature {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Text,
         Self::Streaming,
         Self::Images,
+        Self::OtherModalities,
         Self::FunctionTools,
         Self::ToolChoice,
+        Self::ParallelToolCalls,
         Self::StructuredOutput,
         Self::Reasoning,
         Self::InterleavedSystem,
         Self::MessageThreads,
+        Self::ToolReferences,
     ];
 }
 
@@ -80,6 +89,21 @@ pub struct ModelEndpointCapability {
 }
 
 impl ModelEndpointCapability {
+    /// Catalog facts narrow an endpoint; they do not by themselves grant it.
+    pub(crate) fn catalog_observation(id: &str, wire: WireApi, now: u64) -> Self {
+        Self {
+            model_id: id.strip_prefix("models/").unwrap_or(id).to_owned(),
+            upstream_wire_api: wire,
+            status: CapabilityStatus::Unknown,
+            origin: CapabilityOrigin::Catalog,
+            checked_at_ms: now,
+            features: Default::default(),
+            reasoning_efforts: Vec::new(),
+            token_limits: ModelTokenLimits::default(),
+            service_tiers: None,
+        }
+    }
+
     /// Exact source/model declarations and configured endpoints take priority
     /// over manufacturer hints. Host profiles and probes do not establish this.
     pub(crate) fn explicitly_declares_endpoint(&self) -> bool {
@@ -104,6 +128,13 @@ pub struct SourceProtocolConfig {
     pub capabilities: Vec<ModelEndpointCapability>,
     #[serde(default)]
     pub endpoint_hint: Option<WireApi>,
+    /// A grant may expose a strict subset of the same host's metered API.
+    /// This can only narrow routes; KeyAccess independently validates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_protocols: Option<Vec<WireApi>>,
+    /// Operator-selected physical protocols by reference publisher. An absent group is automatic.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_overrides: BTreeMap<String, WireApi>,
 }
 
 mod catalog;
@@ -151,12 +182,13 @@ pub(super) fn service_protocols(base_url: &str) -> Vec<WireApi> {
 
 pub(super) fn endpoint_type(endpoint_type_text: &str) -> Option<WireApi> {
     match endpoint_type_text {
-        "openai-response" | "responses" | "/v1/responses" | "/api/v1/responses" => {
+        "openai-response" | "responses" | "/responses" | "/v1/responses" | "/api/v1/responses" => {
             Some(WireApi::Responses)
         }
         "openai"
         | "chat_completions"
         | "chat.completions"
+        | "/chat/completions"
         | "/v1/chat/completions"
         | "/api/v1/chat/completions" => Some(WireApi::ChatCompletions),
         "anthropic" | "messages" | "/v1/messages" | "/api/v1/messages" => Some(WireApi::Messages),

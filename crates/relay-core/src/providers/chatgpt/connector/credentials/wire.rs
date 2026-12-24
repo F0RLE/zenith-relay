@@ -38,6 +38,8 @@ pub(super) struct CredentialWire<
     pub(super) refresh_retry: Option<super::stored::RefreshRetry>,
     pub(super) email: Option<Text>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) email_link: Option<Text>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) phone: Option<Text>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) password: Option<Text>,
@@ -103,19 +105,5 @@ pub(super) fn validate_optional(
         ))
     } else {
         Ok(())
-    }
-}
-
-pub(super) fn mask_email(email_value: &str) -> String {
-    let Some((local, domain)) = email_value.trim().split_once('@') else {
-        return "****".to_string();
-    };
-    let local = local.chars().next().unwrap_or('*');
-    let (domain, suffix) = domain.rsplit_once('.').unwrap_or((domain, ""));
-    let domain = domain.chars().next().unwrap_or('*');
-    if suffix.is_empty() {
-        format!("{local}***@{domain}***")
-    } else {
-        format!("{local}***@{domain}***.{suffix}")
     }
 }

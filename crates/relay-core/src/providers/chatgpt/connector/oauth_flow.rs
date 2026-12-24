@@ -1,10 +1,10 @@
 //! Persisted OAuth attempt lifecycle, independent of native listeners and windows.
+pub use super::oauth::CALLBACK_PATH;
 use super::oauth::{CodexOAuthClient, OAuthCallback, OAuthClientKind, OAuthPendingSession};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const SNAPSHOT_VERSION: u32 = 1;
-pub const CALLBACK_PATH: &str = "/auth/callback";
 
 pub trait OAuthFlowEventSink: Send + Sync + 'static {
     fn emit(&self, event: OAuthFlowEvent);
@@ -95,22 +95,13 @@ impl Default for OAuthFlowProgress {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OAuthFlowStatus {
-    Pending,
-    CallbackReceived,
-    CallbackRejected,
-    Canceled,
-    Completed,
-    Expired,
-    Failed,
-}
+pub use crate::providers::connectors::AuthState as OAuthFlowStatus;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthFlowStart {
     pub login_id: String,
+    #[serde(skip)]
     pub authorization_url: String,
     pub redirect_uri: String,
     pub expires_at_ms: u64,
@@ -120,6 +111,9 @@ pub struct OAuthFlowStart {
     pub target_account_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_account_id: Option<String>,
+    /// Host-local storage/profile owner. This never exposes provider secrets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_profile_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automatic_login: Option<bool>,
 }
@@ -223,14 +217,39 @@ pub struct PendingSnapshot {
     pub target_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_account_id: Option<String>,
+    /// The same draft/card owner survives a restart, method linking and
+    /// reauthentication. It never receives another grant's credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_proxy_id: Option<String>,
+    /// Desktop browser route binding. Never include the proxy URL in a snapshot or event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_route_digest: Option<[u8; 32]>,
+    /// A quota reader can already exist. Its credentials, proxy and notes
+    /// remain distinct from those of the card whose quota it serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_proxy_hint: Option<crate::accounts::AccountProxyHint>,
     pub pending: OAuthPendingSession,
 }
 
 impl PendingSnapshot {
+    /// Check the current snapshot under the host's mutation guard before saving a reply.
+    pub fn require_exchange_claim(&self, now_ms: u64) -> Result<(), OAuthFlowError> {
+        if self.status.at(self.pending.expires_at_ms(), now_ms) != OAuthFlowStatus::CallbackReceived
+            || !self.exchange_started
+        {
+            return Err(OAuthFlowError::new(
+                OAuthFlowErrorCode::RecoveryRequired,
+                "OAuth exchange attempt is no longer current",
+            )
+            .for_login(&self.login_id));
+        }
+        Ok(())
+    }
+
     pub fn start(&self) -> OAuthFlowStart {
         OAuthFlowStart {
             login_id: self.login_id.clone(),
@@ -241,10 +260,15 @@ impl PendingSnapshot {
             client_kind: self.pending.client_kind(),
             target_account_id: self.target_account_id.clone(),
             notes_account_id: self.notes_account_id.clone(),
+            device_profile_id: self.device_profile_id.clone(),
             automatic_login: None,
         }
     }
 }
 
+mod browser;
+mod device;
 mod lifecycle;
+pub use browser::new_browser_attempt;
+pub use device::{claim_device_completion, new_device_attempt, store_device_checkpoint};
 pub use lifecycle::*;

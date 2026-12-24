@@ -1,6 +1,6 @@
 //! Account mutations shared by hosts; persistence and dispatch fencing stay with the host.
 use super::{AccountRecord, AccountRouteGroup};
-use crate::{PoolRoutingPolicy, providers::chatgpt::OAuthClientKind};
+use crate::{PoolRoutingPolicy, accounts::AccountRouteMethod};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccountRouteSettings {
@@ -48,7 +48,7 @@ pub fn select_route_records<A: ManagedAccount>(
     groups: &mut Vec<AccountRouteGroup>,
     policy: &mut Option<PoolRoutingPolicy>,
     current: &str,
-    next_kind: OAuthClientKind,
+    next_kind: impl AccountRouteMethod,
     group: AccountRouteGroup,
 ) -> Result<(), &'static str> {
     super::validate_account_route_groups(std::slice::from_ref(&group))?;
@@ -57,14 +57,13 @@ pub fn select_route_records<A: ManagedAccount>(
             .iter()
             .position(|account| account.account().id == id)
     };
-    if !group.account_ids.iter().any(|id| id == current)
-        || group.account_ids.iter().any(|id| index_of(id).is_none())
-    {
+    if !group.contains(current) || group.account_ids.iter().any(|id| index_of(id).is_none()) {
         return Err("Account route was not found");
     }
-    if groups.iter().any(|group| {
-        group.account_ids.iter().any(|id| id == current) && group.selected_account_id != current
-    }) {
+    if groups
+        .iter()
+        .any(|group| group.contains(current) && group.selected_account_id != current)
+    {
         return Err("The selected account route changed; refresh and try again");
     }
     let source = index_of(current).ok_or("Account route was not found")?;
@@ -78,10 +77,10 @@ pub fn select_route_records<A: ManagedAccount>(
             .map_err(|_| "Account route was not found")?;
         copy_route_settings(destination, source);
         destination.set_images_enabled(false);
-        destination.account_mut().in_pool &= next_kind != OAuthClientKind::Codex;
+        destination.account_mut().in_pool &= next_kind.inherits_membership();
     }
     for account in accounts {
-        if group.account_ids.contains(&account.account().id)
+        if group.contains(&account.account().id)
             && account.account().id != group.selected_account_id
         {
             account.account_mut().in_pool = false;
@@ -91,12 +90,7 @@ pub fn select_route_records<A: ManagedAccount>(
     if let Some(policy) = policy {
         group.retarget_pool_routing(policy, current, next_kind);
     }
-    groups.retain(|existing| {
-        !existing
-            .account_ids
-            .iter()
-            .any(|id| group.account_ids.contains(id))
-    });
+    groups.retain(|existing| !existing.account_ids.iter().any(|id| group.contains(id)));
     groups.push(group);
     Ok(())
 }
@@ -179,7 +173,7 @@ pub fn validate_pool_membership<A: ManagedAccount>(
     if requested_accounts.iter().any(|id| {
         routes
             .iter()
-            .any(|group| group.account_ids.contains(id) && group.selected_account_id != *id)
+            .any(|group| group.contains(id) && group.selected_account_id != *id)
     }) {
         return Err(MembershipError::UnselectedRoute);
     }

@@ -23,7 +23,7 @@ impl ProbeFailure {
     fn http(error: HttpSendError) -> Self {
         match error {
             HttpSendError::Admission(HttpAdmissionError::TimedOut)
-            | HttpSendError::Transport { timeout: true } => Self::Timeout,
+            | HttpSendError::Transport { timeout: true, .. } => Self::Timeout,
             _ => Self::Unavailable,
         }
     }

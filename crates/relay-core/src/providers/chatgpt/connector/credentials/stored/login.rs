@@ -1,8 +1,8 @@
 use super::super::error::{CredentialError, CredentialErrorCode};
 use super::StoredCodexCredentials;
 use crate::accounts::{
-    AccountLoginNotes, ParsedImportItem, normalize_login_email, normalize_login_password,
-    normalize_login_phone, normalize_login_totp_secret,
+    AccountLoginNotes, ParsedImportItem, normalize_login_email, normalize_login_email_link,
+    normalize_login_password, normalize_login_phone, normalize_login_totp_secret,
 };
 
 impl StoredCodexCredentials {
@@ -26,6 +26,9 @@ impl StoredCodexCredentials {
     pub fn fill_missing_login_from(mut self, previous_login: &Self) -> Self {
         let notes = &mut self.profile.login_notes;
         let previous = &previous_login.profile.login_notes;
+        if notes.email_link.is_none() {
+            notes.email_link.clone_from(&previous.email_link);
+        }
         if notes.phone.is_none() {
             notes.phone.clone_from(&previous.phone);
         }
@@ -71,6 +74,7 @@ fn validate_notes(
 ) -> Result<AccountLoginNotes<String>, CredentialError> {
     Ok(AccountLoginNotes {
         email: required_note(notes.email, normalize_login_email)?,
+        email_link: required_note(notes.email_link, normalize_login_email_link)?,
         phone: required_note(notes.phone, normalize_login_phone)?,
         password: required_note(notes.password, normalize_login_password)?,
         totp_secret: required_note(notes.totp_secret, normalize_login_totp_secret)?,

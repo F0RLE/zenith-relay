@@ -8,18 +8,25 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 mod failure;
+mod renewal;
 mod revision;
 
 pub use failure::{
     TokenAuthorityError, TokenPersistenceFailure, TokenRefreshFailure, TokenRefreshFailureKind,
     TokenRefreshStage,
 };
+pub use renewal::{RenewalGuard, RenewalMonitor, RenewalOrigin, RenewalStage, TokenRenewal};
 use revision::DispatchRevisionState;
 pub use revision::{TokenDispatchRevision, TokenDispatchRevisionGuard};
 
 pub use set::{TokenRefresh, TokenSet};
 
 pub trait TokenRefreshAdapter: Send + Sync {
+    /// An explicit action may need more than a still-usable access token.
+    fn needs_grant_completion(&self, _account_id: &str, _tokens: &TokenSet) -> bool {
+        false
+    }
+
     fn refresh<'a>(
         &'a self,
         account_id: &'a str,
@@ -36,6 +43,7 @@ pub trait TokenRefreshAdapter: Send + Sync {
         refresh_token: &'a str,
         now_ms: u64,
         _revision: &'a TokenDispatchRevision,
+        _renewal: &'a mut TokenRenewal,
     ) -> BoxFuture<'a, Result<TokenRefresh, TokenRefreshFailure>> {
         self.refresh(account_id, refresh_token, now_ms)
     }
@@ -109,9 +117,9 @@ pub struct PreparedToken {
 /// Preparation failures carry the credential revision that produced them.
 /// Callers may update runtime health only while that revision is current.
 #[derive(Debug)]
-pub(crate) struct TokenPreparationFailure {
-    pub(crate) error: TokenAuthorityError,
-    pub(crate) revision: Option<TokenDispatchRevision>,
+pub struct TokenPreparationFailure {
+    pub error: TokenAuthorityError,
+    pub revision: Option<TokenDispatchRevision>,
 }
 
 impl PreparedToken {
@@ -138,12 +146,15 @@ struct TokenSlot {
 struct TokenSlotEntry {
     slot: AsyncMutex<TokenSlot>,
     revision: Arc<RwLock<DispatchRevisionState>>,
+    // The credential lock is held across the exchange. Presentation must never wait for it.
+    renewing_generation: Mutex<Option<u64>>,
 }
 
 impl TokenSlotEntry {
     fn new(slot: TokenSlot) -> Self {
         Self {
             slot: AsyncMutex::new(slot),
+            renewing_generation: Mutex::new(None),
             revision: Arc::new(RwLock::new(DispatchRevisionState {
                 revision_number: 0,
                 active: true,
@@ -212,6 +223,7 @@ enum PreparedTokenSlot {
 pub struct TokenAuthority {
     slots: Mutex<HashMap<String, Arc<TokenSlotEntry>>>,
     max_accounts: usize,
+    renewal_monitor: Option<Arc<dyn RenewalMonitor>>,
 }
 
 impl TokenAuthority {
@@ -222,7 +234,19 @@ impl TokenAuthority {
         Ok(Self {
             slots: Mutex::new(HashMap::new()),
             max_accounts,
+            renewal_monitor: None,
         })
+    }
+
+    pub fn with_renewal_monitor(mut self, monitor: Arc<dyn RenewalMonitor>) -> Self {
+        self.renewal_monitor = Some(monitor);
+        self
+    }
+
+    /// Read-only progress for the current registration, not an authorization decision.
+    pub fn renewing_generation(&self, account_id: &str) -> Option<u64> {
+        let slots = crate::poison::try_mutex(&self.slots)?;
+        *lock(&slots.get(account_id)?.renewing_generation)
     }
 
     /// Validates an account identifier and atomically either creates its

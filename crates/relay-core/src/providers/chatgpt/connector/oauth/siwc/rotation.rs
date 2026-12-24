@@ -1,6 +1,30 @@
 use super::super::{OAuthTokenSet, parse::validate_token};
-use super::{OAuthError, OAuthErrorCode, SiwcRegistration};
+use super::{Failure, OAuthError, OAuthErrorCode, SiwcRegistration};
 use serde::{Deserialize, Serialize};
+
+/// A queued renewal is not an exchange. The transport must claim the grant
+/// synchronously after admission, immediately before starting the request.
+pub struct SiwcRefreshGrant<'a> {
+    pub(super) token: &'a str,
+    checkpoint: Box<dyn FnOnce() -> Result<(), Failure> + Send + 'a>,
+}
+
+impl<'a> SiwcRefreshGrant<'a> {
+    pub(crate) fn new(
+        token: &'a str,
+        checkpoint: impl FnOnce() -> Result<(), Failure> + Send + 'a,
+    ) -> Self {
+        Self {
+            token,
+            checkpoint: Box::new(checkpoint),
+        }
+    }
+
+    pub fn claim(self) -> Result<&'a str, Failure> {
+        (self.checkpoint)()?;
+        Ok(self.token)
+    }
+}
 
 /// Received token material, not an authorization. Only the protected rotation
 /// checkpoint may persist it before the ID token is verified.

@@ -1,3 +1,4 @@
+use super::super::connector::reset_credits::snapshot::summary_available_count;
 use crate::DefaultServiceTier;
 use crate::error_codes;
 use crate::quota::{
@@ -22,7 +23,7 @@ struct UsagePayload {
     #[serde(default)]
     additional_rate_limits: Option<Vec<AdditionalRateLimitStatus>>,
     #[serde(default)]
-    rate_limit_reset_credits: Option<ResetCreditsSummary>,
+    rate_limit_reset_credits: serde_json::Value,
     /// Provider ledgers are intentionally parsed from their explicit fields
     /// below. Malformed optional credit data must not fail a quota refresh.
     #[serde(default)]
@@ -82,28 +83,6 @@ struct AdditionalRateLimitStatus {
     metered_feature: Option<String>,
     #[serde(default)]
     rate_limit: Option<SupplementalRateLimitStatus>,
-}
-
-#[derive(Deserialize)]
-struct ResetCreditsSummary {
-    #[serde(default, alias = "availableCount")]
-    available_count: Option<ResetCreditCount>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ResetCreditCount {
-    Integer(i64),
-    Text(String),
-}
-
-impl ResetCreditCount {
-    fn into_u32(self) -> Option<u32> {
-        match self {
-            Self::Integer(credit_count) => u32::try_from(credit_count).ok(),
-            Self::Text(credit_count_text) => credit_count_text.trim().parse().ok(),
-        }
-    }
 }
 
 pub fn parse_codex_usage(
@@ -175,10 +154,9 @@ pub fn parse_codex_usage(
             supplemental,
             limit_reached: limit_reached == Some(true),
             subscription,
-            reset_credits_available: usage_payload
-                .rate_limit_reset_credits
-                .and_then(|credits| credits.available_count)
-                .and_then(ResetCreditCount::into_u32),
+            reset_credits_available: summary_available_count(
+                &usage_payload.rate_limit_reset_credits,
+            ),
             available_credits_micro_units: provider_credits.micro_units,
             provider_credits_available: provider_credits.available,
             provider_credits_unlimited: provider_credits.unlimited,

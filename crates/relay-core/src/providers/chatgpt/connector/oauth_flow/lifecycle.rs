@@ -61,15 +61,13 @@ pub fn accept_callback_with_proxy_hint(
         );
     }
     if let Err(error) = snapshot.pending.parse_callback(url, now_ms) {
-        if snapshot.pending.client_kind() == OAuthClientKind::Siwc
-            && error.is_authorization_denied()
-        {
+        if error.is_authorization_denied() {
             snapshot.status = OAuthFlowStatus::Failed;
             host.write(&snapshot)?;
             emit(host, login_id, OAuthFlowStatus::Failed);
             return Err(OAuthFlowError::new(
                 OAuthFlowErrorCode::AuthorizationDenied,
-                "ChatGPT authorization was declined",
+                "OAuth authorization was declined",
             )
             .for_login(login_id));
         }
@@ -159,16 +157,7 @@ pub fn store_exchange_checkpoint(
 ) -> Result<(), OAuthFlowError> {
     let _guard = host.lock();
     let snapshot = host.read(login_id)?;
-    if snapshot.status != OAuthFlowStatus::CallbackReceived
-        || !snapshot.exchange_started
-        || snapshot.pending.expires_at_ms() <= now_ms
-    {
-        return Err(OAuthFlowError::new(
-            OAuthFlowErrorCode::RecoveryRequired,
-            "OAuth exchange attempt is no longer current",
-        )
-        .for_login(login_id));
-    }
+    snapshot.require_exchange_claim(now_ms)?;
     host.save_secret(&snapshot.callback_secret_ref, encoded)?;
     if host.load_secret(&snapshot.callback_secret_ref)?.as_deref() != Some(encoded) {
         return Err(OAuthFlowError::new(
@@ -233,7 +222,8 @@ pub fn reusable(
     notes: Option<&str>,
     now_ms: u64,
 ) -> bool {
-    snapshot.target_account_id.as_deref() == target
+    !snapshot.pending.is_device()
+        && snapshot.target_account_id.as_deref() == target
         && snapshot.notes_account_id.as_deref() == notes
         && snapshot.pending.client_kind() == client
         && snapshot.pending.expires_at_ms() > now_ms
@@ -243,7 +233,7 @@ pub fn reusable(
         )
 }
 
-pub fn new_attempt(
+pub(super) fn new_attempt(
     oauth: &CodexOAuthClient,
     login_id: String,
     port: u16,
@@ -252,24 +242,35 @@ pub fn new_attempt(
     notes: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<PendingSnapshot, OAuthFlowError> {
-    let start = oauth.begin(port, now_ms).map_err(|_| {
+    let initialization_error = || {
         OAuthFlowError::new(
             OAuthFlowErrorCode::ListenerUnavailable,
             "OAuth login could not be initialized",
         )
-    })?;
+    };
+    let start = oauth
+        .begin(port, now_ms)
+        .map_err(|_| initialization_error())?;
+    let authorization_url = start.authorization_url().to_string();
+    let pending = start.into_pending();
+    pending
+        .validate_authorization_url(&authorization_url)
+        .map_err(|_| initialization_error())?;
     Ok(PendingSnapshot {
         version: SNAPSHOT_VERSION,
         callback_secret_ref: callback_secret_ref(&login_id),
         login_id,
-        authorization_url: start.authorization_url().to_string(),
+        authorization_url,
         status: OAuthFlowStatus::Pending,
         exchange_started: false,
         target_account_id: target.map(str::to_owned),
         notes_account_id: notes.map(str::to_owned),
+        device_profile_id: None,
         sign_in_proxy_id: proxy.map(str::to_owned),
+        sign_in_route_digest: None,
+        quota_owner: None,
         callback_proxy_hint: None,
-        pending: start.into_pending(),
+        pending,
     })
 }
 

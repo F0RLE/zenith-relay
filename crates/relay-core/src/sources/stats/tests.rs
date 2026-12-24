@@ -3,6 +3,28 @@ use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Res
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+#[tokio::test]
+async fn vertex_does_not_try_compatible_billing_endpoints_with_a_service_bearer() {
+    for (host, location) in [
+        ("aiplatform.googleapis.com", "global"),
+        ("us-central1-aiplatform.googleapis.com", "us-central1"),
+        ("aiplatform.eu.rep.googleapis.com", "eu"),
+    ] {
+        let base = format!(
+            "https://{host}/v1/projects/fixture-project/locations/{location}/publishers/google/"
+        );
+        // A malformed proxy would fail before any network I/O if a stats
+        // client were even constructed. Do not depend on Internet access.
+        let read =
+            read_source_provider_stats_with_proxy(&base, "synthetic", Some("not-a-proxy")).await;
+        assert_eq!(
+            read.read_value.unwrap().status,
+            SourceStatsStatus::Unsupported
+        );
+        assert!(read.retry_after_ms.is_none());
+    }
+}
+
 #[test]
 fn moonshot_balance_preserves_currency_zero_and_missing_spend() {
     for currency in [SourceStatsCurrency::Usd, SourceStatsCurrency::Cny] {
@@ -65,6 +87,15 @@ fn failed_stats_keep_only_a_fenced_success_and_unsupported_discards_it() {
     assert_eq!(retained.as_of_ms, Some(123));
     assert!(retained.stale);
     assert_eq!(retained.refresh_error, Some(SourceStatsStatus::RateLimited));
+    let limited = SourceProviderStats::empty(
+        SourceStatsProvider::Unsupported,
+        SourceStatsStatus::RateLimited,
+    );
+    assert_eq!(limited.clone().observed(Some(&good), 456), retained);
+    let plan =
+        SourceProviderStats::empty(SourceStatsProvider::KimiCode, SourceStatsStatus::Available)
+            .observed(None, 123);
+    assert!(limited.observed(Some(&plan), 456).as_of_ms.is_none());
     let unsupported = SourceProviderStats::empty(
         SourceStatsProvider::Unsupported,
         SourceStatsStatus::Unsupported,

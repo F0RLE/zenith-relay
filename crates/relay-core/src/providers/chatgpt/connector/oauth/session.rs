@@ -24,6 +24,21 @@ pub struct OAuthPendingSession {
 }
 
 impl OAuthPendingSession {
+    pub fn is_device(&self) -> bool {
+        self.client_kind == OAuthClientKind::Codex && self.redirect_uri == super::device::REDIRECT
+    }
+
+    pub(in crate::providers::chatgpt::connector) fn device(created_at_ms: u64) -> Self {
+        Self {
+            client_kind: OAuthClientKind::Codex,
+            created_at_ms,
+            redirect_uri: super::device::REDIRECT.into(),
+            state: String::new(),
+            code_verifier: String::new(),
+            siwc: None,
+        }
+    }
+
     pub fn client_kind(&self) -> OAuthClientKind {
         self.client_kind
     }
@@ -41,6 +56,14 @@ impl OAuthPendingSession {
     }
 
     pub fn validate_authorization_url(&self, authorization_url: &str) -> Result<(), OAuthError> {
+        if self.is_device() {
+            return (authorization_url == super::device::VERIFY
+                && self.state.is_empty()
+                && self.code_verifier.is_empty()
+                && self.siwc.is_none())
+            .then_some(())
+            .ok_or_else(|| OAuthError::new(OAuthErrorCode::InvalidConfiguration, false));
+        }
         let authorization = super::validate_authorization_url(
             self.client_kind,
             authorization_url,
@@ -98,7 +121,7 @@ impl OAuthPendingSession {
         callback_url: &str,
         now_ms: u64,
     ) -> Result<OAuthCallback, OAuthError> {
-        if callback_url.len() > MAX_CALLBACK_URL_BYTES {
+        if self.is_device() || callback_url.len() > MAX_CALLBACK_URL_BYTES {
             return Err(OAuthError::new(OAuthErrorCode::InvalidCallback, false));
         }
         if now_ms.saturating_sub(self.created_at_ms) > PENDING_TTL_MS {
@@ -164,6 +187,11 @@ impl OAuthPendingSession {
             if client_id.is_none() {
                 client_id = Some(pending.client_id.clone());
             }
+        } else if client_id
+            .as_deref()
+            .is_some_and(|id| id != self.client_kind.client_id())
+        {
+            return Err(OAuthError::new(OAuthErrorCode::InvalidCallback, false));
         }
         Ok(OAuthCallback { code, client_id })
     }

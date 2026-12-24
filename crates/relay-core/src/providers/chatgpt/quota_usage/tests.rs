@@ -26,6 +26,9 @@ fn client_with_subscription(usage_endpoint: Url) -> CodexQuotaClient {
         http,
         usage_endpoint,
         scope: ManagementHttpScope::default(),
+        device_identity: crate::providers::chatgpt::AccountDeviceIdentity::new(
+            "synthetic-test-account",
+        ),
     }
 }
 
@@ -179,6 +182,10 @@ fn reset_credit_count_accepts_provider_variants() {
             Some(3),
         ),
         (
+            r#"{"rate_limit_reset_credits":{"availableCount":"0","available_count":0}}"#,
+            Some(0),
+        ),
+        (
             r#"{"rate_limit_reset_credits":{"available_count":-1}}"#,
             None,
         ),
@@ -194,6 +201,36 @@ fn reset_credit_count_accepts_provider_variants() {
                 .reset_credits_available,
             expected
         );
+    }
+}
+
+#[test]
+fn malformed_reset_summary_preserves_the_base_quota() {
+    for summary in [
+        serde_json::json!(true),
+        serde_json::json!([{"available_count": 1}]),
+        serde_json::json!({"available_count": {"count": 1}}),
+        serde_json::json!({"availableCount": [1]}),
+        serde_json::json!({"available_count": 1, "availableCount": 0}),
+        serde_json::json!({"available_count": 1, "availableCount": "unknown"}),
+    ] {
+        let body = serde_json::json!({
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {"used_percent": 10, "limit_window_seconds": 18000},
+                "secondary_window": {"used_percent": 75, "limit_window_seconds": 604800}
+            },
+            "rate_limit_reset_credits": summary
+        });
+        let result = parse_codex_usage(&serde_json::to_vec(&body).unwrap(), 1_000).unwrap();
+        assert_eq!(result.quota.reset_credits_available, None);
+        assert_eq!(result.quota.primary.unwrap().available_percent, Some(90.0));
+        assert_eq!(
+            result.quota.secondary.unwrap().available_percent,
+            Some(25.0)
+        );
+        assert_eq!(result.allowed, Some(true));
     }
 }
 
@@ -635,7 +672,10 @@ async fn failed_subscription_probe_preserves_metadata_and_refresh_time() {
 
 #[tokio::test]
 async fn quota_only_or_unsupported_subscription_read_keeps_expiry_freshness() {
-    let router = Router::new().route("/backend-api/wham/usage", get(successful_usage));
+    let router = Router::new().route(
+        "/backend-api/wham/usage",
+        get(|| async { Json(json!({ "plan_type": "chatgpt_pro" })) }),
+    );
     let (usage_endpoint, server) = spawn(router).await;
     let client = client_with_subscription(usage_endpoint);
     let previous = Subscription {

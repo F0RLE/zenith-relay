@@ -6,9 +6,8 @@ use super::StoredCodexCredentials;
 use crate::providers::chatgpt::{AgentIdentityCredential, OAuthClientKind};
 
 impl StoredCodexCredentials {
-    pub(in crate::providers::chatgpt::connector::credentials) fn to_secret_json(
-        &self,
-    ) -> Result<String, CredentialError> {
+    /// Encodes the private credential slot. The result is plaintext, not a transfer format.
+    pub fn to_secret_json(&self) -> Result<String, CredentialError> {
         self.validate_siwc_registration(self.siwc.as_ref())?;
         validate_client_credentials(
             self.oauth_client_kind(),
@@ -31,9 +30,8 @@ impl StoredCodexCredentials {
         Ok(secret_json)
     }
 
-    pub(in crate::providers::chatgpt::connector::credentials) fn from_secret_json(
-        secret_json: &str,
-    ) -> Result<Self, CredentialError> {
+    /// Decodes a slot from an operator-owned secret store.
+    pub fn from_secret_json(secret_json: &str) -> Result<Self, CredentialError> {
         if secret_json.is_empty() || secret_json.len() > MAX_SECRET_JSON_BYTES {
             return Err(CredentialError::new(
                 CredentialErrorCode::InvalidSecret,
@@ -144,6 +142,10 @@ impl StoredCodexCredentials {
         };
         let mut credentials = credentials;
         credentials.refresh_retry = wire.refresh_retry;
+        credentials.profile.login_notes.email_link = wire
+            .email_link
+            .as_deref()
+            .and_then(crate::accounts::normalize_login_email_link);
         let basis_points_headers = wire.basis_points_headers;
         credentials
             .with_oauth_client_kind(wire.oauth_client_kind)
@@ -172,6 +174,7 @@ impl<'a> From<&'a StoredCodexCredentials> for CredentialWireRef<'a> {
             generation: credentials.generation,
             refresh_retry: credentials.refresh_retry,
             email: credentials.email(),
+            email_link: profile.login_notes.email_link.as_deref(),
             phone: credentials.phone(),
             password: credentials.password(),
             totp_secret: credentials.totp_secret(),

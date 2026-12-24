@@ -6,18 +6,25 @@ use super::parse::{
 use super::session::OAuthPendingSession;
 use super::{
     BASIS_POINTS_OAUTH_REDIRECT_URI, CALLBACK_PATH, CODEX_OAUTH_CALLBACK_PORTS, CODEX_OAUTH_ISSUER,
-    CODEX_OAUTH_ORIGINATOR, MAX_TOKEN_RESPONSE_BYTES, OAuthClientKind,
+    MAX_TOKEN_RESPONSE_BYTES, OAuthClientKind,
 };
 use crate::accounts::{
     TokenRefresh, TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind,
+    TokenRefreshStage,
 };
 use crate::error_codes;
 use crate::providers::chatgpt::connector::random_urlsafe;
-use crate::providers::chatgpt::{token_refresh_failure_kind, token_refresh_provider_error_code};
-use crate::scheduler::refresh::http::{HttpClass, management_http_gate};
+use crate::providers::chatgpt::{
+    AccountDeviceIdentity, codex_user_agent_default, codex_user_agent_for_device,
+    configured_codex_client_version, token_refresh_failure_kind, token_refresh_provider_error_code,
+};
+use crate::scheduler::refresh::http::{
+    HttpClass, HttpConnectIssue, HttpSendError, HttpTransportPhase, management_http_gate,
+};
 use crate::{Error, ProxyConfig, collect_limited};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::header::USER_AGENT;
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
 use std::future::Future;
@@ -28,7 +35,9 @@ use url::Url;
 #[derive(Clone)]
 pub struct CodexOAuthClient {
     pub(super) http: reqwest::Client,
+    pub(super) configured_proxy: bool,
     pub(super) siwc: Option<super::siwc::SiwcPending>,
+    pub(super) siwc_refresh_delay: Option<fn() -> Option<Duration>>,
     kind: OAuthClientKind,
     authorize_endpoint: Url,
     token_endpoint: Url,
@@ -81,10 +90,7 @@ impl CodexOAuthClient {
         token_endpoint: Url,
         proxy: Option<&ProxyConfig>,
     ) -> Result<Self, OAuthError> {
-        let builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(20))
-            .user_agent("Zenith Relay");
+        let builder = oauth_http_builder();
         let http = match proxy {
             Some(proxy) => proxy.apply(builder),
             None => builder,
@@ -93,6 +99,8 @@ impl CodexOAuthClient {
         .map_err(|_| OAuthError::new(OAuthErrorCode::InvalidConfiguration, false))?;
         Ok(Self {
             siwc: None,
+            siwc_refresh_delay: None,
+            configured_proxy: proxy.is_some(),
             http,
             kind,
             authorize_endpoint,
@@ -102,6 +110,12 @@ impl CodexOAuthClient {
 
     pub fn kind(&self) -> OAuthClientKind {
         self.kind
+    }
+
+    /// Defer a new rotating SIWC exchange while the host is not ready.
+    pub fn with_siwc_refresh_delay(mut self, delay: fn() -> Option<Duration>) -> Self {
+        self.siwc_refresh_delay = Some(delay);
+        self
     }
 
     pub fn for_kind(&self, kind: OAuthClientKind) -> Self {
@@ -176,7 +190,7 @@ impl CodexOAuthClient {
                 .query_pairs_mut()
                 .append_pair("id_token_add_organizations", "true")
                 .append_pair("codex_cli_simplified_flow", "true")
-                .append_pair("originator", CODEX_OAUTH_ORIGINATOR);
+                .append_pair("prompt", "login");
         } else if let Some(siwc) = pending.siwc.as_ref() {
             authorization_url
                 .query_pairs_mut()
@@ -184,9 +198,10 @@ impl CodexOAuthClient {
                 .append_pair("ext_agent_host_id", &siwc.host_id)
                 .append_pair("nonce", &siwc.nonce);
             if siwc.client_id == crate::providers::chatgpt::SIWC_BOOTSTRAP_CLIENT_ID {
-                authorization_url
-                    .query_pairs_mut()
-                    .append_pair("agent_name_hint", "Zenith Relay");
+                authorization_url.query_pairs_mut().append_pair(
+                    "agent_name_hint",
+                    &super::siwc::agent_name_hint(&siwc.host_id),
+                );
             }
             if siwc.consent {
                 authorization_url
@@ -217,9 +232,19 @@ impl CodexOAuthClient {
         callback: OAuthCallback,
         now_ms: u64,
     ) -> Result<OAuthTokenSet, OAuthError> {
-        if pending.client_kind() != self.kind {
+        if pending.client_kind() != self.kind || pending.is_device() {
             return Err(OAuthError::new(OAuthErrorCode::InvalidConfiguration, false));
         }
+        self.exchange_validated_code(pending, callback, now_ms)
+            .await
+    }
+
+    pub(super) async fn exchange_validated_code(
+        &self,
+        pending: &OAuthPendingSession,
+        callback: OAuthCallback,
+        now_ms: u64,
+    ) -> Result<OAuthTokenSet, OAuthError> {
         let issued_client_id = callback
             .client_id
             .as_deref()
@@ -293,58 +318,144 @@ impl CodexOAuthClient {
         refresh_token: &str,
         now_ms: u64,
     ) -> Result<OAuthTokenSet, TokenRefreshFailure> {
+        self.exchange_refresh_token_with_user_agent(refresh_token, now_ms, None)
+            .await
+    }
+
+    pub async fn exchange_refresh_token_for_account(
+        &self,
+        refresh_token: &str,
+        now_ms: u64,
+        account_id: &str,
+    ) -> Result<OAuthTokenSet, TokenRefreshFailure> {
+        let user_agent = codex_user_agent_for_device(
+            &AccountDeviceIdentity::new(account_id),
+            &configured_codex_client_version(),
+        );
+        self.exchange_refresh_token_with_user_agent(refresh_token, now_ms, Some(&user_agent))
+            .await
+    }
+
+    async fn exchange_refresh_token_with_user_agent(
+        &self,
+        refresh_token: &str,
+        now_ms: u64,
+        user_agent: Option<&str>,
+    ) -> Result<OAuthTokenSet, TokenRefreshFailure> {
         if self.kind == OAuthClientKind::Siwc {
-            return Err(TokenRefreshFailure::new(
-                TokenRefreshFailureKind::Transient,
+            return Err(TokenRefreshFailure::before_send(
                 "siwc_registration_required",
             ));
         }
-        validate_token(refresh_token).map_err(|_| {
-            TokenRefreshFailure::new(
-                TokenRefreshFailureKind::Transient,
-                error_codes::INVALID_REFRESH_TOKEN,
-            )
-        })?;
-        let request = self.http.post(self.token_endpoint());
+        validate_token(refresh_token)
+            .map_err(|_| TokenRefreshFailure::before_send(error_codes::INVALID_REFRESH_TOKEN))?;
+        let mut request = self.http.post(self.token_endpoint());
+        if let Some(user_agent) = user_agent {
+            request = request.header(USER_AGENT, user_agent);
+        }
         let payload = RefreshTokenRequest {
             client_id: self.kind.client_id(),
             grant_type: "refresh_token",
             refresh_token,
+            scope: (self.kind == OAuthClientKind::Codex).then_some("openid profile email"),
         };
-        let request = match self.kind {
-            OAuthClientKind::Codex => request.json(&payload),
-            OAuthClientKind::ExcelBps | OAuthClientKind::Siwc => request.form(&payload),
-        };
+        let request = request.form(&payload);
         let (response, permit) = management_http_gate()
-            .send(&self.http, request, HttpClass::Auth)
-            .await
-            .map_err(|_| {
-                TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "transport")
-            })?;
+            .send_checked(
+                &self.http,
+                request,
+                HttpClass::Auth,
+                || Ok(()),
+                || Ok(()),
+                |error, issue| self.refresh_send_failure(self.kind, error, issue),
+            )
+            .await?;
         let status = response.status();
+        let failure = self.refresh_response_failure(&response);
         let token_response_body = collect_limited(response, MAX_TOKEN_RESPONSE_BYTES)
             .await
-            .map_err(|error| match error {
-                Error::UpstreamBodyTooLarge => TokenRefreshFailure::new(
+            .map_err(|error| {
+                let code = match error {
+                    Error::UpstreamBodyTooLarge => "response_too_large",
+                    _ => "transport",
+                };
+                failure(
                     TokenRefreshFailureKind::Transient,
-                    "response_too_large",
-                ),
-                _ => TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "transport"),
+                    code,
+                    TokenRefreshStage::ResponseRead,
+                )
             })?;
         drop(permit);
         if !status.is_success() {
             let code = token_refresh_provider_error_code(&token_response_body)
                 .unwrap_or_else(|| "token_refresh_failed".into());
-            return Err(TokenRefreshFailure::new(
+            return Err(failure(
                 token_refresh_failure_kind(&code),
                 &code,
+                TokenRefreshStage::ResponseStatus,
             ));
         }
 
         self.parse_tokens(&token_response_body, now_ms)
             .map_err(|_| {
-                TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "invalid_response")
+                failure(
+                    TokenRefreshFailureKind::Transient,
+                    "invalid_response",
+                    TokenRefreshStage::ResponseDecode,
+                )
             })
+    }
+
+    pub(super) fn refresh_response_failure(
+        &self,
+        response: &reqwest::Response,
+    ) -> impl Fn(TokenRefreshFailureKind, &str, TokenRefreshStage) -> TokenRefreshFailure + use<>
+    {
+        let status = response.status().as_u16();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .filter(|value| value.len() <= 128)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let configured_proxy = self.configured_proxy;
+        move |kind, code, stage| {
+            TokenRefreshFailure::new(kind, code)
+                .with_stage(stage)
+                .with_response(status, request_id.as_deref(), configured_proxy)
+        }
+    }
+
+    pub(super) fn refresh_send_failure(
+        &self,
+        kind: OAuthClientKind,
+        error: HttpSendError,
+        issue: Option<HttpConnectIssue>,
+    ) -> TokenRefreshFailure {
+        // No redirects or retries on this client. Only setup failures prove non-delivery.
+        let mut failure = match error {
+            HttpSendError::Transport {
+                phase: HttpTransportPhase::Exchange,
+                ..
+            } => TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "transport")
+                .with_stage(TokenRefreshStage::Transport),
+            _ if kind != OAuthClientKind::Siwc => TokenRefreshFailure::before_send("transport"),
+            HttpSendError::Admission(_) | HttpSendError::Stale => {
+                TokenRefreshFailure::before_send("siwc_refresh_admission_unavailable")
+            }
+            HttpSendError::Transport {
+                phase: HttpTransportPhase::Build,
+                ..
+            } => TokenRefreshFailure::before_send("siwc_refresh_request_invalid"),
+            HttpSendError::Transport {
+                phase: HttpTransportPhase::Connect,
+                ..
+            } => TokenRefreshFailure::before_send("siwc_refresh_connect_failed"),
+        };
+        failure.send_error = Some(error);
+        failure.connect_issue = issue;
+        failure.configured_proxy = Some(self.configured_proxy);
+        failure
     }
 
     fn parse_tokens(
@@ -359,7 +470,7 @@ impl CodexOAuthClient {
         Ok(tokens)
     }
 
-    fn token_endpoint(&self) -> Url {
+    pub(super) fn token_endpoint(&self) -> Url {
         let mut endpoint = self.token_endpoint.clone();
         if self.kind == OAuthClientKind::ExcelBps {
             endpoint.query_pairs_mut().append_pair("unified", "true");
@@ -368,15 +479,28 @@ impl CodexOAuthClient {
     }
 }
 
+pub(super) fn oauth_http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        // A connect failure must not hide an earlier exchange of a rotating grant.
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        // DNS, TCP, proxy and TLS setup should time out before the exchange deadline.
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .user_agent(codex_user_agent_default())
+}
+
 impl TokenRefreshAdapter for CodexOAuthClient {
     fn refresh<'a>(
         &'a self,
-        _account_id: &'a str,
+        account_id: &'a str,
         refresh_token: &'a str,
         now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<TokenRefresh, TokenRefreshFailure>> + Send + 'a>> {
         Box::pin(async move {
-            let tokens = self.exchange_refresh_token(refresh_token, now_ms).await?;
+            let tokens = self
+                .exchange_refresh_token_for_account(refresh_token, now_ms, account_id)
+                .await?;
             TokenRefresh::from_material(tokens.tokens).map_err(|_| {
                 TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "invalid_response")
             })

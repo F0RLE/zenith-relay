@@ -9,7 +9,7 @@ mod claim;
 mod completion;
 mod history;
 
-use history::{deterministic_jitter_ms, valid_cycle};
+use history::valid_cycle;
 
 impl WakeCoordinator {
     pub fn new(max_cycles: usize, max_history: usize) -> Result<Self, &'static str> {
@@ -26,17 +26,14 @@ impl WakeCoordinator {
             return Err("wake state bounds are invalid");
         }
         for cycle in &mut state.cycles {
-            if cycle.status == WakeCycleStatus::InFlight {
-                if cycle.attempts_started < cycle.max_attempts {
-                    cycle.status = WakeCycleStatus::Pending;
-                    cycle.due_at_ms = cycle.recorded_at_ms.saturating_add(deterministic_jitter_ms(
-                        &cycle.key,
-                        cycle.attempts_started.saturating_add(1),
-                        cycle.jitter_seconds,
-                    ));
-                } else {
-                    cycle.finish(cycle.recorded_at_ms);
-                }
+            // Old retries and interrupted claims carry no proof that the
+            // preceding generation was not sent. Keep the cycle fenced.
+            if cycle.status == WakeCycleStatus::InFlight
+                || (cycle.status == WakeCycleStatus::Pending
+                    && cycle.attempts_started > 0
+                    && !cycle.retry_proven_unsent)
+            {
+                cycle.finish(cycle.recorded_at_ms);
             }
         }
         for history in &mut state.history {
@@ -109,7 +106,8 @@ impl WakeCoordinator {
         true
     }
 
-    fn push_history(&mut self, history: WakeHistory) {
+    /// Record an observed result without creating or settling a wake cycle.
+    pub fn push_history(&mut self, history: WakeHistory) {
         if self.state.history.len() >= self.state.max_history {
             self.state.history.pop_front();
         }

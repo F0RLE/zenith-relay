@@ -1,4 +1,5 @@
-use super::super::credentials::CredentialStore;
+use super::super::credentials::{CredentialErrorCode, CredentialStore};
+use super::super::oauth::OAuthClientKind;
 use super::{CredentialLockError, CredentialLocks};
 use crate::accounts::SecretBackend;
 use crate::accounts::{
@@ -69,11 +70,30 @@ where
             let _fence = revision
                 .map(|revision| revision.guard().ok_or_else(superseded_persistence))
                 .transpose()?;
-            let stored_credentials = self
+            let mut stored_credentials = self
                 .credentials
                 .require(account_id)
                 .map_err(|_| TokenPersistenceFailure::new(error_codes::CREDENTIAL_LOAD_FAILED))?;
-            if stored_credentials.token_version() >= tokens.version() {
+            // invalidate_at advances the generation without issuing a new
+            // bearer. A concurrent BPS rotation can have the same generation
+            // and an earlier timestamp, even if only its checkpoint survived.
+            let bps_rejection = stored_credentials.oauth_client_kind() == OAuthClientKind::ExcelBps
+                && tokens.expires_at_ms() == Some(tokens.issued_at_ms());
+            if bps_rejection && stored_credentials.generation() < tokens.generation() {
+                match self.credentials.recover_token_rotation(&stored_credentials) {
+                    Ok(Some(rotated)) => stored_credentials = rotated,
+                    Ok(None) => {}
+                    Err(error) if error.code == CredentialErrorCode::RotationOutcomeUnknown => {}
+                    Err(_) => {
+                        return Err(TokenPersistenceFailure::new(
+                            error_codes::CREDENTIAL_PERSIST_FAILED,
+                        ));
+                    }
+                }
+            }
+            if stored_credentials.token_version() >= tokens.version()
+                || (bps_rejection && stored_credentials.generation() == tokens.generation())
+            {
                 stored_credentials
             } else {
                 let updated = stored_credentials
@@ -85,9 +105,9 @@ where
                 updated
             }
         };
-        // The grant is already rotated; retry checkpoint cleanup as persistence only.
+        // A pending write can also be a bearer invalidation, not a rotation.
         self.credentials
-            .clear_token_rotation(account_id)
+            .finish_token_persistence(&stored)
             .map_err(|_| TokenPersistenceFailure::new(error_codes::CREDENTIAL_PERSIST_FAILED))?;
         self.metadata
             .persist_generation(account_id, stored.generation(), stored.issued_at_ms())

@@ -1,6 +1,7 @@
 use super::super::*;
+use super::ImportDocument;
 
-pub(super) fn parse_json_lines(import_document: &str) -> Result<Vec<Option<Value>>, ImportError> {
+pub(super) fn parse_json_lines(import_document: &str) -> Result<ImportDocument, ImportError> {
     let non_empty_lines = import_document
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -16,10 +17,12 @@ pub(super) fn parse_json_lines(import_document: &str) -> Result<Vec<Option<Value
 
     let has_multiple_lines = non_empty_lines.len() > 1;
     let mut parsed_lines = Vec::with_capacity(non_empty_lines.len());
+    // A raw token or a malformed row becomes an object in a batch.
+    let mut depth = 2;
     for line in non_empty_lines {
         match super::strict_json::parse(line) {
             Ok(json_value) => {
-                ensure_depth(&json_value)?;
+                depth = depth.max(json_depth(&json_value)?);
                 parsed_lines.push(Some(json_value));
             }
             Err(error) => {
@@ -39,10 +42,13 @@ pub(super) fn parse_json_lines(import_document: &str) -> Result<Vec<Option<Value
             }
         }
     }
-    Ok(parsed_lines)
+    Ok(ImportDocument::JsonLines {
+        lines: parsed_lines,
+        depth,
+    })
 }
 
-pub(super) fn token_object(value: &Value) -> Option<Value> {
+pub(in crate::accounts::import) fn token_object(value: &Value) -> Option<Value> {
     value
         .as_str()
         .and_then(raw_access_token)

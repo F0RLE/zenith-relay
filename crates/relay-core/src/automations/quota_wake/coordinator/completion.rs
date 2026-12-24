@@ -2,7 +2,10 @@ use super::super::{
     WakeCompletion, WakeCompletionOutcome, WakeCoordinator, WakeCycle, WakeCycleStatus,
     WakeDecision, WakeHistory, WakeOutcome, WakePermit, WakeTask,
 };
-use super::history::{canceled_history, deterministic_jitter_ms, natural_use_history, same_cycle};
+use super::history::{
+    canceled_history, deterministic_jitter_ms, effective_jitter_seconds, natural_use_history,
+    same_cycle,
+};
 use crate::accounts::AccountRecord;
 use crate::error::safe_error_code;
 use crate::quota::QuotaTransition;
@@ -32,16 +35,12 @@ impl WakeCoordinator {
     pub fn mark_natural_use_for_account(&mut self, account_id: &str, used_at_ms: u64) -> usize {
         let mut history = Vec::new();
         for cycle in &mut self.state.cycles {
-            let reader_match = cycle.verification.as_ref().is_some_and(|verification| {
-                verification.quota_reader_account_id.as_deref() == Some(account_id)
-                    && verification
-                        .baseline_window
-                        .as_ref()
-                        .is_some_and(|window| used_at_ms >= window.observed_at_ms)
+            let matches = cycle.verification.as_ref().is_some_and(|verification| {
+                (cycle.account_id == account_id
+                    || verification.reader_id(&cycle.account_id) == account_id)
+                    && verification.has_natural_use_since_transition(Some(used_at_ms))
             });
-            if cycle.status == WakeCycleStatus::Completed
-                || (cycle.account_id != account_id && !reader_match)
-            {
+            if cycle.status == WakeCycleStatus::Completed || !matches {
                 continue;
             }
             history.push(natural_use_history(cycle, used_at_ms));
@@ -64,11 +63,14 @@ impl WakeCoordinator {
         };
 
         let completed_at_ms = completion.completed_at_ms.max(permit.reserved_at_ms);
-        let outcome = match completion.outcome {
-            WakeCompletionOutcome::Confirmed => WakeOutcome::Confirmed,
-            WakeCompletionOutcome::Unconfirmed => WakeOutcome::Unconfirmed,
-            WakeCompletionOutcome::Skipped => WakeOutcome::SkippedIneligible,
-            WakeCompletionOutcome::Failed => WakeOutcome::Failed,
+        let (outcome, retry_after_ms) = match completion.outcome {
+            WakeCompletionOutcome::Confirmed => (WakeOutcome::Confirmed, None),
+            WakeCompletionOutcome::Unconfirmed => (WakeOutcome::Unconfirmed, None),
+            WakeCompletionOutcome::Skipped => (WakeOutcome::SkippedIneligible, None),
+            WakeCompletionOutcome::Failed => (WakeOutcome::Failed, None),
+            WakeCompletionOutcome::RetryableBeforeDispatch { retry_after_ms } => {
+                (WakeOutcome::Failed, Some(retry_after_ms))
+            }
         };
         let history = {
             let cycle = &mut self.state.cycles[index];
@@ -76,20 +78,20 @@ impl WakeCoordinator {
                 .request
                 .as_ref()
                 .map(|request| request.model_id.clone());
-            if matches!(
-                completion.outcome,
-                WakeCompletionOutcome::Confirmed | WakeCompletionOutcome::Skipped
-            ) || cycle.attempts_started >= cycle.max_attempts
+            if let Some(retry_after_ms) =
+                retry_after_ms.filter(|_| cycle.attempts_started < cycle.max_attempts)
             {
-                cycle.finish(completed_at_ms);
-            } else {
                 cycle.status = WakeCycleStatus::Pending;
-                cycle.due_at_ms = completed_at_ms.saturating_add(deterministic_jitter_ms(
+                cycle.retry_proven_unsent = true;
+                let jitter = deterministic_jitter_ms(
                     &cycle.key,
                     cycle.attempts_started.saturating_add(1),
                     cycle.jitter_seconds,
-                ));
+                );
+                cycle.due_at_ms = completed_at_ms.saturating_add(jitter.max(retry_after_ms));
                 cycle.recorded_at_ms = completed_at_ms;
+            } else {
+                cycle.finish(completed_at_ms);
             }
             WakeHistory {
                 task_id: cycle.task_id.clone(),
@@ -177,9 +179,10 @@ impl WakeCoordinator {
             requires_confirmation: false,
             request: None,
             verification: None,
-            jitter_seconds: task.jitter_seconds,
+            jitter_seconds: effective_jitter_seconds(task.jitter_seconds),
             max_attempts: task.max_attempts_per_cycle,
             attempts_started: 0,
+            retry_proven_unsent: false,
             due_at_ms: now_ms,
             recorded_at_ms: now_ms,
         };

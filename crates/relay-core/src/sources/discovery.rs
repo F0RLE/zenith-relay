@@ -11,9 +11,12 @@ use std::time::Duration;
 
 mod apply;
 mod fetch;
+mod issue;
 mod pages;
 mod pricing;
+mod routers;
 
+pub use issue::SourceCatalogIssue;
 use pricing::detected_model_price;
 
 pub async fn discover_source_models(source: &ProviderSource) -> Result<Vec<String>> {
@@ -26,25 +29,39 @@ pub async fn observed_hosted_models(
     client: &reqwest::Client,
     source: &ProviderSource,
 ) -> Result<Vec<String>> {
-    use super::WireApi;
+    observed_hosted_models_via(client, source, None).await
+}
+
+pub async fn observed_hosted_models_via(
+    client: &reqwest::Client,
+    source: &ProviderSource,
+    transport: Option<std::sync::Arc<dyn crate::transport::HostedTransport>>,
+) -> Result<Vec<String>> {
+    Ok(observed_hosted_catalog_via(client, source, transport)
+        .await?
+        .models)
+}
+
+/// Read the complete pinned route once. Hosted model IDs and their price keys
+/// are case-sensitive. This is catalog evidence, never a generation grant.
+pub async fn observed_hosted_catalog_via(
+    client: &reqwest::Client,
+    source: &ProviderSource,
+    transport: Option<std::sync::Arc<dyn crate::transport::HostedTransport>>,
+) -> Result<SourceDiscovery> {
     source.validate()?;
-    if !matches!(
-        source.wire_api,
-        WireApi::Responses | WireApi::Messages | WireApi::Gemini
-    ) {
-        return Err(crate::Error::Validation(
-            "expected a native Hosted text source".into(),
-        ));
-    }
     let bindings = [SourceProtocolBinding::legacy(source.wire_api, &[])];
     let connector = SourceConnector::new(source, &bindings)?
-        .with_messages_version(crate::gateway::hosted::MESSAGES_VERSION);
-    let read = fetch::discover_protocol_bindings_with_client(
+        .with_messages_version(crate::protocol::message_threads::VERSION);
+    let mut read = fetch::discover_protocol_bindings_with_client(
         client,
         &connector,
         &BTreeMap::new(),
         &SourceReadHints::default(),
-        &ManagementHttpScope::default(),
+        &transport
+            .map(ManagementHttpScope::hosted)
+            .unwrap_or_default(),
+        str::to_owned,
     )
     .await?;
     if !read.failures.is_empty() || read.resolved_base_url.is_some() {
@@ -52,7 +69,39 @@ pub async fn observed_hosted_models(
             "incomplete or changed catalog route".into(),
         ));
     }
-    Ok(read.models)
+    // Merge generic limits and native facts for the exact advertised endpoint.
+    // Do not synthesize Desktop address hints, service profiles or manual pins.
+    let mut endpoints = BTreeMap::new();
+    for row in read.capabilities {
+        let key = (row.model_id.clone(), row.upstream_wire_api);
+        endpoints
+            .entry(key)
+            .and_modify(|current: &mut ModelEndpointCapability| current.merge_observation(&row))
+            .or_insert(row);
+    }
+    if matches!(
+        crate::providers::partner::bearer(&source.api_key),
+        Some((crate::providers::partner::Provider::Copilot, _))
+    ) {
+        // Hosted already fixed an origin and a single wire at approval.
+        // Never advertise a model seen only on a sibling wire or account.
+        let wire = source.wire_api;
+        let supports = |id: &String| match endpoints.get(&(id.clone(), wire)).map(|c| c.status) {
+            None | Some(crate::CapabilityStatus::Unknown) => {
+                wire == crate::WireApi::ChatCompletions
+            }
+            Some(status) => status.available(),
+        };
+        read.models.retain(supports);
+        for binding in &mut read.protocol_bindings {
+            binding.model_ids.retain(supports);
+        }
+        read.detected_model_prices.retain(|id, _| supports(id));
+        let approved: HashSet<_> = read.models.iter().collect();
+        endpoints.retain(|(id, protocol), _| *protocol == wire && approved.contains(id));
+    }
+    read.capabilities = endpoints.into_values().collect();
+    Ok(read)
 }
 
 /// Discovers a source catalog using each explicitly configured binding.
@@ -99,6 +148,7 @@ pub struct SourceDiscovery {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceCatalogFailure {
     pub binding: SourceProtocolBinding,
+    pub issue: SourceCatalogIssue,
     /// Safe classification only; request URLs, headers and bodies stay private.
     pub message: String,
 }
@@ -107,6 +157,7 @@ impl SourceCatalogFailure {
     fn new(binding: &SourceProtocolBinding, error: &crate::Error) -> Self {
         Self {
             binding: binding.clone(),
+            issue: SourceCatalogIssue::from_error(error),
             message: match error {
                 crate::Error::Validation(_) => "source protocol configuration is invalid".into(),
                 _ => error.to_string(),
@@ -256,6 +307,7 @@ async fn read_bindings(
         &model_filters,
         hints,
         scope,
+        crate::model_id_key,
     )
     .await?;
     if let [binding] = connector.protocol_bindings()

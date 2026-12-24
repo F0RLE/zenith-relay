@@ -1,8 +1,30 @@
 use super::{QuotaSnapshot, QuotaWindowKind};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 
 pub const FULL_QUOTA_BASIS_POINTS: u16 = 10_000;
+/// Conservative mode keeps at least this reserve below provider limits even
+/// when an account has no explicit operator quota limit.
+pub const CONSERVATIVE_QUOTA_LIMIT_BASIS_POINTS: u16 = 9_000;
 const LIMIT_STEP_BASIS_POINTS: u16 = 10;
+
+#[derive(Clone, Copy)]
+pub enum QuotaEditPolicy {
+    AllowExistingAdjustment,
+    RequireFreshEvidence,
+}
+
+impl QuotaEditPolicy {
+    /// Apply after checking the saved value. Clearing a cap must still work
+    /// after the reader disappears. Never ignore an explicitly pinned reader.
+    pub fn needs_confirmation(self, previous: u16, next: u16, pinned: bool) -> bool {
+        next != previous
+            && next < FULL_QUOTA_BASIS_POINTS
+            && (matches!(self, Self::RequireFreshEvidence)
+                || previous == FULL_QUOTA_BASIS_POINTS
+                || pinned)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,7 +34,7 @@ pub enum AccountQuotaWindow {
 }
 
 impl AccountQuotaWindow {
-    const ALL: [Self; 2] = [Self::FiveHours, Self::Week];
+    pub(crate) const ALL: [Self; 2] = [Self::FiveHours, Self::Week];
 
     fn minutes(self) -> u32 {
         match self {
@@ -29,6 +51,12 @@ pub struct AccountQuotaLimits {
     five_hours: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     week: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountQuotaLimitUpdateError {
+    Changed,
+    Invalid(&'static str),
 }
 
 impl AccountQuotaLimits {
@@ -56,8 +84,39 @@ impl AccountQuotaLimits {
         Ok(())
     }
 
+    /// Check the displayed limit before proposing a change. No-op saves need no quota proof.
+    pub fn checked_update(
+        self,
+        window: AccountQuotaWindow,
+        expected: u16,
+        proposed: u16,
+    ) -> Result<Option<Self>, AccountQuotaLimitUpdateError> {
+        if self.basis_points(window) != expected {
+            return Err(AccountQuotaLimitUpdateError::Changed);
+        }
+        let mut next = self;
+        next.set_basis_points(window, proposed)
+            .map_err(AccountQuotaLimitUpdateError::Invalid)?;
+        Ok((next != self).then_some(next))
+    }
+
     pub fn is_unlimited(&self) -> bool {
         self.five_hours.is_none() && self.week.is_none()
+    }
+
+    /// Intersect each window's usable limit with an internal ceiling. Stricter
+    /// saved limits stay intact; an unlimited window becomes bounded.
+    pub fn with_upper_bound(self, limit: u16) -> Self {
+        let cap = limit.min(FULL_QUOTA_BASIS_POINTS);
+        if cap == FULL_QUOTA_BASIS_POINTS {
+            return self;
+        }
+        let bounded =
+            |current: Option<u16>| Some(current.unwrap_or(FULL_QUOTA_BASIS_POINTS).min(cap));
+        Self {
+            five_hours: bounded(self.five_hours),
+            week: bounded(self.week),
+        }
     }
 
     pub(crate) fn blocks(
@@ -66,14 +125,47 @@ impl AccountQuotaLimits {
         now_ms: u64,
         stale_after_ms: u64,
     ) -> bool {
-        AccountQuotaWindow::ALL.into_iter().any(|window| {
-            let limit = self.basis_points(window);
-            limit < FULL_QUOTA_BASIS_POINTS
-                && evidence
+        self.spendable_windows(evidence, now_ms, stale_after_ms)
+            .any(|(margin, _)| margin == 0)
+    }
+
+    // Serialize the last percentage point before an operator's reserve.
+    // This limits concurrent exposure, not the unknown cost of one response.
+    pub(crate) fn guarded_observation(
+        self,
+        evidence: AccountQuotaEvidence,
+        now_ms: u64,
+        stale_after_ms: u64,
+    ) -> Option<u64> {
+        self.spendable_windows(evidence, now_ms, stale_after_ms)
+            .filter_map(|(margin, at)| (1..=100).contains(&margin).then_some(at))
+            .min()
+    }
+
+    fn spendable_windows(
+        self,
+        evidence: AccountQuotaEvidence,
+        now_ms: u64,
+        stale_after_ms: u64,
+    ) -> impl Iterator<Item = (u16, u64)> {
+        AccountQuotaWindow::ALL
+            .into_iter()
+            .filter_map(move |window| {
+                let reserve = FULL_QUOTA_BASIS_POINTS.saturating_sub(self.basis_points(window));
+                if reserve == 0 {
+                    return None;
+                }
+                let reading = evidence
                     .confirmed_until(window, now_ms, stale_after_ms)
-                    .and_then(|_| evidence.reading(window)?.available)
-                    .is_none_or(|available| FULL_QUOTA_BASIS_POINTS - available >= limit)
-        })
+                    .and_then(|_| evidence.reading(window));
+                Some(reading.map_or((0, 0), |reading| {
+                    let margin = reading
+                        .available
+                        .unwrap_or_default()
+                        .saturating_sub(reserve);
+                    (margin, reading.observed_at_ms)
+                }))
+            })
     }
 
     pub fn controls(
@@ -119,23 +211,10 @@ pub struct AccountQuotaLimitControl {
 pub struct LinkedAccountQuotaEvidence {
     pub source_account_id: String,
     pub windows: AccountQuotaEvidence,
-    pub excel_bps: bool,
+    pub authoritative: bool,
 }
 
 impl LinkedAccountQuotaEvidence {
-    /// Pick one reader at the time of use; its windows may expire independently.
-    pub fn preferred(readers: &[Self], now_ms: u64, stale_after_ms: u64) -> Option<&Self> {
-        readers
-            .iter()
-            .filter_map(|reader| Some((reader, reader.rank(now_ms, stale_after_ms)?)))
-            .max_by(|(left, left_rank), (right, right_rank)| {
-                left_rank
-                    .cmp(right_rank)
-                    .then_with(|| right.source_account_id.cmp(&left.source_account_id))
-            })
-            .map(|(reader, _)| reader)
-    }
-
     fn rank(&self, now_ms: u64, stale_after_ms: u64) -> Option<(bool, bool, bool, u64)> {
         let mut exhausted = false;
         let mut complete = true;
@@ -158,9 +237,9 @@ impl LinkedAccountQuotaEvidence {
             }
         }
         Some((
-            self.excel_bps && exhausted,
+            self.authoritative && exhausted,
             complete,
-            self.excel_bps,
+            self.authoritative,
             oldest?,
         ))
     }
@@ -210,9 +289,45 @@ impl AccountQuotaEvidence {
         self.reported_base_quota
     }
 
+    /// Own reported quota wins. Otherwise pick one eligible linked reader
+    /// at the time of use, without mixing windows from different grants.
+    pub fn resolve_for_limits<T: Borrow<LinkedAccountQuotaEvidence>>(
+        self,
+        readers: impl IntoIterator<Item = T>,
+        now_ms: u64,
+        stale_after_ms: u64,
+    ) -> (Self, Option<T>) {
+        if self.has_reported_base_quota() {
+            return (self, None);
+        }
+        let source = readers
+            .into_iter()
+            .filter_map(|reader| {
+                let rank = reader.borrow().rank(now_ms, stale_after_ms)?;
+                Some((reader, rank))
+            })
+            .max_by(|(left, left_rank), (right, right_rank)| {
+                left_rank.cmp(right_rank).then_with(|| {
+                    right
+                        .borrow()
+                        .source_account_id
+                        .cmp(&left.borrow().source_account_id)
+                })
+            })
+            .map(|(reader, _)| reader);
+        let windows = source
+            .as_ref()
+            .map_or(self, |reader| reader.borrow().windows);
+        (windows, source)
+    }
+
     pub fn with_source_expiry(mut self, expires_at_ms: u64) -> Self {
         self.source_expires_at_ms = Some(expires_at_ms);
         self
+    }
+
+    pub fn source_expires_at_ms(self) -> Option<u64> {
+        self.source_expires_at_ms
     }
 
     fn reading(self, window: AccountQuotaWindow) -> Option<AccountQuotaReading> {
@@ -222,17 +337,54 @@ impl AccountQuotaEvidence {
         }
     }
 
+    pub(crate) fn window_changed(self, other: Self, window: AccountQuotaWindow) -> bool {
+        self.reading(window) != other.reading(window)
+    }
+
+    pub(crate) fn spend_sample(self, window: AccountQuotaWindow) -> Option<(u64, u64, u64)> {
+        let observed = self.reading(window)?.observed_at_ms;
+        self.spend_window(window, AccountQuotaLimits::default(), observed, 0)
+    }
+
+    /// Only a uniquely identified window with a real future reset can be paced.
+    /// A configured limit reserves the last part of the provider's allowance.
+    pub(crate) fn spend_window(
+        self,
+        window: AccountQuotaWindow,
+        limits: AccountQuotaLimits,
+        now_ms: u64,
+        stale_after_ms: u64,
+    ) -> Option<(u64, u64, u64)> {
+        self.confirmed_until(window, now_ms, stale_after_ms)?;
+        let reading = self.reading(window)?;
+        let reset = reading.reset_at_ms?;
+        let reserve = FULL_QUOTA_BASIS_POINTS.saturating_sub(limits.basis_points(window));
+        Some((
+            u64::from(reading.available?.saturating_sub(reserve)),
+            reading.observed_at_ms,
+            reset,
+        ))
+    }
+
     pub fn confirmed_until(
         self,
         window: AccountQuotaWindow,
         now_ms: u64,
         stale_after_ms: u64,
     ) -> Option<u64> {
-        let until = self
-            .reading(window)?
-            .valid_until(now_ms, stale_after_ms)?
-            .min(self.source_expires_at_ms.unwrap_or(u64::MAX));
-        (now_ms < until).then_some(until)
+        let reading = self.reading(window)?;
+        reading
+            .available
+            .filter(|value| *value <= FULL_QUOTA_BASIS_POINTS)?;
+        super::confirmed_observation_until(
+            reading.observed_at_ms,
+            now_ms,
+            stale_after_ms,
+            reading
+                .reset_at_ms
+                .unwrap_or(u64::MAX)
+                .min(self.source_expires_at_ms.unwrap_or(u64::MAX)),
+        )
     }
 }
 
@@ -243,20 +395,6 @@ struct AccountQuotaReading {
     available: Option<u16>,
     observed_at_ms: u64,
     reset_at_ms: Option<u64>,
-}
-
-impl AccountQuotaReading {
-    fn valid_until(self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
-        self.available
-            .filter(|value| *value <= FULL_QUOTA_BASIS_POINTS)?;
-        let until_ms = self
-            .observed_at_ms
-            .saturating_add(stale_after_ms)
-            .saturating_add(1)
-            .min(self.reset_at_ms.unwrap_or(u64::MAX));
-        (self.observed_at_ms != 0 && self.observed_at_ms <= now_ms && now_ms < until_ms)
-            .then_some(until_ms)
-    }
 }
 
 #[cfg(test)]

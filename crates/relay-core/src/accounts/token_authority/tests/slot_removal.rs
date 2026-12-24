@@ -9,6 +9,18 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
     }
 
     impl TokenRefreshAdapter for PausedRefresh {
+        fn refresh_fenced<'a>(
+            &'a self,
+            id: &'a str,
+            token: &'a str,
+            now: u64,
+            _: &'a TokenDispatchRevision,
+            renewal: &'a mut TokenRenewal,
+        ) -> BoxFuture<'a, Result<TokenRefresh, TokenRefreshFailure>> {
+            renewal.start(id, 1).unwrap();
+            self.refresh(id, token, now)
+        }
+
         fn refresh<'a>(
             &'a self,
             _account_id: &'a str,
@@ -45,6 +57,15 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
         .register("account", expired, AccountAuthState::Active)
         .await
         .unwrap();
+    assert_eq!(authority.renewing_generation("account"), None);
+    {
+        let mut cancelled = Box::pin(authority.prepare("account", 10, 0, adapter.as_ref()));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        adapter.entered.notified().await;
+        assert_eq!(authority.renewing_generation("account"), Some(1));
+        assert_eq!(authority.renewing_generation("other"), None);
+    }
+    assert_eq!(authority.renewing_generation("account"), None);
     let refresh_task = {
         let authority = authority.clone();
         let adapter = adapter.clone();
@@ -56,6 +77,7 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
         })
     };
     adapter.entered.notified().await;
+    assert_eq!(authority.renewing_generation("account"), Some(1));
     assert!(authority.remove("account"));
     authority
         .register(
@@ -65,6 +87,7 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
         )
         .await
         .unwrap();
+    assert_eq!(authority.renewing_generation("account"), None);
     adapter.release.notify_one();
     assert!(matches!(
         refresh_task.await.unwrap(),

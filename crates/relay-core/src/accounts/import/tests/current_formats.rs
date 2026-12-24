@@ -99,8 +99,7 @@ fn nine_router_backup_or_export_uses_only_codex_oauth() {
     ] {
         assert!(!preview.contains(secret));
     }
-    let batch = combine_import_documents(&[mixed.to_string(), claude.to_string()]).unwrap();
-    let parsed = parse_import(&batch, None, &[]).unwrap();
+    let parsed = parse_import_documents(&[mixed.to_string(), claude.to_string()]).unwrap();
     assert_eq!(parsed.preview.rows.len(), 6);
     assert_eq!(parsed.items.len(), 1);
     assert_eq!(

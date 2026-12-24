@@ -4,9 +4,14 @@ use crate::{
 };
 use serde_json::Value;
 
+mod hosted;
+
 /// Explicit window prices carry their own TTL evidence. A compatible endpoint
 /// does not assign another provider's retention policy to an untagged price.
 pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPriceOverride> {
+    if let Some(terms) = model_record.pointer("/context_tariff/usd_per_million") {
+        return hosted::price(terms, model_record.get("wire_api"));
+    }
     let pricing_record = model_record
         .get("pricing")
         .filter(|pricing_value| pricing_value.is_object());
@@ -56,53 +61,38 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
         ],
     )
     .or_else(|| uniform_ttl_price(model_record, pricing_record, "promptCacheReadCostsByTtl"));
-    let short_cache_write_price = token_price_component(
-        model_record,
-        pricing_record,
-        &[
-            "cacheWrite5mMicrousdPerMillion",
-            "cacheWrite5mMicroUsdPerMillion",
-            "cache_write_5m_microusd_per_million",
-            "cache_write_5m_micro_usd_per_million",
-        ],
-        &[],
-    )
-    .or_else(|| {
-        ttl_price(
+    let write_price = |ttl: &str| {
+        token_price_component(
             model_record,
             pricing_record,
-            "promptCacheWriteCostsByTtl",
-            "5m",
+            &[
+                &format!("cacheWrite{ttl}MicrousdPerMillion"),
+                &format!("cacheWrite{ttl}MicroUsdPerMillion"),
+                &format!("cache_write_{ttl}_microusd_per_million"),
+                &format!("cache_write_{ttl}_micro_usd_per_million"),
+            ],
+            &[],
         )
-    });
-    let long_cache_write_price = token_price_component(
-        model_record,
-        pricing_record,
-        &[
-            "cacheWrite1hMicrousdPerMillion",
-            "cacheWrite1hMicroUsdPerMillion",
-            "cache_write_1h_microusd_per_million",
-            "cache_write_1h_micro_usd_per_million",
-        ],
-        &[],
-    )
-    .or_else(|| {
-        ttl_price(
-            model_record,
-            pricing_record,
-            "promptCacheWriteCostsByTtl",
-            "1h",
-        )
-    });
+        .or_else(|| {
+            ttl_price(
+                model_record,
+                pricing_record,
+                "promptCacheWriteCostsByTtl",
+                ttl,
+            )
+        })
+    };
     let mut price = ApiModelPriceOverride::from_optional_fields(
         Some(input_price),
         cache_read_price,
-        short_cache_write_price,
-        long_cache_write_price,
+        write_price("5m"),
+        write_price("1h"),
         Some(output_price),
     )
     .ok()
     .flatten()?;
+    price.cache_write_30m_micro_usd_per_million = write_price("30m");
+    price.cache_write_12h_micro_usd_per_million = write_price("12h");
     // Preserve a quoted generic rate independently, including an explicit zero.
     price.cache_write_micro_usd_per_million = token_price_component(
         model_record,
@@ -167,6 +157,14 @@ pub(super) fn merge_route_model_price(
         (
             &mut left.cache_write_1h_micro_usd_per_million,
             right.cache_write_1h_micro_usd_per_million,
+        ),
+        (
+            &mut left.cache_write_30m_micro_usd_per_million,
+            right.cache_write_30m_micro_usd_per_million,
+        ),
+        (
+            &mut left.cache_write_12h_micro_usd_per_million,
+            right.cache_write_12h_micro_usd_per_million,
         ),
     ] {
         merge_optional_rate(known, incoming)?;
@@ -401,6 +399,24 @@ mod tests {
 
         assert_eq!(price.cache_write_5m_micro_usd_per_million, Some(1_250_000));
         assert_eq!(price.cache_write_1h_micro_usd_per_million, Some(2_500_000));
+    }
+
+    #[test]
+    fn merges_only_compatible_responses_window_prices() {
+        let quote = |rates| {
+            detected_model_price(&json!({
+                "inputMicroUsdPerMillion": 1, "outputMicroUsdPerMillion": 2, "pricing": rates
+            }))
+            .unwrap()
+        };
+        let short = quote(json!({"cacheWrite30mMicroUsdPerMillion":0}));
+        let long = quote(json!({"promptCacheWriteCostsByTtl":{"12h":40,"48h":90}}));
+        let combined = merge_route_model_price(short, long).unwrap();
+        assert_eq!(combined.cache_write_30m_micro_usd_per_million, Some(0));
+        assert_eq!(combined.cache_write_12h_micro_usd_per_million, Some(40));
+        assert_eq!(combined.cache_write_micro_usd_per_million, None);
+        let other = quote(json!({"cache_write_12h_micro_usd_per_million":42}));
+        assert!(merge_route_model_price(combined, other).is_none());
     }
 
     #[test]

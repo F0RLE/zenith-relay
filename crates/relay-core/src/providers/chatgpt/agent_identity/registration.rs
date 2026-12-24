@@ -97,11 +97,15 @@ impl AgentIdentityCredential {
             .map_err(|_| AgentIdentityError::KeyGeneration)?;
         let private_key = general_purpose::STANDARD.encode(key.as_ref());
         let signing_key = parse_key(&private_key)?;
+        let device = crate::providers::account_device_identity::AccountDeviceIdentity::new(
+            "codex-agent-identity",
+        );
+        let running_location = format!("cli-{}", codex_running_os(&device));
         let request = AgentRegistrationRequest {
             abom: AgentBillOfMaterials {
                 agent_version,
-                agent_harness_id: "zenith-relay",
-                running_location: "local",
+                agent_harness_id: "codex-cli",
+                running_location: &running_location,
             },
             agent_public_key: encode_ssh_public_key(signing_key.verifying_key().as_bytes()),
             capabilities: ["responsesapi"],
@@ -242,6 +246,17 @@ async fn decode_task_registration_response(
         .or(task_registration_response.encrypted_task_id_camel)
         .ok_or(AgentIdentityError::InvalidRegistrationResponse)?;
     credential.decrypt_task_id(&encrypted)
+}
+
+fn codex_running_os(
+    device: &crate::providers::account_device_identity::AccountDeviceIdentity,
+) -> &'static str {
+    match device.os_name() {
+        "Windows" => "windows",
+        "Mac OS" => "macos",
+        "Linux" => "linux",
+        _ => "local",
+    }
 }
 
 fn registration_url(base_url: &str) -> Result<Url, AgentIdentityError> {

@@ -2,6 +2,7 @@ use super::{
     CapabilityOrigin, CapabilityStatus, ModelEndpointCapability, ProtocolFeature, ProviderSource,
     SourceConnector, SourceProtocolBinding, WireApi,
 };
+use crate::protocol::{completion::ResponseCompletion, response_text};
 use crate::scheduler::refresh::http::{HttpClass, ManagementHttpScope};
 use crate::{Error, Result, error_codes, transport::collect_limited};
 use serde::{Deserialize, Serialize};
@@ -58,9 +59,14 @@ pub async fn probe_source_generation_with_scope(
     let (header, authorization) = connector.authorization_for_binding(&binding);
     let probe_request = client
         .post(endpoint)
-        .header(header, authorization)
         .headers(connector.protocol_headers_for_binding(&binding))
-        .json(&probe_body(probe_input.wire_api, model_id));
+        .json(&text_probe_body(
+            probe_input.wire_api,
+            model_id,
+            "Reply with OK.",
+            64,
+            false,
+        ));
     let mut probe_result = SourceProbeResult {
         capability: ModelEndpointCapability {
             model_id: model_id.clone(),
@@ -78,11 +84,28 @@ pub async fn probe_source_generation_with_scope(
         error_code: Some(error_codes::SOURCE_PROBE_UNAVAILABLE.into()),
     };
     let exchange = async {
+        let (probe_request, decoder) = match connector.rpc() {
+            Some(rpc) => {
+                let (request, decoder) = rpc
+                    .prepare(probe_request, model_id)
+                    .map_err(|_| Error::Validation("unsupported probe request".into()))?;
+                (request, Some(decoder))
+            }
+            None => (probe_request, None),
+        };
         let (probe_response, permit) = scope
-            .send(&client, probe_request, HttpClass::Ordinary)
+            .send(
+                &client,
+                probe_request.header(header, authorization),
+                HttpClass::Ordinary,
+            )
             .await
             .map_err(|_| Error::ManagementHttpUnavailable)?;
         let status = probe_response.status();
+        let probe_response = match decoder {
+            Some(decoder) => decoder.response(probe_response),
+            None => probe_response,
+        };
         let response_body = collect_limited(probe_response, MAX_PROBE_BYTES).await?;
         drop(permit);
         Ok::<_, Error>((status, response_body))
@@ -114,115 +137,62 @@ pub async fn probe_source_generation_with_scope(
     Ok(probe_result)
 }
 
-fn probe_body(protocol: WireApi, model: &str) -> Value {
-    const TEXT: &str = "Reply with OK.";
+pub(crate) fn text_probe_body(
+    protocol: WireApi,
+    model: &str,
+    input: &str,
+    cap: i32,
+    stream: bool,
+) -> Value {
     match protocol {
-        WireApi::GeminiInteractions => {
-            json!({"model":model,"input":TEXT,"generation_config":{"max_output_tokens":64},"store":false,"stream":false})
-        }
-        WireApi::Responses => {
-            json!({"model":model,"input":TEXT,"max_output_tokens":64,"store":false,"stream":false})
-        }
-        WireApi::ChatCompletions => {
-            json!({"model":model,"messages":[{"role":"user","content":TEXT}],"max_tokens":64,"stream":false})
-        }
-        WireApi::Messages => {
-            json!({"model":model,"messages":[{"role":"user","content":TEXT}],"max_tokens":64,"stream":false})
-        }
-        WireApi::Gemini => {
-            json!({"contents":[{"role":"user","parts":[{"text":TEXT}]}],"generationConfig":{"maxOutputTokens":64}})
-        }
+        WireApi::GeminiInteractions => json!({
+            "model":model,"input":input,"generation_config":{"max_output_tokens":cap},
+            "store":false,"stream":stream
+        }),
+        WireApi::Responses => json!({
+            "model":model,"input":input,"max_output_tokens":cap,"stream":stream,"store":false
+        }),
+        WireApi::ChatCompletions | WireApi::Messages => json!({
+            "model":model,"messages":[{"role":"user","content":input}],"max_tokens":cap,"stream":stream
+        }),
+        WireApi::Gemini => json!({
+            "contents":[{"role":"user","parts":[{"text":input}]}],"generationConfig":{"maxOutputTokens":cap}
+        }),
     }
 }
 
 fn valid_text_response(protocol: WireApi, response_json: &Value) -> bool {
-    let has_nonempty_text = |field: Option<&Value>| {
-        field
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty())
-    };
-    if response_json
-        .get("error")
-        .is_some_and(|error_value| !error_value.is_null())
-    {
+    if !response_json["error"].is_null() {
         return false;
     }
     match protocol {
         WireApi::GeminiInteractions => {
-            crate::protocol::completion::ResponseCompletion::for_protocol(protocol, response_json)
-                == crate::protocol::completion::ResponseCompletion::Completed
-                && crate::protocol::interactions::output(crate::protocol::interactions::resource(
-                    response_json,
-                ))
-                .and_then(Value::as_array)
-                .is_some_and(|outputs| {
-                    outputs.iter().any(|output| {
-                        (output["type"] == "text" && has_nonempty_text(output.get("text")))
-                            || (output["type"] == "model_output"
-                                && output["content"].as_array().is_some_and(|parts| {
-                                    parts.iter().any(|part| {
-                                        part["type"] == "text"
-                                            && has_nonempty_text(part.get("text"))
-                                    })
-                                }))
-                    })
-                })
+            ResponseCompletion::for_protocol(protocol, response_json)
+                == ResponseCompletion::Completed
+                && response_text::interactions_has_text(response_json)
         }
         WireApi::Responses => {
-            response_json.get("status").and_then(Value::as_str) == Some("completed")
-                && response_json
-                    .get("output")
-                    .and_then(Value::as_array)
-                    .is_some_and(|output_items| {
-                        output_items.iter().any(|output_item| {
-                            output_item.get("type").and_then(Value::as_str) == Some("message")
-                                && output_item
-                                    .get("content")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|content_items| {
-                                        content_items.iter().any(|content_item| {
-                                            content_item.get("type").and_then(Value::as_str)
-                                                == Some("output_text")
-                                                && has_nonempty_text(content_item.get("text"))
-                                        })
-                                    })
-                        })
-                    })
+            response_json["status"] == "completed"
+                && response_text::responses_has_text(response_json, None)
         }
         WireApi::ChatCompletions => {
             response_json
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
                 == Some("stop")
-                && has_nonempty_text(response_json.pointer("/choices/0/message/content"))
+                && response_text::chat_has_text(response_json)
         }
         WireApi::Messages => {
-            response_json.get("type").and_then(Value::as_str) == Some("message")
-                && response_json.get("stop_reason").and_then(Value::as_str) == Some("end_turn")
-                && response_json
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|content_items| {
-                        content_items.iter().any(|content_item| {
-                            content_item.get("type").and_then(Value::as_str) == Some("text")
-                                && has_nonempty_text(content_item.get("text"))
-                        })
-                    })
+            response_json["type"] == "message"
+                && response_json["stop_reason"] == "end_turn"
+                && response_text::messages_has_text(response_json)
         }
         WireApi::Gemini => {
             response_json
                 .pointer("/candidates/0/finishReason")
                 .and_then(Value::as_str)
                 == Some("STOP")
-                && response_json
-                    .pointer("/candidates/0/content/parts")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|content_part| {
-                            content_part.get("thought").and_then(Value::as_bool) != Some(true)
-                                && has_nonempty_text(content_part.get("text"))
-                        })
-                    })
+                && response_text::gemini_has_text(response_json)
         }
     }
 }
@@ -231,6 +201,17 @@ fn valid_text_response(protocol: WireApi, response_json: &Value) -> bool {
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
+
+    #[test]
+    fn interactions_probe_preserves_its_stateless_request_shape() {
+        assert_eq!(
+            text_probe_body(WireApi::GeminiInteractions, "test-model", "Text", 17, false),
+            json!({
+                "model":"test-model","input":"Text","generation_config":{"max_output_tokens":17},
+                "store":false,"stream":false
+            })
+        );
+    }
 
     #[tokio::test]
     async fn confirms_only_text_and_keeps_auth_and_transient_failures_unknown() {
@@ -292,5 +273,60 @@ mod tests {
             WireApi::Responses,
             &json!({"status":"incomplete","output":[]})
         ));
+    }
+
+    #[test]
+    fn text_probes_require_the_expected_stop_and_nonblank_text() {
+        for (wire, stop, wrong_stop, text, mut body) in [
+            (
+                WireApi::Responses,
+                "/status",
+                "incomplete",
+                "/output/0/content/0/text",
+                json!({"status":"completed","output":[
+                    {"type":"message","content":[{"type":"output_text","text":"OK"}]}
+                ]}),
+            ),
+            (
+                WireApi::Messages,
+                "/stop_reason",
+                "stop_sequence",
+                "/content/0/text",
+                json!({"type":"message","stop_reason":"end_turn","content":[
+                    {"type":"text","text":"OK"}
+                ]}),
+            ),
+            (
+                WireApi::Gemini,
+                "/candidates/0/finishReason",
+                "MAX_TOKENS",
+                "/candidates/0/content/parts/1/text",
+                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+                    {"thought":true,"text":"Fixture thought"},{"text":"OK"}
+                ]}}]}),
+            ),
+        ] {
+            assert!(valid_text_response(wire, &body), "{wire:?}");
+            body["error"] = json!({"message":"fixture error"});
+            assert!(!valid_text_response(wire, &body), "{wire:?}");
+            body["error"] = Value::Null;
+            *body.pointer_mut(text).unwrap() = json!(" \t\n");
+            assert!(!valid_text_response(wire, &body), "{wire:?}");
+            *body.pointer_mut(text).unwrap() = json!("OK");
+            *body.pointer_mut(stop).unwrap() = json!(wrong_stop);
+            assert!(!valid_text_response(wire, &body), "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn interactions_probes_accept_model_steps_and_legacy_text() {
+        for body in [
+            json!({"status":"completed","steps":[
+                {"type":"model_output","content":[{"type":"text","text":"OK"}]}
+            ]}),
+            json!({"interaction":{"status":"completed","outputs":[{"type":"text","text":"OK"}]}}),
+        ] {
+            assert!(valid_text_response(WireApi::GeminiInteractions, &body));
+        }
     }
 }

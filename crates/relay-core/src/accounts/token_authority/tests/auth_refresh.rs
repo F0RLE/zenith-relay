@@ -283,7 +283,7 @@ async fn active_authority_with_refreshable_expired_token() -> TokenAuthority {
             "local-account",
             TokenSet::new(
                 "access",
-                Some("refresh".into()),
+                Some("refresh-secret".into()),
                 Some("identity".into()),
                 Some(1),
                 0,
@@ -315,20 +315,45 @@ async fn transient_refresh_failure_preserves_auth_state_and_tokens() {
             .unwrap_err(),
         TokenAuthorityError::RefreshFailed("transport".into())
     );
-    assert_eq!(
-        authority.auth_state("local-account").await,
-        Some(AccountAuthState::Active)
-    );
+    let auth_state = authority.auth_state("local-account").await.unwrap();
+    assert_eq!(auth_state, AccountAuthState::Active);
     assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 0);
     assert!(persistence.auth_states.lock().unwrap().is_empty());
 
     let tokens = authority.tokens("local-account").await.unwrap();
     assert_eq!(tokens.access_token(), "access");
-    assert_eq!(tokens.refresh_token(), Some("refresh"));
+    assert_eq!(tokens.refresh_token(), Some("refresh-secret"));
     assert_eq!(tokens.id_token(), Some("identity"));
     assert_eq!(tokens.expires_at_ms(), Some(1));
     assert_eq!(tokens.issued_at_ms(), 0);
     assert_eq!(tokens.generation(), 7);
+
+    let restarted = TokenAuthority::new(1).unwrap();
+    restarted
+        .register("local-account", tokens, auth_state)
+        .await
+        .unwrap();
+    let online = RefreshOnce {
+        calls: AtomicUsize::new(0),
+    };
+    for (now, status) in [
+        (30_000, PrepareStatus::Refreshed),
+        (30_001, PrepareStatus::Ready),
+    ] {
+        let prepared = restarted
+            .prepare_and_persist("local-account", now, 0, &online, &persistence)
+            .await
+            .unwrap();
+        assert_eq!(prepared.status, status);
+        assert_eq!(prepared.tokens.generation(), 8);
+        assert_eq!(prepared.tokens.refresh_token(), Some("refresh-secret"));
+    }
+    assert_eq!(online.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        restarted.auth_state("local-account").await,
+        Some(AccountAuthState::Active)
+    );
 }
 
 #[tokio::test]

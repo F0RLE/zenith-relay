@@ -24,18 +24,15 @@ pub trait ResetHost: Sync {
         &self,
         authorization: &Self::Authorization,
     ) -> impl Future<Output = Result<ResetHttpResponse, Self::Error>> + Send;
-    /// Recheck the rule, membership and quota under the same mutation lock as
-    /// the durable marker. Return false without writing when no longer needed.
-    fn record_dispatch(
-        &self,
-        expiry_ms: Option<u64>,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
     fn clear_rejected(&self) -> Result<(), Self::Error>;
-    fn redeem(
+    /// Recheck eligibility and record the durable marker before sending.
+    /// Return `None` without recording a marker when nothing will be sent.
+    fn dispatch(
         &self,
         authorization: &Self::Authorization,
         request_id: &str,
-    ) -> impl Future<Output = Result<ResetHttpResponse, Self::Error>> + Send;
+        expiry_ms: Option<u64>,
+    ) -> impl Future<Output = Result<Option<ResetHttpResponse>, Self::Error>> + Send;
 }
 
 pub fn definitely_rejected(status: StatusCode) -> bool {
@@ -60,37 +57,43 @@ pub fn available_expiry(snapshot: &ResetCreditsSnapshot) -> Result<Option<u64>, 
     Err(ResetCreditsError::new(ResetErrorKind::Conflict, message))
 }
 
+async fn read_balance<H: ResetHost>(
+    host: &H,
+    authorization: &H::Authorization,
+) -> Result<ResetHttpResponse, H::Error> {
+    host.validate()?;
+    let balance = host.balance(authorization).await?;
+    host.validate()?;
+    Ok(balance)
+}
+
+fn confirmed_expiry<H: ResetHost>(balance: ResetHttpResponse) -> Result<Option<u64>, H::Error> {
+    let snapshot = parse_reset_response(balance).map_err(H::error)?;
+    available_expiry(&snapshot).map_err(H::error)
+}
+
 pub async fn redeem<H: ResetHost>(host: &H, request_id: &str) -> Result<bool, H::Error> {
     host.validate()?;
     let mut authorization = host.prepare().await?;
-    host.validate()?;
-    let mut balance = host.balance(&authorization).await?;
-    host.validate()?;
+    let mut balance = read_balance(host, &authorization).await?;
     if balance.status == StatusCode::UNAUTHORIZED {
         authorization = host.recover(&authorization).await?;
-        host.validate()?;
-        balance = host.balance(&authorization).await?;
-        host.validate()?;
+        balance = read_balance(host, &authorization).await?;
     }
-    let expiry =
-        available_expiry(&parse_reset_response(balance).map_err(H::error)?).map_err(H::error)?;
-    if !host.record_dispatch(expiry).await? {
+    let expiry = confirmed_expiry::<H>(balance)?;
+    let Some(mut response) = host.dispatch(&authorization, request_id, expiry).await? else {
         return Ok(false);
-    }
-    host.validate()?;
-    let mut response = host.redeem(&authorization, request_id).await?;
+    };
     host.validate()?;
     if response.status == StatusCode::UNAUTHORIZED {
         host.clear_rejected()?;
         authorization = host.recover(&authorization).await?;
-        host.validate()?;
-        if !host.record_dispatch(expiry).await? {
+        // Retry with current inventory and the same provider idempotency key.
+        let expiry = confirmed_expiry::<H>(read_balance(host, &authorization).await?)?;
+        let Some(retry) = host.dispatch(&authorization, request_id, expiry).await? else {
             return Ok(false);
-        }
-        host.validate()?;
-        // Only a proven authorization rejection permits another dispatch, and
-        // both attempts retain the same provider idempotency key.
-        response = host.redeem(&authorization, request_id).await?;
+        };
+        response = retry;
         host.validate()?;
     }
     if definitely_rejected(response.status) {

@@ -44,6 +44,13 @@ async fn twenty_concurrent_prepares_rotate_once() {
             .count(),
         1
     );
+    // Every waiter must observe the single rotated credential, never the
+    // expired pre-rotation access token or a partially updated set.
+    for prepared in &results {
+        assert_eq!(prepared.tokens.access_token(), "new-access-secret");
+        assert_eq!(prepared.tokens.refresh_token(), Some("refresh-secret"));
+        assert_eq!(prepared.tokens.generation(), 8);
+    }
     let tokens = authority.tokens("account").await.unwrap();
     assert_eq!(tokens.generation(), 8);
     assert_eq!(tokens.refresh_token(), Some("refresh-secret"));

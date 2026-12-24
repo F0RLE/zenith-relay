@@ -1,10 +1,15 @@
 //! Optional reset-credit transport and fenced redemption workflow.
 pub mod snapshot;
 pub mod workflow;
-use crate::{ProxyConfig, providers::chatgpt::OAuthClientKind};
+use crate::{
+    ProxyConfig,
+    providers::chatgpt::{
+        OAuthClientKind, codex_user_agent_for_device, configured_codex_client_version,
+    },
+};
 use reqwest::{
     StatusCode,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, REFERER, USER_AGENT},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, REFERER},
     redirect::Policy,
 };
 use serde::Serialize;
@@ -15,7 +20,6 @@ const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit
 const RESET_CREDITS_CONSUME_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 const MAX_RESET_CREDITS_RESPONSE_BYTES: usize = 256 * 1024;
-const CHATGPT_WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
 
 /// Connector reset support; check authorization and credits separately.
 pub fn supports_reset_credits(kind: OAuthClientKind) -> bool {
@@ -53,6 +57,8 @@ pub struct ResetAuthorization<'a> {
     pub client_kind: OAuthClientKind,
     pub authorization: &'a HeaderValue,
     pub provider_account_id: &'a str,
+    /// Card/account device identity shared with runtime, quota and model probes.
+    pub device_identity: super::super::AccountDeviceIdentity,
     pub proxy: Option<&'a ProxyConfig>,
 }
 
@@ -113,10 +119,12 @@ async fn send(
             "Reset credits require a linked Codex or Excel/BPS connection",
         ));
     }
+    let user_agent =
+        codex_user_agent_for_device(&auth.device_identity, &configured_codex_client_version());
     let builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(20))
-        .user_agent("Zenith Relay");
+        .user_agent(&user_agent);
     let client = match auth.proxy {
         Some(proxy) => proxy.apply(builder),
         None => builder,
@@ -130,14 +138,22 @@ async fn send(
         )
     })?;
     account_header.set_sensitive(true);
+    let mut browser_headers = reqwest::header::HeaderMap::new();
+    auth.device_identity
+        .apply_browser_headers(&mut browser_headers);
+    // Browser hints stay account-scoped, but reset credits are a Codex client
+    // request: keep the Codex User-Agent instead of the browser fallback.
+    if let Ok(value) = HeaderValue::from_str(&user_agent) {
+        browser_headers.insert(reqwest::header::USER_AGENT, value);
+    }
     let mut request = client
         .request(method, endpoint)
+        .headers(browser_headers)
         .header(AUTHORIZATION, auth.authorization.clone())
         .header("ChatGPT-Account-Id", account_header)
         .header(ACCEPT, "application/json")
         .header(CONTENT_TYPE, "application/json")
         .header(REFERER, "https://chatgpt.com/")
-        .header(USER_AGENT, CHATGPT_WEB_USER_AGENT)
         .header("OpenAI-Beta", "codex-1")
         .header("oai-language", "en-US")
         .header("sec-fetch-site", "none")
@@ -217,12 +233,75 @@ pub fn reset_http_error(status: StatusCode) -> ResetCreditsError {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn reset_requests_use_the_supplied_account_device_identity() {
+        use axum::{Router, http::HeaderMap, routing::get};
+        use std::sync::{Arc, Mutex};
+
+        let observed = Arc::new(Mutex::new(None::<HeaderMap>));
+        let sink = observed.clone();
+        let app = Router::new().route(
+            "/reset",
+            get(move |headers: HeaderMap| {
+                let sink = sink.clone();
+                async move {
+                    *sink.lock().unwrap() = Some(headers);
+                    (StatusCode::OK, "{}")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Both the Codex client and the browser hints must use the saved card,
+        // not the old local-account fallback.
+        let legacy =
+            crate::providers::chatgpt::AccountDeviceIdentity::new("synthetic-local-account");
+        let version = configured_codex_client_version();
+        let legacy_agent = codex_user_agent_for_device(&legacy, &version);
+        let device_identity = (0..64)
+            .map(|suffix| {
+                crate::providers::chatgpt::AccountDeviceIdentity::new(&format!(
+                    "synthetic-device-profile-{suffix}"
+                ))
+            })
+            .find(|device| device.browser_platform() != legacy.browser_platform())
+            .expect("a synthetic device on another platform");
+        let expected_user_agent = codex_user_agent_for_device(&device_identity, &version);
+        let expected_platform = format!("\"{}\"", device_identity.browser_platform());
+        let header = HeaderValue::from_static("Bearer synthetic-reset-access");
+        let auth = ResetAuthorization {
+            client_kind: OAuthClientKind::Codex,
+            authorization: &header,
+            provider_account_id: "synthetic-provider",
+            device_identity,
+            proxy: None,
+        };
+        let endpoint = format!("http://{addr}/reset");
+        let response = send(&auth, reqwest::Method::GET, &endpoint, None)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(response.status, StatusCode::OK);
+        let headers = observed.lock().unwrap().take().unwrap();
+        assert_eq!(headers["user-agent"], expected_user_agent.as_str());
+        assert_ne!(headers["user-agent"], legacy_agent.as_str());
+        assert_ne!(
+            headers["user-agent"],
+            auth.device_identity.browser_user_agent()
+        );
+        assert_eq!(headers["sec-ch-ua-platform"], expected_platform.as_str());
+    }
+
+    #[tokio::test]
     async fn siwc_reset_requests_stop_before_building_http() {
         let header = HeaderValue::from_static("Bearer synthetic-siwc-access");
         let auth = ResetAuthorization {
             client_kind: OAuthClientKind::Siwc,
             authorization: &header,
             provider_account_id: "synthetic-provider",
+            device_identity: crate::providers::chatgpt::AccountDeviceIdentity::new(
+                "synthetic-local",
+            ),
             proxy: None,
         };
         for method in [reqwest::Method::GET, reqwest::Method::POST] {

@@ -149,6 +149,7 @@ impl fmt::Debug for AccountExportCredential {
             .field("label", &"[redacted]");
         AccountLoginNotes {
             email: self.email.as_deref(),
+            email_link: None,
             phone: self.phone.as_deref(),
             password: self.password.as_deref(),
             totp_secret: self.totp_secret.as_deref(),

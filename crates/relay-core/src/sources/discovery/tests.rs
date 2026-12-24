@@ -99,7 +99,7 @@ fn generic_model_catalog_retains_explicit_cache_write_windows() {
         }]}),
     )
     .unwrap();
-    let price = models[0].1.unwrap();
+    let price = models[0].1.as_ref().unwrap();
     assert_eq!(price.cache_write_5m_micro_usd_per_million, Some(1_250_000));
     assert_eq!(price.cache_write_1h_micro_usd_per_million, Some(2_500_000));
 }
@@ -126,7 +126,7 @@ fn compatible_catalog_protocols_do_not_invent_cache_write_windows() {
             serde_json::json!({"data": [model]})
         };
         let models = parse_upstream_models(protocol, &catalog).unwrap();
-        let price = models[0].1.unwrap();
+        let price = models[0].1.as_ref().unwrap();
         assert_eq!(
             price.cache_write_micro_usd_per_million,
             Some(0),
@@ -327,6 +327,8 @@ fn apply_catalog_replaces_models_and_only_a_resolved_url() {
             probe.clone(),
         ],
         endpoint_hint: Some(WireApi::ChatCompletions),
+        credential_protocols: Some(vec![WireApi::ChatCompletions, WireApi::Responses]),
+        group_overrides: BTreeMap::from([("anthropic".into(), WireApi::Messages)]),
     };
     let mut prices = BTreeMap::from([("old".into(), price)]);
     let resolved = SourceDiscovery {
@@ -355,6 +357,11 @@ fn apply_catalog_replaces_models_and_only_a_resolved_url() {
     assert_eq!(prices, resolved.detected_model_prices);
     assert_eq!(config.revision, 4);
     assert_eq!(config.endpoint_hint, Some(WireApi::ChatCompletions));
+    assert_eq!(
+        config.credential_protocols,
+        Some(vec![WireApi::ChatCompletions, WireApi::Responses])
+    );
+    assert_eq!(config.group_overrides["anthropic"], WireApi::Messages);
     assert_eq!(config.capabilities, vec![probe.clone(), catalog]);
 
     let unresolved = SourceDiscovery {

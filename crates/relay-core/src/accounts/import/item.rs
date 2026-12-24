@@ -1,4 +1,5 @@
 use super::formats::ImportProxySource;
+use super::source_file::ImportSourceFile;
 use super::*;
 
 mod assemble;
@@ -22,7 +23,7 @@ pub(super) fn parse_item(
     import_item_json: &Value,
     ordinal: usize,
     format: ImportFormat,
-    source_file: Option<&str>,
+    source_file: &mut ImportSourceFile<'_>,
     proxy: ImportProxySource,
 ) -> Result<ParsedItem, ImportIssue> {
     let import_object = import_item_json.as_object().ok_or_else(|| {
@@ -110,18 +111,20 @@ pub(super) fn parse_item(
         profile.organization_id = None;
         profile.account_is_fedramp = false;
     }
-    assemble_parsed_item(AssembleImport {
-        ordinal,
-        format,
+    assemble_parsed_item(
+        AssembleImport {
+            ordinal,
+            format,
+            proxy,
+            import_object,
+            meta,
+            tags_value,
+            choice,
+            secrets,
+            profile,
+        },
         source_file,
-        proxy,
-        import_object,
-        meta,
-        tags_value,
-        choice,
-        secrets,
-        profile,
-    })
+    )
 }
 
 fn cpa_proxy_url(value: Option<&Value>) -> Result<Option<url::Url>, ImportIssue> {

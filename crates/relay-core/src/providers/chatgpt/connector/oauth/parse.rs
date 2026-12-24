@@ -22,6 +22,8 @@ pub(super) struct RefreshTokenRequest<'a> {
     pub(super) client_id: &'a str,
     pub(super) grant_type: &'static str,
     pub(super) refresh_token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scope: Option<&'static str>,
 }
 
 #[derive(Deserialize)]

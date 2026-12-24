@@ -21,6 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod subscription_refresh;
+mod usage_refresh;
+pub use subscription_refresh::SubscriptionRefreshState;
+pub use usage_refresh::QuotaRefreshHint;
+
 pub trait MonitorHost: Sync {
     type Authorization: Send + Sync;
     type Error: Send;
@@ -57,7 +62,11 @@ pub trait QuotaMonitorHost: MonitorHost {
         auth: &Self::Authorization,
         subscription: &Subscription,
     ) -> impl Future<Output = Result<QuotaRefreshOutcome, Self::Error>> + Send;
-    fn can_read_subscription(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+    fn can_read_subscription(
+        &self,
+        subscription: &Subscription,
+        quota: &QuotaRefreshOutcome,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
     fn read_subscription(
         &self,
         auth: &Self::Authorization,
@@ -105,7 +114,7 @@ pub async fn refresh_quota<H: QuotaMonitorHost>(
     if H::client_kind(&auth) == OAuthClientKind::Siwc {
         return Ok(host.skipped());
     }
-    let mut subscription = host.initial_subscription();
+    let subscription = host.initial_subscription();
     let mut quota = read_quota(host, &auth, &subscription).await?;
     if H::has_tokens(&auth)
         && matches!(&quota, QuotaRefreshOutcome::Failed { failure, .. } if failure.http_status() == Some(401))
@@ -136,24 +145,17 @@ pub async fn refresh_quota<H: QuotaMonitorHost>(
         quota = read_quota(host, &auth, &subscription).await?;
     }
     host.validate()?;
-    let quota_subscription = match &quota {
-        QuotaRefreshOutcome::Updated(result) => result.quota.subscription.as_ref(),
-        QuotaRefreshOutcome::Failed { .. } => None,
-    };
-    let prioritize_quota_plan = H::client_kind(&auth) == OAuthClientKind::ExcelBps
-        && quota_subscription.is_some_and(|input| input.plan_type.is_some());
-    if let Some(input) = quota_subscription {
-        subscription = Subscription::normalize(input.clone());
-    }
+    let mut read = QuotaSubscriptionRead::new(H::client_kind(&auth), subscription, quota);
     let mut successful_subscription = false;
-    let mut partial_subscription = false;
-    if (force_subscription
-        || subscription_refresh_due(
-            subscription.active_until_ms,
-            subscription.updated_at_ms,
-            host.now_ms(),
-        ))
-        && host.can_read_subscription().await?
+    // A rejected Excel read must not send the same credential to optional
+    // metadata endpoints. A successful bounded recovery can still read them.
+    let skip_metadata = H::client_kind(&auth) == OAuthClientKind::ExcelBps
+        && matches!(read.quota, QuotaRefreshOutcome::Failed { .. });
+    if !skip_metadata
+        && (force_subscription || read.is_due(host.now_ms()))
+        && host
+            .can_read_subscription(&read.subscription, &read.quota)
+            .await?
     {
         host.validate()?;
         let observed_at_ms = host.now_ms();
@@ -161,35 +163,11 @@ pub async fn refresh_quota<H: QuotaMonitorHost>(
         let metadata = host.read_subscription(&auth, observed_at_ms).await;
         host.validate()?;
         match metadata {
-            Ok(Some(read)) => {
-                // The Excel quota reply identifies the plan for these windows.
-                // A contradictory subscription lookup cannot supply its expiry.
-                let conflicting_plan = prioritize_quota_plan
-                    && subscription_plan_changed(
-                        subscription.plan_type.as_deref(),
-                        read.metadata.plan_type.as_deref(),
-                    );
-                if let Some(failure) = read.fallback_failure {
-                    if !conflicting_plan {
-                        partial_subscription = true;
-                        apply_partial_subscription_read(
-                            &mut quota,
-                            &mut subscription,
-                            read.metadata,
-                            observed_at_ms,
-                        );
-                    }
+            Ok(Some(metadata)) => {
+                if let Some(failure) = read.apply(metadata, observed_at_ms) {
                     host.subscription_failed(&auth, &failure, started.elapsed())
                         .await?;
                 } else {
-                    if !conflicting_plan {
-                        apply_subscription_read(
-                            &mut quota,
-                            &mut subscription,
-                            read.metadata,
-                            observed_at_ms,
-                        );
-                    }
                     successful_subscription = true;
                 }
             }
@@ -201,17 +179,88 @@ pub async fn refresh_quota<H: QuotaMonitorHost>(
         }
     }
     host.validate()?;
-    let observation = if partial_subscription {
-        SubscriptionObservation::Partial(subscription)
-    } else {
-        SubscriptionObservation::Timestamped(subscription)
-    };
-    let output = host.commit_quota(quota, observation).await?;
+    let (quota, subscription) = read.finish();
+    let output = host.commit_quota(quota, subscription).await?;
     if successful_subscription {
         host.validate()?;
         host.subscription_succeeded().await?;
     }
     Ok(output)
+}
+
+/// Keep the optional subscription observation independent of the quota result.
+pub struct QuotaSubscriptionRead {
+    quota: QuotaRefreshOutcome,
+    subscription: Subscription,
+    prioritize_quota_plan: bool,
+    partial: bool,
+}
+
+impl QuotaSubscriptionRead {
+    pub fn new(
+        client: OAuthClientKind,
+        previous: Subscription,
+        quota: QuotaRefreshOutcome,
+    ) -> Self {
+        let input = match &quota {
+            QuotaRefreshOutcome::Updated(result) => result.quota.subscription.as_ref(),
+            QuotaRefreshOutcome::Failed { .. } => None,
+        };
+        Self {
+            subscription: input.cloned().map_or(previous, Subscription::normalize),
+            prioritize_quota_plan: client == OAuthClientKind::ExcelBps
+                && input.is_some_and(|input| input.plan_type.is_some()),
+            quota,
+            partial: false,
+        }
+    }
+
+    pub fn is_due(&self, now_ms: u64) -> bool {
+        subscription_refresh_due(
+            self.subscription.active_until_ms,
+            self.subscription.updated_at_ms,
+            now_ms,
+        )
+    }
+
+    pub fn apply(
+        &mut self,
+        read: CodexSubscriptionRead,
+        observed_at_ms: u64,
+    ) -> Option<QuotaRefreshFailure> {
+        // A contradictory lookup cannot supply the expiry for the plan Excel reported.
+        if !self.prioritize_quota_plan
+            || !subscription_plan_changed(
+                self.subscription.plan_type.as_deref(),
+                read.metadata.plan_type.as_deref(),
+            )
+        {
+            self.partial = read.fallback_failure.is_some();
+            let apply = if self.partial {
+                apply_partial_subscription_read
+            } else {
+                apply_subscription_read
+            };
+            apply(
+                &mut self.quota,
+                &mut self.subscription,
+                read.metadata,
+                observed_at_ms,
+            );
+        }
+        read.fallback_failure
+    }
+
+    pub fn finish(self) -> (QuotaRefreshOutcome, SubscriptionObservation) {
+        (
+            self.quota,
+            if self.partial {
+                SubscriptionObservation::Partial(self.subscription)
+            } else {
+                SubscriptionObservation::Timestamped(self.subscription)
+            },
+        )
+    }
 }
 
 pub trait ModelMonitorHost: MonitorHost {

@@ -69,7 +69,16 @@ pub fn apply_quota_result(
     account.quota = update.quota;
     account.subscription = update.subscription;
     account.health = update.health;
+    let verification = update.last_error_code.as_deref()
+        == Some(error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED);
     account.last_error_code = update.last_error_code;
+    if verification {
+        if let Some(url) = update.validation_url {
+            account.validation_url = Some(url);
+        }
+    } else {
+        account.validation_url = None;
+    }
     update.outcome
 }
 
@@ -193,5 +202,8 @@ pub fn preserve_newer_account_state(
     }
     if latest.last_error_code != before_refresh.last_error_code {
         account.last_error_code = latest.last_error_code.clone();
+    }
+    if latest.validation_url != before_refresh.validation_url {
+        account.validation_url = latest.validation_url.clone();
     }
 }

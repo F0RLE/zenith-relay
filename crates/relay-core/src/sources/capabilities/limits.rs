@@ -13,24 +13,26 @@ pub struct ModelTokenLimits {
 }
 
 impl ModelTokenLimits {
-    pub(super) fn from_catalog(model: &Value) -> Self {
+    pub(crate) fn catalog_limit(model: &Value, aliases: &[&str]) -> Option<u64> {
+        let mut found = None;
+        for value in aliases
+            .iter()
+            .filter_map(|key| model.get(*key))
+            .filter(|v| !v.is_null())
+        {
+            let parsed = value.as_u64().filter(|value| *value > 0)?;
+            if found.is_some_and(|previous| previous != parsed) {
+                return None;
+            }
+            found = Some(parsed);
+        }
+        found
+    }
+
+    pub(in crate::sources) fn from_catalog(model: &Value) -> Self {
         // Accept documented numeric fields, not guesses from names, prices,
         // generation defaults (max_tokens), or participant capability flags.
-        let limit = |aliases: &[&str]| {
-            let mut found = None;
-            for value in aliases
-                .iter()
-                .filter_map(|key| model.get(*key))
-                .filter(|v| !v.is_null())
-            {
-                let parsed = value.as_u64().filter(|value| *value > 0)?;
-                if found.is_some_and(|previous| previous != parsed) {
-                    return None;
-                }
-                found = Some(parsed);
-            }
-            found
-        };
+        let limit = |aliases: &[&str]| Self::catalog_limit(model, aliases);
         Self {
             context: limit(&["contextWindow", "context_window", "context_length"]),
             input: limit(&["maxInputTokens", "max_input_tokens", "inputTokenLimit"]),
@@ -47,6 +49,12 @@ impl ModelTokenLimits {
             input: self.input.filter(within_context),
             output: self.output.filter(within_context),
         }
+    }
+
+    /// Stored observations must already be normalized. Invalid numeric
+    /// evidence should not be displayed as a confirmed ceiling.
+    pub fn is_valid(self) -> bool {
+        self.validated() == self
     }
 
     pub(crate) fn is_empty(&self) -> bool {

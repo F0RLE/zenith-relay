@@ -135,8 +135,11 @@ fn zenith_proxy_and_route_positions_are_scoped_to_each_file() {
         "second",
         serde_json::json!([{"members": [0, 1], "selected": 0}]),
     );
-    let combined = combine_import_documents(&[first, second]).unwrap();
-    let parsed = parse_import(&combined, None, &[]).unwrap();
+    let (parsed, content) = parse_import_documents_for_snapshot(&[first, second]).unwrap();
+    assert_eq!(
+        parsed.preview,
+        parse_import(&content, None, &[]).unwrap().preview
+    );
     assert_eq!(
         parsed
             .items
@@ -201,6 +204,7 @@ fn parses_login_notes_and_keeps_them_out_of_debug() {
 
     let saved = AccountLoginNotes {
         email: Some("local@example.test"),
+        email_link: Some("https://mail.example.test/kept"),
         password: Some("local-note"),
         ..Default::default()
     };

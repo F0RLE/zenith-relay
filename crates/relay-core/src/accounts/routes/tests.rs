@@ -1,5 +1,8 @@
 use super::*;
+use crate::providers::chatgpt::OAuthClientKind;
 use std::collections::BTreeMap;
+
+type AccountRouteIdentity = super::AccountRouteIdentity<OAuthClientKind>;
 
 fn identity(kind: OAuthClientKind, workspace: &str, user: &str) -> AccountRouteIdentity {
     AccountRouteIdentity {
@@ -7,6 +10,148 @@ fn identity(kind: OAuthClientKind, workspace: &str, user: &str) -> AccountRouteI
         provider_account_id: Some(workspace.into()),
         provider_user_id: Some(user.into()),
         original_login_email: Some("owner@example.test".into()),
+        hints: if kind == OAuthClientKind::Siwc {
+            RouteHints {
+                has_issuer: true,
+                email_verified: true,
+                workspace: Some("workspace".into()),
+                subject: Some("user".into()),
+                conflict: false,
+            }
+        } else {
+            RouteHints {
+                has_issuer: true,
+                email_verified: true,
+                ..Default::default()
+            }
+        },
+    }
+}
+
+#[test]
+fn fresh_link_is_pinned_to_both_grants_and_never_joins_a_group() {
+    let mut siwc = identity(OAuthClientKind::Siwc, "registration", "pairwise");
+    siwc.hints.workspace = None;
+    let excel = identity(OAuthClientKind::ExcelBps, "workspace", "user");
+    let proof = || FreshCardLogin {
+        source: ("a", 1),
+        destination: ("b", 2),
+        completed: Instant::now(),
+    };
+    let check = |proof: FreshCardLogin<'_, i32>, groups: &[AccountRouteGroup]| {
+        proof.link(groups, ("a", 1, &siwc), ("b", 2, &excel))
+    };
+    let group = check(proof(), &[]).unwrap();
+    assert_eq!(group.account_ids, ["a", "b"]);
+    assert!(check(proof(), &[group]).is_none());
+    let mut expired = proof();
+    expired.completed -= Duration::from_secs(60);
+    assert!(check(expired, &[]).is_none());
+    for (source, destination) in [
+        (("a", 3), ("b", 2)),
+        (("a", 1), ("b", 4)),
+        (("other", 1), ("b", 2)),
+        (("a", 1), ("other", 2)),
+    ] {
+        let changed = FreshCardLogin {
+            source,
+            destination,
+            ..proof()
+        };
+        assert!(check(changed, &[]).is_none());
+    }
+    siwc.hints.subject = Some("other".into());
+    assert!(
+        proof()
+            .link(&[], ("a", 1, &siwc), ("b", 2, &excel))
+            .is_none()
+    );
+}
+
+#[test]
+fn siwc_to_excel_distinguishes_missing_evidence_from_a_different_workspace() {
+    let mut siwc = identity(OAuthClientKind::Siwc, "registration", "pairwise");
+    let excel = identity(OAuthClientKind::ExcelBps, "workspace", "user");
+    assert_eq!(validate_account_route_principals(&[&siwc, &excel]), Ok(()));
+    assert!(!siwc.matches_scoped_card_login(&excel));
+    siwc.hints.subject = None;
+    assert!(siwc.matches_scoped_card_login(&excel));
+    assert!(!excel.matches_scoped_card_login(&siwc));
+    assert_eq!(
+        validate_account_route_principals(&[&siwc, &excel]),
+        Err(MISSING_ROUTE_IDS)
+    );
+    siwc.hints.workspace = Some("different".into());
+    assert!(!siwc.matches_scoped_card_login(&excel));
+    let error = validate_account_route_principals(&[&siwc, &excel]).unwrap_err();
+    assert!(error.contains("workspaces differ"));
+}
+
+#[test]
+fn scoped_card_login_does_not_establish_workspace_ownership_or_override_conflicts() {
+    let mut siwc = identity(OAuthClientKind::Siwc, "registration", "pairwise");
+    let mut reader = identity(OAuthClientKind::Codex, "workspace", "user");
+    siwc.hints.workspace = None;
+    siwc.hints.subject = None;
+    assert!(siwc.matches_scoped_card_login(&reader));
+    assert!(!siwc.same_owner(&reader));
+    siwc.hints.subject = Some("other".into());
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    siwc.hints.subject = None;
+    reader.hints.conflict = true;
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    reader.hints.conflict = false;
+    reader.hints.has_issuer = false;
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    reader.hints.has_issuer = true;
+    siwc.hints.email_verified = false;
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    siwc.hints.email_verified = true;
+    reader.hints.email_verified = false;
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    reader.hints.email_verified = true;
+    reader.provider_user_id = None;
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    reader.provider_user_id = Some("user".into());
+    reader.provider_account_id = Some(" ".into());
+    assert!(!siwc.matches_scoped_card_login(&reader));
+    reader.provider_account_id = Some("workspace".into());
+    for email in [None, Some("".into()), Some("other@example.test".into())] {
+        reader.original_login_email = email;
+        assert!(!siwc.matches_scoped_card_login(&reader));
+    }
+}
+
+#[test]
+fn even_partial_conflicting_workspace_or_user_vetoes_a_pinned_login_in_both_directions() {
+    let native = identity(OAuthClientKind::ExcelBps, "workspace", "user");
+    let mut scoped = identity(OAuthClientKind::Siwc, "registration", "scoped");
+    for hints in [
+        RouteHints::default(),
+        RouteHints {
+            workspace: Some("workspace".into()),
+            ..Default::default()
+        },
+        RouteHints {
+            subject: Some("user".into()),
+            ..Default::default()
+        },
+        RouteHints {
+            workspace: Some("other".into()),
+            ..Default::default()
+        },
+        RouteHints {
+            subject: Some("other".into()),
+            ..Default::default()
+        },
+        RouteHints {
+            conflict: true,
+            ..Default::default()
+        },
+    ] {
+        scoped.hints = hints;
+        assert!(!native.same_owner(&scoped));
+        assert!(!scoped.same_owner(&native));
     }
 }
 
@@ -31,6 +176,37 @@ fn associate_with(
         |id| identities.get(id).ok_or("Missing synthetic identity"),
         std::convert::identity,
     )
+}
+
+#[test]
+fn route_scope_distinguishes_selected_linked_and_standalone_connections() {
+    let groups = [
+        group(&["native-reader", "selected"], "selected"),
+        group(&["other-reader", "other-selected"], "other-selected"),
+    ];
+    let linked = AccountRouteScope::resolve(&groups, "native-reader");
+    assert_eq!(linked.selected_id(), "selected");
+    assert_eq!(linked.device_profile_id(), "native-reader");
+    assert_eq!(
+        AccountRouteScope::resolve(&groups, "selected").device_profile_id(),
+        "native-reader"
+    );
+    assert_eq!(
+        linked.connection_ids().collect::<Vec<_>>(),
+        ["native-reader", "selected"]
+    );
+    assert!(linked.contains("selected"));
+    assert!(!linked.contains("other-reader"));
+    assert!(!linked.contains("standalone"));
+
+    let standalone = AccountRouteScope::resolve(&groups, "standalone");
+    assert_eq!(standalone.selected_id(), "standalone");
+    assert_eq!(standalone.device_profile_id(), "standalone");
+    assert_eq!(
+        standalone.connection_ids().collect::<Vec<_>>(),
+        ["standalone"]
+    );
+    assert!(!standalone.contains("selected"));
 }
 
 #[test]
@@ -72,10 +248,11 @@ fn siwc_requires_original_identity_and_cannot_bridge_other_workspaces() {
     siwc.original_login_email = Some(" OWNER@example.test ".into());
     let native = identity(OAuthClientKind::Codex, "workspace", "user");
     assert!(siwc.same_owner(&native));
+    assert!(!siwc.same_owner(&identity(OAuthClientKind::ExcelBps, "other", "user")));
     assert!(
         validate_account_route_connection(
             [siwc],
-            &identity(OAuthClientKind::ExcelBps, "other", "user"),
+            &identity(OAuthClientKind::ExcelBps, "workspace", "user"),
         )
         .is_ok()
     );
@@ -251,6 +428,7 @@ fn pool_retargeting_keeps_weight_capacity_and_unrelated_members() {
         id: id.into(),
         weight,
         max_concurrency,
+        requests_per_minute: 0,
     };
     let original = PoolRoutingPolicy {
         mode: PoolRoutingMode::WeightedRoundRobin,

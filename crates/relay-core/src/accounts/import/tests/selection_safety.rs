@@ -122,6 +122,65 @@ fn previews_errors_and_debug_output_never_contain_fixture_secrets() {
 }
 
 #[test]
+fn snapshot_names_keep_positional_and_rejected_row_ids() {
+    let cases = [
+        (
+            format!(r#"[{{"access_token":"{ACCESS}"}},{{"access_token":"{ACCESS}"}},null]"#),
+            format!(" report-{ACCESS}.json "),
+            "import.json",
+            &[
+                "import_94578adaf5325930",
+                "import_fe6235c7a4cf3d59",
+                "import_4b260b4a519ad70a",
+            ][..],
+        ),
+        (
+            format!(r#"[null,{{"access_token":"{ACCESS}"}}]"#),
+            format!("{EMAIL}.json"),
+            "p***@e***.test.json",
+            &["import_1460cfb72dffd750", "import_ff87dd41a88ae64e"][..],
+        ),
+    ];
+    for (content, source, stable_name, row_ids) in cases {
+        let (parsed, stored_name) = parse_import_for_snapshot(&content, Some(&source)).unwrap();
+        assert_eq!(stored_name.as_deref(), Some(stable_name));
+        let reopened = parse_import(&content, Some(stable_name), &[]).unwrap();
+        assert_eq!(parsed.preview, reopened.preview);
+        assert_eq!(
+            parsed
+                .preview
+                .rows
+                .iter()
+                .map(|row| row.item_id.as_str())
+                .collect::<Vec<_>>(),
+            row_ids,
+        );
+        let selected = parsed
+            .preview
+            .rows
+            .iter()
+            .find(|row| row.selectable)
+            .unwrap();
+        assert_eq!(parsed.items[0].item_id, selected.item_id);
+    }
+}
+
+#[test]
+fn snapshot_name_must_still_pass_limits_after_redaction() {
+    let name = format!("a@b.{}.json", "x".repeat(119));
+    let content = r#"{"access_token":"synthetic-access"}"#;
+    assert!(parse_import(content, Some(&name), &[]).is_ok());
+    assert_eq!(
+        parse_import_for_snapshot(content, Some(&name))
+            .unwrap_err()
+            .code,
+        ImportErrorCode::InvalidSourceFile
+    );
+    let (_, stored_name) = parse_import_for_snapshot("[]", Some("accounts.json")).unwrap();
+    assert_eq!(stored_name, None);
+}
+
+#[test]
 fn explicit_api_key_discards_account_credentials_after_preview_redaction() {
     let agent_key = "synthetic-agent-private-key";
     let input = serde_json::json!({
@@ -268,6 +327,7 @@ fn parses_current_session_header_and_wrapped_sub2api_exports() {
     );
     let jwt = parse_import(&format!(r#"{{"access_token":"{token}"}}"#), None, &[]).unwrap();
     assert_eq!(jwt.items[0].email(), Some("jwt.user@example.test"));
+    assert_eq!(jwt.items[0].file_login_notes().email, None);
     assert_eq!(jwt.items[0].account_id.as_deref(), Some("acct_jwt"));
     assert_eq!(jwt.items[0].chatgpt_user_id.as_deref(), Some("user_jwt"));
     assert_eq!(jwt.preview.rows[0].plan.as_deref(), Some("pro"));

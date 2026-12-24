@@ -8,6 +8,28 @@ const REFRESH: &str = "synthetic-export-refresh-token";
 const ID_TOKEN: &str = "synthetic.export.id-token";
 
 #[test]
+fn zenith_counts_cards_without_dropping_their_connections() {
+    let mut methods = [fixture(), fixture(), fixture()];
+    methods[1].account_id = Some("standalone".into());
+    methods[2].oauth_client_kind = crate::providers::chatgpt::OAuthClientKind::ExcelBps;
+    let doc = build_account_export_with_routes(
+        AccountExportFormat::Zenith,
+        &methods,
+        1,
+        None,
+        &[crate::accounts::BundleRouteGroup {
+            members: vec![2, 0],
+            selected: 0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(doc.account_count, 2);
+    let data: Value = serde_json::from_str(&doc.content).unwrap();
+    assert_eq!(data["accounts"].as_array().unwrap().len(), 3);
+    assert_eq!(data["routes"][0], json!({"members": [2, 0], "selected": 0}));
+}
+
+#[test]
 fn proxy_bundle_uses_file_local_indices_and_redacts_auth_from_preview() {
     let route = "http://fixture-login:fixture-password@proxy.example.test:8123/";
     let mut accounts = [fixture(), fixture(), fixture(), fixture()];
@@ -28,9 +50,7 @@ fn proxy_bundle_uses_file_local_indices_and_redacts_auth_from_preview() {
     assert_eq!(json["accounts"][2]["proxyIndex"], 1);
     assert!(json["accounts"][3].get("proxyIndex").is_none());
     let other = r#"{"access_token":"synthetic-separate-account"}"#;
-    let batch =
-        crate::accounts::combine_import_documents(&[other.into(), doc.content.clone()]).unwrap();
-    let parsed = crate::accounts::parse_import(&batch, None, &[]).unwrap();
+    let parsed = crate::accounts::parse_import_documents(&[other.into(), doc.content]).unwrap();
     assert_eq!(parsed.items.len(), 5);
     for (item, account) in parsed.items[1..].iter().zip(&accounts) {
         assert_eq!(
@@ -151,6 +171,12 @@ fn zenith_round_trip_preserves_all_three_issuing_clients() {
         assert_eq!(item.secrets().oauth_client_kind(), Some(kind));
         assert_eq!(item.secrets().access_token(), Some(ACCESS));
         assert_eq!(item.secrets().refresh_token(), Some(REFRESH));
+        assert_eq!(item.secrets().id_token(), Some(ID_TOKEN));
+        assert_eq!(
+            item.secrets().siwc_issued_at_ms(),
+            (kind == OAuthClientKind::Siwc).then_some(1_788_000_000_000)
+        );
+        assert_eq!(item.expires_at_ms, Some(1_788_003_600_000));
     }
     let registration = parsed.items[1].secrets().siwc_registration().unwrap();
     assert_eq!(registration.client_id, "oaiapp_synthetic_export");

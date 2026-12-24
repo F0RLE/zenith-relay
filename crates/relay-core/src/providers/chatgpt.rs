@@ -3,6 +3,7 @@ mod basis_points_headers;
 mod codex_identity;
 mod codex_release;
 pub mod connector;
+pub(crate) mod images;
 mod models;
 mod oauth;
 mod passive_quota;
@@ -11,13 +12,17 @@ mod quota_usage;
 mod runtime;
 mod siwc;
 mod siwc_registration;
-pub(crate) use siwc::{prepare_siwc_request, sanitize_siwc_headers, validate_siwc_client_request};
+pub(crate) use siwc::{
+    SiwcToolTurn, prepare_siwc_request, sanitize_siwc_headers, validate_siwc_client_request,
+    validate_siwc_tools,
+};
 pub use siwc_registration::{SIWC_ISSUER, SiwcRegistration, valid_siwc_client_id};
 mod token_errors;
 
 use crate::{Error, transport::collect_stream_limited};
 use reqwest::header::{HeaderValue, InvalidHeaderValue};
 
+pub use crate::providers::account_device_identity::AccountDeviceIdentity;
 pub use agent_identity::{
     AgentIdentityCredential, AgentIdentityError, is_agent_identity_task_invalid_response,
 };
@@ -26,7 +31,8 @@ pub use basis_points_headers::{
 };
 pub use codex_identity::{
     CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_STABLE_FALLBACK_VERSION, CodexIdentityEnvelope,
-    configure_codex_client_version, configured_codex_client_version, valid_codex_client_version,
+    codex_user_agent_default, codex_user_agent_for_device, configure_codex_client_version,
+    configured_codex_client_version, valid_codex_client_version,
 };
 pub use codex_release::{
     CODEX_RELEASE_REFRESH_INTERVAL, CODEX_RELEASES_API_URL, CodexRelease, CodexReleaseError,
@@ -59,7 +65,9 @@ pub use quota_usage::{
     CODEX_QUOTA_ENDPOINT, CodexQuotaClient, QuotaRefreshOutcome,
     is_agent_identity_task_invalid_failure, parse_codex_usage,
 };
+pub(crate) use runtime::AccountTransport;
 pub use runtime::{RuntimeChatGptAccount, RuntimeChatGptAuth};
+pub use siwc::SIWC_AGENT_NAME;
 pub use token_errors::{token_refresh_failure_kind, token_refresh_provider_error_code};
 
 pub const CODEX_MODELS_CLIENT_VERSION: &str = CODEX_CLIENT_VERSION;

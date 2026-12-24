@@ -25,12 +25,14 @@ pub async fn probe_subscription_proxy(
 /// The account-check body is parsed transiently to validate the canonical identity.
 pub async fn probe_subscription_authorization(
     proxy: &crate::ProxyConfig,
+    timezone: Option<crate::request_timezone::ProxyTimezone>,
     scope: ManagementHttpScope,
     authorization: HeaderValue,
     preferred_account_id: &str,
 ) -> Result<Vec<SubscriptionAuthorizationProbe>, QuotaRefreshFailure> {
-    let client =
-        super::CodexSubscriptionClient::new(diagnostic_client(proxy)?)?.with_http_scope(scope);
+    let client = super::CodexSubscriptionClient::new(diagnostic_client(proxy)?)?
+        .with_proxy_timezone(timezone)
+        .with_http_scope(scope);
     tokio::time::timeout(
         Duration::from_secs(60),
         client.probe_authorization(authorization, preferred_account_id),
@@ -201,10 +203,10 @@ async fn observe_request(
         Ok(Err(error)) => {
             observation.error_code = Some(match error {
                 HttpSendError::Admission(HttpAdmissionError::TimedOut)
-                | HttpSendError::Transport { timeout: true } => "timeout",
+                | HttpSendError::Transport { timeout: true, .. } => "timeout",
                 HttpSendError::Admission(_) => "admission_unavailable",
                 HttpSendError::Stale => "configuration_changed",
-                HttpSendError::Transport { timeout: false } => "transport_unavailable",
+                HttpSendError::Transport { timeout: false, .. } => "transport_unavailable",
             });
         }
         Err(_) => observation.error_code = Some("timeout"),

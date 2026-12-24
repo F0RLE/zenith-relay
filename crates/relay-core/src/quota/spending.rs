@@ -6,7 +6,7 @@ const MAX_EXPIRY_WEIGHT: u32 = 8;
 
 /// Fresh entitlement evidence used only to bias useful, independent work.
 /// A deadline is neither available quota nor authorization to redeem a reset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct QuotaSpendDeadline {
     pub expires_at_ms: u64,
     pub observed_at_ms: u64,
@@ -14,7 +14,7 @@ pub struct QuotaSpendDeadline {
     pub reset_credits: Option<QuotaSpendResets>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct QuotaSpendResets {
     pub count: u32,
     pub observed_at_ms: u64,
@@ -36,13 +36,13 @@ impl QuotaSpendResets {
 }
 
 impl QuotaSpendDeadline {
-    /// Three-day priority bands for fresh, unexpired entitlement evidence.
+    /// Coarse historical display bands, not an admission or priority rule.
     pub fn expiry_group(self, now_ms: u64) -> Option<u64> {
         self.remaining_time_ms(now_ms)
             .map(|remaining_ms| (remaining_ms - 1) / EXPIRY_GROUP_MS)
     }
 
-    fn remaining_time_ms(self, now_ms: u64) -> Option<u64> {
+    pub(crate) fn remaining_time_ms(self, now_ms: u64) -> Option<u64> {
         (self.observed_at_ms <= now_ms
             && now_ms <= self.valid_until_ms
             && now_ms < self.expires_at_ms)

@@ -76,7 +76,9 @@ mod subscription;
 
 pub use snapshot::{QuotaErrorState, QuotaSnapshot};
 pub(crate) use subscription::normalize_subscription_plan;
-pub use subscription::{Subscription, SubscriptionInput, SubscriptionStatus};
+pub use subscription::{
+    Subscription, SubscriptionInput, SubscriptionStatus, reported_subscription_plan,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,6 +309,67 @@ mod tests {
             repeated_transition.transitioned_at_ms,
             repeated.observed_at_ms
         );
+    }
+
+    #[test]
+    fn repeated_weekly_exhaustion_rotates_only_after_a_proven_new_window() {
+        const MINUTES: u32 = 7 * 24 * 60;
+        const WEEK_MS: u64 = MINUTES as u64 * 60_000;
+        let deadline = 2 * WEEK_MS;
+        let reading = |observed, reset| QuotaWindowInput {
+            reset: Some(ResetTime::AbsoluteUnixMilliseconds(reset)),
+            window_minutes: Some(MINUTES),
+            ..input(QuotaWindowKind::Secondary, 0.0, observed)
+        };
+        let baseline = QuotaWindow::normalize(reading(deadline - 60_000, deadline), None).unwrap();
+        let persisted = serde_json::to_string(&baseline).unwrap();
+        let baseline: QuotaWindow = serde_json::from_str(&persisted).unwrap();
+        let after = deadline + 60_000;
+        for mut observation in [
+            reading(deadline - 1, deadline + 1),
+            reading(after, deadline),
+            reading(after, deadline + WEEK_MS - 1),
+            reading(after, after + WEEK_MS + 1),
+        ] {
+            let current = QuotaWindow::normalize(observation.clone(), Some(&baseline)).unwrap();
+            assert_eq!(
+                current.exhaustion_transition_fingerprint,
+                baseline.exhaustion_transition_fingerprint
+            );
+            assert!(
+                current
+                    .exhaustion_transition_from(Some(&baseline))
+                    .is_none()
+            );
+            observation.window_minutes = None;
+            let current = QuotaWindow::normalize(observation, Some(&baseline)).unwrap();
+            assert_eq!(
+                current.exhaustion_transition_fingerprint,
+                baseline.exhaustion_transition_fingerprint
+            );
+        }
+        let proven = reading(after, deadline + WEEK_MS);
+        let mut conflicting = proven.clone();
+        conflicting.explicitly_full = Some(true);
+        let conflicting = QuotaWindow::normalize(conflicting, Some(&baseline)).unwrap();
+        assert_eq!(
+            conflicting.exhaustion_transition_fingerprint,
+            baseline.exhaustion_transition_fingerprint
+        );
+        let next = QuotaWindow::normalize(proven, Some(&baseline)).unwrap();
+        let new_edge = next.exhaustion_transition_from(Some(&baseline)).unwrap();
+        assert_ne!(
+            Some(new_edge.fingerprint),
+            baseline.exhaustion_transition_fingerprint
+        );
+        let repeated =
+            QuotaWindow::normalize(reading(after + 1, next.reset_at_ms.unwrap()), Some(&next))
+                .unwrap();
+        assert_eq!(
+            repeated.exhaustion_transition_fingerprint,
+            next.exhaustion_transition_fingerprint
+        );
+        assert!(repeated.exhaustion_transition_from(Some(&next)).is_none());
     }
 
     #[test]

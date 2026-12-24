@@ -578,6 +578,7 @@ fn account_usage_reducer_keeps_quota_and_entitlement_failures_recoverable() {
             None,
         );
         assert_eq!(update.state.health, health);
+        assert_eq!(update.state.auth_state, AccountAuthState::Active);
         assert_eq!(update.state.last_error_code.as_deref(), error);
         assert_eq!(update.refresh_quota, refresh_quota);
     }

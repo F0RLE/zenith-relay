@@ -23,6 +23,7 @@ pub(super) struct ImportFieldSources<'a> {
 
 pub(super) struct ImportProfile {
     pub(super) email: Option<String>,
+    pub(super) email_in_document: bool,
     pub(super) phone: Option<String>,
     pub(super) password: Option<String>,
     pub(super) totp_secret: Option<String>,
@@ -59,19 +60,19 @@ pub(super) fn read_import_profile(
         header_account_id,
         token_account_id,
     } = sources;
-    let email = credential_string(import_object, credentials, None, EMAIL_FIELDS)
-        .or_else(|| {
-            first_string_field(&[
-                (agent_identity_object, EMAIL_FIELDS),
-                (account, EMAIL_FIELDS),
-                (user, EMAIL_FIELDS),
-                (session_profile, EMAIL_FIELDS),
-                (provider_object, EMAIL_FIELDS),
-                (identity, EMAIL_FIELDS),
-            ])
-            .map(str::to_string)
-        })
-        .or(jwt.email);
+    let email = credential_string(import_object, credentials, None, EMAIL_FIELDS).or_else(|| {
+        first_string_field(&[
+            (agent_identity_object, EMAIL_FIELDS),
+            (account, EMAIL_FIELDS),
+            (user, EMAIL_FIELDS),
+            (session_profile, EMAIL_FIELDS),
+            (provider_object, EMAIL_FIELDS),
+            (identity, EMAIL_FIELDS),
+        ])
+        .map(str::to_string)
+    });
+    let email_in_document = email.is_some();
+    let email = email.or(jwt.email);
     let note_sources = [
         agent_identity_object,
         account,
@@ -239,6 +240,7 @@ pub(super) fn read_import_profile(
     );
     Ok(ImportProfile {
         email,
+        email_in_document,
         phone,
         password,
         totp_secret,

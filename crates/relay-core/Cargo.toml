@@ -1,6 +1,6 @@
 [package]
 name = "zenith-relay-core"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.99"
@@ -23,7 +23,10 @@ style = "deny"
 pedantic = { level = "allow", priority = -1 }
 
 [features]
+default = ["desktop-transport"]
+desktop-transport = ["dep:webpki-root-certs", "dep:wreq"]
 experimental-bps-images = []
+loopback-fixtures = []
 
 [dependencies]
 async-tungstenite = { version = "0.35.0", default-features = false, features = ["futures-03-sink"] }
@@ -39,7 +42,7 @@ flate2 = "1.1.11"
 httpdate = "1.0.3"
 h2 = "0.4.20"
 hyper = { version = "1.12.0", default-features = false }
-hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "client-proxy", "service", "tokio"] }
 jsonschema = { version = "0.62.0", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 hex = "0.4.3"
@@ -52,17 +55,21 @@ reqwest = { version = "0.13.5", default-features = false, features = ["form", "h
 reqwest-websocket = "0.6.0"
 regex = "1.13.2"
 ring = "0.17.14"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 semver = "1.0.28"
 sha2 = "0.11.1"
 sha1 = "0.11.0"
 subtle = "2.6.1"
-tokio = { version = "1.54.1", features = ["macros", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "time"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["compat"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 url = "2.5.9"
+uuid = { version = "1.29.3", features = ["serde"] }
+webpki-root-certs = { version = "1.0.7", optional = true }
+wreq = { version = "6.0.0-rc.31", features = ["stream"], optional = true }
 yawc = { version = "0.5.0", default-features = false }
+zeroize = "1.9.2"
 zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]
@@ -72,6 +79,7 @@ libc = "0.2.191"
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+aws-lc-rs = "1.19.0"
 bytes = "1.12.2"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"

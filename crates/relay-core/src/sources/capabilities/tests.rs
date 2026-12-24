@@ -3,6 +3,7 @@ use serde_json::json;
 
 #[path = "tests/catalog_paths.rs"]
 mod catalog_paths;
+mod group_overrides;
 
 #[test]
 fn snapshot_keeps_endpoint_evidence_when_a_saved_binding_is_invalid() {
@@ -825,6 +826,91 @@ fn upstreams(routes: &[SourceProtocolBinding], model: &str) -> BTreeSet<WireApi>
         .filter(|route| route.model_ids.iter().any(|id| id == model))
         .map(|route| route.adapter.upstream_protocol(route.wire_api).wire_api())
         .collect()
+}
+
+#[test]
+fn relay_fast_autoroutes_shared_inventory_without_model_endpoint_fields() {
+    use WireApi::{ChatCompletions, Gemini, Messages, Responses};
+    let catalog = crate::model_metadata::ModelMetadataCatalog::from_models_dev_json(
+        r#"{"openai/gpt-test":{},"anthropic/claude-test":{},"google/gemini-test":{},
+             "xai/grok-test":{},"zhipuai/glm-test":{}}"#,
+    )
+    .unwrap();
+    let cases: [(&str, &[WireApi]); 6] = [
+        ("gpt-test", &[Responses, ChatCompletions]),
+        ("claude-test", &[Messages, ChatCompletions]),
+        ("gemini-test", &[Gemini, ChatCompletions]),
+        ("grok-test", &[ChatCompletions]),
+        ("glm-test", &[ChatCompletions]),
+        ("unclassified-test", &[ChatCompletions]),
+    ];
+    let models = cases.iter().map(|(id, _)| (*id).into()).collect::<Vec<_>>();
+    let bindings = [SourceProtocolBinding::legacy(Responses, &[])];
+    let resolve = |url| {
+        SourceProtocolConfig::automatic(url)
+            .resolve_with_catalog(url, &models, &bindings, Responses, Some(&catalog))
+            .unwrap()
+    };
+    for url in [
+        "https://relay.fast/v1",
+        "https://direct.relay-fast.com/v1/models",
+        "https://ru.relay-fast.com",
+    ] {
+        let routes = resolve(url);
+        for (model, protocols) in cases {
+            assert_eq!(
+                upstreams(&routes, model),
+                protocols.iter().copied().collect(),
+                "{url}: {model}"
+            );
+        }
+    }
+    for url in [
+        "https://relay.fast.example.test/v1",
+        "https://relay.fast:8443/v1",
+        "https://relay.fast/custom/v1",
+    ] {
+        assert!(upstreams(&resolve(url), "gemini-test").is_empty(), "{url}");
+    }
+    assert_eq!(
+        upstreams(&resolve("https://relay.fast/v1beta/models"), "gemini-test"),
+        BTreeSet::from([Gemini])
+    );
+}
+
+#[test]
+fn relay_fast_catalog_evidence_and_pins_beat_the_service_profile() {
+    use WireApi::{ChatCompletions, Gemini, Responses};
+    let url = "https://relay.fast/v1";
+    let model = "gemini-test";
+    let models = [model.into()];
+    let catalog = reference_catalog();
+    let resolve = |config: &SourceProtocolConfig, url| {
+        let routes = config
+            .resolve_with_catalog(url, &models, &[], Responses, Some(&catalog))
+            .unwrap();
+        upstreams(&routes, model)
+    };
+    let mut config = SourceProtocolConfig::automatic(url);
+    config.merge_catalog(catalog_capabilities(
+        &json!({"data":[{"id":model,"supported_endpoint_types":["openai"]}]}),
+        1,
+    ));
+    assert_eq!(resolve(&config, url), BTreeSet::from([ChatCompletions]));
+    config.group_overrides.insert("google".into(), Gemini);
+    assert!(resolve(&config, url).is_empty());
+    config.group_overrides.clear();
+    assert!(resolve(&config, "https://relay.fast/v1beta").is_empty());
+
+    config.capabilities.retain_mut(|row| {
+        if row.upstream_wire_api != ChatCompletions {
+            return false;
+        }
+        row.origin = CapabilityOrigin::Manual;
+        row.status = CapabilityStatus::Unsupported;
+        true
+    });
+    assert_eq!(resolve(&config, url), BTreeSet::from([Gemini]));
 }
 
 #[test]

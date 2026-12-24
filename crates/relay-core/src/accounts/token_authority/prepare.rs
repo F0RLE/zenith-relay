@@ -8,9 +8,16 @@ impl TokenAuthority {
         refresh_skew_ms: u64,
         adapter: &dyn TokenRefreshAdapter,
     ) -> Result<PreparedToken, TokenAuthorityError> {
-        self.prepare_inner(account_id, now_ms, refresh_skew_ms, adapter, None)
-            .await
-            .map_err(|failure| failure.error)
+        self.prepare_inner(
+            account_id,
+            now_ms,
+            refresh_skew_ms,
+            adapter,
+            None,
+            TokenRenewal::new(self.renewal_monitor.clone()),
+        )
+        .await
+        .map_err(|failure| failure.error)
     }
 
     pub async fn prepare_and_persist(
@@ -32,7 +39,7 @@ impl TokenAuthority {
         .map_err(|failure| failure.error)
     }
 
-    pub(crate) async fn prepare_and_persist_with_revision(
+    pub async fn prepare_and_persist_with_revision(
         &self,
         account_id: &str,
         now_ms: u64,
@@ -46,17 +53,19 @@ impl TokenAuthority {
             refresh_skew_ms,
             adapter,
             Some(persistence),
+            TokenRenewal::new(self.renewal_monitor.clone()),
         )
         .await
     }
 
-    async fn prepare_inner(
+    pub(super) async fn prepare_inner(
         &self,
         account_id: &str,
         now_ms: u64,
         refresh_skew_ms: u64,
         adapter: &dyn TokenRefreshAdapter,
         persistence: Option<&dyn TokenPersistenceAdapter>,
+        renewal: TokenRenewal,
     ) -> Result<PreparedToken, TokenPreparationFailure> {
         let slot_handle = self
             .registered_slot(account_id)
@@ -65,6 +74,8 @@ impl TokenAuthority {
                 revision: None,
             })?;
         let mut locked_slot = slot_handle.lock().await;
+        // Drop progress before releasing the slot, including on cancellation.
+        let mut renewal = renewal;
         let slot = &mut *locked_slot;
         let started = std::time::Instant::now();
         let result = async {
@@ -93,6 +104,7 @@ impl TokenAuthority {
             if slot
                 .tokens
                 .is_access_usable(now_ms, if access_only { 0 } else { refresh_skew_ms })
+                && (access_only || !adapter.needs_grant_completion(account_id, &slot.tokens))
             {
                 return Ok(slot_handle.prepared(slot, PrepareStatus::Ready));
             }
@@ -110,12 +122,20 @@ impl TokenAuthority {
 
             let previous_auth_state = slot.auth_state;
             slot_handle.bump();
-            slot.auth_state = AccountAuthState::Refreshing;
+            // The slot lock already serializes refresh. Leave its prior state
+            // intact if a pre-admission wait is cancelled.
             let refresh_revision = slot_handle.snapshot();
-            match adapter
-                .refresh_fenced(account_id, refresh_token, now_ms, &refresh_revision)
-                .await
-            {
+            renewal.slot = Some(slot_handle.clone());
+            let refreshed = adapter
+                .refresh_fenced(
+                    account_id,
+                    refresh_token,
+                    now_ms,
+                    &refresh_revision,
+                    &mut renewal,
+                )
+                .await;
+            match refreshed {
                 Ok(refreshed) => {
                     slot.refresh_deferred_until_ms = None;
                     let tokens = slot.tokens.with_refresh(refreshed, now_ms);
@@ -193,6 +213,7 @@ impl TokenAuthority {
             }
         }
         .await;
+        renewal.settled(result.as_ref().ok().map(|prepared| prepared.status));
         result.map_err(|error| TokenPreparationFailure {
             error,
             revision: Some(slot_handle.snapshot()),

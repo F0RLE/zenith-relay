@@ -2,6 +2,12 @@
 use super::error::{OAuthError, OAuthErrorCode};
 pub use crate::providers::chatgpt::SiwcRegistration;
 pub(super) use crate::providers::chatgpt::valid_siwc_client_id as valid_client_id;
+use crate::{
+    accounts::{
+        TokenRefreshFailure as Failure, TokenRefreshFailureKind as Kind, TokenRefreshStage as Stage,
+    },
+    scheduler::refresh::http::{HttpClass, ManagementHttpGate, management_http_gate},
+};
 use serde::{Deserialize, Serialize};
 
 pub const RESOURCE: &str = "https://api.openai.com/v1";
@@ -9,12 +15,20 @@ pub const ISSUER: &str = "https://auth.openai.com";
 
 mod jwks;
 mod rotation;
-pub use rotation::PendingSiwcRefresh;
+pub use rotation::{PendingSiwcRefresh, SiwcRefreshGrant};
 mod timing;
 mod tokens;
 
 pub(super) fn valid_login_hint(email: &str) -> bool {
     !email.is_empty() && email.len() <= 320 && !email.chars().any(char::is_control)
+}
+
+/// This local installation label follows the saved card host. It is not a
+/// provider-issued client ID, impersonated native application or account email.
+pub(super) fn agent_name_hint(host_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(host_id.as_bytes());
+    format!("Codex card-{}", hex::encode(&digest[..6]))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -41,8 +55,8 @@ impl super::client::CodexOAuthClient {
             .map_err(|_| OAuthError::new(OAuthErrorCode::InvalidResponse, false))?;
         super::parse::validate_token(refresh_token)?;
         let invalid = || OAuthError::new(OAuthErrorCode::TokenEndpointRejected, true);
-        let gate = crate::scheduler::refresh::http::management_http_gate();
-        let class = crate::scheduler::refresh::http::HttpClass::Auth;
+        let gate = management_http_gate();
+        let class = HttpClass::Auth;
         let (response, permit) = gate
             .send(
                 &self.http,
@@ -91,6 +105,8 @@ impl super::client::CodexOAuthClient {
         }
     }
 
+    /// Configure the next explicit authorization on this host. The saved
+    /// registration and its current tokens are not changed by this step.
     pub fn with_siwc_registration(
         mut self,
         host_id: String,
@@ -100,9 +116,6 @@ impl super::client::CodexOAuthClient {
             registration
                 .validate()
                 .map_err(|_| OAuthError::new(OAuthErrorCode::InvalidResponse, false))?;
-            if registration.host_id != host_id && !registration.requires_reauthentication {
-                return Err(OAuthError::new(OAuthErrorCode::InvalidConfiguration, false));
-            }
         }
         self.siwc = Some(SiwcPending {
             client_id: registration.map_or_else(
@@ -179,25 +192,42 @@ impl super::client::CodexOAuthClient {
     pub async fn exchange_siwc_refresh(
         &self,
         registration: &SiwcRegistration,
-        refresh_token: &str,
+        grant: SiwcRefreshGrant<'_>,
         now_ms: u64,
     ) -> Result<PendingSiwcRefresh, crate::accounts::TokenRefreshFailure> {
-        use crate::accounts::{
-            TokenRefreshFailure as Failure, TokenRefreshFailureKind as Kind,
-            TokenRefreshStage as Stage,
-        };
+        self.exchange_siwc_refresh_with_gate(
+            registration,
+            grant,
+            now_ms,
+            &management_http_gate(),
+            || self.current_siwc_refresh_delay(),
+        )
+        .await
+    }
+
+    pub(crate) fn current_siwc_refresh_delay(&self) -> Option<std::time::Duration> {
+        self.siwc_refresh_delay.and_then(|delay| delay())
+    }
+
+    async fn exchange_siwc_refresh_with_gate(
+        &self,
+        registration: &SiwcRegistration,
+        grant: SiwcRefreshGrant<'_>,
+        now_ms: u64,
+        gate: &std::sync::Arc<ManagementHttpGate>,
+        refresh_delay: impl Fn() -> Option<std::time::Duration>,
+    ) -> Result<PendingSiwcRefresh, Failure> {
         use crate::providers::chatgpt::{
             token_refresh_failure_kind, token_refresh_provider_error_code,
         };
-        let invalid = || Failure::new(Kind::Transient, "invalid_siwc_refresh_response");
-        registration.validate().map_err(|_| invalid())?;
+        let invalid_grant_material = || Failure::before_send("invalid_siwc_refresh_material");
+        registration
+            .validate()
+            .map_err(|_| invalid_grant_material())?;
         if registration.requires_reauthentication {
-            return Err(Failure::new(
-                Kind::Transient,
-                "siwc_reauthentication_required",
-            ));
+            return Err(Failure::before_send("siwc_reauthentication_required"));
         }
-        super::parse::validate_token(refresh_token).map_err(|_| invalid())?;
+        super::parse::validate_token(grant.token).map_err(|_| invalid_grant_material())?;
         if let Some(retry_at_ms) = registration
             .earliest_refresh_at_ms
             .filter(|at| now_ms < *at)
@@ -206,34 +236,31 @@ impl super::client::CodexOAuthClient {
         }
         let request = self
             .http
-            .post(format!("{ISSUER}/api/accounts/oauth/token"))
+            .post(self.for_kind(super::OAuthClientKind::Siwc).token_endpoint())
             .form(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", registration.client_id.as_str()),
-                ("refresh_token", refresh_token),
+                ("refresh_token", grant.token),
                 ("resource", RESOURCE),
             ]);
-        let (response, permit) = crate::scheduler::refresh::http::management_http_gate()
-            .send(
+        let (response, permit) = gate
+            .send_checked(
                 &self.http,
                 request,
-                crate::scheduler::refresh::http::HttpClass::Auth,
+                HttpClass::Auth,
+                || require_refresh_host_ready(refresh_delay()),
+                || grant.claim().map(|_| ()),
+                |error, issue| {
+                    self.refresh_send_failure(super::OAuthClientKind::Siwc, error, issue)
+                },
             )
-            .await
-            .map_err(|_| Failure::new(Kind::Transient, "transport").with_stage(Stage::Transport))?;
+            .await?;
         let status = response.status();
-        let request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let failure = self.refresh_response_failure(&response);
+        let invalid = |stage| failure(Kind::Transient, "invalid_siwc_refresh_response", stage);
         let bytes = crate::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
             .await
-            .map_err(|_| {
-                invalid()
-                    .with_stage(Stage::ResponseRead)
-                    .with_request_id(request_id.as_deref())
-            })?;
+            .map_err(|_| invalid(Stage::ResponseRead))?;
         drop(permit);
         if !status.is_success() {
             let code = token_refresh_provider_error_code(&bytes)
@@ -248,21 +275,13 @@ impl super::client::CodexOAuthClient {
                 }
                 _ => token_refresh_failure_kind(&code),
             };
-            return Err(Failure::new(kind, &code)
-                .with_stage(Stage::ResponseStatus)
-                .with_request_id(request_id.as_deref()));
+            return Err(failure(kind, &code, Stage::ResponseStatus));
         }
         let mut registration = registration.clone();
-        let tokens = tokens::parse(&bytes, &mut registration, true, now_ms).map_err(|_| {
-            invalid()
-                .with_stage(Stage::ResponseDecode)
-                .with_request_id(request_id.as_deref())
-        })?;
-        PendingSiwcRefresh::new(tokens, registration, now_ms).map_err(|_| {
-            invalid()
-                .with_stage(Stage::ResponseDecode)
-                .with_request_id(request_id.as_deref())
-        })
+        let tokens = tokens::parse(&bytes, &mut registration, true, now_ms)
+            .map_err(|_| invalid(Stage::ResponseDecode))?;
+        PendingSiwcRefresh::new(tokens, registration, now_ms)
+            .map_err(|_| invalid(Stage::ResponseDecode))
     }
 
     pub async fn verify_pending_siwc_refresh(
@@ -270,10 +289,6 @@ impl super::client::CodexOAuthClient {
         pending: PendingSiwcRefresh,
         now_ms: u64,
     ) -> Result<super::OAuthTokenSet, crate::accounts::TokenRefreshFailure> {
-        use crate::accounts::{
-            TokenRefreshFailure as Failure, TokenRefreshFailureKind as Kind,
-            TokenRefreshStage as Stage,
-        };
         let invalid = || {
             Failure::new(
                 Kind::RotationRecoveryRequired,
@@ -294,6 +309,19 @@ impl super::client::CodexOAuthClient {
                 }
             })
     }
+}
+
+pub(crate) fn require_refresh_host_ready(
+    delay: Option<std::time::Duration>,
+) -> Result<(), Failure> {
+    if let Some(delay) = delay {
+        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX).max(1);
+        return Err(Failure::deferred(
+            "siwc_refresh_host_not_ready",
+            crate::unix_time_ms().saturating_add(delay_ms),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Deserialize)]

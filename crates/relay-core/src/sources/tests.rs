@@ -248,19 +248,42 @@ fn runtime_preserves_an_explicit_messages_bridge_without_changing_its_policy() {
 
 #[test]
 fn single_empty_protocol_binding_keeps_legacy_source_catalog() {
-    let bindings = normalize_source_protocol_bindings(
-        vec![SourceProtocolBinding {
-            wire_api: WireApi::Responses,
-            adapter: SourceAdapter::Native,
-            reasoning_mode: MessagesReasoningMode::Disabled,
-            cache_write_ttl: Default::default(),
-            model_ids: Vec::new(),
-        }],
-        WireApi::Responses,
-        &["gpt-test".to_string()],
-    )
-    .unwrap();
-    assert_eq!(bindings[0].model_ids, ["gpt-test"]);
+    let models = [" GPT-Test ", "gpt-test", " \t ", "vendor/gpt-test"].map(String::from);
+    for bindings in [
+        Vec::new(),
+        vec![SourceProtocolBinding::legacy(
+            WireApi::Responses,
+            &[" \t ".into()],
+        )],
+    ] {
+        let bindings =
+            normalize_source_protocol_bindings(bindings, WireApi::Responses, &models).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].model_ids, ["GPT-Test", "vendor/gpt-test"]);
+    }
+}
+
+#[test]
+fn binding_validation_keeps_exact_namespaces_and_the_first_binding_spelling() {
+    let models = ["host-a/model", "host-b/model"].map(String::from);
+    let normalize = |ids: &[&str], catalog: &[String]| {
+        let ids = ids.iter().map(|id| (*id).into()).collect::<Vec<_>>();
+        normalize_source_protocol_bindings(
+            vec![SourceProtocolBinding::legacy(WireApi::Responses, &ids)],
+            WireApi::Responses,
+            catalog,
+        )
+    };
+    let bindings = normalize(&[" Host-B/Model ", "host-b/model", "Host-A/model"], &models).unwrap();
+    assert_eq!(bindings[0].model_ids, ["Host-B/Model", "Host-A/model"]);
+    assert!(matches!(
+        normalize(&["host-a/model", "model"], &models),
+        Err(crate::Error::Validation(_))
+    ));
+    assert_eq!(
+        normalize(&[" host-b/model "], &[]).unwrap()[0].model_ids,
+        ["host-b/model"]
+    );
 }
 
 #[test]
@@ -420,21 +443,39 @@ fn source_validation_rejects_unsafe_urls_and_redacts_secrets() {
 
 #[test]
 fn resolved_models_keep_catalog_order_without_leaking_unrouted_models() {
-    let source_models = ["  Claude-Test ", "GPT-Test", "claude-test", "unrouted"].map(String::from);
+    let source_models = [
+        "  Host-A/Claude-Test ",
+        "GPT-Test",
+        "host-a/claude-test",
+        "Host-B/Claude-Test",
+        "claude-test",
+        " ",
+    ]
+    .map(String::from);
     let bindings = [
         SourceProtocolBinding::legacy(
             WireApi::Responses,
-            &["gpt-test".into(), "outside-catalog".into()],
+            &[
+                "host-b/claude-test".into(),
+                "gpt-test".into(),
+                "outside-catalog".into(),
+            ],
         ),
-        SourceProtocolBinding::legacy(WireApi::Messages, &["claude-test".into()]),
+        SourceProtocolBinding::legacy(WireApi::Messages, &[" host-a/CLAUDE-TEST ".into()]),
         SourceProtocolBinding::legacy(WireApi::Gemini, &[]),
     ];
 
     for (client, expected) in [
-        (Some(WireApi::Responses), &["GPT-Test"][..]),
-        (Some(WireApi::Messages), &["Claude-Test"][..]),
+        (
+            Some(WireApi::Responses),
+            &["GPT-Test", "Host-B/Claude-Test"][..],
+        ),
+        (Some(WireApi::Messages), &["Host-A/Claude-Test"][..]),
         (Some(WireApi::Gemini), &[][..]),
-        (None, &["Claude-Test", "GPT-Test"][..]),
+        (
+            None,
+            &["Host-A/Claude-Test", "GPT-Test", "Host-B/Claude-Test"][..],
+        ),
     ] {
         assert_eq!(
             models_from_resolved_bindings(&source_models, &bindings, client),
@@ -532,6 +573,14 @@ fn source_self_route_matches_only_the_same_gateway_endpoint() {
     assert!(source_points_to_gateway(
         "https://relay.example.test/v1/",
         "https://relay.example.test/v1"
+    ));
+    assert!(source_points_to_gateway(
+        "http://localhost:14998",
+        "http://127.0.0.1:14998/v1"
+    ));
+    assert!(!source_points_to_gateway(
+        "http://localhost:14998/another-api/v1",
+        "http://127.0.0.1:14998/v1"
     ));
     assert!(!source_points_to_gateway(
         "http://127.0.0.1:14999/v1",

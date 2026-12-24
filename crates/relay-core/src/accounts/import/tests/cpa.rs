@@ -33,12 +33,11 @@ fn cpa_inline_proxy_applies_only_to_standalone_codex_token_records() {
         "proxy_url": proxy,
         "proxyHint": {"kind": "last_sign_in", "countryCode": "DE"}
     });
-    let batch = combine_import_documents(&[
+    let parsed = parse_import_documents(&[
         codex.to_string(),
         json!({"access_token": "synthetic-other-token"}).to_string(),
     ])
     .unwrap();
-    let parsed = parse_import(&batch, None, &[]).unwrap();
     assert_eq!(parsed.items.len(), 2);
     assert_eq!(parsed.items[0].bundle_proxy_url(), Some(proxy));
     assert!(parsed.items[0].bundle_proxy_hint.is_none());

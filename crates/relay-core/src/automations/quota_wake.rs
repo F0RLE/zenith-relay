@@ -1,4 +1,4 @@
-use crate::quota::{QuotaWindow, QuotaWindowKind};
+use crate::quota::{QuotaSnapshot, QuotaTransition, QuotaWindow, QuotaWindowKind};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -6,14 +6,73 @@ mod coordinator;
 mod policy;
 
 pub use policy::{
-    AccountSelector, WakeAdapterPolicy, WakeExecutionPolicy, WakeModel, WakeModelPolicy,
-    WakePolicyAdapter, WakeTask, WakeTaskValidationError, WakeTrigger, model_lightness_rank,
+    AccountSelector, WakeAdapterPolicy, WakeExecutionPolicy, WakeModel, WakeModelPolicy, WakeTask,
+    WakeTaskSettings, WakeTaskValidationError, WakeTrigger,
 };
 
 const MAX_WAKE_ATTEMPTS: u8 = 2;
 const MAX_WAKE_JITTER_SECONDS: u32 = 3_600;
+const DEFAULT_WAKE_JITTER_SECONDS: u32 = 30;
 const MAX_VERIFICATION_DELAY_MS: u64 = 10 * 60_000;
 const MAX_OUTPUT_TOKEN_CAP: u16 = 256;
+
+/// Rank eligible readers by errors, presence of a primary observation, then connector preference.
+pub fn wake_quota_reader_rank(
+    quota: &QuotaSnapshot,
+    preferred_connector: bool,
+) -> (bool, bool, bool) {
+    let reported = quota.primary.as_ref().is_some_and(|window| {
+        window.available_basis_points.is_some() || window.explicitly_full.is_some()
+    });
+    (quota.error.is_some(), !reported, !preferred_connector)
+}
+
+pub fn fresh_full_primary(quota: &QuotaSnapshot, now_ms: u64) -> Option<&QuotaWindow> {
+    quota.primary.as_ref().filter(|window| {
+        quota.error.is_none()
+            && !quota.limit_reached
+            && window.kind == QuotaWindowKind::Primary
+            && window.is_fully_available()
+            && window
+                .reset_at_ms
+                .is_none_or(|at| at <= window.observed_at_ms || at > now_ms)
+            && now_ms
+                .checked_sub(window.observed_at_ms)
+                .is_some_and(|age| age <= crate::scheduler::QUOTA_STALE_AFTER_MS)
+    })
+}
+
+pub fn full_primary_transition(
+    window: &QuotaWindow,
+    transitions: &[QuotaTransition],
+) -> Option<QuotaTransition> {
+    let fingerprint = window
+        .full_transition_fingerprint
+        .as_ref()
+        .filter(|id| !id.trim().is_empty())?;
+    Some(
+        transitions
+            .iter()
+            .find(|edge| {
+                edge.window_kind == QuotaWindowKind::Primary && &edge.fingerprint == fingerprint
+            })
+            .cloned()
+            .unwrap_or_else(|| QuotaTransition {
+                window_kind: QuotaWindowKind::Primary,
+                fingerprint: fingerprint.clone(),
+                transitioned_at_ms: window
+                    .reset_at_ms
+                    .filter(|time| *time <= window.observed_at_ms)
+                    .or_else(|| {
+                        window
+                            .window_start_ms
+                            .filter(|time| *time <= window.observed_at_ms)
+                    })
+                    .unwrap_or(window.observed_at_ms),
+            }),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeOutcome {
@@ -60,6 +119,8 @@ pub struct WakeVerificationMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_reader_account_id: Option<String>,
     pub window_kind: QuotaWindowKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transitioned_at_ms: Option<u64>,
     pub baseline_window: Option<QuotaWindow>,
     pub verify_after_ms: u64,
 }
@@ -67,6 +128,17 @@ pub struct WakeVerificationMetadata {
 impl WakeVerificationMetadata {
     pub fn reader_id<'a>(&'a self, member_id: &'a str) -> &'a str {
         self.quota_reader_account_id.as_deref().unwrap_or(member_id)
+    }
+
+    pub fn has_natural_use_since_transition(&self, last_used_at_ms: Option<u64>) -> bool {
+        self.transitioned_at_ms
+            .or_else(|| {
+                self.baseline_window
+                    .as_ref()
+                    .map(|window| window.observed_at_ms)
+            })
+            .zip(last_used_at_ms)
+            .is_some_and(|(transition, used)| used >= transition)
     }
 }
 
@@ -143,6 +215,8 @@ struct WakeCycle {
     jitter_seconds: u32,
     max_attempts: u8,
     attempts_started: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retry_proven_unsent: bool,
     due_at_ms: u64,
     recorded_at_ms: u64,
 }
@@ -165,6 +239,7 @@ impl WakeCycle {
         self.status = WakeCycleStatus::Completed;
         self.request = None;
         self.verification = None;
+        self.retry_proven_unsent = false;
         self.recorded_at_ms = now_ms;
     }
 }
@@ -254,6 +329,10 @@ pub enum WakeCompletionOutcome {
     Unconfirmed,
     Skipped,
     Failed,
+    /// The generation was not dispatched and the failure permits another attempt.
+    RetryableBeforeDispatch {
+        retry_after_ms: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

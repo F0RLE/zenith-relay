@@ -1,5 +1,6 @@
 use super::super::ReauthReason;
 use crate::error::safe_error_code;
+use crate::scheduler::refresh::http::{HttpConnectIssue, HttpSendError};
 use std::fmt;
 
 #[derive(Debug)]
@@ -30,7 +31,9 @@ pub enum TokenRefreshFailureKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenRefreshStage {
+    /// The refresh grant has not been sent.
     Preflight,
+    /// The exchange failed without proof that the grant was not sent.
     Transport,
     ResponseRead,
     ResponseStatus,
@@ -59,7 +62,12 @@ pub struct TokenRefreshFailure {
     pub code: String,
     pub retry_at_ms: Option<u64>,
     pub stage: Option<TokenRefreshStage>,
+    pub http_status: Option<u16>,
     pub request_id: Option<String>,
+    /// Diagnostic evidence only. Never infer grant delivery or retry safety from the route.
+    pub configured_proxy: Option<bool>,
+    pub send_error: Option<HttpSendError>,
+    pub connect_issue: Option<HttpConnectIssue>,
 }
 
 impl TokenRefreshFailure {
@@ -69,20 +77,39 @@ impl TokenRefreshFailure {
             code: safe_error_code(code),
             retry_at_ms: None,
             stage: None,
+            http_status: None,
             request_id: None,
+            configured_proxy: None,
+            send_error: None,
+            connect_issue: None,
         }
     }
 
+    pub fn before_send(code: &str) -> Self {
+        Self::new(TokenRefreshFailureKind::Transient, code).with_stage(TokenRefreshStage::Preflight)
+    }
+
     pub fn deferred(code: &str, retry_at_ms: u64) -> Self {
-        let mut failure = Self::new(TokenRefreshFailureKind::Deferred, code);
+        let mut failure = Self::new(TokenRefreshFailureKind::Deferred, code)
+            .with_stage(TokenRefreshStage::Preflight);
         failure.retry_at_ms = Some(retry_at_ms);
-        failure.stage = Some(TokenRefreshStage::Preflight);
         failure
     }
 
     pub fn with_stage(mut self, stage: TokenRefreshStage) -> Self {
         self.stage = Some(stage);
         self
+    }
+
+    pub(crate) fn with_response(
+        mut self,
+        status: u16,
+        request_id: Option<&str>,
+        configured_proxy: bool,
+    ) -> Self {
+        self.http_status = Some(status);
+        self.configured_proxy = Some(configured_proxy);
+        self.with_request_id(request_id)
     }
 
     pub fn with_request_id(mut self, request_id: Option<&str>) -> Self {

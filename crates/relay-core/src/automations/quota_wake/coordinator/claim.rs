@@ -4,7 +4,7 @@ use super::super::{
     WakeExecutionPolicy, WakeExecutionRequest, WakeOutcome, WakePermit, WakeQuotaObservation,
     WakeTask, WakeTaskValidationError, WakeTrigger, WakeVerificationMetadata,
 };
-use super::history::{cycle_key, deterministic_jitter_ms, same_cycle};
+use super::history::{cycle_key, deterministic_jitter_ms, effective_jitter_seconds, same_cycle};
 use crate::accounts::{AccountAuthMode, AccountRecord};
 use crate::quota::{QuotaTransition, QuotaWindowKind};
 
@@ -104,11 +104,13 @@ impl WakeCoordinator {
             quota_reader_account_id: (observation.reader_account_id != account.id)
                 .then(|| observation.reader_account_id.to_string()),
             window_kind: transition.window_kind,
+            transitioned_at_ms: Some(transition.transitioned_at_ms),
             baseline_window: observation.window.cloned(),
             verify_after_ms: policy.verification_delay_ms,
         };
+        let jitter_seconds = effective_jitter_seconds(task.jitter_seconds);
         let due_at_ms =
-            now_ms.saturating_add(deterministic_jitter_ms(&cycle_key, 1, task.jitter_seconds));
+            now_ms.saturating_add(deterministic_jitter_ms(&cycle_key, 1, jitter_seconds));
         let cycle = WakeCycle {
             key: cycle_key,
             status: WakeCycleStatus::Pending,
@@ -121,9 +123,10 @@ impl WakeCoordinator {
                 == WakeExecutionPolicy::RequireConfirmation,
             request: Some(request),
             verification: Some(verification),
-            jitter_seconds: task.jitter_seconds,
+            jitter_seconds,
             max_attempts: task.max_attempts_per_cycle,
             attempts_started: 0,
+            retry_proven_unsent: false,
             due_at_ms,
             recorded_at_ms: now_ms,
         };
@@ -176,6 +179,7 @@ impl WakeCoordinator {
             };
             cycle.status = WakeCycleStatus::InFlight;
             cycle.attempts_started = cycle.attempts_started.saturating_add(1);
+            cycle.retry_proven_unsent = false;
             cycle.recorded_at_ms = now_ms;
             permits.push(WakePermit {
                 cycle_key: cycle.key.clone(),

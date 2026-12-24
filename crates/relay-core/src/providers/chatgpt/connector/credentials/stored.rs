@@ -1,9 +1,12 @@
 use super::error::{CredentialError, CredentialErrorCode, bearer_authorization};
 use super::wire::{
-    CREDENTIAL_VERSION, MAX_EMAIL_BYTES, MAX_ID_BYTES, MAX_PLAN_BYTES, mask_email,
-    validate_local_account_id, validate_optional, validate_token,
+    CREDENTIAL_VERSION, MAX_EMAIL_BYTES, MAX_ID_BYTES, MAX_PLAN_BYTES, validate_local_account_id,
+    validate_optional, validate_token,
 };
-use crate::accounts::{AccountLoginNotes, TokenMaterial, TokenVersion};
+use crate::accounts::{
+    AccountLoginNotes, AccountRouteIdentity, AccountRouteMethod, RouteHints, TokenMaterial,
+    TokenVersion, mask_account_email,
+};
 use crate::omit_blank;
 use crate::providers::chatgpt::connector::oauth::{OAuthClientKind, siwc::SiwcRegistration};
 use crate::providers::chatgpt::{AgentIdentityCredential, BasisPointsCapturedHeaders};
@@ -54,6 +57,73 @@ struct CredentialProfile {
 }
 
 impl StoredCodexCredentials {
+    fn route_hints(&self) -> Option<RouteHints> {
+        let mut hints = super::super::claims::route_claims(self.id_token()?)?;
+        if !self.oauth_client_kind().pairwise() {
+            hints.conflict |= hints
+                .workspace
+                .as_deref()
+                .zip(self.provider_account_id())
+                .is_some_and(|(a, b)| a != b)
+                || hints
+                    .subject
+                    .as_deref()
+                    .zip(self.provider_user_id())
+                    .is_some_and(|(a, b)| a != b);
+        }
+        Some(hints)
+    }
+
+    pub fn route_identity(
+        &self,
+        original_login_email: Option<String>,
+    ) -> AccountRouteIdentity<OAuthClientKind> {
+        let client_kind = self.oauth_client_kind();
+        AccountRouteIdentity {
+            client_kind,
+            provider_account_id: if client_kind.pairwise() {
+                self.siwc_registration().map(SiwcRegistration::identity_key)
+            } else {
+                self.provider_account_id().map(str::to_owned)
+            },
+            provider_user_id: self.provider_user_id().map(str::to_owned),
+            original_login_email,
+            hints: self
+                .route_hints()
+                .map(|mut hints| {
+                    if client_kind.pairwise() && !hints.has_issuer {
+                        hints.workspace = None;
+                        hints.subject = None;
+                    }
+                    hints
+                })
+                .unwrap_or_else(|| RouteHints {
+                    conflict: self.id_token().is_some(),
+                    ..Default::default()
+                }),
+        }
+    }
+
+    /// Only for the host's own completed OAuth exchange. Do not use token
+    /// hints from a file import to establish an automatic account link.
+    pub fn signed_in_principal(&self) -> Option<crate::providers::connectors::AccountPrincipal> {
+        let hints = self.route_hints()?;
+        let kind = self.oauth_client_kind();
+        if !hints.has_issuer
+            || hints.conflict
+            || (!kind.pairwise()
+                && (self.provider_account_id().is_none() || self.provider_user_id().is_none()))
+            || (kind.pairwise() && self.siwc_registration()?.requires_reauthentication)
+        {
+            return None;
+        }
+        crate::providers::connectors::AccountPrincipal::new(
+            kind.issuer(),
+            hints.workspace?,
+            hints.subject?,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_account_id: &str,
@@ -164,6 +234,13 @@ impl StoredCodexCredentials {
 
     pub fn local_account_id(&self) -> &str {
         &self.profile.local_account_id
+    }
+
+    /// Change the receiving storage slot without modifying the saved grant.
+    pub fn for_handoff(mut self, account_id: &str) -> Result<Self, CredentialError> {
+        validate_local_account_id(account_id)?;
+        self.profile.local_account_id = account_id.to_owned();
+        Ok(self)
     }
 
     pub fn oauth_client_kind(&self) -> OAuthClientKind {
@@ -331,6 +408,13 @@ impl StoredCodexCredentials {
         self.profile.login_notes.email.as_deref()
     }
 
+    /// Unmasked identity for an explicit owner reveal, not for snapshots.
+    pub fn reveal_identity(&self) -> Option<&str> {
+        self.email()
+            .or_else(|| self.provider_account_id())
+            .or_else(|| self.provider_user_id())
+    }
+
     pub fn phone(&self) -> Option<&str> {
         self.profile.login_notes.phone.as_deref()
     }
@@ -487,7 +571,7 @@ impl StoredCodexCredentials {
             version: self.profile.version,
             oauth_client_kind: self.oauth_client_kind(),
             local_account_id: self.profile.local_account_id.clone(),
-            identity: self.email().map(mask_email),
+            identity: self.email().map(mask_account_email),
             has_refresh_token: self.refresh_token().is_some(),
             has_id_token: self.id_token().is_some(),
             has_provider_account_id: self.provider_account_id().is_some(),

@@ -166,7 +166,7 @@ fn catalog_monitoring_failure(code: &str) -> bool {
 /// Applies the common terminal state for a failed account model discovery.
 /// Callers retain ownership of their catalog storage and only share the account
 /// status transition.
-pub(super) fn apply_model_discovery_failure(
+pub fn apply_model_discovery_failure(
     auth_state: &mut AccountAuthState,
     health: &mut AccountHealthState,
     last_error_code: &mut Option<String>,
@@ -231,7 +231,7 @@ pub(super) fn apply_model_discovery_failure(
 }
 
 /// Clears a stale model-discovery error after a successful catalog refresh.
-pub(super) fn recover_model_discovery_state(
+pub fn recover_model_discovery_state(
     auth_state: &mut AccountAuthState,
     health: &mut AccountHealthState,
     last_error_code: &mut Option<String>,

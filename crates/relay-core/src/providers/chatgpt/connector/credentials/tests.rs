@@ -5,6 +5,7 @@ use crate::providers::chatgpt::AgentIdentityCredential;
 use std::sync::Arc;
 use std::{collections::HashMap, sync::Mutex};
 
+mod actions;
 mod siwc_revocation;
 
 const ACCESS: &str = "stored-access-secret";
@@ -44,6 +45,49 @@ fn siwc_fixture() -> StoredCodexCredentials {
     .with_oauth_client_kind(OAuthClientKind::Siwc)
     .with_siwc_registration(Some(registration))
     .unwrap()
+}
+
+#[test]
+fn pairwise_sign_in_matches_a_targeted_excel_login_but_not_a_workspace() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::json;
+
+    let store = CredentialStore::from_backend(MemorySecrets::default());
+    let save = |grant: StoredCodexCredentials, auth: serde_json::Value| {
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({
+                "iss": "https://auth.openai.com",
+                "sub": grant.provider_user_id(),
+                "email": EMAIL,
+                "email_verified": true,
+                "https://api.openai.com/auth": auth,
+            })
+            .to_string(),
+        );
+        let tokens = TokenSet::new(
+            ACCESS,
+            Some(REFRESH.into()),
+            Some(format!("e30.{payload}.synthetic")),
+            Some(60_000),
+            10,
+            8,
+        )
+        .unwrap();
+        store.save(&grant.with_token_set(&tokens).unwrap()).unwrap();
+        store.require(grant.local_account_id()).unwrap()
+    };
+    let siwc = save(siwc_fixture(), json!({}));
+    let excel = save(
+        fixture().with_oauth_client_kind(OAuthClientKind::ExcelBps),
+        json!({"chatgpt_account_id": PROVIDER_ACCOUNT, "chatgpt_user_id": "provider-user-secret-id"}),
+    );
+    assert!(siwc.signed_in_principal().is_none());
+    assert!(excel.signed_in_principal().is_some());
+    let source = siwc.route_identity(Some(EMAIL.into()));
+    let reader = excel.route_identity(Some(EMAIL.into()));
+    assert!(source.matches_scoped_card_login(&reader));
+    assert!(!source.same_owner(&reader));
+    assert!(!siwc.route_identity(None).matches_scoped_card_login(&reader));
 }
 
 #[test]
@@ -124,6 +168,26 @@ fn siwc_rotation_cannot_overwrite_a_newer_sign_in_or_survive_deletion() {
     store.delete("siwc_synthetic").unwrap();
     assert!(store.load("siwc_synthetic").unwrap().is_none());
     assert!(store.recover_token_rotation(&newer).unwrap().is_none());
+}
+
+#[test]
+fn rejected_deletion_keeps_the_uncertain_rotation_barrier() {
+    let store = CredentialStore::from_backend(MemorySecrets::default());
+    let before = siwc_fixture();
+    let id = before.local_account_id();
+    store.save(&before).unwrap();
+    store.checkpoint_token_rotation(&before, None).unwrap();
+    let backup = store.backup_token_rotation(id).unwrap();
+
+    store.delete(id).unwrap();
+    assert!(store.recover_token_rotation(&before).unwrap().is_none());
+    store.restore_token_rotation(&backup).unwrap();
+    store.save(&before).unwrap();
+    let restored = store.require(id).unwrap();
+    assert_eq!(
+        store.recover_token_rotation(&restored).unwrap_err().code,
+        CredentialErrorCode::RotationOutcomeUnknown
+    );
 }
 
 #[test]
@@ -647,6 +711,35 @@ fn agent_identity_round_trips_without_becoming_an_oauth_token() {
     assert!(loaded.is_agent_identity());
     assert!(loaded.access_token().is_empty());
     assert!(loaded.to_token_set().is_err());
+    use crate::providers::{
+        access::AuthSwitches,
+        connectors::{AccountAction::*, AccountHost::*},
+    };
+    for host in [Desktop, Hosted] {
+        for action in [
+            Prepare,
+            ReadModels,
+            ReadQuota,
+            ReadSubscription,
+            Renew,
+            NativeProfile,
+            GatewayBinding,
+            Pool,
+        ] {
+            assert_eq!(
+                AuthSwitches::default()
+                    .authorize_account(
+                        host,
+                        OAuthClientKind::Codex,
+                        "agent_account",
+                        &loaded,
+                        action,
+                    )
+                    .is_ok(),
+                host == Desktop && matches!(action, Prepare | ReadModels | ReadQuota | Pool)
+            );
+        }
+    }
     assert!(
         loaded
             .authorization(1_785_000_000_000)
@@ -741,19 +834,40 @@ fn login_notes_round_trip_survive_refresh_and_stay_out_of_debug() {
         Some("synthetic-password".into()),
         Some("GEZDGNBVGY3TQOJQ".into()),
     );
+    let link = "https://mail.example.test/key?orderNo=synthetic-private";
+    let credentials = credentials
+        .clone()
+        .replace_login_notes(AccountLoginNotes {
+            email_link: Some(link),
+            ..credentials.login_notes()
+        })
+        .unwrap();
     let debug = format!("{credentials:?}");
+    assert!(!debug.contains("synthetic-private"));
+    assert!(!format!("{:?}", credentials.login_notes()).contains("synthetic-private"));
     assert!(!debug.contains("synthetic-password"));
     assert!(!debug.contains("GEZDGNBVGY3TQOJQ"));
     assert!(!debug.contains("950000000"));
     let loaded =
         StoredCodexCredentials::from_secret_json(&credentials.to_secret_json().unwrap()).unwrap();
     assert_eq!(loaded.phone(), Some("950000000"));
+    assert_eq!(loaded.login_notes().email_link, Some(link));
     assert_eq!(loaded.password(), Some("synthetic-password"));
     assert_eq!(loaded.totp_secret(), Some("GEZDGNBVGY3TQOJQ"));
     let refreshed = loaded
         .with_token_set(&TokenSet::new("new-access", None, None, Some(9_000), 2_000, 8).unwrap())
         .unwrap();
     assert_eq!(refreshed.access_token(), "new-access");
+    assert_eq!(refreshed.login_notes().email_link, Some(link));
+    let cleared = refreshed
+        .clone()
+        .replace_login_notes(AccountLoginNotes {
+            email_link: Some(""),
+            ..refreshed.login_notes()
+        })
+        .unwrap();
+    assert_eq!(cleared.login_notes().email_link, None);
+    assert!(!cleared.to_secret_json().unwrap().contains("emailLink"));
     assert_eq!(refreshed.password(), Some("synthetic-password"));
     assert_eq!(refreshed.totp_secret(), Some("GEZDGNBVGY3TQOJQ"));
     let legacy =
@@ -761,15 +875,22 @@ fn login_notes_round_trip_survive_refresh_and_stay_out_of_debug() {
     assert_eq!(legacy.password(), None);
     assert_eq!(legacy.phone(), None);
     assert_eq!(legacy.totp_secret(), None);
+    assert_eq!(legacy.login_notes().email_link, None);
 }
 
 #[test]
 fn oauth_reauth_preserves_local_login_notes_when_provider_email_changes() {
-    let previous = fixture().apply_stored_login_material(
-        Some("950000000".into()),
-        Some("synthetic-password".into()),
-        Some("GEZDGNBVGY3TQOJQ".into()),
-    );
+    let previous = fixture()
+        .replace_login_notes(AccountLoginNotes {
+            email_link: Some("https://mail.example.test/kept"),
+            ..Default::default()
+        })
+        .unwrap()
+        .apply_stored_login_material(
+            Some("950000000".into()),
+            Some("synthetic-password".into()),
+            Some("GEZDGNBVGY3TQOJQ".into()),
+        );
     let replacement = StoredCodexCredentials::new(
         "relay_account_1",
         "replacement-access".into(),
@@ -789,6 +910,10 @@ fn oauth_reauth_preserves_local_login_notes_when_provider_email_changes() {
 
     let merged = replacement.fill_missing_login_from(&previous);
     assert_eq!(merged.email(), Some("new-provider@example.test"));
+    assert_eq!(
+        merged.login_notes().email_link,
+        previous.login_notes().email_link
+    );
     assert_eq!(merged.phone(), Some("950000000"));
     assert_eq!(merged.password(), Some("synthetic-password"));
     assert_eq!(merged.totp_secret(), Some("GEZDGNBVGY3TQOJQ"));

@@ -428,6 +428,13 @@ pub(super) fn present_import_item<'a>(
         agent_task_id: agent_task_id.map(RedactedValue::new),
         basis_points_headers,
         oauth_client_kind,
+        siwc_issued_at_ms: siwc_registration
+            .as_ref()
+            .and_then(|_| {
+                credential_str(import_object, credentials, None, &["issuedAt", "issued_at"])
+            })
+            .filter(|text| text.len() <= 64)
+            .and_then(crate::unix_time_ms_from_rfc3339),
         siwc_registration,
     };
     if matches!(

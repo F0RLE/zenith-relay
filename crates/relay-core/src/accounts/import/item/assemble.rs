@@ -1,13 +1,13 @@
 use super::super::sanitization::*;
+use super::super::source_file::ImportSourceFile;
 use super::super::*;
 use super::credentials::ImportCredentialChoice;
-use super::identity::{ImportIdentity, ImportIdentityInput, stable_import_identity};
+use super::identity::{ImportIdentityInput, stable_import_identity};
 use super::profile::ImportProfile;
 
 pub(super) struct AssembleImport<'a> {
     pub(super) ordinal: usize,
     pub(super) format: ImportFormat,
-    pub(super) source_file: Option<&'a str>,
     pub(super) proxy: Option<url::Url>,
     pub(super) import_object: &'a Map<String, Value>,
     pub(super) meta: Option<&'a Map<String, Value>>,
@@ -19,11 +19,11 @@ pub(super) struct AssembleImport<'a> {
 
 pub(super) fn assemble_parsed_item(
     import_input: AssembleImport<'_>,
+    source_file: &mut ImportSourceFile<'_>,
 ) -> Result<ParsedItem, ImportIssue> {
     let AssembleImport {
         ordinal,
         format,
-        source_file,
         proxy,
         import_object,
         meta,
@@ -38,6 +38,7 @@ pub(super) fn assemble_parsed_item(
         profile:
             ImportProfile {
                 email,
+                email_in_document,
                 phone,
                 password,
                 totp_secret,
@@ -57,12 +58,7 @@ pub(super) fn assemble_parsed_item(
             },
     } = import_input;
     let email_value = email.as_deref();
-    let ImportIdentity {
-        identity_key,
-        item_id,
-    } = stable_import_identity(ImportIdentityInput {
-        ordinal,
-        source_file,
+    let import_identity = stable_import_identity(ImportIdentityInput {
         auth_mode,
         secrets: &secrets,
         account_id: account_id.as_deref(),
@@ -122,7 +118,9 @@ pub(super) fn assemble_parsed_item(
     redact_optional_metadata(&mut expires_at, &sensitive_values);
     redact_optional_metadata(&mut subscription_expires_at, &sensitive_values);
     let preview_source_file =
-        source_file.map(|source_file| redact_file_name_with(source_file, &sensitive_values));
+        source_file.preview_name(|name| redact_file_name_with(name, &sensitive_values));
+    let (identity_key, item_id) =
+        import_identity.with_row_id(source_file.name(), ordinal, auth_mode);
 
     let source_name = match format {
         ImportFormat::PortableAccountBundleV1 => "portable_account_bundle",
@@ -160,6 +158,7 @@ pub(super) fn assemble_parsed_item(
     };
     let parsed_import_item = ParsedImportItem {
         item_id,
+        source_format: format,
         bundle_proxy_hint: proxy.as_ref().and_then(|_| {
             if format != ImportFormat::ZenithV2 {
                 return None;
@@ -188,10 +187,12 @@ pub(super) fn assemble_parsed_item(
         tags,
         login_notes: AccountLoginNotes {
             email,
+            email_link: None,
             phone,
             password,
             totp_secret,
         },
+        email_in_document,
         secrets,
     };
     Ok(ParsedItem {

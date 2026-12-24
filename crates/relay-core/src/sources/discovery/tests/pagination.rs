@@ -11,6 +11,73 @@ fn query(uri: &Uri) -> HashMap<String, String> {
         .collect()
 }
 
+#[tokio::test]
+async fn duplicate_rows_share_the_projection_budget_across_pages() {
+    let router = Router::new().route(
+        "/v1/models",
+        get(|uri: Uri| async move {
+            let first = query(&uri).is_empty();
+            let count = crate::MAX_MODEL_LIST_LEN + usize::from(!first);
+            Json(json!({"data":vec![json!({"id":"same"}); count],
+                "has_more":first,"last_id":"next"}))
+        }),
+    );
+    let (source, server) = source_for_router(router, WireApi::Messages).await;
+    assert!(matches!(
+        discover_source_models_and_protocol_bindings(&source, &[]).await,
+        Err(crate::Error::UpstreamBodyTooLarge)
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn hosted_quotes_are_case_exact_and_conflicts_do_not_depend_on_paging() {
+    let router = Router::new().route(
+        "/v1/models",
+        get(|uri: Uri| async move {
+            let price = |id: &str, value: u64| {
+                json!({"id":id,"inputMicroUsdPerMillion":value,"outputMicroUsdPerMillion":17})
+            };
+            if query(&uri).contains_key("after_id") {
+                Json(json!({"has_more":false,"data":[price("duplicate-pages",10)]}))
+            } else {
+                Json(json!({"has_more":true,"last_id":"next","data":[
+                    price("Model",2),price("model",3),price("duplicate",4),
+                    price("duplicate",9),price("duplicate-pages",1)
+                ]}))
+            }
+        }),
+    );
+    let (source, server) = source_for_router(router, WireApi::Messages).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let read = observed_hosted_catalog_via(&client, &source, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.models,
+        ["Model", "model", "duplicate", "duplicate-pages"]
+    );
+    assert_eq!(read.detected_model_prices.len(), 2);
+    assert_eq!(
+        read.detected_model_prices["Model"].input_micro_usd_per_million,
+        2
+    );
+    assert_eq!(
+        read.detected_model_prices["model"].input_micro_usd_per_million,
+        3
+    );
+    assert_eq!(
+        observed_hosted_models(&client, &source).await.unwrap(),
+        read.models
+    );
+    let local = discover_source_models_and_protocol_bindings(&source, &[])
+        .await
+        .unwrap();
+    assert_eq!(local.models, ["Model", "duplicate", "duplicate-pages"]);
+    assert!(local.detected_model_prices.is_empty());
+    server.abort();
+}
+
 pub(super) async fn source_for_router(
     router: Router,
     wire_api: WireApi,

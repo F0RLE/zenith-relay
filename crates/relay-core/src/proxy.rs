@@ -1,5 +1,4 @@
 use reqwest::ClientBuilder;
-use sha2::{Digest, Sha256};
 use std::fmt;
 use url::Url;
 
@@ -10,20 +9,27 @@ const MAX_PROXY_URL_BYTES: usize = 2_048;
 #[derive(Clone)]
 pub struct ProxyConfig {
     proxy: reqwest::Proxy,
+    url: Url,
 }
 
 impl ProxyConfig {
     pub fn parse(proxy_url: &str) -> Result<Self, &'static str> {
-        parse_proxy(proxy_url).map(|(_, config)| config)
+        parse_proxy(proxy_url)
     }
 
     /// Returns the canonical URL and the transport validated from that URL.
     pub fn parse_with_normalized_url(proxy_url: &str) -> Result<(String, Self), &'static str> {
-        parse_proxy(proxy_url).map(|(url, config)| (url.to_string(), config))
+        let config = parse_proxy(proxy_url)?;
+        Ok((config.transport_url().to_owned(), config))
     }
 
     pub fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
         builder.proxy(self.proxy.clone())
+    }
+
+    /// Includes credentials. Pass only to the transport, never to diagnostics.
+    pub fn transport_url(&self) -> &str {
+        self.url.as_str()
     }
 }
 
@@ -34,10 +40,21 @@ impl fmt::Debug for ProxyConfig {
 }
 
 pub fn normalize_proxy_url(proxy_url: &str) -> Result<String, &'static str> {
-    parse_proxy(proxy_url).map(|(url, _)| url.to_string())
+    parse_proxy_url(proxy_url).map(Into::into)
 }
 
-fn parse_proxy(proxy_url: &str) -> Result<(Url, ProxyConfig), &'static str> {
+/// Returns the canonical, transport-validated URL, including any credentials.
+pub fn parse_proxy_url(proxy_url: &str) -> Result<Url, &'static str> {
+    parse_proxy(proxy_url).map(|config| config.url)
+}
+
+/// Formats the scheme, host and explicit port without credentials.
+pub fn proxy_endpoint(url: &Url) -> Option<String> {
+    let (host, port) = (url.host_str()?, url.port()?);
+    Some(format!("{}://{host}:{port}", url.scheme()))
+}
+
+fn parse_proxy(proxy_url: &str) -> Result<ProxyConfig, &'static str> {
     let proxy_url = proxy_url.trim();
     if proxy_url.is_empty()
         || proxy_url.len() > MAX_PROXY_URL_BYTES
@@ -52,15 +69,7 @@ fn parse_proxy(proxy_url: &str) -> Result<(Url, ProxyConfig), &'static str> {
         return Err("proxy URL must use HTTP or HTTPS with an explicit host and port");
     }
     let proxy = reqwest::Proxy::all(url.as_str()).map_err(|_| "proxy URL is invalid")?;
-    Ok((url, ProxyConfig { proxy }))
-}
-
-pub fn proxy_reference_id(proxy_url: &str) -> Result<String, &'static str> {
-    let (url, _) = parse_proxy(proxy_url)?;
-    Ok(format!(
-        "proxy_{}",
-        hex::encode(Sha256::digest(url.as_str().as_bytes()))
-    ))
+    Ok(ProxyConfig { proxy, url })
 }
 
 fn normalize_proxy_authority(authority: &str) -> String {
@@ -163,22 +172,33 @@ mod tests {
             "http://proxy.example:8080/#fragment",
         ] {
             let expected = normalize_proxy_url(invalid).unwrap_err();
+            assert_eq!(parse_proxy_url(invalid).unwrap_err(), expected);
             assert_eq!(ProxyConfig::parse(invalid).unwrap_err(), expected);
             assert_eq!(
                 ProxyConfig::parse_with_normalized_url(invalid).unwrap_err(),
                 expected
             );
-            assert_eq!(proxy_reference_id(invalid).unwrap_err(), expected);
         }
     }
 
     #[test]
-    fn proxy_reference_is_stable_across_supported_input_shapes() {
-        let expected = proxy_reference_id("http://user:pass@proxy.example:8080").unwrap();
-        assert_eq!(
-            proxy_reference_id("proxy.example:8080:user:pass").unwrap(),
-            expected
-        );
+    fn proxy_endpoint_redacts_credentials_and_preserves_ip_authority() {
+        for (input, canonical, endpoint) in [
+            (
+                "192.0.2.1:8080:user:pass",
+                "http://user:pass@192.0.2.1:8080/",
+                "http://192.0.2.1:8080",
+            ),
+            (
+                "https://user:pass@[2001:0db8::1]:8443",
+                "https://user:pass@[2001:db8::1]:8443/",
+                "https://[2001:db8::1]:8443",
+            ),
+        ] {
+            let url = parse_proxy_url(input).unwrap();
+            assert_eq!(url.as_str(), canonical);
+            assert_eq!(proxy_endpoint(&url).as_deref(), Some(endpoint));
+        }
     }
 
     #[tokio::test]

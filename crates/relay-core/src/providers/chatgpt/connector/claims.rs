@@ -41,6 +41,38 @@ struct AuthClaims {
     chatgpt_account_is_fedramp: bool,
 }
 
+fn workspace_user(primary: Option<String>, alternate: Option<String>) -> Option<String> {
+    omit_blank(primary).or_else(|| omit_blank(alternate))
+}
+
+/// Compare only explicit cross-client fields. A pairwise `sub` never names
+/// the workspace owner. Imported hints can veto a link, not authorize one.
+pub(super) fn route_claims(jwt: &str) -> Option<crate::accounts::RouteHints> {
+    // Unrelated plan metadata must not invalidate the identity fields.
+    #[derive(Default, Deserialize)]
+    struct RouteAuth {
+        chatgpt_account_id: Option<String>,
+        chatgpt_user_id: Option<String>,
+        user_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct RouteClaims {
+        iss: Option<String>,
+        email_verified: Option<Value>,
+        #[serde(default, rename = "https://api.openai.com/auth")]
+        auth: RouteAuth,
+    }
+    let claims: RouteClaims = decode_unverified_jwt_payload(jwt)?;
+    let issuer = claims.iss.as_deref();
+    Some(crate::accounts::RouteHints {
+        has_issuer: issuer.is_some(),
+        email_verified: claims.email_verified == Some(Value::Bool(true)),
+        workspace: omit_blank(claims.auth.chatgpt_account_id),
+        subject: workspace_user(claims.auth.chatgpt_user_id, claims.auth.user_id),
+        conflict: issuer.is_some_and(|v| v != super::oauth::CODEX_OAUTH_ISSUER),
+    })
+}
+
 #[derive(Deserialize)]
 struct ImportAuthClaims {
     account_id: Option<String>,
@@ -64,7 +96,7 @@ impl<Auth> JwtClaims<Auth> {
                 .chatgpt_subscription_active_until
                 .as_ref()
                 .and_then(parse_subscription_timestamp_ms),
-            user_id: omit_blank(auth.chatgpt_user_id).or_else(|| omit_blank(auth.user_id)),
+            user_id: workspace_user(auth.chatgpt_user_id, auth.user_id),
             account_id: omit_blank(auth.chatgpt_account_id),
             account_is_fedramp: auth.chatgpt_account_is_fedramp,
             expires_at_ms,
@@ -195,6 +227,44 @@ mod tests {
     fn token(claims: Value) -> String {
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         format!("header.{payload}.signature")
+    }
+
+    #[test]
+    fn only_an_explicit_verified_email_can_support_a_targeted_card_link() {
+        for verified in [json!(true), json!(false), json!("true"), Value::Null] {
+            let jwt = token(json!({"email_verified": verified}));
+            assert_eq!(
+                route_claims(&jwt).unwrap().email_verified,
+                verified == Value::Bool(true)
+            );
+        }
+        assert!(!route_claims(&token(json!({}))).unwrap().email_verified);
+    }
+
+    #[test]
+    fn route_uses_the_oauth_user_alias_but_never_the_pairwise_subject() {
+        let read = |auth: Value| {
+            let jwt = token(json!({
+                "iss": "https://auth.openai.com",
+                "sub": "pairwise",
+                "https://api.openai.com/auth": auth
+            }));
+            let hints = route_claims(&jwt).unwrap();
+            assert!(hints.has_issuer && !hints.conflict);
+            hints
+        };
+        let hints = read(json!({
+            "chatgpt_account_id": "workspace", "user_id": "user", "chatgpt_plan_type": false
+        }));
+        assert_eq!(hints.workspace.as_deref(), Some("workspace"));
+        assert_eq!(hints.subject.as_deref(), Some("user"));
+        let primary = read(json!({"chatgpt_user_id": "primary", "user_id": "other"}));
+        assert_eq!(primary.subject.as_deref(), Some("primary"));
+        assert!(
+            read(json!({"chatgpt_account_id": "workspace"}))
+                .subject
+                .is_none()
+        );
     }
 
     #[test]

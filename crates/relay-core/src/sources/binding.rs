@@ -1,7 +1,12 @@
 use super::{CacheWriteTtl, WireApi};
+use crate::catalog::{filter_map_model_ids, try_filter_map_model_ids};
 use crate::{Error, MessagesReasoningMode, Result, SourceAdapter, UpstreamProtocol};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    cell::LazyCell,
+    collections::{BTreeSet, HashSet},
+};
+
 /// Associates a client-facing wire contract, an explicit adapter, and the
 /// models that are known to work through that route.
 ///
@@ -92,11 +97,9 @@ pub(crate) fn catalog_models_with_route(
     models: &[String],
     has_route_key: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    crate::normalize_model_ids(
-        models
-            .iter()
-            .filter(|model| has_route_key(&crate::model_id_key(model))),
-    )
+    filter_map_model_ids(models, |model, key| {
+        has_route_key(key).then(|| model.to_owned())
+    })
 }
 
 /// Normalizes source protocol bindings while keeping the source-provided
@@ -108,39 +111,38 @@ pub(crate) fn catalog_models_with_route(
 /// every source model would make an unknown route look usable, so the binding
 /// stays empty until discovery fills it.
 pub fn normalize_source_protocol_bindings(
-    bindings: Vec<SourceProtocolBinding>,
+    mut bindings: Vec<SourceProtocolBinding>,
     fallback_wire_api: WireApi,
     models: &[String],
 ) -> Result<Vec<SourceProtocolBinding>> {
-    let models = crate::catalog::normalize_model_ids(models);
-    let known_models = models
-        .iter()
-        .map(|model| crate::model_id_key(model))
-        .collect::<HashSet<_>>();
-    let bindings = if bindings.is_empty() {
-        vec![SourceProtocolBinding::legacy(fallback_wire_api, &models)]
-    } else {
-        bindings
-    };
+    if bindings.is_empty() {
+        bindings.push(SourceProtocolBinding::legacy(fallback_wire_api, &[]));
+    }
+    let known_models = LazyCell::new(|| {
+        models
+            .iter()
+            .map(|model| crate::model_id_key(model))
+            .filter(|key| !key.is_empty())
+            .collect::<HashSet<_>>()
+    });
     let mut seen_routes = BTreeSet::new();
-    let mut normalized = Vec::with_capacity(bindings.len());
 
     let expand_empty_models = bindings.len() == 1 && bindings[0].adapter.is_passthrough();
-    for binding in bindings {
+    for binding in &mut bindings {
         // Source bindings select only an upstream protocol adapter. Reasoning
         // availability belongs to the pool's model rule; the Messages bridge
         // always uses its single technical translation path. Ignore legacy
         // source-level values while normalizing persisted records. Both
         // bridge adapters have an explicit local translation policy; native
         // routes stay opaque and therefore do not advertise a synthetic mode.
-        let reasoning_mode = if !binding.adapter.is_passthrough() {
+        binding.reasoning_mode = if !binding.adapter.is_passthrough() {
             MessagesReasoningMode::Adaptive
         } else {
             MessagesReasoningMode::Disabled
         };
         binding
             .adapter
-            .validate(binding.wire_api, reasoning_mode)
+            .validate(binding.wire_api, binding.reasoning_mode)
             .map_err(|error| {
                 Error::Validation(format!(
                     "source protocol binding is invalid: {}",
@@ -159,29 +161,26 @@ pub fn normalize_source_protocol_bindings(
                 "each client protocol and adapter route may be configured only once".to_string(),
             ));
         }
-        let mut model_ids = crate::catalog::normalize_model_ids(binding.model_ids);
-        if model_ids.is_empty() && expand_empty_models {
-            model_ids = models.clone();
+        binding.model_ids = try_filter_map_model_ids(
+            std::mem::take(&mut binding.model_ids),
+            |_, key| {
+                if known_models.is_empty() || known_models.contains(key) {
+                    Ok(())
+                } else {
+                    Err(Error::Validation(
+                        "source protocol binding references a model not exposed by the source"
+                            .to_string(),
+                    ))
+                }
+            },
+            |model, _| Some(model.to_owned()),
+        )?;
+        if binding.model_ids.is_empty() && expand_empty_models {
+            binding.model_ids = crate::normalize_model_ids(models);
         }
-        if !known_models.is_empty()
-            && model_ids
-                .iter()
-                .any(|model| !known_models.contains(&crate::model_id_key(model)))
-        {
-            return Err(Error::Validation(
-                "source protocol binding references a model not exposed by the source".to_string(),
-            ));
-        }
-        normalized.push(SourceProtocolBinding {
-            wire_api: binding.wire_api,
-            adapter: binding.adapter,
-            reasoning_mode,
-            cache_write_ttl: binding.cache_write_ttl,
-            model_ids,
-        });
     }
 
-    Ok(normalized)
+    Ok(bindings)
 }
 
 /// Models whose resolved route speaks Anthropic Messages upstream.

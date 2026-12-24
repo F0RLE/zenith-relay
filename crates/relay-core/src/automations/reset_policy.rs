@@ -9,12 +9,36 @@ pub fn should_redeem(
     next_check_at_ms: u64,
     now_ms: u64,
 ) -> bool {
+    should_redeem_with_policy(
+        ordinary_capacity_available,
+        natural_reset_at_ms,
+        credit_expires_at_ms,
+        subscription_deadline,
+        next_check_at_ms,
+        now_ms,
+        false,
+    )
+}
+
+/// Conservative mode does not squeeze a reset credit merely because no
+/// ordinary capacity is available. Expiring credits and subscription deadlines
+/// still spend the reset before it would be lost.
+#[allow(clippy::too_many_arguments)]
+pub fn should_redeem_with_policy(
+    ordinary_capacity_available: Option<bool>,
+    natural_reset_at_ms: Option<u64>,
+    credit_expires_at_ms: Option<u64>,
+    subscription_deadline: Option<QuotaSpendDeadline>,
+    next_check_at_ms: u64,
+    now_ms: u64,
+    conservative_mode: bool,
+) -> bool {
     if credit_expires_at_ms.is_some_and(|expiry| expiry <= now_ms)
         || natural_reset_at_ms.is_some_and(|reset| reset <= next_check_at_ms)
     {
         return false;
     }
-    if ordinary_capacity_available == Some(false) {
+    if !conservative_mode && ordinary_capacity_available == Some(false) {
         return true;
     }
     credit_expires_at_ms.is_some_and(|expiry| expiry <= next_check_at_ms)
@@ -181,5 +205,46 @@ mod tests {
                 1_000
             ));
         }
+    }
+
+    #[test]
+    fn conservative_mode_does_not_squeeze_a_reset_for_missing_capacity() {
+        // No ordinary capacity is currently available, but the reset itself
+        // and its natural recovery are both far away: keep the reserve.
+        assert!(!should_redeem_with_policy(
+            Some(false),
+            Some(10_000),
+            None,
+            None,
+            2_000,
+            1_000,
+            true
+        ));
+        // An expiring credit is still used before it would be lost.
+        assert!(should_redeem_with_policy(
+            Some(false),
+            Some(10_000),
+            Some(1_500),
+            None,
+            2_000,
+            1_000,
+            true
+        ));
+        // A subscription deadline before natural recovery still spends it.
+        let deadline = QuotaSpendDeadline {
+            reset_credits: None,
+            expires_at_ms: 5_000,
+            observed_at_ms: 1_000,
+            valid_until_ms: 3_000,
+        };
+        assert!(should_redeem_with_policy(
+            Some(false),
+            Some(10_000),
+            None,
+            Some(deadline),
+            2_000,
+            1_000,
+            true
+        ));
     }
 }

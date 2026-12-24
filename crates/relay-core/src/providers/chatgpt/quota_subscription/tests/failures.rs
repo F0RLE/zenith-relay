@@ -1,5 +1,7 @@
 use super::*;
-use crate::scheduler::refresh::http::{HttpAdmissionError, HttpSendError, ManagementHttpScope};
+use crate::scheduler::refresh::http::{
+    HttpAdmissionError, HttpSendError, HttpTransportPhase, ManagementHttpScope,
+};
 use reqwest::header::HeaderValue;
 
 #[test]
@@ -30,13 +32,19 @@ fn subscription_send_failures_keep_safe_causes_and_retry_policy() {
             "admission_timeout",
         ),
         (
-            HttpSendError::Transport { timeout: true },
+            HttpSendError::Transport {
+                phase: HttpTransportPhase::Exchange,
+                timeout: true,
+            },
             error_codes::SUBSCRIPTION_TRANSPORT,
             true,
             "timeout",
         ),
         (
-            HttpSendError::Transport { timeout: false },
+            HttpSendError::Transport {
+                phase: HttpTransportPhase::Connect,
+                timeout: false,
+            },
             error_codes::SUBSCRIPTION_TRANSPORT,
             true,
             "network",

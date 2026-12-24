@@ -3,8 +3,6 @@ use super::super::*;
 use super::jwt::chatgpt_token_identity_key;
 
 pub(super) struct ImportIdentityInput<'a> {
-    pub(super) ordinal: usize,
-    pub(super) source_file: Option<&'a str>,
     pub(super) auth_mode: ImportAuthMode,
     pub(super) secrets: &'a ImportSecretMaterial,
     pub(super) account_id: Option<&'a str>,
@@ -13,17 +11,51 @@ pub(super) struct ImportIdentityInput<'a> {
     pub(super) base_url: Option<&'a str>,
 }
 
-pub(super) struct ImportIdentity {
-    pub(super) identity_key: String,
-    pub(super) item_id: String,
+pub(super) enum ImportIdentity {
+    Known(String),
+    Positional {
+        identity_key: String,
+        client_scope: Option<OAuthClientKind>,
+    },
+}
+
+impl ImportIdentity {
+    pub(super) fn with_row_id(
+        self,
+        source_file: Option<&str>,
+        ordinal: usize,
+        auth_mode: ImportAuthMode,
+    ) -> (String, String) {
+        let item_id = |key: &str| format!("import_{}", &key[..16]);
+        match self {
+            Self::Known(key) => {
+                let id = item_id(&key);
+                (key, id)
+            }
+            Self::Positional {
+                identity_key,
+                client_scope,
+            } => {
+                let source = source_file.unwrap_or("pasted");
+                let seed = format!("{source}:{ordinal}:{}", auth_mode.as_str());
+                let key = scope_identity_key(sha256_hex(&seed, None, None), client_scope);
+                (identity_key, item_id(&key))
+            }
+        }
+    }
+}
+
+fn scope_identity_key(key: String, client_scope: Option<OAuthClientKind>) -> String {
+    match client_scope {
+        Some(kind) => kind.scope_identity_key(&key),
+        None => key,
+    }
 }
 
 pub(super) fn stable_import_identity(
     input: ImportIdentityInput<'_>,
 ) -> Result<ImportIdentity, ImportIssue> {
     let ImportIdentityInput {
-        ordinal,
-        source_file,
         auth_mode,
         secrets,
         account_id,
@@ -32,16 +64,7 @@ pub(super) fn stable_import_identity(
         base_url,
     } = input;
     let use_api_key = auth_mode == ImportAuthMode::ApiKey;
-    let scope_key = |key: String| {
-        if use_api_key {
-            key
-        } else {
-            secrets
-                .oauth_client_kind()
-                .unwrap_or_default()
-                .scope_identity_key(&key)
-        }
-    };
+    let client_scope = (!use_api_key).then(|| secrets.oauth_client_kind().unwrap_or_default());
     let known_key = if use_api_key {
         account_id
             .map(|account_id| format!("account:{}", account_id.to_ascii_lowercase()))
@@ -70,32 +93,20 @@ pub(super) fn stable_import_identity(
             "import item has no supported credential",
         )
     })?;
-    let (identity_key, item_key) = if let Some(key) = known_key {
-        let key = scope_key(key);
-        (key.clone(), key)
+    if let Some(key) = known_key {
+        Ok(ImportIdentity::Known(scope_identity_key(key, client_scope)))
     } else {
         let tag = if use_api_key {
             "api-key-without-identity"
         } else {
             "token-without-identity"
         };
-        (
-            scope_key(sha256_hex(tag, Some(credential_fingerprint), base_url)),
-            scope_key(sha256_hex(
-                &format!(
-                    "{}:{}:{}",
-                    source_file.unwrap_or("pasted"),
-                    ordinal,
-                    auth_mode.as_str()
-                ),
-                None,
-                None,
-            )),
-        )
-    };
-    let item_id = format!("import_{}", &item_key[..16]);
-    Ok(ImportIdentity {
-        identity_key,
-        item_id,
-    })
+        Ok(ImportIdentity::Positional {
+            identity_key: scope_identity_key(
+                sha256_hex(tag, Some(credential_fingerprint), base_url),
+                client_scope,
+            ),
+            client_scope,
+        })
+    }
 }

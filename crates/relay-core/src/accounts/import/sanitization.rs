@@ -285,17 +285,10 @@ pub(in crate::accounts::import) fn redact_file_name_with(
 }
 
 pub(in crate::accounts::import) fn mask_email(email_value: &str) -> String {
-    let email = email_value.trim();
-    let Some((local, domain)) = email.split_once('@') else {
-        return mask_identifier(email);
-    };
-    let local = local.chars().next().unwrap_or('*');
-    let (domain_name, suffix) = domain.rsplit_once('.').unwrap_or((domain, ""));
-    let domain = domain_name.chars().next().unwrap_or('*');
-    if suffix.is_empty() {
-        format!("{local}***@{domain}***")
+    if email_value.contains('@') {
+        crate::accounts::mask_account_email(email_value)
     } else {
-        format!("{local}***@{domain}***.{suffix}")
+        mask_identifier(email_value)
     }
 }
 

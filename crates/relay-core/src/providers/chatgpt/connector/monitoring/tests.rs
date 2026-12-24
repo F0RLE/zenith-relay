@@ -123,7 +123,11 @@ impl QuotaMonitorHost for Host {
             .pop_front()
             .unwrap_or_else(|| QuotaRefreshOutcome::Updated(Box::default())))
     }
-    async fn can_read_subscription(&self) -> Result<bool, Self::Error> {
+    async fn can_read_subscription(
+        &self,
+        _: &Subscription,
+        _: &QuotaRefreshOutcome,
+    ) -> Result<bool, Self::Error> {
         Ok(true)
     }
     async fn read_subscription(
@@ -308,6 +312,22 @@ async fn quota_authorization_retry_is_bounded() {
         ),
         (2, 1, 1, 1)
     );
+}
+
+#[tokio::test]
+async fn rejected_excel_quota_does_not_probe_subscription_even_on_manual_refresh() {
+    let mut host = Host::new();
+    host.1 = OAuthClientKind::ExcelBps;
+    host.0
+        .lock()
+        .unwrap()
+        .quotas
+        .extend([rejected_quota(), rejected_quota()]);
+    let (outcome, _) = refresh_quota(&host, true).await.unwrap();
+    assert!(matches!(outcome, QuotaRefreshOutcome::Failed { .. }));
+    let state = host.0.lock().unwrap();
+    assert_eq!((state.reads, state.recoveries, state.commits), (2, 1, 1));
+    assert_eq!(state.successes, 0);
 }
 
 #[tokio::test]

@@ -15,6 +15,11 @@ pub(super) fn stored_oauth_material(
 }
 
 impl StoredCodexCredentials {
+    /// Saturated backoff counter on this exact stored generation.
+    pub(in crate::providers::chatgpt::connector) fn prior_refresh_failures(&self) -> u8 {
+        self.refresh_retry.map_or(0, |retry| retry.failures)
+    }
+
     pub fn refresh_is_paused(&self, now_ms: u64) -> bool {
         self.refresh_retry.is_some_and(|retry| {
             let delay = 5_000_u64

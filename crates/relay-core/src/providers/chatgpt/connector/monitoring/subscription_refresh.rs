@@ -1,17 +1,18 @@
+use crate::{
+    providers::chatgpt::SUBSCRIPTION_REFRESH_INTERVAL_MS, quota::QuotaRefreshFailure,
+    scheduler::refresh::RefreshIdentity,
+};
 use std::collections::BTreeMap;
-use zenith_relay_core::providers::chatgpt::SUBSCRIPTION_REFRESH_INTERVAL_MS;
-use zenith_relay_core::quota::QuotaRefreshFailure;
-use zenith_relay_core::scheduler::refresh::RefreshIdentity;
 
 /// Transport floors for optional subscription reads, not quota/access health.
-/// Account quota locks own single-flight; this shared state only guards floors.
+/// The host owns single-flight for each reader.
 #[derive(Default)]
-pub(crate) struct SubscriptionRefreshState {
+pub struct SubscriptionRefreshState {
     retry_at: BTreeMap<String, (RefreshIdentity, u64)>,
 }
 
 impl SubscriptionRefreshState {
-    pub(crate) fn can_refresh(&mut self, identity: &RefreshIdentity, now_ms: u64) -> bool {
+    pub fn can_refresh(&mut self, identity: &RefreshIdentity, now_ms: u64) -> bool {
         self.retry_at.retain(|_, (_, until)| *until > now_ms);
         !self
             .retry_at
@@ -19,7 +20,7 @@ impl SubscriptionRefreshState {
             .is_some_and(|(saved, _)| saved == identity)
     }
 
-    pub(crate) fn record_failure(
+    pub fn record_failure(
         &mut self,
         identity: &RefreshIdentity,
         now_ms: u64,
@@ -43,18 +44,13 @@ impl SubscriptionRefreshState {
         );
     }
 
-    pub(crate) fn record_success(&mut self, identity: &RefreshIdentity, now_ms: u64) {
+    pub fn record_success(&mut self, identity: &RefreshIdentity, now_ms: u64) {
         // A successful read can legitimately omit the expiry. Preserve its
         // polling interval without inventing a date or changing quota freshness.
         self.respect_retry_after(identity, now_ms, SUBSCRIPTION_REFRESH_INTERVAL_MS);
     }
 
-    pub(crate) fn respect_retry_after(
-        &mut self,
-        identity: &RefreshIdentity,
-        now_ms: u64,
-        delay_ms: u64,
-    ) {
+    fn respect_retry_after(&mut self, identity: &RefreshIdentity, now_ms: u64, delay_ms: u64) {
         self.retry_at.retain(|_, (_, until)| *until > now_ms);
         let until = now_ms.saturating_add(delay_ms);
         let entry = self
@@ -139,8 +135,8 @@ mod tests {
 
     #[tokio::test]
     async fn subscription_http_failures_respect_provider_delays_and_local_floors() {
+        use crate::providers::chatgpt::CodexSubscriptionClient;
         use axum::http::StatusCode;
-        use zenith_relay_core::providers::chatgpt::CodexSubscriptionClient;
 
         for (status, retry_after, delay) in [
             (

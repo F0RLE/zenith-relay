@@ -1,6 +1,5 @@
 use super::WireApi;
 use crate::{Error, Result};
-use reqwest::header::HeaderValue;
 use std::fmt;
 use url::{Host, Url};
 #[derive(Clone)]
@@ -38,9 +37,7 @@ impl ProviderSource {
             crate::proxy::normalize_proxy_url(proxy_url)
                 .map_err(|message| Error::Validation(message.to_string()))?;
         }
-        HeaderValue::from_str(&format!("Bearer {}", self.api_key)).map_err(|_| {
-            Error::Validation("source API key contains invalid header characters".to_string())
-        })?;
+        super::source_api_key_header_for(&self.base_url, self.wire_api, &self.api_key)?;
         if self.models.iter().any(|model| model.trim().is_empty()) {
             return Err(Error::Validation(
                 "source model ids must not be empty".to_string(),
@@ -152,6 +149,7 @@ pub(crate) fn normalized_base_url(base_url_text: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Matches the listener API root, including the bare-origin `/v1` discovery fallback.
 pub fn source_points_to_gateway(source_base_url: &str, gateway_base_url: &str) -> bool {
     let Ok(source) = normalized_base_url(source_base_url) else {
         return false;
@@ -173,7 +171,7 @@ pub fn source_points_to_gateway(source_base_url: &str, gateway_base_url: &str) -
     hosts_match
         && source.scheme() == gateway.scheme()
         && source.port_or_known_default() == gateway.port_or_known_default()
-        && source.path() == gateway.path()
+        && (source.path() == gateway.path() || (source.path() == "/" && gateway.path() == "/v1/"))
 }
 
 pub fn is_loopback_url(url: &Url) -> bool {

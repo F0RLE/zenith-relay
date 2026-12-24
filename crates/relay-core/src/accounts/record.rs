@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 
 pub use auth::{
     AccountAuthMode, AccountAuthState, AccountHealthState, ProviderAccountFailure, ReauthReason,
-    automatic_quota_monitoring_eligible, clear_false_upstream_block, provider_account_failure,
-    repair_model_discovery_block,
+    apply_model_discovery_failure, automatic_quota_monitoring_eligible, clear_false_upstream_block,
+    provider_account_failure, recover_model_discovery_state, repair_model_discovery_block,
 };
 pub use identity::AccountIdentity;
 pub use usage::{
@@ -44,9 +44,21 @@ pub struct AccountRecord {
     pub created_at_ms: u64,
     pub last_used_at_ms: Option<u64>,
     pub last_error_code: Option<String>,
+    /// Provider verification or appeal link for an account checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
 }
 
 impl AccountRecord {
+    pub fn candidate_health(&self) -> crate::CandidateHealth {
+        super::routing::account_candidate_health(
+            self.auth_state,
+            self.health,
+            self.subscription.status,
+            self.last_error_code.as_deref(),
+        )
+    }
+
     pub fn token_version(&self) -> TokenVersion {
         TokenVersion {
             generation: self.token_generation,

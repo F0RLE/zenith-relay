@@ -9,6 +9,8 @@ fn catalog_endpoint_paths_declare_only_the_exact_native_protocols() {
         "endpoints",
     ] {
         for (paths, available) in [
+            (vec!["/responses"], vec![WireApi::Responses]),
+            (vec!["/chat/completions"], vec![WireApi::ChatCompletions]),
             (vec!["/api/v1/responses"], vec![WireApi::Responses]),
             (
                 vec!["/api/v1/chat/completions"],
@@ -27,6 +29,9 @@ fn catalog_endpoint_paths_declare_only_the_exact_native_protocols() {
                 vec![
                     "https://other.example.test/api/v1/responses",
                     "/api/v1/responses/extra",
+                    "/responses/compact",
+                    "/prefix/chat/completions",
+                    "/chat/completions?stream=true",
                 ],
                 vec![],
             ),
@@ -53,6 +58,83 @@ fn catalog_endpoint_paths_declare_only_the_exact_native_protocols() {
             }
         }
     }
+}
+
+#[test]
+fn copilot_discovery_replaces_only_this_accounts_physical_routes() {
+    use crate::providers::{keys::KeyAccess, partner::Provider};
+
+    let route = Provider::Copilot.route().unwrap();
+    let access = KeyAccess {
+        connector: route.connector,
+        grant_expires_at_ms: Some(1000),
+        extra_usage_disabled: true,
+        reserve_basis_points: 0,
+    };
+    let mut config = SourceProtocolConfig::default();
+    access.bind_protocol(route.base_url, &mut config).unwrap();
+    let models = ["mixed".into(), "responses-only".into()];
+    config.merge_catalog(catalog_capabilities(
+        &json!({"data":[
+            {"id":"mixed","supported_endpoints":["/responses","/chat/completions","/v1/messages"]},
+            {"id":"responses-only","supported_endpoints":["/responses"]}
+        ]}),
+        42,
+    ));
+    let bindings = config
+        .resolve(route.base_url, &models, &[], WireApi::ChatCompletions)
+        .unwrap();
+    access.validate_routes(route.base_url, &bindings).unwrap();
+    assert_eq!(
+        upstreams(&bindings, "mixed"),
+        BTreeSet::from([
+            WireApi::Responses,
+            WireApi::Messages,
+            WireApi::ChatCompletions
+        ])
+    );
+    assert_eq!(
+        upstreams(&bindings, "responses-only"),
+        BTreeSet::from([WireApi::Responses])
+    );
+
+    // A fresh exclusion wins even when the previously resolved routes are still cached.
+    config.merge_catalog(catalog_capabilities(
+        &json!({"data":[
+            {"id":"mixed","supported_endpoints":["/responses","/v1/messages"]},
+            {"id":"responses-only","supported_endpoints":["/responses"]}
+        ]}),
+        43,
+    ));
+    let refreshed = config
+        .resolve(route.base_url, &models, &bindings, WireApi::ChatCompletions)
+        .unwrap();
+    assert_eq!(
+        upstreams(&refreshed, "mixed"),
+        BTreeSet::from([WireApi::Responses, WireApi::Messages])
+    );
+    assert_eq!(
+        upstreams(&refreshed, "responses-only"),
+        BTreeSet::from([WireApi::Responses])
+    );
+    assert!(upstreams(&bindings, "mixed").contains(&WireApi::ChatCompletions));
+    config.merge_catalog(catalog_capabilities(
+        &json!({"data":[{"id":"mixed","supported_endpoints":[]}]}),
+        44,
+    ));
+    let denied = config
+        .resolve(
+            route.base_url,
+            &models,
+            &refreshed,
+            WireApi::ChatCompletions,
+        )
+        .unwrap();
+    assert!(upstreams(&denied, "mixed").is_empty());
+    assert_eq!(
+        upstreams(&denied, "responses-only"),
+        BTreeSet::from([WireApi::ChatCompletions])
+    );
 }
 
 #[test]

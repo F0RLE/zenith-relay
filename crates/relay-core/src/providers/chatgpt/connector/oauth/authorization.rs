@@ -1,7 +1,7 @@
 use super::error::{OAuthError, OAuthErrorCode};
 use super::{
     BASIS_POINTS_OAUTH_REDIRECT_URI, CALLBACK_PATH, CODEX_OAUTH_CALLBACK_PORTS, CODEX_OAUTH_ISSUER,
-    CODEX_OAUTH_ORIGINATOR, OAuthClientKind,
+    OAuthClientKind,
 };
 use crate::url_has_userinfo;
 use std::collections::BTreeMap;
@@ -65,8 +65,17 @@ pub fn validate_authorization_url(
     if kind == OAuthClientKind::Siwc {
         expected.remove("client_id");
         let client_id = pairs.remove("client_id").ok_or_else(invalid)?;
+        let host = pairs.remove("ext_agent_host_id").ok_or_else(invalid)?;
+        if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
+            return Err(invalid());
+        }
         if client_id == crate::providers::chatgpt::SIWC_BOOTSTRAP_CLIENT_ID {
-            if pairs.remove("agent_name_hint").as_deref() != Some("Zenith Relay") {
+            // Existing pending snapshots used the fixed Relay label. A new
+            // card label must match this exact registration, not just a prefix.
+            let hint = pairs.remove("agent_name_hint").ok_or_else(invalid)?;
+            if hint != super::siwc::agent_name_hint(&host)
+                && hint != crate::providers::chatgpt::SIWC_AGENT_NAME
+            {
                 return Err(invalid());
             }
         } else if !super::siwc::valid_client_id(&client_id) {
@@ -76,10 +85,6 @@ pub fn validate_authorization_url(
             && (client_id == crate::providers::chatgpt::SIWC_BOOTSTRAP_CLIENT_ID
                 || !super::siwc::valid_login_hint(&email))
         {
-            return Err(invalid());
-        }
-        let host = pairs.remove("ext_agent_host_id").ok_or_else(invalid)?;
-        if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
             return Err(invalid());
         }
         let nonce = pairs.remove("nonce").ok_or_else(invalid)?;
@@ -99,7 +104,7 @@ pub fn validate_authorization_url(
         OAuthClientKind::Codex => {
             expected.insert("id_token_add_organizations", "true");
             expected.insert("codex_cli_simplified_flow", "true");
-            expected.insert("originator", CODEX_OAUTH_ORIGINATOR);
+            expected.insert("prompt", "login");
         }
         OAuthClientKind::ExcelBps => {
             expected.insert("audience", "https://api.openai.com/v1");

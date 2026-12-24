@@ -124,6 +124,15 @@ async fn partial_refresh_preserves_only_the_failed_scopes_previous_inventory_and
         .unwrap();
     assert_eq!(discovery.failures.len(), 1);
     assert!(discovery.failure_summary().unwrap().contains("403"));
+    let issue = discovery.catalog_issue().unwrap();
+    assert_eq!(issue.protocol, Some(WireApi::Messages));
+    assert_eq!(issue.code, crate::error_codes::MODELS_FORBIDDEN);
+    assert_eq!(issue.status, Some(403));
+    assert!(issue.partial);
+    assert_eq!(
+        SourceCatalogIssue::from_legacy_summary(&discovery.failure_summary().unwrap()),
+        Some(issue)
+    );
     assert_eq!(
         discovery.models_with_previous(&fixture.source.models),
         ["new-responses", "old-messages"]
@@ -355,6 +364,174 @@ fn failure_summaries_redact_request_and_validation_details() {
     assert!(summary.contains("Messages"));
     assert!(!summary.contains("private-"));
     assert!(!summary.contains("http://"));
+    let mixed = discovery.catalog_issue().unwrap();
+    assert!(mixed.partial);
+    assert_eq!(mixed.status, None);
+    assert_eq!(
+        mixed.code,
+        crate::error_codes::SOURCE_MODEL_DISCOVERY_FAILED
+    );
+    assert!(!serde_json::to_string(&mixed).unwrap().contains("private"));
+}
+
+#[test]
+fn legacy_catalog_diagnostics_require_an_exact_local_envelope() {
+    for (label, wire) in [
+        ("Messages", WireApi::Messages),
+        ("ChatCompletions", WireApi::ChatCompletions),
+        ("Responses", WireApi::Responses),
+        ("GeminiGenerateContent", WireApi::Gemini),
+        ("GeminiInteractions", WireApi::GeminiInteractions),
+    ] {
+        for status in [401, 403, 429] {
+            let summary = format!(
+                "source model catalog refresh is incomplete: {label}: upstream model discovery failed (HTTP {status})"
+            );
+            let issue = SourceCatalogIssue::from_legacy_summary(&summary).unwrap();
+            assert_eq!(issue.protocol, Some(wire));
+            assert_eq!(issue.status, Some(status));
+            assert!(issue.partial);
+            let mixed = format!("{summary}; Responses: upstream model discovery failed (HTTP 403)");
+            let ambiguous = SourceCatalogIssue::from_legacy_summary(&mixed).unwrap();
+            assert_eq!((ambiguous.status, ambiguous.protocol), (None, None));
+        }
+    }
+    assert!(SourceCatalogIssue::from_legacy_summary("Messages: secret HTTP 401").is_none());
+}
+
+#[tokio::test]
+async fn conflicting_refusals_do_not_blame_the_last_protocol_or_the_response_format() {
+    let router = Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            if headers.contains_key("x-api-key") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        }),
+    );
+    let (source, server) = super::pagination::source_for_router(router, WireApi::Responses).await;
+    let result = discover_source_models_and_protocol_bindings(
+        &source,
+        &[
+            SourceProtocolBinding::legacy(WireApi::Messages, &[]),
+            SourceProtocolBinding::legacy(WireApi::Responses, &[]),
+        ],
+    )
+    .await;
+    server.abort();
+    let issue = SourceCatalogIssue::from_error(&result.unwrap_err());
+    assert_eq!(
+        issue.code,
+        crate::error_codes::SOURCE_MODEL_DISCOVERY_FAILED
+    );
+    assert_eq!(
+        (issue.partial, issue.status, issue.protocol),
+        (false, None, None)
+    );
+}
+
+#[tokio::test]
+async fn catalog_refusals_keep_only_confirmed_provider_evidence() {
+    use crate::error_codes as codes;
+    for (status, body, code) in [
+        (
+            401,
+            json!({"error":{"code":"insufficient_quota"}}),
+            codes::MODELS_UNAUTHORIZED,
+        ),
+        (402, json!({}), codes::MODELS_HTTP_STATUS),
+        (403, json!({}), codes::MODELS_FORBIDDEN),
+        (
+            429,
+            json!({"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}),
+            codes::UPSTREAM_INSUFFICIENT_BALANCE,
+        ),
+        (
+            429,
+            json!({"error":{"code":"insufficient_quota"}}),
+            codes::UPSTREAM_QUOTA_EXHAUSTED,
+        ),
+        (
+            429,
+            json!({"error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}),
+            codes::UPSTREAM_ENFORCED_SPEND_LIMIT,
+        ),
+        (
+            429,
+            json!({"error":{"type":"rate_limit_error","message":"enforced_spend_limit_reached"}}),
+            codes::UPSTREAM_RATE_LIMITED,
+        ),
+        (
+            429,
+            json!({"error":{"status":"RESOURCE_EXHAUSTED","code":429}}),
+            codes::UPSTREAM_RATE_LIMITED,
+        ),
+        (
+            429,
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{
+                "@type":"type.googleapis.com/google.rpc.QuotaFailure",
+                "violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel"}]
+            }]}}),
+            codes::UPSTREAM_DAILY_QUOTA,
+        ),
+        (
+            429,
+            json!({"error": "private-text"}),
+            codes::MODELS_RATE_LIMITED,
+        ),
+        (
+            500,
+            json!({"error":{"type":"timeout_error"}}),
+            codes::MODELS_TIMEOUT,
+        ),
+        (
+            503,
+            json!({"error":{"status":"UNAVAILABLE"}}),
+            codes::UPSTREAM_UNAVAILABLE,
+        ),
+        (
+            503,
+            json!({"error":{"code":"server_is_overloaded"}}),
+            codes::UPSTREAM_OVERLOADED,
+        ),
+        (
+            529,
+            json!({"error":{"type":"overloaded_error"}}),
+            codes::UPSTREAM_OVERLOADED,
+        ),
+    ] {
+        let wire = if body["error"]["status"].is_string() {
+            WireApi::Gemini
+        } else if body["error"]["type"].is_string() || status == 529 {
+            WireApi::Messages
+        } else {
+            WireApi::Responses
+        };
+        let router = Router::new().route(
+            if wire == WireApi::Gemini {
+                "/v1beta/models"
+            } else {
+                "/v1/models"
+            },
+            get(move || {
+                let body = body.clone();
+                async move { (StatusCode::from_u16(status).unwrap(), Json(body)) }
+            }),
+        );
+        let (source, server) = super::pagination::source_for_router(router, wire).await;
+        let error = discover_source_models_and_protocol_bindings(&source, &[])
+            .await
+            .unwrap_err();
+        server.abort();
+        let issue = SourceCatalogIssue::from_error(&error);
+        assert_eq!(issue.code, code);
+        assert_eq!(issue.status, Some(status));
+        assert!(!issue.partial);
+        assert!(codes::definition(code).is_some());
+        assert!(!error.to_string().contains("private-text"));
+    }
 }
 
 #[tokio::test]

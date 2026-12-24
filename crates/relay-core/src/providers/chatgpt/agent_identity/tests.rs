@@ -218,7 +218,8 @@ async fn oauth_registration_creates_a_ready_agent_identity() {
     let registration = requests[0].to_ascii_lowercase();
     assert!(registration.contains("post /api/accounts/v1/agent/register "));
     assert!(registration.contains("authorization: bearer oauth-access"));
-    assert!(registration.contains(r#""agent_harness_id":"zenith-relay""#));
+    assert!(registration.contains(r#""agent_harness_id":"codex-cli""#));
+    assert!(registration.contains(r#""running_location":"cli-"#));
     assert!(registration.contains(r#""capabilities":["responsesapi"]"#));
     assert!(requests[1].contains("/api/accounts/v1/agent/runtime-new/task/register"));
 }

@@ -1,3 +1,4 @@
+use super::OAuthClientKind;
 use super::error::{CredentialError, CredentialErrorCode};
 use super::stored::StoredCodexCredentials;
 use super::wire::validate_local_account_id;
@@ -5,6 +6,11 @@ use crate::accounts::SecretBackend;
 use std::sync::Arc;
 
 mod siwc;
+
+const SIWC_ROTATION_SUFFIX: &str = "siwc-rotation";
+const OAUTH_ROTATION_SUFFIX: &str = "oauth-rotation";
+
+pub struct TokenRotationBackup(Vec<(String, String)>);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,9 +96,7 @@ impl<B: SecretBackend> CredentialStore<B> {
     }
 
     pub fn clear_token_rotation(&self, account_id: &str) -> Result<(), CredentialError> {
-        let primary = credential_secret_ref(account_id)?;
-        for suffix in ["siwc-rotation", "oauth-rotation"] {
-            let reference = format!("{primary}:{suffix}");
+        for reference in rotation_secret_refs(account_id)? {
             if self
                 .backend
                 .load(&reference)
@@ -103,6 +107,69 @@ impl<B: SecretBackend> CredentialStore<B> {
                     .delete(&reference)
                     .map_err(|_| rotation_storage_error())?;
             }
+        }
+        Ok(())
+    }
+
+    /// A persisted bearer invalidation is not a successful refresh. Reconcile
+    /// BPS against the actual stored grant while still holding the account lock.
+    pub(in crate::providers::chatgpt::connector) fn finish_token_persistence(
+        &self,
+        stored: &StoredCodexCredentials,
+    ) -> Result<(), CredentialError> {
+        if stored.oauth_client_kind() == OAuthClientKind::ExcelBps {
+            // Loading retires only a superseded checkpoint, not an active one.
+            self.load_token_rotation(stored).map(|_| ())
+        } else {
+            self.clear_token_rotation(stored.local_account_id())
+        }
+    }
+
+    /// Keep the account credential lock held through deletion and any rollback.
+    pub fn has_token_rotation(&self, account_id: &str) -> Result<bool, CredentialError> {
+        for reference in rotation_secret_refs(account_id)? {
+            if self
+                .backend
+                .load(&reference)
+                .map_err(|_| rotation_storage_error())?
+                .map(zeroize::Zeroizing::new)
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Keep the account credential lock held through deletion and any rollback.
+    pub fn backup_token_rotation(
+        &self,
+        account_id: &str,
+    ) -> Result<TokenRotationBackup, CredentialError> {
+        let mut saved = Vec::new();
+        for reference in rotation_secret_refs(account_id)? {
+            if let Some(value) = self
+                .backend
+                .load(&reference)
+                .map_err(|_| rotation_storage_error())?
+            {
+                saved.push((reference, value));
+            }
+        }
+        Ok(TokenRotationBackup(saved))
+    }
+
+    pub fn restore_token_rotation(
+        &self,
+        backup: &TokenRotationBackup,
+    ) -> Result<(), CredentialError> {
+        for (reference, value) in &backup.0 {
+            self.backend.save(reference, value).map_err(|_| {
+                CredentialError::new(
+                    CredentialErrorCode::SecretStoreUnavailable,
+                    "failed to restore token rotation checkpoint",
+                )
+            })?;
         }
         Ok(())
     }
@@ -135,6 +202,16 @@ impl<B: SecretBackend> CredentialStore<B> {
         if !current.matches_refresh_grant(&before) {
             if current.generation() <= before.generation() {
                 return Err(rotation_invalid());
+            }
+            // A 401 can advance the local version and expire access without
+            // replacing either token. It must not re-enable a spent grant.
+            if current.oauth_client_kind() == OAuthClientKind::ExcelBps
+                && current.matches_account_binding(&before)
+                && current.access_token() == before.access_token()
+                && current.refresh_token() == before.refresh_token()
+                && checkpoint.after.is_none()
+            {
+                return Ok(Some(checkpoint));
             }
             // A newer login or a completed primary write wins over this checkpoint.
             self.clear_token_rotation(current.local_account_id())?;
@@ -245,14 +322,19 @@ fn rotation_invalid() -> CredentialError {
 fn rotation_secret_ref(credentials: &StoredCodexCredentials) -> Result<String, CredentialError> {
     // Keep existing SIWC checkpoints readable; native OAuth uses its own key.
     let suffix = if credentials.siwc_registration().is_some() {
-        "siwc-rotation"
+        SIWC_ROTATION_SUFFIX
     } else {
-        "oauth-rotation"
+        OAUTH_ROTATION_SUFFIX
     };
     Ok(format!(
         "{}:{suffix}",
         credential_secret_ref(credentials.local_account_id())?
     ))
+}
+
+fn rotation_secret_refs(account_id: &str) -> Result<[String; 2], CredentialError> {
+    let primary = credential_secret_ref(account_id)?;
+    Ok([SIWC_ROTATION_SUFFIX, OAUTH_ROTATION_SUFFIX].map(|suffix| format!("{primary}:{suffix}")))
 }
 
 pub fn credential_secret_ref(local_account_id: &str) -> Result<String, CredentialError> {

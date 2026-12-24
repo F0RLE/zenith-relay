@@ -1,17 +1,12 @@
 use super::*;
+use crate::providers::auth_fixture::oidc::{keys, sign};
 use crate::providers::chatgpt::connector::oauth::{CodexOAuthClient, OAuthClientKind};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
 
-// Synthetic RSA key generated only for these tests; never used by an account.
-const KEY: &[u8] = include_bytes!("test-key.pem");
+mod transport;
+
 fn jwks() -> jsonwebtoken::jwk::JwkSet {
-    serde_json::from_value(json!({"keys":[{"kid":"synthetic","kty":"RSA","alg":"RS256","use":"sig","n":"51zSyAmkFu7j50VJRPuFbSD6-gEQyLSQx14qseDE-U3NJcKuYA-Q5ejJrB7qfvRNz8ZuXvE5nFihe75wo0ZKp_BSQ6u2NT_djPLpS7N7qw4NCHvaAks_DBdTTkmSqdYRmeGp1rKrIPg4hbe58JeB23-q94M6PmK7Pj3ihUZCg-MjI-hvvv5J3t46r6-bHv78GvMa8KgMu_eIzO25eedcMlpMmy32x1bDR3JzuyhtcvyxixFJxHWBJsX6Iku1Ol7jn9iEvz3XHxqXf1f5redI5W6wnVE3k7NrW1mQI2fG3omVX0er4VIU8-HMhz4Jqp_uK4GcpT0_MMalwzI3Trf2iQ","e":"AQAB"}]})).unwrap()
-}
-fn sign(claims: &Value) -> String {
-    let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some("synthetic".into());
-    encode(&header, claims, &EncodingKey::from_rsa_pem(KEY).unwrap()).unwrap()
+    serde_json::from_value(keys()).unwrap()
 }
 fn now_ms() -> u64 {
     jsonwebtoken::get_current_timestamp() * 1000
@@ -111,27 +106,25 @@ fn verifies_signature_issuer_audience_expiry_subject_and_nonce() {
 }
 
 #[test]
-fn imported_registration_can_reauthorize_on_a_new_host_without_enabling_old_tokens() {
-    let mut registration = registration();
-    assert!(
-        super::super::CodexOAuthClient::new()
+fn next_authorization_uses_its_own_host_without_rewriting_the_saved_registration() {
+    for requires_reauthentication in [false, true] {
+        let mut registration = registration();
+        registration.requires_reauthentication = requires_reauthentication;
+        let before = registration.clone();
+        let client = super::super::CodexOAuthClient::new()
             .unwrap()
             .with_siwc_registration("urn:uuid:new-host".into(), Some(&registration))
-            .is_err()
-    );
-    registration.requires_reauthentication = true;
-    assert!(!registration.plan_use_enabled());
-    let client = super::super::CodexOAuthClient::new()
-        .unwrap()
-        .with_siwc_registration("urn:uuid:new-host".into(), Some(&registration))
-        .unwrap();
-    let pending = client.siwc.unwrap();
-    assert_eq!(pending.host_id, "urn:uuid:new-host");
-    assert_eq!(pending.client_id, registration.client_id);
-    assert_eq!(
-        pending.subject.as_deref(),
-        Some(registration.subject.as_str())
-    );
+            .unwrap();
+        let pending = client.siwc.unwrap();
+        assert_eq!(pending.host_id, "urn:uuid:new-host");
+        assert_eq!(pending.client_id, registration.client_id);
+        assert_eq!(
+            pending.subject.as_deref(),
+            Some(registration.subject.as_str())
+        );
+        assert_eq!(pending.consent, !before.plan_use_enabled());
+        assert_eq!(registration, before);
+    }
 }
 
 #[test]
@@ -217,7 +210,29 @@ fn initial_registration_binds_loopback_pkce_nonce_and_issued_client() {
         .into_owned()
         .collect();
     assert_eq!(query["client_id"], "dynamic_agent_client");
-    assert_eq!(query["agent_name_hint"], "Zenith Relay");
+    assert!(query["agent_name_hint"].starts_with("Codex card-"));
+    assert_ne!(
+        query["agent_name_hint"],
+        agent_name_hint("urn:uuid:another-card")
+    );
+    let mut changed = start.authorization_url().clone();
+    changed
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(query.iter().map(|(key, value)| {
+            let value = if key == "agent_name_hint" {
+                agent_name_hint("urn:uuid:another-card")
+            } else {
+                value.clone()
+            };
+            (key, value)
+        }));
+    assert!(
+        pending
+            .validate_authorization_url(changed.as_str())
+            .is_err()
+    );
+    assert_eq!(query["ext_agent_host_id"], "urn:uuid:synthetic-host");
     assert_ne!(query["nonce"], query["state"]);
     let base = format!(
         "{}?code=synthetic-code&state={}",

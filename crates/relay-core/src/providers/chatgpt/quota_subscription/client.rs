@@ -4,16 +4,19 @@ use super::super::{
 use super::{CodexSubscriptionMetadata, CodexSubscriptionRead};
 use crate::error_codes;
 use crate::quota::{QuotaRefreshFailure, QuotaTransportFailure};
+use crate::request_timezone::ProxyTimezone;
 use crate::scheduler::refresh::http::{
     HttpAdmissionError, HttpClass, HttpSendError, ManagementHttpScope,
 };
 use crate::sources::{is_http_endpoint, is_loopback_url, url_has_userinfo};
-use chrono::Local;
+use chrono::Utc;
 use reqwest::{
     Client, StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, USER_AGENT},
+    redirect::Policy,
 };
 use serde_json::Value;
+use std::time::Duration;
 use url::Url;
 
 pub const CODEX_ACCOUNTS_CHECK_ENDPOINT: &str =
@@ -25,9 +28,25 @@ pub struct CodexSubscriptionClient {
     accounts_check_endpoint: Url,
     subscriptions_endpoint: Url,
     scope: ManagementHttpScope,
+    proxy_timezone: Option<ProxyTimezone>,
+    device_identity: super::super::AccountDeviceIdentity,
 }
 
 impl CodexSubscriptionClient {
+    pub fn new_with_proxy_and_timeout(
+        proxy: Option<&crate::ProxyConfig>,
+        timeout: Duration,
+    ) -> Result<Self, QuotaRefreshFailure> {
+        let builder = Client::builder().redirect(Policy::none()).timeout(timeout);
+        let http = match proxy {
+            Some(proxy) => proxy.apply(builder),
+            None => builder,
+        }
+        .build()
+        .map_err(|_| super::failure(error_codes::SUBSCRIPTION_CONFIGURATION, false))?;
+        Self::new(http)
+    }
+
     pub fn new(http: Client) -> Result<Self, QuotaRefreshFailure> {
         Self::with_endpoints(
             http,
@@ -59,12 +78,39 @@ impl CodexSubscriptionClient {
             accounts_check_endpoint,
             subscriptions_endpoint,
             scope: ManagementHttpScope::default(),
+            proxy_timezone: None,
+            device_identity: super::super::AccountDeviceIdentity::new(
+                "unbound-subscription-refresh",
+            ),
         })
+    }
+
+    pub fn with_proxy_timezone(mut self, timezone: Option<ProxyTimezone>) -> Self {
+        self.proxy_timezone = timezone;
+        self
     }
 
     pub fn with_http_scope(mut self, scope: ManagementHttpScope) -> Self {
         self.scope = scope;
         self
+    }
+
+    pub fn with_account_device_identity(
+        mut self,
+        device_identity: super::super::AccountDeviceIdentity,
+    ) -> Self {
+        self.device_identity = device_identity;
+        self
+    }
+
+    fn account_headers(
+        &self,
+        authorization: HeaderValue,
+        target_path: &str,
+    ) -> Result<HeaderMap, QuotaRefreshFailure> {
+        let mut headers = subscription_headers(authorization, target_path)?;
+        self.device_identity.apply_browser_headers(&mut headers);
+        Ok(headers)
     }
 
     /// Header-only observations without account credentials or generation.
@@ -126,6 +172,20 @@ impl CodexSubscriptionClient {
     }
 
     /// Retains authenticated account metadata without hiding an optional lookup failure.
+    pub async fn read(
+        &self,
+        access_token: &str,
+        preferred_account_id: &str,
+        now_ms: u64,
+    ) -> Result<CodexSubscriptionRead, QuotaRefreshFailure> {
+        self.read_authorized(
+            authorization_header(access_token)?,
+            preferred_account_id,
+            now_ms,
+        )
+        .await
+    }
+
     pub async fn read_authorized(
         &self,
         authorization: HeaderValue,
@@ -199,17 +259,22 @@ impl CodexSubscriptionClient {
         preferred_account_id: &str,
     ) -> Result<CodexSubscriptionMetadata, QuotaRefreshFailure> {
         let preferred_account_id = validate_account_id(preferred_account_id)?;
+        let now = Utc::now();
+        let offset = self
+            .proxy_timezone
+            .as_ref()
+            .and_then(|zone| zone.offset_minutes_west(now))
+            // Missing evidence must not leak the operator's local timezone.
+            // A measured proxy zone takes precedence over this neutral value.
+            .unwrap_or(0);
         let (response, permit) = self
             .scope
             .send(
                 &self.http,
                 self.http
                     .get(self.accounts_check_endpoint.clone())
-                    .query(&[(
-                        "timezone_offset_min",
-                        -(Local::now().offset().local_minus_utc() / 60),
-                    )])
-                    .headers(subscription_headers(
+                    .query(&[("timezone_offset_min", offset)])
+                    .headers(self.account_headers(
                         authorization.clone(),
                         "/backend-api/accounts/check/v4-2023-04-27",
                     )?),
@@ -235,10 +300,7 @@ impl CodexSubscriptionClient {
                 self.http
                     .get(self.subscriptions_endpoint.clone())
                     .query(&[("account_id", account_id)])
-                    .headers(subscription_headers(
-                        authorization,
-                        "/backend-api/subscriptions",
-                    )?),
+                    .headers(self.account_headers(authorization, "/backend-api/subscriptions")?),
                 HttpClass::Ordinary,
             )
             .await
@@ -277,12 +339,12 @@ pub(super) fn send_failure(
             true,
             QuotaTransportFailure::AdmissionTimeout,
         ),
-        HttpSendError::Transport { timeout: true } => (
+        HttpSendError::Transport { timeout: true, .. } => (
             error_codes::SUBSCRIPTION_TRANSPORT,
             true,
             QuotaTransportFailure::Timeout,
         ),
-        HttpSendError::Transport { timeout: false } => (
+        HttpSendError::Transport { timeout: false, .. } => (
             error_codes::SUBSCRIPTION_TRANSPORT,
             true,
             QuotaTransportFailure::Network,
@@ -373,11 +435,10 @@ async fn response_json(
     let response_format = response_format(response.headers());
     // HTML alone does not establish who rejected the request. Retain only
     // Cloudflare's documented challenge signal, never arbitrary header values.
-    let response_mitigation = response
+    let cloudflare_challenge = response
         .headers()
         .get("cf-mitigated")
-        .is_some_and(|value| value == "challenge")
-        .then_some("cloudflare_challenge");
+        .is_some_and(|value| value == "challenge");
     let retry_after_ms =
         crate::transport::retry_after_ms(response.headers(), std::time::SystemTime::now());
     let cf_ray = response
@@ -392,7 +453,7 @@ async fn response_json(
             .with_retry_after(retry_after_ms)
             .with_endpoint_stage(endpoint_stage)
             .with_response_format(response_format)
-            .with_response_mitigation(response_mitigation)
+            .with_cloudflare_challenge(cloudflare_challenge)
             .with_cf_ray(cf_ray.as_deref())
     };
     // Error bodies are unused. Their truncation or timeout must not turn a

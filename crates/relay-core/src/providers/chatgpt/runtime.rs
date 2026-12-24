@@ -1,11 +1,40 @@
 use super::agent_identity::AgentIdentityCredential;
-use super::{BasisPointsCapturedHeaders, OAuthClientKind};
+use super::{AccountDeviceIdentity, BasisPointsCapturedHeaders, OAuthClientKind};
 use crate::accounts::{TokenAuthority, TokenPersistenceAdapter, TokenRefreshAdapter};
 use crate::quota::QuotaSnapshot;
-use crate::{CandidateHealth, CandidateQuota, ProxyConfig};
-use std::collections::{BTreeMap, HashMap};
+use crate::{CandidateHealth, CandidateQuota, ProxyConfig, RuntimeCandidatePolicy};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+
+/// Runtime transport is selected by the issuing adapter, never by a request
+/// field or the model name. Login flows can share a transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AccountTransport {
+    NativeResponses,
+    Siwc,
+    ExcelBasisPoints,
+}
+
+impl AccountTransport {
+    pub(crate) const fn cohort_key(self) -> &'static str {
+        match self {
+            Self::NativeResponses => "native_responses",
+            Self::Siwc => "siwc",
+            Self::ExcelBasisPoints => "excel_basis_points",
+        }
+    }
+}
+
+impl OAuthClientKind {
+    pub(crate) const fn transport(self) -> AccountTransport {
+        match self {
+            Self::Codex => AccountTransport::NativeResponses,
+            Self::Siwc => AccountTransport::Siwc,
+            Self::ExcelBps => AccountTransport::ExcelBasisPoints,
+        }
+    }
+}
 
 /// Runtime configuration for a ChatGPT/Codex account.
 ///
@@ -19,26 +48,35 @@ pub struct RuntimeChatGptAccount {
     pub source_id: String,
     pub chatgpt_account_id: String,
     pub chatgpt_user_id: Option<String>,
+    pub device_identity: AccountDeviceIdentity,
     pub responses_url: String,
     pub basis_points_headers: Option<BasisPointsCapturedHeaders>,
     pub models: Vec<String>,
-    pub enabled: bool,
-    pub draining: bool,
-    pub priority: i32,
-    pub weight: u32,
-    pub allowed_models: Vec<String>,
-    pub excluded_models: Vec<String>,
+    pub policy: RuntimeCandidatePolicy,
     pub health: CandidateHealth,
     pub quota: CandidateQuota,
-    pub quota_updated_at_ms: Option<u64>,
     pub quota_snapshot: QuotaSnapshot,
     pub subscription_plan_type: Option<String>,
-    pub subscription_expires_at_ms: Option<u64>,
     pub last_used_at_ms: Option<u64>,
-    pub cooldowns: BTreeMap<String, u64>,
-    pub consecutive_failures: u32,
     pub proxy: Option<ProxyConfig>,
     pub proxy_timezone: Option<crate::request_timezone::ProxyTimezone>,
+}
+
+impl RuntimeChatGptAccount {
+    pub(crate) fn execution_endpoint(&self, has_agent_identity: bool) -> crate::Result<&str> {
+        let transport = self.oauth_client_kind.transport();
+        if has_agent_identity && transport != AccountTransport::NativeResponses {
+            return Err(crate::Error::Validation(
+                "Only Codex can use a ChatGPT Agent Identity".into(),
+            ));
+        }
+        Ok(match transport {
+            AccountTransport::Siwc => "https://api.openai.com/v1/responses",
+            AccountTransport::NativeResponses | AccountTransport::ExcelBasisPoints => {
+                &self.responses_url
+            }
+        })
+    }
 }
 
 impl fmt::Debug for RuntimeChatGptAccount {
@@ -53,6 +91,7 @@ impl fmt::Debug for RuntimeChatGptAccount {
                 "chatgpt_user_id",
                 &self.chatgpt_user_id.as_ref().map(|_| "[redacted]"),
             )
+            .field("device_identity", &self.device_identity)
             .field(
                 "responses_url",
                 &crate::sources::redact_url(&self.responses_url),
@@ -62,27 +101,16 @@ impl fmt::Debug for RuntimeChatGptAccount {
                 &self.basis_points_headers.as_ref().map(|_| "[redacted]"),
             )
             .field("models", &self.models)
-            .field("enabled", &self.enabled)
-            .field("draining", &self.draining)
-            .field("priority", &self.priority)
-            .field("weight", &self.weight)
-            .field("allowed_models", &self.allowed_models)
-            .field("excluded_models", &self.excluded_models)
+            .field("policy", &self.policy)
             .field("health", &self.health)
             .field("quota", &self.quota)
-            .field("quota_updated_at_ms", &self.quota_updated_at_ms)
+            .field("quota_updated_at_ms", &self.quota_snapshot.updated_at_ms)
             .field(
                 "quota_reset_at_ms",
                 &self.quota_snapshot.limiting_reset_at_ms(),
             )
             .field("subscription_plan_type", &self.subscription_plan_type)
-            .field(
-                "subscription_expires_at_ms",
-                &self.subscription_expires_at_ms,
-            )
             .field("last_used_at_ms", &self.last_used_at_ms)
-            .field("cooldowns", &self.cooldowns)
-            .field("consecutive_failures", &self.consecutive_failures)
             .field("proxy_configured", &self.proxy.is_some())
             .field("proxy_timezone", &self.proxy_timezone)
             .finish()

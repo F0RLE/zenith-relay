@@ -13,6 +13,7 @@ pub use observations::SourceRead;
 pub(crate) use services::TextCacheContract;
 mod stats;
 
+pub(crate) use probe::text_probe_body;
 pub use probe::{
     SourceProbeInput, SourceProbeResult, probe_source_generation,
     probe_source_generation_with_scope,
@@ -23,20 +24,22 @@ pub use capabilities::{
     SourceProtocolConfig, SourceProtocolResolution, SourceProtocolSnapshot, endpoint_url_protocol,
     service_protocol,
 };
-pub use connector::SourceConnector;
+pub use connector::{SourceConnector, source_api_key_header, source_api_key_header_for};
 pub use discovery::{
-    SourceCatalogEvidence, SourceCatalogFailure, SourceCatalogRecord, SourceDiscovery,
-    discover_source_models, discover_source_models_and_protocol_bindings,
+    SourceCatalogEvidence, SourceCatalogFailure, SourceCatalogIssue, SourceCatalogRecord,
+    SourceDiscovery, discover_source_models, discover_source_models_and_protocol_bindings,
     discover_source_models_for_protocol_bindings, discover_source_with_protocol_config,
-    discover_source_with_protocol_config_with_scope, observed_hosted_models, read_source_models,
+    discover_source_with_protocol_config_with_scope, observed_hosted_catalog_via,
+    observed_hosted_models, observed_hosted_models_via, read_source_models,
     read_source_models_with_scope, source_catalog_changed,
 };
 pub use stats::{
-    SourceBalanceKind, SourceProviderStats, SourceStatsAmount, SourceStatsCurrency,
-    SourceStatsProvider, SourceStatsStatus, fetch_source_provider_stats,
-    fetch_source_provider_stats_with_proxy, read_source_provider_stats,
-    read_source_provider_stats_with_proxy, read_source_provider_stats_with_scope,
-    read_source_provider_stats_with_scope_and_proxy,
+    SourceBalanceKind, SourcePlan, SourcePlanTier, SourceProviderStats, SourceStatsAmount,
+    SourceStatsCurrency, SourceStatsProvider, SourceStatsStatus, fetch_source_provider_stats,
+    fetch_source_provider_stats_with_proxy, observed_hosted_balance_via,
+    read_source_provider_stats, read_source_provider_stats_with_proxy,
+    read_source_provider_stats_with_scope, read_source_provider_stats_with_scope_and_proxy,
+    read_subscription_stats,
 };
 #[cfg(test)]
 use stats::{openrouter_stats, source_stats_endpoint, source_stats_provider, zenith_stats};
@@ -65,6 +68,15 @@ pub use wire::{CacheWriteTtl, WireApi};
 
 /// Longest operator-configured wait before a source route is eligible again.
 pub const MAX_SOURCE_RECOVERY_DELAY_SECONDS: u64 = 24 * 60 * 60;
+
+pub fn checked_source_recovery_delay_ms(recovery_delay_seconds: u64) -> crate::Result<u64> {
+    if recovery_delay_seconds > MAX_SOURCE_RECOVERY_DELAY_SECONDS {
+        return Err(crate::Error::Validation(
+            "source recovery delay must not exceed 24 hours".into(),
+        ));
+    }
+    Ok(recovery_delay_seconds * 1_000)
+}
 
 /// Stored fields that select a source runtime.
 /// Priority, weight, membership, and recovery delay can change without it.

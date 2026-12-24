@@ -108,7 +108,12 @@ pub fn build_account_export_with_routes(
     }
     let document = AccountExportDocument {
         format,
-        account_count: accounts.len(),
+        // Bindings have already been checked for disjoint, in-range members.
+        account_count: accounts.len()
+            - routes
+                .iter()
+                .map(|group| group.members.len() - 1)
+                .sum::<usize>(),
         file_name: if format == AccountExportFormat::Zenith {
             "zenith.json".into()
         } else {

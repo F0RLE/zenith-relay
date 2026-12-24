@@ -1,22 +1,28 @@
-use super::fetch::parse_upstream_models;
+use super::fetch::{CatalogModel, parse_upstream_models};
 use super::{
     ModelEndpointCapability, SourceConnector, SourceProtocolBinding, SourceReadHints,
     catalog_capabilities,
 };
 use crate::catalog::MAX_MODEL_CATALOG_BYTES;
+use crate::error_codes;
+use crate::failure_policy::limits::limit_category;
 use crate::scheduler::refresh::http::{HttpClass, HttpPermit, ManagementHttpScope};
-use crate::transport::collect_limited;
-use crate::{ApiModelPriceOverride, Error, Result, UpstreamProtocol};
+use crate::transport::{collect_limited, read_error_body};
+use crate::{Error, Result, UpstreamProtocol};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 
 const MAX_CATALOG_PAGES: usize = 128;
+// One complete inventory plus an equal budget for overlap and filtered
+// records. Bound expansion into price schedules and per-wire observations
+// before allocating them, not just the final number of distinct IDs.
+const MAX_RAW_ROWS: usize = 2 * crate::MAX_MODEL_LIST_LEN;
 const MAX_CURSOR_BYTES: usize = 8 * 1024;
 pub(super) const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct BindingCatalog {
-    pub(super) models: Vec<(String, Option<ApiModelPriceOverride>)>,
+    pub(super) models: Vec<CatalogModel>,
     pub(super) capabilities: Vec<ModelEndpointCapability>,
     pub(super) resolved_connector: Option<SourceConnector>,
 }
@@ -36,6 +42,31 @@ pub(super) async fn read_binding_catalog(
     .map_err(|_| Error::ManagementHttpUnavailable)?
 }
 
+/// A catalog read has no generation outcome. Keep only a recognized reason
+/// from the provider's error envelope; never persist the body or retry the read.
+async fn catalog_refusal(reply: reqwest::Response) -> Error {
+    let status = reply.status().as_u16();
+    if matches!(status, 429 | 500 | 503)
+        && let Some(body) = read_error_body(reply).await
+        && let Some(error) = body.get("error").filter(|v| v.is_object())
+    {
+        let category = match status {
+            429 => limit_category(&body),
+            500 if error["type"] == "timeout_error" => Some(error_codes::MODELS_TIMEOUT),
+            503 if error["code"] == "server_is_overloaded"
+                || error["type"] == "overloaded_error" =>
+            {
+                Some(error_codes::UPSTREAM_OVERLOADED)
+            }
+            _ => None,
+        };
+        if let Some(category) = category {
+            return Error::CatalogRefusal { status, category };
+        }
+    }
+    Error::UpstreamStatus(status)
+}
+
 async fn read_pages(
     client: &reqwest::Client,
     source: &SourceConnector,
@@ -48,6 +79,7 @@ async fn read_pages(
     let mut resolved_connector = None;
     let mut cursors = HashSet::new();
     let mut body_bytes = 0;
+    let mut remaining_rows = MAX_RAW_ROWS;
     let mut models = Vec::new();
     let mut capabilities = Vec::new();
     for page in 0..MAX_CATALOG_PAGES {
@@ -77,19 +109,52 @@ async fn read_pages(
             }
         }
         if !response.status().is_success() {
-            return Err(Error::UpstreamStatus(response.status().as_u16()));
+            return Err(catalog_refusal(response).await);
         }
         let bytes = collect_limited(response, MAX_MODEL_CATALOG_BYTES - body_bytes).await?;
         body_bytes += bytes.len();
         drop(permit);
-        let payload: Value = serde_json::from_slice(&bytes)
+        if let Some(rpc) = source.rpc() {
+            let catalog = rpc.models(&bytes).map_err(Error::InvalidUpstreamResponse)?;
+            return Ok(BindingCatalog {
+                models: catalog.ids.into_iter().map(|id| (id, None)).collect(),
+                capabilities: catalog.capabilities,
+                resolved_connector: None,
+            });
+        }
+        let mut payload: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::InvalidUpstreamResponse("upstream model response is invalid"))?;
-        let page_models = parse_upstream_models(protocol, &payload).ok_or(
-            Error::InvalidUpstreamResponse("upstream model response is invalid"),
-        )?;
-        let next = next_cursor(protocol, &payload)?;
+        for key in ["data", "models", "publisherModels"] {
+            let count = payload[key].as_array().map_or(0, Vec::len);
+            remaining_rows = remaining_rows
+                .checked_sub(count)
+                .ok_or(Error::UpstreamBodyTooLarge)?;
+        }
+        // Pagination and the raw-row budget apply even to a fully hidden page.
+        let next = next_cursor(protocol, &payload)?
+            .map(|(parameter, cursor)| (parameter, cursor.to_owned()));
+        if source.partner() == Some(crate::providers::partner::Provider::Copilot) {
+            for key in ["data", "models"] {
+                if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
+                    rows.retain(crate::providers::partner::visible_chat_model);
+                }
+            }
+        }
+        let now = crate::unix_time_ms();
+        let router =
+            super::routers::for_binding(&source.base_url, protocol.wire_api(), &mut payload, now)?;
+        let page_models = if crate::providers::vertex::is_root(source.base_url.as_str()) {
+            crate::providers::vertex::garden_models(source.base_url.as_str(), &payload)
+                .map(|ids| ids.into_iter().map(|id| (id, None)).collect())
+        } else {
+            parse_upstream_models(protocol, &payload)
+        }
+        .ok_or(Error::InvalidUpstreamResponse(
+            "upstream model response is invalid",
+        ))?;
         models.extend(page_models);
-        capabilities.extend(catalog_capabilities(&payload, crate::unix_time_ms()));
+        capabilities.extend(catalog_capabilities(&payload, now));
+        capabilities.extend(router);
         let Some((parameter, cursor)) = next else {
             return Ok(BindingCatalog {
                 models,
@@ -121,7 +186,7 @@ async fn read_pages(
         endpoint
             .query_pairs_mut()
             .extend_pairs(parameters)
-            .append_pair(parameter, cursor);
+            .append_pair(parameter, &cursor);
     }
     Err(Error::InvalidUpstreamResponse(
         "upstream model pagination exceeds its page limit",

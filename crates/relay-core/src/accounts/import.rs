@@ -7,11 +7,13 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::{collections::BTreeSet, fmt};
 
+mod batch;
 mod formats;
 mod item;
 mod parse;
 mod sanitization;
 mod selection;
+mod source_file;
 
 pub use selection::normalize_selected_item_ids;
 
@@ -261,6 +263,7 @@ pub struct ImportSecretMaterial {
     basis_points_headers: Option<BasisPointsCapturedHeaders>,
     oauth_client_kind: Option<OAuthClientKind>,
     siwc_registration: Option<crate::providers::chatgpt::SiwcRegistration>,
+    siwc_issued_at_ms: Option<u64>,
 }
 
 impl ImportSecretMaterial {
@@ -302,6 +305,11 @@ impl ImportSecretMaterial {
 
     pub fn siwc_registration(&self) -> Option<&crate::providers::chatgpt::SiwcRegistration> {
         self.siwc_registration.as_ref()
+    }
+
+    /// File metadata for the inactive grant, not evidence of a new sign-in.
+    pub fn siwc_issued_at_ms(&self) -> Option<u64> {
+        self.siwc_issued_at_ms
     }
 }
 
@@ -357,12 +365,18 @@ pub struct ParsedImportItem {
     /// Safe, non-secret labels imported from a portable account format.
     pub tags: BTreeSet<String>,
     pub bundle_proxy_hint: Option<super::AccountProxyHint>,
+    source_format: ImportFormat,
     login_notes: AccountLoginNotes<String>,
+    email_in_document: bool,
     bundle_proxy_url: Option<RedactedValue>,
     secrets: ImportSecretMaterial,
 }
 
 impl ParsedImportItem {
+    pub fn source_format(&self) -> ImportFormat {
+        self.source_format
+    }
+
     pub fn bundle_proxy_url(&self) -> Option<&str> {
         self.bundle_proxy_url.as_ref().map(RedactedValue::expose)
     }
@@ -387,6 +401,16 @@ impl ParsedImportItem {
         self.login_notes.totp_secret.as_deref()
     }
 
+    /// Read explicit file notes without turning OAuth identity claims into notes.
+    pub fn file_login_notes(&self) -> AccountLoginNotes<&str> {
+        let mut notes = self.login_notes.as_deref();
+        notes.email = notes
+            .email
+            .filter(|_| self.email_in_document)
+            .and_then(validated_login_email);
+        notes
+    }
+
     /// Fill missing notes once the caller has matched the import to the saved grant.
     pub fn restorable_login_notes<'a>(
         &'a self,
@@ -397,6 +421,7 @@ impl ParsedImportItem {
             email: saved
                 .email
                 .or_else(|| imported.email.and_then(validated_login_email)),
+            email_link: saved.email_link,
             phone: saved.phone.or(imported.phone),
             password: saved.password.or(imported.password),
             totp_secret: saved.totp_secret.or(imported.totp_secret),
@@ -406,10 +431,6 @@ impl ParsedImportItem {
 
     pub fn secrets(&self) -> &ImportSecretMaterial {
         &self.secrets
-    }
-
-    pub fn into_secrets(self) -> ImportSecretMaterial {
-        self.secrets
     }
 }
 
@@ -455,9 +476,12 @@ pub(super) struct ParsedItem {
     pub(super) preview: ImportPreviewRow,
     pub(super) parsed_item: ParsedImportItem,
 }
+pub use batch::{
+    parse_import_candidates, parse_import_documents, parse_import_documents_for_snapshot,
+};
 pub use item::chatgpt_token_identity_key;
-pub(in crate::accounts::import) use parse::{check_item_count, ensure_depth};
-pub use parse::{combine_import_documents, parse_import};
+pub(in crate::accounts::import) use parse::{check_item_count, json_depth};
+pub use parse::{parse_import, parse_import_for_snapshot};
 
 #[cfg(test)]
 mod tests;

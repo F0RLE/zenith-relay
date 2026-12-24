@@ -57,6 +57,60 @@ fn storage_error() -> OAuthFlowError {
     OAuthFlowError::new(OAuthFlowErrorCode::SnapshotIo, "synthetic storage failure")
 }
 
+#[test]
+fn device_checkpoint_is_private_verified_and_single_use() {
+    let host = Host::new();
+    let id = "synthetic-login";
+    let mut snapshot = host.read(id).unwrap();
+    snapshot.pending = OAuthPendingSession::device(10_000);
+    host.write(&snapshot).unwrap();
+    *host.fail_write.lock().unwrap() = true;
+    assert!(store_device_checkpoint(&host, id, "synthetic", 10_001).is_err());
+    assert!(host.secrets.lock().unwrap().is_empty());
+    assert!(host.events.lock().unwrap().is_empty());
+    assert_eq!(host.read(id).unwrap().status, OAuthFlowStatus::Pending);
+    *host.fail_write.lock().unwrap() = false;
+    store_device_checkpoint(&host, id, "synthetic", 10_002).unwrap();
+    assert!(store_device_checkpoint(&host, id, "late", 10_003).is_err());
+    assert_eq!(
+        host.load_secret(&snapshot.callback_secret_ref)
+            .unwrap()
+            .as_deref(),
+        Some("synthetic")
+    );
+    assert_eq!(host.events.lock().unwrap().len(), 1);
+    finish(&host, id, OAuthFlowStatus::Canceled).unwrap();
+    assert!(host.secrets.lock().unwrap().is_empty());
+    assert!(store_device_checkpoint(&host, id, "late", 10_004).is_err());
+}
+
+#[test]
+fn device_flow_rejects_callbacks_and_needs_one_unexpired_claim() {
+    let host = Host::new();
+    let id = "synthetic-login";
+    let url = host.callback();
+    assert!(claim_device_completion(&host, id, 10_001).is_err());
+    let mut snapshot = host.read(id).unwrap();
+    snapshot.pending = OAuthPendingSession::device(10_000);
+    assert!(!reusable(
+        &snapshot,
+        OAuthClientKind::Codex,
+        None,
+        None,
+        10_001
+    ));
+    host.write(&snapshot).unwrap();
+    assert!(accept_callback(&host, id, &url, 10_001).is_err());
+    assert!(claim_device_completion(&host, id, snapshot.pending.expires_at_ms()).is_err());
+    claim_device_completion(&host, id, 10_002).unwrap();
+    assert!(claim_device_completion(&host, id, 10_003).is_err());
+    assert!(exchange_material(&host, id, 10_003).is_err());
+    store_exchange_checkpoint(&host, id, "completion", 10_004).unwrap();
+    finish(&host, id, OAuthFlowStatus::Canceled).unwrap();
+    assert!(store_exchange_checkpoint(&host, id, "late", 10_005).is_err());
+    assert!(host.secrets.lock().unwrap().is_empty());
+}
+
 impl AttemptHost for Host {
     type Guard<'a> = MutexGuard<'a, ()>;
     fn lock(&self) -> Self::Guard<'_> {
@@ -121,6 +175,41 @@ fn callback_and_code_exchange_are_consumed_once() {
         OAuthFlowErrorCode::RecoveryRequired
     );
     store_exchange_checkpoint(&host, "synthetic-login", "synthetic-checkpoint", 12_000).unwrap();
+}
+
+#[test]
+fn denial_finishes_a_codex_attempt_only_with_the_matching_state() {
+    let host = Host::new();
+    let id = "synthetic-login";
+    let mut denied = url::Url::parse(&host.callback()).unwrap();
+    let state = denied
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    denied.set_query(Some("state=wrong&error=access_denied"));
+    assert_eq!(
+        accept_callback(&host, id, denied.as_str(), 11_000)
+            .unwrap_err()
+            .code,
+        OAuthFlowErrorCode::CallbackInvalid
+    );
+    assert_eq!(host.read(id).unwrap().status, OAuthFlowStatus::Pending);
+    denied
+        .query_pairs_mut()
+        .clear()
+        .append_pair("state", &state)
+        .append_pair("error", "access_denied");
+    assert_eq!(
+        accept_callback(&host, id, denied.as_str(), 11_000)
+            .unwrap_err()
+            .code,
+        OAuthFlowErrorCode::AuthorizationDenied
+    );
+    assert_eq!(host.read(id).unwrap().status, OAuthFlowStatus::Failed);
+    assert!(host.secrets.lock().unwrap().is_empty());
+    assert!(exchange_material(&host, id, 11_000).is_err());
 }
 
 #[test]
