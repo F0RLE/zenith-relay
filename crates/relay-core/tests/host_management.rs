@@ -10,9 +10,9 @@ use std::{
 use zenith_relay_core::{
     accounts::{
         AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity,
-        AccountQuotaOutcome, AccountRecord, AccountRouteGroup, SecretBackend, SecretBackendError,
-        TokenPersistenceAdapter, TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind,
-        TokenSet, management::*,
+        AccountQuotaOutcome, AccountRecord, AccountRouteGroup, AccountRouteScope, SecretBackend,
+        SecretBackendError, TokenPersistenceAdapter, TokenRefreshAdapter, TokenRefreshFailure,
+        TokenRefreshFailureKind, TokenSet, management::*,
     },
     automations::reset_resources,
     providers::chatgpt::{
@@ -81,6 +81,7 @@ fn record(id: &str) -> Record {
             created_at_ms: 1,
             last_used_at_ms: None,
             last_error_code: None,
+            validation_url: None,
         },
         recovery: false,
         models: Vec::new(),
@@ -225,13 +226,14 @@ fn linked_reset_has_one_owner_and_does_not_block_an_unrelated_account() {
     assert!(reset_resources::reset_member(&groups, &accounts, &accounts[2], capable).is_none());
     let markers = BTreeMap::from([("native-a".into(), "weekly-threshold:9000:pending".into())]);
     assert!(reset_resources::has_pending_confirmation(
-        &groups, &markers, &accounts, "selected"
+        AccountRouteScope::resolve(&groups, "selected"),
+        &markers,
+        &accounts
     ));
     assert!(!reset_resources::has_pending_confirmation(
-        &groups,
+        AccountRouteScope::resolve(&groups, "independent"),
         &markers,
-        &accounts,
-        "independent"
+        &accounts
     ));
 }
 
@@ -400,6 +402,7 @@ async fn host_injected_locks_and_secrets_preserve_single_refresh() {
         client.clone(),
         Arc::new(Locks::default()),
         0,
+        |grant, _| grant.local_account_id() == "headless",
     ));
     let mut jobs = Vec::new();
     for _ in 0..20 {

@@ -30,58 +30,62 @@ fn parse_fixture_request(body: &[u8]) -> serde_json::Result<Value> {
     zenith_relay_core::bounded_json::from_slice_with_limit::<_, MAX_CLIENT_REQUEST_BODY_BYTES>(body)
 }
 
+#[path = "support/memory_affinity_store.rs"]
+mod memory_affinity_store;
 #[path = "support/usage_observations.rs"]
 mod usage_observations;
 #[path = "support/websocket_frames.rs"]
 mod websocket_frames;
 use websocket_frames::receive_websocket_data_with_timeout;
 
-#[path = "support/protocol_matrix.rs"]
+#[path = "gateway/protocol_matrix.rs"]
 mod protocol_matrix;
 
-#[path = "support/native_admission.rs"]
+#[path = "gateway/native_admission.rs"]
 mod native_admission;
 
-#[path = "support/native_fidelity.rs"]
+#[path = "gateway/native_fidelity.rs"]
 mod native_fidelity;
 
-#[path = "support/native_interactions.rs"]
+#[path = "gateway/native_interactions.rs"]
 mod native_interactions;
 
-#[path = "support/native_message_threads.rs"]
+#[path = "gateway/native_message_threads.rs"]
 mod native_message_threads;
 
-#[path = "support/token_count.rs"]
+#[path = "gateway/token_count.rs"]
 mod token_count;
 
-#[path = "support/cache_context.rs"]
+#[path = "gateway/cache_context.rs"]
 mod cache_context;
 
-#[path = "support/tool_policy.rs"]
+#[path = "gateway/tool_policy.rs"]
 mod tool_policy;
 
-#[path = "support/parallel_tools_admission.rs"]
+#[path = "gateway/parallel_tools_admission.rs"]
 mod parallel_tools_admission;
 
-#[path = "support/error_recording.rs"]
+#[path = "gateway/error_recording.rs"]
 mod error_recording;
-#[path = "support/native_tool_repair.rs"]
+#[path = "gateway/native_tool_repair.rs"]
 mod native_tool_repair;
-#[path = "support/protocol_bridges.rs"]
+#[path = "gateway/protocol_bridges.rs"]
 mod protocol_bridges;
 
 #[path = "support/local_server.rs"]
 mod local_server;
 use local_server::{TestServer, spawn};
-#[path = "support/application_protocol.rs"]
+#[path = "gateway/application_protocol.rs"]
 mod application_protocol;
-#[path = "support/catalog_endpoints.rs"]
+#[path = "gateway/catalog_endpoints.rs"]
 mod catalog_endpoints;
-#[path = "support/source_discovery.rs"]
+#[path = "gateway/client_auth.rs"]
+mod client_auth;
+#[path = "gateway/source_discovery.rs"]
 mod source_discovery;
-#[path = "support/stream_limits.rs"]
+#[path = "gateway/stream_limits.rs"]
 mod stream_limits;
-#[path = "support/websocket_admission.rs"]
+#[path = "gateway/websocket_admission.rs"]
 mod websocket_admission;
 
 #[derive(Clone, Debug)]
@@ -231,13 +235,8 @@ async fn spawn_messages_bridge_gateway_with_options(
                 cache_write_ttl: Default::default(),
                 model_ids: vec!["claude-test".to_string()],
             }],
-            enabled: true,
-            draining: false,
-            priority: 0,
-            weight: 1,
+            policy: Default::default(),
             recovery_delay_seconds: 0,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
             last_used_at_ms: None,
         }],
         vec![RuntimeLocalKey::unrestricted(LocalGatewayKey {
@@ -316,13 +315,8 @@ async fn spawn_mixed_responses_gateway(
                     model_ids: vec!["claude-test".to_string()],
                 },
             ],
-            enabled: true,
-            draining: false,
-            priority: 0,
-            weight: 1,
+            policy: Default::default(),
             recovery_delay_seconds: 0,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
             last_used_at_ms: None,
         }],
         vec![RuntimeLocalKey::unrestricted(LocalGatewayKey {
@@ -388,13 +382,8 @@ async fn spawn_gemini_bridge_gateway(
                 cache_write_ttl: Default::default(),
                 model_ids: vec!["gemini-test".to_string()],
             }],
-            enabled: true,
-            draining: false,
-            priority: 0,
-            weight: 1,
+            policy: Default::default(),
             recovery_delay_seconds: 0,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
             last_used_at_ms: None,
         }],
         vec![RuntimeLocalKey::unrestricted(LocalGatewayKey {
@@ -432,13 +421,8 @@ async fn spawn_native_gemini_gateway(
                 cache_write_ttl: Default::default(),
                 model_ids: vec!["gemini-test".to_string()],
             }],
-            enabled: true,
-            draining: false,
-            priority: 0,
-            weight: 1,
+            policy: Default::default(),
             recovery_delay_seconds: 0,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
             last_used_at_ms: None,
         }],
         vec![RuntimeLocalKey::unrestricted(LocalGatewayKey {

@@ -23,24 +23,24 @@ const MODEL: &str = "gpt-p2";
 #[path = "support/usage_observations.rs"]
 mod usage_observations;
 
-#[path = "support/rotation_recovery.rs"]
+#[path = "scheduler/rotation_recovery.rs"]
 mod rotation_recovery;
 
-#[path = "support/claude_desktop_routes.rs"]
+#[path = "scheduler/claude_desktop_routes.rs"]
 mod claude_desktop_routes;
-#[path = "support/cooldown_budget.rs"]
+#[path = "scheduler/cooldown_budget.rs"]
 mod cooldown_budget;
-#[path = "support/model_visibility.rs"]
+#[path = "scheduler/model_visibility.rs"]
 mod model_visibility;
-#[path = "support/physical_attempt_safety.rs"]
+#[path = "scheduler/physical_attempt_safety.rs"]
 mod physical_attempt_safety;
-#[path = "support/pre_output_fallback.rs"]
+#[path = "scheduler/pre_output_fallback.rs"]
 mod pre_output_fallback;
-#[path = "support/protocol_routes.rs"]
+#[path = "scheduler/protocol_routes.rs"]
 mod protocol_routes;
-#[path = "support/stream_safety.rs"]
+#[path = "scheduler/stream_safety.rs"]
 mod stream_safety;
-#[path = "support/wait_diagnostics.rs"]
+#[path = "scheduler/wait_diagnostics.rs"]
 mod wait_diagnostics;
 
 #[path = "support/local_server.rs"]
@@ -108,13 +108,11 @@ fn source(
         },
         protocol_config: Default::default(),
         protocol_bindings: Vec::new(),
-        enabled: true,
-        draining: false,
-        priority,
-        weight: 1,
+        policy: zenith_relay_core::RuntimeCandidatePolicy {
+            priority,
+            ..Default::default()
+        },
         recovery_delay_seconds: 0,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
         last_used_at_ms: None,
     }
 }
@@ -370,6 +368,7 @@ fn ordered_policy(ids: &[&str]) -> zenith_relay_core::PoolRoutingPolicy {
                 id: (*id).into(),
                 weight: 1,
                 max_concurrency: 0,
+                requests_per_minute: 0,
             })
             .collect(),
         ..Default::default()

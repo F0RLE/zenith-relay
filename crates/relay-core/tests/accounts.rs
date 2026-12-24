@@ -41,6 +41,8 @@ const OFFICIAL_CODEX_MODEL: &str = "gpt-5.6-terra";
 // Socket load scenarios share CI resources; their internal requests stay parallel.
 static LOCAL_SOCKET_LOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[path = "support/memory_affinity_store.rs"]
+mod memory_affinity_store;
 #[path = "support/usage_observations.rs"]
 mod usage_observations;
 #[path = "support/websocket_frames.rs"]
@@ -71,58 +73,60 @@ fn reference_metadata_options() -> GatewayRuntimeOptions {
     }
 }
 
-#[path = "support/client_compatibility.rs"]
+#[path = "accounts/account_ownership.rs"]
+mod account_ownership;
+#[path = "accounts/client_compatibility.rs"]
 mod client_compatibility;
-#[path = "support/compaction.rs"]
+#[path = "accounts/compaction.rs"]
 mod compaction;
-#[path = "support/long_requests.rs"]
+#[path = "accounts/long_requests.rs"]
 mod long_requests;
-#[path = "support/memory_policy.rs"]
+#[path = "accounts/memory_policy.rs"]
 mod memory_policy;
-#[path = "support/provider_backoff.rs"]
+#[path = "accounts/provider_backoff.rs"]
 mod provider_backoff;
-#[path = "support/request_timezone.rs"]
+#[path = "accounts/request_timezone.rs"]
 mod request_timezone;
 #[path = "support/rotation_policy.rs"]
 mod rotation_policy;
-#[path = "support/runtime_policy.rs"]
+#[path = "accounts/runtime_policy.rs"]
 mod runtime_policy;
 
-#[path = "support/auth_refresh.rs"]
+#[path = "accounts/auth_refresh.rs"]
 mod auth_refresh;
-#[path = "support/catalog_projection.rs"]
+#[path = "accounts/catalog_projection.rs"]
 mod catalog_projection;
-#[path = "support/content_repair.rs"]
+#[path = "accounts/content_repair.rs"]
 mod content_repair;
-#[path = "support/continuation_replay.rs"]
+#[path = "accounts/continuation_replay.rs"]
 mod continuation_replay;
-#[path = "support/http_continuation.rs"]
+#[path = "accounts/http_continuation.rs"]
 mod http_continuation;
-#[path = "support/http_rejection.rs"]
+#[path = "accounts/http_rejection.rs"]
 mod http_rejection;
-#[path = "support/lite_and_wake.rs"]
+#[path = "accounts/lite_and_wake.rs"]
 mod lite_and_wake;
-#[path = "support/mixed_rotation.rs"]
+#[path = "accounts/mixed_rotation.rs"]
 mod mixed_rotation;
-#[path = "support/model_identity.rs"]
+#[path = "accounts/model_identity.rs"]
 mod model_identity;
-#[path = "support/native_images.rs"]
+#[path = "accounts/native_images.rs"]
 mod native_images;
-#[path = "support/route_capacity.rs"]
+#[path = "accounts/route_capacity.rs"]
 mod route_capacity;
-#[path = "support/route_fallback.rs"]
+#[path = "accounts/route_fallback.rs"]
 mod route_fallback;
-#[path = "support/transport_matrix.rs"]
+#[path = "accounts/transport_matrix.rs"]
 mod transport_matrix;
-#[path = "support/websocket_continuation_guards.rs"]
+#[path = "accounts/websocket_continuation_guards.rs"]
 mod websocket_continuation_guards;
-#[path = "support/websocket_fallback.rs"]
+#[path = "accounts/websocket_fallback.rs"]
 mod websocket_fallback;
-#[path = "support/websocket_queue.rs"]
+#[path = "accounts/websocket_queue.rs"]
 mod websocket_queue;
-#[path = "support/websocket_retry.rs"]
+#[path = "accounts/websocket_retry.rs"]
 mod websocket_retry;
-#[path = "support/websocket_session.rs"]
+#[path = "accounts/websocket_session.rs"]
 mod websocket_session;
 
 #[derive(Clone, Debug)]
@@ -302,27 +306,19 @@ fn account(
         source_id: "openai-codex".to_string(),
         chatgpt_account_id: chatgpt_account_id.to_string(),
         chatgpt_user_id: None,
+        device_identity: zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(id),
         responses_url: format!("{}/v1/responses", server.base_url),
         basis_points_headers: None,
         models: vec![MODEL.to_string()],
-        enabled: true,
-        draining: false,
-        priority: 0,
-        weight: 1,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
+        policy: Default::default(),
         health: CandidateHealth::Healthy,
         quota: u64::try_from(quota_remaining_basis_points)
             .ok()
             .filter(|remaining| *remaining > 0)
             .map_or(CandidateQuota::Unknown, CandidateQuota::Available),
-        quota_updated_at_ms: None,
         quota_snapshot: Default::default(),
         subscription_plan_type: None,
-        subscription_expires_at_ms: None,
         last_used_at_ms: None,
-        cooldowns: Default::default(),
-        consecutive_failures: 0,
         proxy: None,
         proxy_timezone: None,
     }
@@ -341,13 +337,11 @@ fn source(id: &str, server: &TestServer, key: &str, priority: i32) -> RuntimeSou
         },
         protocol_config: Default::default(),
         protocol_bindings: Vec::new(),
-        enabled: true,
-        draining: false,
-        priority,
-        weight: 1,
+        policy: zenith_relay_core::RuntimeCandidatePolicy {
+            priority,
+            ..Default::default()
+        },
         recovery_delay_seconds: 0,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
         last_used_at_ms: None,
     }
 }
@@ -637,6 +631,10 @@ async fn spawn_connection_affinity_upstream() -> (TestServer, ConnectionAffinity
     let app = Router::new()
         .route("/v1/responses", post(connection_affinity_upstream))
         .with_state(state.clone());
+    (spawn_with_peer(app).await, state)
+}
+
+async fn spawn_with_peer(app: Router) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -647,14 +645,11 @@ async fn spawn_connection_affinity_upstream() -> (TestServer, ConnectionAffinity
         .await
         .unwrap();
     });
-    (
-        TestServer {
-            base_url: format!("http://{address}"),
-            task,
-            runtime: None,
-        },
-        state,
-    )
+    TestServer {
+        base_url: format!("http://{address}"),
+        task,
+        runtime: None,
+    }
 }
 
 async fn spawn(app: Router) -> TestServer {

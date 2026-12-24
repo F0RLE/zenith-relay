@@ -14,6 +14,13 @@ use tokio::sync::Semaphore;
 use zenith_relay_core::gateway::hosted::*;
 use zenith_relay_core::{ProviderSource, WireApi};
 
+#[cfg(feature = "desktop-transport")]
+use rustls::crypto::aws_lc_rs as fixture_crypto;
+#[cfg(feature = "desktop-transport")]
+#[allow(dead_code)]
+#[path = "../src/test_support/oauth_peer.rs"]
+mod oauth_peer;
+
 const SOURCE: &str = "fixture-source";
 const MODEL: &str = "fixture-model";
 const OUTPUT_TOKENS: u32 = 16;
@@ -21,6 +28,117 @@ const OUTPUT_TOKENS: u32 = 16;
 fn body_for(request_id: &str, stream: bool) -> String {
     json!({"model":MODEL,"input":request_id,"max_output_tokens":OUTPUT_TOKENS,"stream":stream})
         .to_string()
+}
+
+#[test]
+fn admitted_bytes_keep_the_existing_dispatch_commitment() {
+    use ring::hmac;
+    use sha2::{Digest, Sha256};
+
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &[31; 32]);
+    let mut body = body_for(&"x".repeat(2 << 20), true).into_bytes();
+    for bytes in [&[][..], &body[..64], &body] {
+        let previous = hmac::sign(&key, &Sha256::digest(bytes));
+        let binding = HostedBodyBinding::from_bytes(bytes);
+        assert_eq!(binding.commitment(&key).as_ref(), previous.as_ref());
+    }
+    let binding = HostedBodyBinding::from_bytes(&body);
+    body[1 << 20] = b'y';
+    assert_ne!(HostedBodyBinding::from_bytes(&body), binding);
+}
+
+#[test]
+#[ignore = "local timing control; run alone with --nocapture"]
+fn large_http_preparation_costs_before_and_after_admission() {
+    for size in [1 << 20, 2 << 20] {
+        let input = (size - 160) / 10 * 10;
+        let mut raw = body_for(&"x".repeat(input), true).into_bytes();
+        assert!(raw.len() <= size);
+        raw.resize(size, b' ');
+        measure_preparation("text", &raw, Some(input));
+    }
+}
+
+#[test]
+#[ignore = "local timing control; run alone with --nocapture"]
+fn large_http_history_and_tools_preparation() {
+    let tools: Vec<_> = (0..315)
+        .map(|n| {
+            json!({
+                "type":"function", "name":format!("lookup_{n}"),
+                "description":"Search the synthetic item catalogue. ".repeat(28),
+                "parameters":{"type":"object","properties":{
+                    "query":{"type":"string"},"limit":{"type":"integer","minimum":1}
+                },"required":["query"],"additionalProperties":false}
+            })
+        })
+        .collect();
+    for size in [1 << 20, 2 << 20] {
+        let history: Vec<_> = (0..65)
+            .map(|n| {
+                let role = if n % 2 == 0 { "user" } else { "assistant" };
+                json!({"role":role,"content":format!("Synthetic message {n}. ")})
+            })
+            .collect();
+        let mut body = json!({"model":MODEL,"input":history,"tools":tools,
+            "max_output_tokens":OUTPUT_TOKENS,"stream":true});
+        let remaining = size - serde_json::to_vec(&body).unwrap().len();
+        for (n, item) in body["input"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let extra = remaining / 65 + usize::from(n < remaining % 65);
+            item["content"] = json!(format!(
+                "{}{}",
+                item["content"].as_str().unwrap(),
+                "x".repeat(extra)
+            ));
+        }
+        let raw = serde_json::to_vec(&body).unwrap();
+        assert_eq!(raw.len(), size);
+        measure_preparation("history_65_tools_315", &raw, None);
+    }
+}
+
+fn measure_preparation(shape: &str, raw: &[u8], plain_input: Option<usize>) {
+    use ring::hmac;
+    use std::time::Instant;
+
+    let path = "/v1/responses".parse().unwrap();
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]);
+    let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for n in 0..11 {
+        let start = Instant::now();
+        let parsed = HostedTextRequest::parse_for_key(&path, raw, &key).unwrap();
+        let validated = Instant::now();
+        let binding = HostedBodyBinding::from_bytes(parsed.body());
+        let bound = Instant::now();
+        let checked = HostedTextRequest::parse(&path, parsed.body()).unwrap();
+        let rechecked = Instant::now();
+        let confirmed = HostedBodyBinding::from_bytes(checked.body());
+        let end = Instant::now();
+        assert_eq!(
+            parsed.input_bytes,
+            plain_input.unwrap_or(parsed.body().len())
+        );
+        assert!(parsed.body() == checked.body(), "normalized body changed");
+        assert_eq!(binding, confirmed);
+        if n == 0 && plain_input.is_none() {
+            let before: Value = serde_json::from_slice(raw).unwrap();
+            let after: Value = serde_json::from_slice(parsed.body()).unwrap();
+            assert!(before["input"] == after["input"], "history changed");
+            assert!(before["tools"] == after["tools"], "tool schemas changed");
+        }
+        let stamps = [start, validated, bound, rechecked, end];
+        for (samples, pair) in samples.iter_mut().zip(stamps.windows(2)) {
+            samples.push((pair[1] - pair[0]).as_micros());
+        }
+    }
+    let medians = samples.map(|mut s| {
+        s.sort_unstable();
+        s[s.len() / 2]
+    });
+    eprintln!(
+        "body_bytes={} shape={shape} median_us [parse, bind, revalidate, rebind]={medians:?}",
+        raw.len()
+    );
 }
 
 fn admission(id: &str) -> HostedAttempt {
@@ -31,6 +149,7 @@ fn admission(id: &str) -> HostedAttempt {
         body_binding: HostedBodyBinding::from_bytes(body_for(&request_id, false).as_bytes()),
         request_id,
         attempt_id: format!("attempt-{id}"),
+        provider_revision: Some(1),
         authority_revision: 1,
         tariff_revision: 4,
         bound_micro_usd: 100,
@@ -40,6 +159,75 @@ fn admission(id: &str) -> HostedAttempt {
         source_id: SOURCE.into(),
         model_id: MODEL.into(),
         wire_api: WireApi::Responses,
+    }
+}
+
+// This integration target links Core without cfg(test). Antigravity installs
+// a Desktop-only transport marker; Hosted must still use its approved client.
+#[cfg(feature = "desktop-transport")]
+#[tokio::test]
+async fn hosted_partner_dispatch_keeps_the_approved_client_with_desktop_transport() {
+    for (wire, base, key, host, path) in [
+        (
+            WireApi::Gemini,
+            "https://cloudcode-pa.googleapis.com/v1internal",
+            "relay-grant-v1:google.antigravity_pkce:project-id:synthetic",
+            "cloudcode-pa.googleapis.com",
+            "POST /v1internal:generateContent",
+        ),
+        (
+            WireApi::Responses,
+            "https://api.x.ai/v1",
+            "relay-grant-v1:xai.grok_build_device:synthetic",
+            "cli-chat-proxy.grok.com",
+            "POST /v1/responses",
+        ),
+    ] {
+        let fixture = Fixture::new(Reply::Ok, false).await;
+        fixture.open();
+        let (client, peer) = oauth_peer::peer(vec![(
+            host,
+            path,
+            403,
+            json!({"error":{"message":"denied"}}),
+        )])
+        .await;
+        let source = ProviderSource {
+            id: SOURCE.into(),
+            name: "Fixture".into(),
+            base_url: base.into(),
+            api_key: key.into(),
+            wire_api: wire,
+            models: vec![MODEL.into()],
+            // A fallback Desktop client must not reach a public host.
+            proxy_url: Some("http://127.0.0.1:1".into()),
+        };
+        let runtime = HostedTextRuntime::new(source, client).unwrap();
+        let body = hosted_probe_body(wire, MODEL, "test", OUTPUT_TOKENS as i32, false).to_string();
+        let mut attempt = admission("a");
+        attempt.wire_api = wire;
+        attempt.max_input_bytes = 1024;
+        attempt.body_binding = HostedBodyBinding::from_bytes(body.as_bytes());
+        fixture
+            .host
+            .records
+            .lock()
+            .unwrap()
+            .approved
+            .insert(attempt.attempt_id.clone(), attempt.clone());
+        let request = Request::post(hosted_text_path(wire, MODEL, false).unwrap())
+            .body(body.as_bytes())
+            .unwrap();
+        let result = runtime
+            .execute(&attempt, request, fixture.host.as_ref())
+            .await;
+        assert!(
+            matches!(result, Err(HostedExecutionError::UpstreamStatus(403))),
+            "{wire:?}: {:?}",
+            result.err()
+        );
+        assert_eq!(peer.await.unwrap().len(), 1);
+        assert_eq!(fixture.host.claims.load(SeqCst), 1);
     }
 }
 
@@ -91,6 +279,9 @@ impl HostedDispatchAuthority for Authority {
 enum Reply {
     Ok,
     Rejected,
+    Throttled(&'static str),
+    TimedOut,
+    EmbeddedError,
     Interrupted,
     WrongModel,
     NotTerminal,
@@ -120,6 +311,18 @@ async fn upstream(
             StatusCode::TOO_MANY_REQUESTS,
             json!({"error":{"code":"insufficient_quota"}}),
         ),
+        Reply::Throttled(code) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error":{"code":code,"message":"not insufficient balance"}}),
+        ),
+        Reply::TimedOut => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"type":"error","error":{"type":"timeout_error","message":"overloaded"}}),
+        ),
+        Reply::EmbeddedError => (
+            StatusCode::OK,
+            json!({"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}),
+        ),
         _ => (
             StatusCode::OK,
             json!({
@@ -131,6 +334,9 @@ async fn upstream(
         ),
     };
     let mut response = Response::builder().status(status);
+    if matches!(s.reply, Reply::Throttled(_)) {
+        response = response.header("retry-after", "17");
+    }
     let body = if let Reply::EventStream(types) = s.reply {
         for content_type in types {
             response = response.header("content-type", *content_type);
@@ -377,7 +583,7 @@ async fn refusal_and_unoffered_operations_never_send() {
     for (path, extra) in [
         ("/v1/images/generations", json!({})),
         ("/v1/responses", json!({"stream":true})),
-        ("/v1/responses", json!({"tools":[]})),
+        ("/v1/responses", json!({"tools":[{"type":"web_search"}]})),
         (
             "/v1/responses",
             json!({"max_output_tokens":OUTPUT_TOKENS + 1}),
@@ -405,10 +611,30 @@ async fn refusal_and_unoffered_operations_never_send() {
                 .execute(&attempt, req, f.host.as_ref())
                 .await
                 .err(),
-            Some(HostedExecutionError::InvalidRequest)
+            Some(HostedExecutionError::InvalidRequest),
+            "{path}: {extra}"
         );
     }
     assert_eq!(f.host.claims.load(SeqCst), 1);
+    // Empty tools are valid plain text, not an unsupported operation. The
+    // revoked workspace must still be denied before any provider request.
+    let bytes = serde_json::to_vec(&json!({
+        "model":MODEL,"max_output_tokens":OUTPUT_TOKENS,"input":"fixture","tools":[]
+    }))
+    .unwrap();
+    let mut attempt = a.clone();
+    attempt.body_binding = HostedBodyBinding::from_bytes(&bytes);
+    let req = Request::post("/v1/responses")
+        .body(bytes.as_slice())
+        .unwrap();
+    assert_eq!(
+        f.runtime
+            .execute(&attempt, req, f.host.as_ref())
+            .await
+            .err(),
+        Some(HostedExecutionError::Claim(ClaimError::Denied))
+    );
+    assert_eq!(f.host.claims.load(SeqCst), 2);
     assert_eq!(f.count(), 0);
     assert!(f.run(&admission("b")).await.is_ok());
 }
@@ -491,13 +717,68 @@ async fn lost_ack_and_lost_outcome_never_replay() {
 }
 
 #[tokio::test]
+async fn typed_timeout_keeps_the_observed_status_and_does_not_replay() {
+    let f = Fixture::new(Reply::TimedOut, false).await;
+    f.open();
+    let a = admission("a");
+    assert_eq!(
+        f.run(&a).await,
+        Err(HostedExecutionError::ServiceStatus {
+            status: 500,
+            issue: HostedServiceIssue::Timeout,
+        })
+    );
+    assert_eq!(
+        f.run(&a).await,
+        Err(HostedExecutionError::Claim(ClaimError::AlreadyClaimed))
+    );
+    assert_eq!(f.count(), 1);
+}
+
+#[tokio::test]
+async fn embedded_billing_error_keeps_the_outcome_unknown_without_replay() {
+    let f = Fixture::new(Reply::EmbeddedError, false).await;
+    f.open();
+    let a = admission("a");
+    assert_eq!(
+        f.run(&a).await,
+        Err(HostedExecutionError::OutcomeUnknown(
+            HostedUnknown::ServiceIssue(HostedServiceIssue::Billing)
+        ))
+    );
+    assert_eq!(
+        f.run(&a).await,
+        Err(HostedExecutionError::Claim(ClaimError::AlreadyClaimed))
+    );
+    assert_eq!(f.count(), 1);
+}
+
+#[tokio::test]
+async fn ambiguous_throttles_keep_the_provider_wait_without_replay_or_a_hard_limit() {
+    for code in ["future_quota_hint", "server_is_overloaded"] {
+        let f = Fixture::new(Reply::Throttled(code), false).await;
+        f.open();
+        let a = admission("a");
+        assert_eq!(f.run(&a).await, Err(HostedExecutionError::Cooldown(17_000)));
+        assert_eq!(
+            f.run(&a).await,
+            Err(HostedExecutionError::Claim(ClaimError::AlreadyClaimed))
+        );
+        assert_eq!(f.count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn pre_execution_refusal_does_not_authorize_another_attempt() {
     let f = Fixture::new(Reply::Rejected, false).await;
     f.open();
     let a = admission("a");
     assert_eq!(
         f.run(&a).await,
-        Err(HostedExecutionError::UpstreamStatus(429))
+        Err(HostedExecutionError::ProviderLimit {
+            issue: HostedServiceIssue::Quota,
+            retry_ms: None,
+        })
     );
     let mut next = a.clone();
     next.attempt_id.push_str("-2");

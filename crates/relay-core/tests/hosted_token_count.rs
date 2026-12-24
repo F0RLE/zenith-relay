@@ -70,7 +70,7 @@ fn responses_counts_complete_text_input_without_remote_state() {
 }
 
 #[test]
-fn claude_counts_text_history_without_generation_or_cache_options() {
+fn claude_counts_history_and_validates_cache_markers_without_generation() {
     let uri = "/v1/messages/count_tokens".parse().unwrap();
     let valid = json!({
         "model":"claude-fixture","system":"Keep it short.","cache_control":null,
@@ -86,7 +86,7 @@ fn claude_counts_text_history_without_generation_or_cache_options() {
         ("max_tokens", json!(0)),
         ("thread", json!({"type":"create"})),
         ("tools", json!([])),
-        ("cache_control", json!({"type":"ephemeral"})),
+        ("cache_control", json!({"type":"ephemeral","ttl":"30m"})),
     ] {
         let mut invalid = valid.clone();
         invalid[name] = value;
@@ -94,6 +94,8 @@ fn claude_counts_text_history_without_generation_or_cache_options() {
     }
     let mut invalid = valid;
     invalid["messages"][1]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+    assert_eq!(parse(&invalid).unwrap(), "claude-fixture");
+    invalid["messages"][1]["content"][0]["cache_control"]["ttl"] = json!("30m");
     assert_eq!(parse(&invalid), Err(HostedRequestError::Invalid));
 }
 
