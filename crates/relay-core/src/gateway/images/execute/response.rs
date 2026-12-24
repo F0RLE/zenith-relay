@@ -1,7 +1,6 @@
 use super::super::super::errors::{
-    AttemptFailure, RejectionBody, TRANSIENT_COOLDOWN_MS, api_error, apply_failure_state,
-    retryable_route_failure, settle_attempt_failure, settle_image_capability_failure,
-    transport_forbids_fallback,
+    AttemptFailure, RejectionBody, TRANSIENT_COOLDOWN_MS, apply_failure_state,
+    can_retry_http_rejection, settle_attempt_failure, settle_image_capability_failure,
 };
 use super::super::super::now_ms;
 use super::super::super::response::{
@@ -13,7 +12,7 @@ use super::super::{
     PreparedImageRequest,
     native::{ImageEnvelope, normalize_response},
 };
-use super::ImageAttemptStep;
+use super::{INCOMPLETE_IMAGE, ImageAttemptStep, attempt_error_response};
 use crate::GatewayRuntime;
 use crate::error_codes;
 use crate::runtime::{CandidateLease, ExecutorRoute};
@@ -28,12 +27,14 @@ pub(super) fn handle_collected_image(
     prepared: &PreparedImageRequest,
     observed: ImageAttempt<'_>,
     status: StatusCode,
+    unproven_authorization: bool,
     response_headers: HeaderMap,
     bytes: Vec<u8>,
 ) -> ImageAttemptStep {
     if !status.is_success() {
         let body = RejectionBody::new(&bytes);
-        let mut failure = AttemptFailure::from_rejection(status, &body, Some(&response_headers));
+        let mut failure = AttemptFailure::from_rejection(status, &body, Some(&response_headers))
+            .with_rejection_veto(unproven_authorization);
         let envelope = serde_json::from_slice::<ImageEnvelope<'_>>(&bytes).ok();
         if envelope
             .as_ref()
@@ -49,14 +50,15 @@ pub(super) fn handle_collected_image(
         }
         super::super::super::errors::apply_degraded_route_policy(runtime, &mut failure);
         let capability_failure = body.json().is_some_and(image_capability_unavailable);
-        let capability_rejection = capability_failure
-            && failure.execution.certainty
-                == crate::scheduler::rotation::ExecutionCertainty::NotSent;
+        let capability_rejection = capability_failure && failure.execution.is_pre_execution();
         let retry = route.account_transport != crate::runtime::AccountTransport::ExcelBasisPoints
-            && failure.execution.certainty
-                == crate::scheduler::rotation::ExecutionCertainty::NotSent
-            && (retryable_route_failure(route, status, &failure, false) || capability_failure)
-            && !transport_forbids_fallback(route.account_transport, status, &failure);
+            && can_retry_http_rejection(
+                route.account_transport,
+                status,
+                &failure,
+                false,
+                capability_failure,
+            );
         let failure_state = if capability_rejection {
             settle_image_capability_failure(
                 runtime,
@@ -92,9 +94,9 @@ pub(super) fn handle_collected_image(
         }
         event.upstream_error = Some(body.error_details(Some(status.as_u16())));
         apply_failure_state(&mut event, failure_state);
-        if !retry && let Some(routing) = event.routing.as_mut() {
-            routing.attempt_outcome = Some(crate::AttemptOutcome::ReturnedFailure);
-            if let Some(transport) = routing.transport.as_mut() {
+        if !retry {
+            event.record_returned_failure(failure.execution.certainty);
+            if let Some(transport) = event.routing.as_mut().and_then(|r| r.transport.as_mut()) {
                 transport.downstream_http_status = Some(status.as_u16());
             }
         }
@@ -156,10 +158,14 @@ pub(super) fn handle_collected_image(
             }
         }
         emit_usage(runtime, event);
-        return ImageAttemptStep::Respond(api_error(
-            StatusCode::BAD_GATEWAY,
-            "upstream did not return a completed image",
-            category,
+        return ImageAttemptStep::Respond(attempt_error_response(
+            AttemptFailure {
+                message: INCOMPLETE_IMAGE,
+                ..AttemptFailure::stream(category)
+            },
+            None,
+            route_error_origin(route),
+            observed.request_id,
         ));
     }
     event.success = true;

@@ -2,5 +2,5 @@ mod availability;
 mod fences;
 mod membership;
 mod models;
-mod policy;
+pub(super) mod policy;
 mod quota;

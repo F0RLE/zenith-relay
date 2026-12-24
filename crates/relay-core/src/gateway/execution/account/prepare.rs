@@ -6,9 +6,12 @@ use super::super::super::response::route_error_origin;
 use super::super::compatibility::basis_points_admission_error;
 use super::super::preparation::{PreparationError, encode_body};
 use super::super::state::RetryState;
-use super::super::transport_policy::{prepare_siwc_body, responses_lite_header};
+use super::super::transport_policy::{
+    prepare_siwc_body, prepare_siwc_compaction, responses_lite_header,
+};
 use crate::protocol::AdapterError;
 use crate::runtime::{AccountTransport, AuthenticatedKey, ExecutorRoute, RouteAttemptContext};
+use crate::scheduler::rotation::SharedRequestBudget;
 use crate::usage::{ReasoningEffortDiagnostics, RequestPreparationDiagnostics, ToolUseDiagnostics};
 use crate::{ErrorOrigin, GatewayRuntime};
 use axum::http::HeaderValue;
@@ -45,6 +48,7 @@ pub(super) struct AccountPrepareInput<'a> {
     pub(super) tool_policy: &'a mut RequestToolPolicy,
     pub(super) candidate_id: &'a str,
     pub(super) attempt: RouteAttemptContext,
+    pub(super) budget: &'a SharedRequestBudget,
     pub(super) retry: &'a mut RetryState,
 }
 
@@ -66,6 +70,7 @@ pub(super) fn prepare_account_attempt(
         tool_policy,
         candidate_id,
         attempt,
+        budget,
         retry,
     } = account_prepare_input;
     let RetryState {
@@ -122,10 +127,11 @@ pub(super) fn prepare_account_attempt(
         route_responses_lite.is_some(),
         basis_points_route,
     );
-    if !siwc_route && let Some(timezone) = runtime.request_timezone(candidate_id) {
+    if let Some(timezone) = runtime.request_timezone(candidate_id) {
         crate::request_timezone::rewrite_request_timezone(upstream_body.to_mut(), &timezone);
     }
-    if siwc_route && endpoint == AccountEndpoint::Compact {
+    let siwc_summary = siwc_route && endpoint == AccountEndpoint::Compact;
+    if siwc_summary {
         let fields = upstream_body
             .to_mut()
             .as_object_mut()
@@ -133,19 +139,21 @@ pub(super) fn prepare_account_attempt(
         if !super::super::super::compaction::prepare_routed_compaction_request(fields) {
             return Err(PreparationError::Reject(AdapterError::invalid_request()));
         }
-        let compaction = crate::protocol::prepare_bridged_compaction(&upstream_body)
-            .map_err(PreparationError::Reject)?;
+        let compaction = prepare_siwc_compaction(&upstream_body)
+            .map_err(|error| PreparationError::from_adapter(error, last_adapter_error))?;
         upstream_body = Cow::Owned(compaction.request(&upstream_body).clone());
     }
-    // Only a text-summary bridge omits tools; ordinary account requests keep them.
-    tool_policy.capture_forwarded_catalog(&upstream_body);
+    if !siwc_summary {
+        tool_policy.capture_forwarded_catalog(&upstream_body);
+    }
     let mut preparation = RequestPreparationDiagnostics::default();
     if siwc_route {
         preparation.siwc_output_limit_omitted = prepare_siwc_body(
             upstream_body.to_mut(),
+            &mut route,
             &key.id,
             resolved_model,
-            route.attempt.client_context_id.as_deref(),
+            siwc_summary.then_some(budget),
         )
         .map_err(|error| {
             if error.parameter() == Some("previous_response_id") {
@@ -154,6 +162,9 @@ pub(super) fn prepare_account_attempt(
                 PreparationError::skip(error, last_adapter_error)
             }
         })?;
+        if siwc_summary {
+            tool_policy.capture_forwarded_catalog(&upstream_body);
+        }
     }
     let (payload, reasoning_effort) = if basis_points_route {
         let mut catalog = super::super::basis_points::RequestCatalog::default();

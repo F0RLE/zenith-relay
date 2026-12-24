@@ -6,7 +6,7 @@ mod full_history;
 mod lifecycle;
 mod replay;
 
-fn request(stream: bool) -> Value {
+pub(super) fn request(stream: bool) -> Value {
     let mut tools = (0..32).map(|i| json!({"type":"function","name":format!("lookup_{i}"),
         "description":"Synthetic searchable catalog description. ".repeat(40),
         "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}
@@ -506,6 +506,8 @@ async fn siwc_native_catalog_reports_actual_per_generation_usage_and_loaded_coun
             assert_eq!(first.connection_reused, Some(false));
             assert_eq!(second.connection_reused, Some(true));
             assert_eq!(second.connection_reset_reason, None);
+            assert!(first.websocket_send_to_terminal_ms.unwrap() <= events[0].latency_ms);
+            assert!(second.websocket_send_to_terminal_ms.unwrap() <= events[1].latency_ms);
             assert_eq!(
                 second.request_payload.unwrap().mode,
                 crate::usage::RequestPayloadMode::Continuation
@@ -566,14 +568,7 @@ async fn siwc_native_catalog_reports_actual_per_generation_usage_and_loaded_coun
             assert_eq!(observed.cache_write_tokens_by_ttl.get("30m"), Some(&short));
             assert_eq!(observed.cache_write_tokens_by_ttl.get("12h"), Some(&long));
             if upstream_stream {
-                let first = event.ttft_ms.unwrap_or_else(|| {
-                    panic!(
-                        "missing upstream timing: stream={stream}, debug={debug}, attempt={}",
-                        event.attempt
-                    )
-                });
-                assert!(first <= event.latency_ms);
-                assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+                crate::gateway::test_support::assert_output_timing(event);
             } else {
                 assert_eq!(event.ttft_ms, None, "JSON has no first-token evidence");
                 assert_eq!(event.generation_ms, None);
@@ -635,11 +630,7 @@ async fn siwc_buffered_catalog_keeps_timing_without_lookup_and_after_upstream_fa
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.success, completed);
-        let first = event
-            .ttft_ms
-            .expect("actual delta survives catalog buffering");
-        assert!(first <= event.latency_ms);
-        assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+        crate::gateway::test_support::assert_output_timing(event);
         assert_eq!(event.input_tokens, Some(100));
         assert_eq!(event.cached_input_tokens, Some(64));
         assert_eq!(event.output_tokens, Some(10));

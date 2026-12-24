@@ -1,6 +1,6 @@
 use super::super::client_socket::{MAX_QUEUED_BYTES, MAX_QUEUED_REQUESTS};
 use super::super::request::RequestEnvelope;
-use super::super::{GatewayFailure, Message};
+use super::super::{GatewayFailure, Message, TokioInstant};
 use std::collections::VecDeque;
 
 pub(super) type Lane = Option<String>;
@@ -34,6 +34,7 @@ pub(super) fn payload(message: &Message) -> &[u8] {
 pub(super) struct Queued {
     pub(super) lane: Lane,
     pub(super) message: Message,
+    pub(super) received: TokioInstant,
 }
 
 #[derive(Default)]
@@ -43,7 +44,16 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn push(&mut self, lane: Lane, message: Message) -> Result<(), GatewayFailure> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn push(
+        &mut self,
+        lane: Lane,
+        message: Message,
+        received: TokioInstant,
+    ) -> Result<(), GatewayFailure> {
         let size = payload(&message).len();
         if self.entries.len() >= MAX_QUEUED_REQUESTS
             || size > MAX_QUEUED_BYTES.saturating_sub(self.bytes)
@@ -53,7 +63,11 @@ impl Pending {
             ));
         }
         self.bytes += size;
-        self.entries.push_back(Queued { lane, message });
+        self.entries.push_back(Queued {
+            lane,
+            message,
+            received,
+        });
         Ok(())
     }
 
@@ -80,7 +94,11 @@ mod tests {
         for lane in ["a", "a", "b", "b"] {
             assert!(
                 queue
-                    .push(Some(lane.into()), Message::Text(lane.into()))
+                    .push(
+                        Some(lane.into()),
+                        Message::Text(lane.into()),
+                        TokioInstant::now()
+                    )
                     .is_ok()
             );
         }
@@ -126,36 +144,47 @@ mod tests {
     #[test]
     fn multiplex_queue_bounds_count_and_bytes_and_restores_retired_work() {
         let mut queue = Pending::default();
+        let received = TokioInstant::now();
         for index in 0..MAX_QUEUED_REQUESTS {
             assert!(
                 queue
-                    .push(None, Message::Text(index.to_string().into()))
+                    .push(None, Message::Text(index.to_string().into()), received)
                     .is_ok()
             );
         }
         let bytes = queue.bytes;
         assert!(
             queue
-                .push(Some("other".into()), Message::Text("overflow".into()))
+                .push(
+                    Some("other".into()),
+                    Message::Text("overflow".into()),
+                    received
+                )
                 .is_err()
         );
         assert_eq!(queue.bytes, bytes);
         let first = queue.take_ready(|_| true).unwrap();
         queue.restore_front(first);
         assert_eq!(queue.bytes, bytes);
-        assert_eq!(payload(&queue.take_ready(|_| true).unwrap().message), b"0");
+        let restored = queue.take_ready(|_| true).unwrap();
+        assert_eq!(payload(&restored.message), b"0");
+        assert_eq!(restored.received, received);
 
         let mut queue = Pending::default();
         let chunk = Message::Binary(vec![0; MAX_QUEUED_BYTES / 4].into());
         for _ in 0..4 {
-            assert!(queue.push(None, chunk.clone()).is_ok());
+            assert!(queue.push(None, chunk.clone(), received).is_ok());
         }
         assert_eq!(queue.bytes, MAX_QUEUED_BYTES);
-        assert!(queue.push(None, Message::Text("x".into())).is_err());
+        assert!(
+            queue
+                .push(None, Message::Text("x".into()), received)
+                .is_err()
+        );
         let first = queue.take_ready(|_| true).unwrap();
         queue.restore_front(first);
         assert_eq!(queue.bytes, MAX_QUEUED_BYTES);
         assert!(queue.take_ready(|_| true).is_some());
-        assert!(queue.push(None, chunk).is_ok());
+        assert!(queue.push(None, chunk, received).is_ok());
     }
 }

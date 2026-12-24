@@ -1,3 +1,5 @@
+use crate::transport::{single_header, websocket::has_websocket_upgrade_headers};
+use crate::usage::WebsocketStreamDetail;
 use futures_util::{Sink, Stream, StreamExt};
 use reqwest::header::{
     CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY,
@@ -118,23 +120,10 @@ fn validate_handshake(
     deflate_offer: Option<deflate::Offer>,
 ) -> Result<Option<(deflate::Offer, &'static str)>, ()> {
     let headers = response.headers();
-    let connection_upgrade = headers.get_all(CONNECTION).iter().any(|value| {
-        value.to_str().is_ok_and(|tokens| {
-            tokens
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-        })
-    });
     if response.version() != Version::HTTP_11
         || response.status() != StatusCode::SWITCHING_PROTOCOLS
-        || !connection_upgrade
-        || headers.get_all(UPGRADE).iter().count() != 1
-        || !headers
-            .get(UPGRADE)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
-        || headers.get_all(SEC_WEBSOCKET_ACCEPT).iter().count() != 1
-        || !headers
-            .get(SEC_WEBSOCKET_ACCEPT)
+        || !has_websocket_upgrade_headers(headers)
+        || !single_header(headers, SEC_WEBSOCKET_ACCEPT.as_str())
             .is_some_and(|value| value.as_bytes() == accept.as_bytes())
         || headers.contains_key(SEC_WEBSOCKET_PROTOCOL)
     {
@@ -180,16 +169,58 @@ impl UpstreamWebSocket {
     }
 }
 
+fn read_io(kind: std::io::ErrorKind) -> WebsocketStreamDetail {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionReset => WebsocketStreamDetail::ReadReset,
+        ErrorKind::ConnectionAborted => WebsocketStreamDetail::ReadAborted,
+        ErrorKind::UnexpectedEof => WebsocketStreamDetail::ReadEof,
+        ErrorKind::TimedOut => WebsocketStreamDetail::ReadTimeout,
+        _ => WebsocketStreamDetail::ReadIo,
+    }
+}
+
+fn identity_error(error: tungstenite::Error) -> WebsocketStreamDetail {
+    use tungstenite::{Error, error::ProtocolError};
+    match error {
+        Error::Io(error) => read_io(error.kind()),
+        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            WebsocketStreamDetail::ReadEof
+        }
+        Error::Protocol(_) => WebsocketStreamDetail::ReadProtocol,
+        Error::Capacity(_) => WebsocketStreamDetail::ReadTooLarge,
+        Error::Utf8(_) => WebsocketStreamDetail::ReadEncoding,
+        _ => WebsocketStreamDetail::ReadOther,
+    }
+}
+
+impl UpstreamWebSocket {
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Message, WebsocketStreamDetail>>> {
+        match &mut self.inner {
+            SocketKind::Identity(socket) => socket.poll_next_unpin(cx).map(|item| {
+                item.map(|result| {
+                    receive_message(result.map_err(identity_error)?)
+                        .map_err(|_| WebsocketStreamDetail::ReadProtocol)
+                })
+            }),
+            SocketKind::Deflate(socket) => socket.poll_next_unpin(cx),
+        }
+    }
+
+    pub(crate) async fn next_observed(&mut self) -> Option<Result<Message, WebsocketStreamDetail>> {
+        std::future::poll_fn(|cx| self.poll_read(cx)).await
+    }
+}
+
 impl Stream for UpstreamWebSocket {
     type Item = Result<Message, ()>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.inner {
-            SocketKind::Identity(socket) => socket
-                .poll_next_unpin(cx)
-                .map(|item| item.map(|result| result.map_err(|_| ()).and_then(receive_message))),
-            SocketKind::Deflate(socket) => socket.poll_next_unpin(cx),
-        }
+        self.poll_read(cx)
+            .map(|item| item.map(|result| result.map_err(|_| ())))
     }
 }
 

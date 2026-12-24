@@ -1,8 +1,117 @@
 use super::*;
 use crate::ModelContextPolicy;
+use crate::providers::chatgpt::{AccountDeviceIdentity, OAuthClientKind};
 
 #[path = "policy/source_updates.rs"]
 mod source_updates;
+
+#[test]
+fn account_cohort_ignores_identity_and_proxy_but_tracks_provider_configuration() {
+    let base = quota_account(QuotaSnapshot::default());
+    let cohort = |account: RuntimeChatGptAccount| {
+        let id = account.id.clone();
+        account_runtime(account, None)
+            .lock_scheduler()
+            .candidate(&id)
+            .expect("candidate registered")
+            .cohort
+            .clone()
+    };
+    let baseline = cohort(base.clone());
+    assert!(baseline.starts_with("account:"));
+    let sibling = RuntimeChatGptAccount {
+        id: "account-2".into(),
+        chatgpt_account_id: "account-2".into(),
+        chatgpt_user_id: Some("user-2".into()),
+        device_identity: AccountDeviceIdentity::new("device-2"),
+        proxy: Some(crate::ProxyConfig::parse("http://127.0.0.1:7890").unwrap()),
+        ..base.clone()
+    };
+    assert_eq!(cohort(sibling), baseline);
+    let endpoint_changed = RuntimeChatGptAccount {
+        responses_url: "https://other.test/v1/responses".into(),
+        ..base.clone()
+    };
+    assert_ne!(cohort(endpoint_changed), baseline);
+    let source_changed = RuntimeChatGptAccount {
+        source_id: "other-source".into(),
+        ..base.clone()
+    };
+    assert_ne!(cohort(source_changed), baseline);
+    let transport_changed = RuntimeChatGptAccount {
+        oauth_client_kind: OAuthClientKind::ExcelBps,
+        ..base.clone()
+    };
+    assert_ne!(cohort(transport_changed), baseline);
+}
+
+#[test]
+fn startup_and_live_oauth_account_policies_produce_the_same_candidate() {
+    let mut account = quota_account(QuotaSnapshot::default());
+    account.models.push("gpt-test-private".into());
+    let policy = RuntimeCandidatePolicy {
+        enabled: true,
+        draining: false,
+        priority: 7,
+        weight: 3,
+        allowed_models: vec![" GPT-TEST* ".into(), "gpt-test*".into()],
+        excluded_models: vec![" GPT-TEST-PRIVATE ".into()],
+    };
+    let startup = account_runtime(
+        RuntimeChatGptAccount {
+            policy: policy.clone(),
+            ..account.clone()
+        },
+        None,
+    );
+    let live = account_runtime(account, None);
+    assert!(live.update_account_policy("account-1", policy.clone()));
+    assert!(!live.update_account_policy(
+        "account-1",
+        RuntimeCandidatePolicy {
+            weight: 0,
+            priority: 8,
+            ..policy
+        },
+    ));
+
+    let snapshot = |runtime: &GatewayRuntime| {
+        runtime
+            .lock_scheduler()
+            .candidate("account-1")
+            .unwrap()
+            .clone()
+    };
+    let candidate = snapshot(&startup);
+    assert_eq!(snapshot(&live), candidate);
+    assert_eq!((candidate.priority, candidate.weight), (7, 3));
+    assert!(candidate.model_rules.allows("gpt-test"));
+    assert!(!candidate.model_rules.allows("gpt-test-private"));
+    assert!(!candidate.model_rules.allows("different-model"));
+}
+
+#[test]
+fn startup_validates_rotation_before_the_retry_limit_and_inventory() {
+    for (version, expected) in [
+        (2, "unsupported runtime rotation policy version"),
+        (3, "max retry candidates must be between 1 and 8"),
+    ] {
+        let result = GatewayRuntime::from_pool(
+            Vec::new(),
+            Vec::new(),
+            GatewayRuntimeOptions {
+                pool_routing: Some(crate::PoolRoutingPolicy {
+                    version,
+                    ..Default::default()
+                }),
+                max_retry_candidates: 257,
+                ..Default::default()
+            },
+            Arc::new(|_| {}),
+        );
+        assert!(matches!(result, Err(Error::Validation(message)) if message == expected));
+    }
+}
 
 #[test]
 fn startup_and_live_updates_use_the_same_model_policy() {
@@ -73,21 +182,20 @@ fn startup_and_live_updates_use_the_same_model_policy() {
 
 #[test]
 fn hidden_models_do_not_expand_a_keys_closed_model_allow_list() {
-    let mut runtime = GatewayRuntime::from_pool(
+    let runtime = GatewayRuntime::from_pool(
         vec![
             RuntimeSource::unrestricted(source("hidden", "synthetic-a", &["model-a"])),
             RuntimeSource::unrestricted(source("allowed", "synthetic-b", &["model-b"])),
             RuntimeSource::unrestricted(source("denied", "synthetic-c", &["model-c"])),
         ],
-        vec![RuntimeLocalKey::unrestricted(key(
-            "key-1",
-            "synthetic-local",
-        ))],
+        vec![RuntimeLocalKey {
+            allowed_models: vec!["model-b".into()],
+            ..RuntimeLocalKey::unrestricted(key("key-1", "synthetic-local"))
+        }],
         GatewayRuntimeOptions::default(),
         Arc::new(|_| {}),
     )
     .unwrap();
-    runtime.keys[0].model_rules.allowed = BTreeSet::from(["model-b".into()]);
     runtime.set_hidden_models(vec!["model-a".into()]);
     let order = runtime.candidate_runtime_order_for_key("key-1");
     for candidate in &order {
@@ -244,10 +352,7 @@ fn model_policy_updates_keep_scheduler_and_continuation_owners_in_place() {
         &team_callback,
         &runtime.account_state.team_breaker_callback
     ));
-    assert_eq!(
-        runtime.official_codex_ultra_model("model-a"),
-        Some(native_card)
-    );
+    assert_eq!(runtime.official_codex_modes("model-a"), Some(native_card));
     assert!(Arc::ptr_eq(
         &continuations.adapters,
         &runtime.continuation_state.adapters
@@ -607,6 +712,63 @@ fn explicit_empty_scope_cannot_start_a_gateway() {
     .unwrap_err();
     assert!(error.to_string().contains("no enabled gateway credential"));
 }
+
+#[test]
+fn startup_and_requests_share_the_legacy_image_keys_access() {
+    use crate::protocol::ClientWireApi;
+
+    let source = RuntimeSource::unrestricted(ProviderSource {
+        wire_api: WireApi::ChatCompletions,
+        ..source("chat", "synthetic-upstream", &["model-a", "model-b"])
+    });
+    let local_key = RuntimeMixedLocalKey {
+        source_ids: Some(vec!["chat".into()]),
+        allowed_models: vec!["model-a".into()],
+        model_prefix: Some("tenant".into()),
+        wire_apis: Some(vec![ClientWireApi::Images]),
+        ..RuntimeLocalKey::unrestricted(key("key", "synthetic-local")).into()
+    };
+    let build = |key| {
+        GatewayRuntime::build(
+            vec![source.clone()],
+            Vec::new(),
+            vec![key],
+            None,
+            ReachabilityRequirement::RequireReachable,
+            GatewayRuntimeOptions::default(),
+            Arc::new(|_| {}),
+        )
+    };
+    let runtime = build(local_key.clone()).unwrap();
+    let key = runtime.authenticate_secret("synthetic-local").unwrap();
+    for wire in WireApi::ALL_NATIVE {
+        assert_eq!(
+            key.allows_client_protocol(wire),
+            wire == WireApi::ChatCompletions
+        );
+    }
+    assert_eq!(
+        runtime.visible_models(&key, &[WireApi::ChatCompletions], current_time_ms()),
+        ["tenant/model-a"]
+    );
+    assert!(runtime.candidate_runtime_order_for_key("key")[0].available);
+
+    assert!(matches!(
+        build(RuntimeMixedLocalKey {
+            wire_apis: Some(Vec::new()),
+            ..local_key.clone()
+        }),
+        Err(Error::Validation(message)) if message == "gateway credential protocol scope must not be empty"
+    ));
+    assert!(matches!(
+        build(RuntimeMixedLocalKey {
+            excluded_models: vec!["*".into()],
+            ..local_key
+        }),
+        Err(Error::Validation(message)) if message == "no enabled gateway credential can reach a configured source candidate"
+    ));
+}
+
 #[test]
 fn transition_runtime_allows_an_explicitly_empty_scope() {
     let runtime = GatewayRuntime::build(

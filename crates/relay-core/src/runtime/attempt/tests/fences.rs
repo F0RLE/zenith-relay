@@ -85,12 +85,15 @@ async fn credit_fallback_expiry_before_http_send_spends_no_wire_or_generation_bu
         ));
     }
     let (_, lease) = runtime
-        .select_and_reserve_with_budget(
-            &key(&runtime),
-            "model-a",
-            &[WireApi::Responses],
-            &HashSet::from(["source-b".into()]),
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key(&runtime),
+                "model-a",
+                &[WireApi::Responses],
+                &HashSet::from(["source-b".into()]),
+                None,
+            ),
+            None,
             observed,
             &budget,
         )
@@ -114,12 +117,15 @@ async fn late_prompt_completion_keeps_new_binding_without_rejecting_dispatch() {
     let affinity = "session:synthetic-late-completion";
     let budget = SharedRequestBudget::for_incoming_request(3);
     let (_, lease) = runtime
-        .select_and_reserve_with_budget(
-            &key(&runtime),
-            "model-a",
-            &[WireApi::Responses],
-            &HashSet::new(),
-            (None, Some(affinity)),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key(&runtime),
+                "model-a",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                None,
+            ),
+            Some(affinity),
             now,
             &budget,
         )
@@ -199,12 +205,15 @@ async fn changed_response_owner_revokes_pending_dispatch_without_spending_a_gene
         let key = key.clone();
         async move {
             runtime
-                .select_and_reserve_with_budget(
-                    &key,
-                    "model-a",
-                    &[WireApi::Responses],
-                    &HashSet::new(),
-                    (Some(owner_key), None),
+                .select_and_reserve_route(
+                    AdmissionRoute::text(
+                        &key,
+                        "model-a",
+                        &[WireApi::Responses],
+                        &HashSet::new(),
+                        Some(owner_key),
+                    ),
+                    None,
                     crate::unix_time_ms(),
                     &budget,
                 )
@@ -297,7 +306,12 @@ async fn new_execution_and_capability_fences_revoke_pending_leases_without_dispa
     drop(auth_fence);
 
     let blocked = reserve(&runtime, &budget, WireApi::Responses).await;
-    assert_eq!(blocked.candidate_id(), "source-b");
+    assert_eq!(
+        blocked.candidate_id(),
+        "source-a",
+        "the rejected lease spent no turn"
+    );
+    assert!(budget.attempted_members().is_empty());
     let blocked_id = blocked.candidate_id().to_owned();
     assert!(runtime.block_candidate_capability(&blocked_id, "model-a"));
     assert_eq!(
@@ -309,7 +323,7 @@ async fn new_execution_and_capability_fences_revoke_pending_leases_without_dispa
     drop(blocked);
 
     let alternative = reserve(&runtime, &budget, WireApi::Responses).await;
-    assert_eq!(alternative.candidate_id(), "source-a");
+    assert_eq!(alternative.candidate_id(), "source-b");
     alternative.begin_rotation_http_dispatch().unwrap();
     alternative.settle_rotation_success(crate::unix_time_ms());
     assert_eq!(budget.dispatches(), 1);
@@ -401,7 +415,7 @@ async fn source_host_fence_covers_all_protocol_routes_of_one_candidate() {
 }
 
 #[tokio::test]
-async fn protected_quota_reserve_is_rechecked_at_final_dispatch() {
+async fn a_drop_to_one_basis_point_does_not_block_final_dispatch() {
     let runtime = runtime();
     let now = crate::unix_time_ms();
     assert!(runtime.update_candidate_availability_at(
@@ -411,31 +425,19 @@ async fn protected_quota_reserve_is_rechecked_at_final_dispatch() {
         CandidateQuota::Available(100),
         Some(now),
     ));
-    assert!(runtime.set_protected_candidate(Some("source-a"), 50));
     let budget = SharedRequestBudget::for_incoming_request(3);
     let pending = reserve(&runtime, &budget, WireApi::Responses).await;
     assert_eq!(pending.candidate_id(), "source-a");
-    // Both observations still project as Available; only the protected
-    // numeric reserve changed its permission to dispatch.
     assert!(runtime.update_candidate_availability_at(
         "source-a",
         true,
         CandidateHealth::Healthy,
-        CandidateQuota::Available(40),
+        CandidateQuota::Available(1),
         Some(now + 1),
     ));
-    assert_eq!(
-        pending.begin_rotation_http_dispatch(),
-        Err(RotationDispatchStartError::CandidateChanged)
-    );
-    assert_eq!(budget.dispatches(), 0);
-    assert_eq!(budget.with_budget(|b| b.wire_attempts()), 0);
-    drop(pending);
-
-    let alternative = reserve(&runtime, &budget, WireApi::Responses).await;
-    assert_eq!(alternative.candidate_id(), "source-b");
-    alternative.begin_rotation_http_dispatch().unwrap();
-    alternative.settle_rotation_success(crate::unix_time_ms());
+    pending.begin_rotation_http_dispatch().unwrap();
+    assert_eq!(budget.dispatches(), 1);
+    pending.settle_rotation_success(crate::unix_time_ms());
 }
 
 #[tokio::test]
@@ -461,12 +463,15 @@ async fn replaced_runtime_rejects_pending_and_new_dispatch_without_losing_starte
     drop(pending);
     assert!(
         runtime
-            .select_and_reserve_with_budget(
-                &key(&runtime),
-                "model-a",
-                &[WireApi::Responses],
-                &HashSet::new(),
-                (None, None),
+            .select_and_reserve_route(
+                AdmissionRoute::text(
+                    &key(&runtime),
+                    "model-a",
+                    &[WireApi::Responses],
+                    &HashSet::new(),
+                    None,
+                ),
+                None,
                 crate::unix_time_ms(),
                 &pending_budget,
             )

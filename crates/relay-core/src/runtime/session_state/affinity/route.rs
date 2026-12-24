@@ -5,10 +5,33 @@ use crate::protocol::tool_links::{
     request_call_ids, request_result_ids, responses_output_call_ids,
 };
 use crate::runtime::{ExecutorRoute, GatewayRuntime};
+use crate::usage::ContinuationMismatch as Mismatch;
 use crate::{AdapterError, AdapterResult, WireApi};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+/// Pure observations of a single, immutable admission request. Never memoize
+/// a route owner, account state, permissions or the admission decision.
+#[derive(Default)]
+struct HistoryChecks<'a> {
+    responses_keys: BTreeMap<String, Option<String>>,
+    unpaired: BTreeMap<WireApi, Vec<&'a str>>,
+    gemini: std::cell::OnceCell<Result<Option<String>, ()>>,
+}
+
+impl<'a> HistoryChecks<'a> {
+    fn unpaired(&mut self, request: &'a Value, client: WireApi) -> &[&'a str] {
+        self.unpaired.entry(client).or_insert_with(|| {
+            let mut results = request_result_ids(request, client).peekable();
+            if results.peek().is_none() {
+                return Vec::new();
+            }
+            let calls = request_call_ids(request, client).collect::<HashSet<_>>();
+            results.filter(|id| !calls.contains(id)).collect()
+        })
+    }
+}
 
 impl ExecutorRoute {
     pub(crate) fn supports_message_threads(&self) -> bool {
@@ -19,7 +42,6 @@ impl ExecutorRoute {
         {
             return false;
         }
-        let url = &self.upstream_url;
         let feature = self
             .route_capability
             .as_ref()
@@ -30,12 +52,7 @@ impl ExecutorRoute {
             Some(crate::CapabilityStatus::Confirmed) => true,
             // The Claude API documents this beta on its direct Messages
             // endpoint. Workspace eligibility is decided by Anthropic.
-            _ => {
-                url.scheme() == "https"
-                    && url.host_str() == Some("api.anthropic.com")
-                    && url.port_or_known_default() == Some(443)
-                    && url.path() == "/v1/messages"
-            }
+            _ => crate::providers::claude::is_messages_endpoint(&self.upstream_url),
         }
     }
 }
@@ -92,7 +109,7 @@ impl GatewayRuntime {
         }
     }
 
-    fn continuation_route_fingerprint(&self, route: &ExecutorRoute) -> Option<String> {
+    pub(super) fn continuation_route_fingerprint(&self, route: &ExecutorRoute) -> Option<String> {
         if route.account_id.is_none() {
             let url = self.source_route_endpoint(route, false)?;
             self.route_fingerprint_at(route, &url)
@@ -117,22 +134,77 @@ impl GatewayRuntime {
                 .prepare_source_authorization(&route.candidate_id, route.binding_key())
                 .ok()?;
             digest.update(authorization.header_name.as_str().as_bytes());
-            digest.update(authorization.authorization.as_bytes());
+            let source = self.source_state.candidate(&route.candidate_id)?;
+            if let (Some(provider), Some(revision)) =
+                (source.connector.partner(), source.authorization_revision)
+            {
+                // A token refresh is not a replacement grant. Keep static
+                // credentials and unversioned legacy sources credential-bound.
+                digest.update(b"\0partner-grant-v1\0");
+                digest.update(provider.name().as_bytes());
+                digest.update(revision.0);
+            } else {
+                digest.update(authorization.authorization.as_bytes());
+            }
         }
         Some(hex::encode(digest.finalize()))
     }
 
     pub(crate) fn message_thread_owner(&self, reference: &str, now_ms: u64) -> Option<String> {
-        crate::poison::mutex(&self.continuation_state.routes)
-            .get_with_expiry(reference, now_ms)
-            .filter(|(owner, _)| *owner != "collision")
-            .map(|(owner, _)| owner.to_owned())
+        let _ordered = super::turn::lock_keys(std::iter::once(reference));
+        self.thread_binding(reference, now_ms)
+            .ok()?
+            .filter(|owner| owner != "collision")
     }
 
-    pub(crate) fn message_thread_route_matches(&self, route: &ExecutorRoute, owner: &str) -> bool {
-        self.route_fingerprint_at(route, &route.upstream_url)
-            .as_deref()
-            == Some(owner)
+    // A missing or unreadable durable record never falls back to an old
+    // graph's cached permission. The RAM-only host uses its usual route cache.
+    fn thread_binding(&self, reference: &str, now_ms: u64) -> Result<Option<String>, ()> {
+        if let Some(store) = &self.response_affinity_store {
+            let Some(row) = store.find(reference, now_ms).map_err(|_| ())? else {
+                return Ok(None);
+            };
+            if row.key != reference
+                || row.expires_at_ms <= now_ms
+                || row.expires_at_ms
+                    > now_ms.saturating_add(crate::protocol::message_threads::TTL_MS)
+            {
+                return Err(());
+            }
+            return Ok(Some(row.candidate_id));
+        }
+        Ok(crate::poison::mutex(&self.continuation_state.routes)
+            .get_with_expiry(reference, now_ms)
+            .map(|(owner, _)| owner.to_owned()))
+    }
+
+    pub(crate) fn message_thread_route_matches(
+        &self,
+        route: &ExecutorRoute,
+        owner: &str,
+    ) -> AdapterResult<bool> {
+        let Some(thread) = &route.message_thread else {
+            return Ok(false);
+        };
+        let Some(fingerprint) = self.route_fingerprint_at(route, &route.upstream_url) else {
+            return Ok(false);
+        };
+        thread.check_binding(owner, &fingerprint)
+    }
+
+    pub(crate) fn recheck_message_thread(
+        &self,
+        route: &ExecutorRoute,
+        previous: &str,
+        now_ms: u64,
+    ) -> AdapterResult<()> {
+        let missing = || AdapterError::message_thread_unavailable(true);
+        let owner = self
+            .message_thread_owner(previous, now_ms)
+            .ok_or_else(missing)?;
+        self.message_thread_route_matches(route, &owner)?
+            .then_some(())
+            .ok_or_else(missing)
     }
 
     pub(crate) fn bind_message_thread_response(
@@ -155,33 +227,27 @@ impl GatewayRuntime {
         let Some(fingerprint) = self.route_fingerprint_at(route, &route.upstream_url) else {
             return;
         };
-        let mut routes = crate::poison::mutex(&self.continuation_state.routes);
-        match routes.get_with_expiry(&reference, now_ms) {
-            None => routes.bind_for(reference, fingerprint, now_ms, TTL_MS),
-            // A compatible service can reuse an ID already issued elsewhere.
-            // It must not give either conversation access to the other.
-            Some((owner, _)) if owner != fingerprint => {
-                routes.bind_for(reference, "collision", now_ms, TTL_MS);
+        let binding = thread.binding(&fingerprint);
+        let _ordered = super::turn::lock_keys(std::iter::once(reference.as_str()));
+        let owner = match self.thread_binding(&reference, now_ms) {
+            Ok(None) => binding,
+            Ok(Some(owner)) if owner == binding => return,
+            // Two services can issue the same ID. Poison both, even after restart.
+            Ok(Some(_)) | Err(()) => "collision".to_owned(),
+        };
+        if let Some(store) = &self.response_affinity_store {
+            let row = crate::ResponseAffinityBinding {
+                key: reference,
+                candidate_id: owner,
+                expires_at_ms: now_ms.saturating_add(TTL_MS),
+            };
+            if store.upsert(&row).is_err() {
+                let _ = store.delete(&row.key);
             }
-            _ => {}
+        } else {
+            crate::poison::mutex(&self.continuation_state.routes)
+                .bind_for(reference, owner, now_ms, TTL_MS);
         }
-    }
-
-    fn bind_route_affinity(&self, key: Option<String>, route: &ExecutorRoute, now_ms: u64) {
-        let Some(key) = key else {
-            return;
-        };
-        self.bind_affinity_key(&key, &route.candidate_id, now_ms);
-        let Some(fingerprint) = self.continuation_route_fingerprint(route) else {
-            return;
-        };
-        let route_key = format!("route:{key}");
-        crate::poison::mutex(&self.continuation_state.routes).bind(
-            route_key.clone(),
-            fingerprint.clone(),
-            now_ms,
-        );
-        self.persist_response_affinity(&route_key, &fingerprint, now_ms);
     }
 
     fn route_affinity(&self, key: &str, now_ms: u64) -> Option<String> {
@@ -213,7 +279,7 @@ impl GatewayRuntime {
         route: &ExecutorRoute,
         now_ms: u64,
     ) {
-        self.bind_route_affinity(self.response_affinity_key(response_id), route, now_ms);
+        self.bind_turn_affinity("", [], response_id, route, now_ms, None);
     }
 
     pub(crate) fn bind_tool_call_route_affinity(
@@ -223,11 +289,7 @@ impl GatewayRuntime {
         route: &ExecutorRoute,
         now_ms: u64,
     ) {
-        self.bind_route_affinity(
-            self.tool_call_affinity_key(local_key_id, call_id),
-            route,
-            now_ms,
-        );
+        self.bind_turn_affinity(local_key_id, [call_id], None, route, now_ms, None);
     }
 
     pub(crate) fn save_adapter_response_for_route(
@@ -237,20 +299,60 @@ impl GatewayRuntime {
         response: &crate::TranslatedResponse,
         now_ms: u64,
     ) {
-        if !response.continuation.is_reusable()
-            || crate::protocol::completion::ResponseCompletion::from_body(&response.response_body)
-                != crate::protocol::completion::ResponseCompletion::Completed
+        if crate::protocol::completion::ResponseCompletion::from_body(&response.response_body)
+            != crate::protocol::completion::ResponseCompletion::Completed
         {
             return;
         }
-        let storage_key = response.continuation.storage_key(&response.response_id);
-        crate::poison::mutex(&self.continuation_state.adapters).insert(
-            local_key_id,
-            storage_key,
-            &route.candidate_id,
-            response.continuation.clone(),
-            now_ms,
-        );
+        if !response.continuation.is_reusable() {
+            // A stateless partner interaction can replay a complete tool
+            // transcript within an explicit dialog, never by interaction ID.
+            if route.client_wire_api == WireApi::GeminiInteractions
+                && route.account_id.is_none()
+                && self
+                    .source_state
+                    .candidate(&route.candidate_id)
+                    .is_some_and(|s| s.connector.partner().is_some())
+                && let Some(owner) = self.adapter_owner(route, local_key_id, None)
+                && let Some(state) = response.continuation.interaction_tool_replay()
+                && let Some(history) = state.history_key()
+                && let Ok(reference) =
+                    crate::protocol::interactions::reference(local_key_id, history)
+            {
+                // Keep conflicting attempts distinguishable for alias lookup.
+                let attempt = hex::encode(Sha256::digest(response.response_id.as_bytes()));
+                crate::poison::mutex(&self.continuation_state.adapters).insert(
+                    &owner,
+                    &attempt,
+                    &route.candidate_id,
+                    state,
+                    now_ms,
+                );
+                self.bind_response_route_affinity(Some(&reference), route, now_ms);
+            }
+            return;
+        }
+        let reference = matches!(
+            route.client_wire_api,
+            WireApi::Responses | WireApi::GeminiInteractions
+        )
+        .then_some(response.response_id.as_str());
+        if let Some(owner) = self.adapter_owner(route, local_key_id, reference) {
+            // Keep distinct attempts distinct: conflicting native signatures
+            // for one portable history must be ambiguous, not first-wins.
+            let storage_key = if owner == local_key_id {
+                response.continuation.storage_key(&response.response_id)
+            } else {
+                &response.response_id
+            };
+            crate::poison::mutex(&self.continuation_state.adapters).insert(
+                &owner,
+                storage_key,
+                &route.candidate_id,
+                response.continuation.clone(),
+                now_ms,
+            );
+        }
         // Ownership must survive a bounded store declining to keep history.
         if route.client_wire_api == WireApi::GeminiInteractions {
             for id in std::iter::once(response.response_id.as_str())
@@ -285,9 +387,46 @@ impl GatewayRuntime {
         request: &Value,
         now_ms: u64,
     ) -> AdapterResult<()> {
+        self.continuation_validator(local_key_id, request, now_ms)(route)
+    }
+
+    pub(crate) fn continuation_validator<'a>(
+        &'a self,
+        local_key_id: &'a str,
+        request: &'a Value,
+        now_ms: u64,
+    ) -> impl FnMut(&ExecutorRoute) -> AdapterResult<()> + 'a {
+        let mut checks = HistoryChecks::default();
+        move |route| self.validate_route_history(route, local_key_id, request, now_ms, &mut checks)
+    }
+
+    fn validate_route_history<'a>(
+        &self,
+        route: &ExecutorRoute,
+        local_key_id: &str,
+        request: &'a Value,
+        now_ms: u64,
+        checks: &mut HistoryChecks<'a>,
+    ) -> AdapterResult<()> {
         let fingerprint = self
             .continuation_route_fingerprint(route)
-            .ok_or_else(AdapterError::continuation_mismatch)?;
+            .ok_or_else(|| AdapterError::mismatch(Mismatch::RouteFingerprintUnavailable))?;
+        if route.client_wire_api == WireApi::Gemini
+            && let Some(reference) = checks
+                .gemini
+                .get_or_init(|| crate::gateway::gemini_request_reference(local_key_id, request))
+                .as_ref()
+                .map_err(|_| AdapterError::continuation_mismatch())?
+        {
+            let key = self
+                .response_affinity_key(Some(reference))
+                .ok_or_else(AdapterError::continuation_missing)?;
+            match self.route_affinity(&key, now_ms) {
+                Some(owner) if route.adapter.is_passthrough() && owner == fingerprint => {}
+                Some(_) => return Err(AdapterError::continuation_mismatch()),
+                None => return Err(AdapterError::continuation_missing()),
+            }
+        }
         if route.client_wire_api == WireApi::GeminiInteractions
             && let Some(resume) =
                 crate::protocol::interactions::resume_reference(local_key_id, request)
@@ -342,15 +481,18 @@ impl GatewayRuntime {
                 .expect("nonempty id");
             if let Some(owner) = self.route_affinity(&key, now_ms) {
                 if owner != fingerprint {
-                    return Err(AdapterError::continuation_mismatch());
+                    return Err(AdapterError::mismatch(Mismatch::PreviousResponseRoute));
                 }
                 predecessor_route_validated = true;
             } else if previous.starts_with("resp_bridge_")
                 || previous.starts_with("gemini_bridge_")
                 || previous.starts_with("chat_bridge_")
             {
+                let owner = self
+                    .adapter_owner(route, local_key_id, Some(previous))
+                    .ok_or_else(AdapterError::continuation_missing)?;
                 let state = self.load_adapter_continuation_state(
-                    local_key_id,
+                    &owner,
                     previous,
                     &route.candidate_id,
                     now_ms,
@@ -361,7 +503,7 @@ impl GatewayRuntime {
                         .upstream_protocol(route.client_wire_api)
                         .wire_api()
                 {
-                    return Err(AdapterError::continuation_mismatch());
+                    return Err(AdapterError::mismatch(Mismatch::BridgeProtocol));
                 }
             } else if self
                 .source_state
@@ -381,34 +523,30 @@ impl GatewayRuntime {
             && route.client_wire_api == WireApi::Responses
             && previous.is_none()
             && request.get("input").is_some_and(Value::is_array)
-            && let Ok(Some(history_key)) = crate::protocol::portable_history_key(
-                route.client_wire_api,
-                request,
-                &route.source_model,
-            )
+            && let Some(history_key) = checks
+                .responses_keys
+                .entry(route.source_model.clone())
+                .or_insert_with_key(|model| {
+                    crate::protocol::portable_history_key(WireApi::Responses, request, model)
+                        .ok()
+                        .flatten()
+                })
+                .as_deref()
         {
             // A newly advertised native endpoint cannot take over the full
             // history of a locally retained converted turn. Unrecognized native
             // history remains the native endpoint's contract, not a conversion.
-            self.validate_adapter_history_route(route, &history_key, now_ms)?;
+            self.validate_adapter_history_route(route, history_key, now_ms)?;
         }
-        let mut request_calls = None;
         let mut restored_pairs: Option<HashSet<String>> = None;
-        for call_id in request_result_ids(request, route.client_wire_api) {
+        for &call_id in checks.unpaired(request, route.client_wire_api) {
             let Some(owner) = self
                 .tool_call_affinity_key(local_key_id, call_id)
                 .and_then(|key| self.route_affinity(&key, now_ms))
             else {
                 continue;
             };
-            // Inspect declarations only when a result has a conflicting owner.
-            if owner == fingerprint
-                || request_calls
-                    .get_or_insert_with(|| {
-                        request_call_ids(request, route.client_wire_api).collect::<HashSet<_>>()
-                    })
-                    .contains(call_id)
-            {
+            if owner == fingerprint {
                 continue;
             }
             if predecessor_route_validated
@@ -458,7 +596,7 @@ impl GatewayRuntime {
                 .unwrap_or_default()
             });
             if !restored_pairs.contains(call_id) {
-                return Err(AdapterError::continuation_mismatch());
+                return Err(AdapterError::mismatch(Mismatch::ToolResultRoute));
             }
         }
         Ok(())
@@ -476,7 +614,7 @@ impl GatewayRuntime {
         if let Some(owner) = self.route_affinity(&key, now_ms)
             && self.continuation_route_fingerprint(route).as_deref() != Some(&owner)
         {
-            return Err(AdapterError::continuation_mismatch());
+            return Err(AdapterError::mismatch(Mismatch::HistoryRoute));
         }
         Ok(())
     }

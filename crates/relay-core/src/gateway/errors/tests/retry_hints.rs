@@ -5,7 +5,7 @@ use crate::{
 use reqwest::header::HeaderMap;
 use std::sync::Arc;
 
-fn runtime(recovery_delay_seconds: u64) -> GatewayRuntime {
+pub(super) fn runtime(recovery_delay_seconds: u64) -> GatewayRuntime {
     let mut source = RuntimeSource::unrestricted(ProviderSource {
         id: "source".into(),
         name: "source".into(),
@@ -28,7 +28,7 @@ fn runtime(recovery_delay_seconds: u64) -> GatewayRuntime {
     .unwrap()
 }
 
-async fn reserve(runtime: &GatewayRuntime) -> crate::runtime::CandidateLease {
+pub(super) async fn reserve(runtime: &GatewayRuntime) -> crate::runtime::CandidateLease {
     let key = runtime
         .authenticate(Some(&HeaderValue::from_static("Bearer test-local-key")))
         .unwrap();
@@ -462,6 +462,52 @@ fn relayed_subscription_reset_does_not_cool_the_entire_api_key() {
         result.provider_clock.unwrap().not_before_ms,
         1_700_518_400_000
     );
+}
+
+#[test]
+fn unclassified_forbidden_cools_briefly_while_account_refusals_keep_the_full_window() {
+    let runtime = runtime(0);
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let headers = reqwest::header::HeaderMap::new();
+    let cooldown = |category| {
+        failure_cooldown(CooldownInput {
+            runtime: &runtime,
+            candidate_id: "source",
+            model: "model-a",
+            status: StatusCode::FORBIDDEN,
+            category,
+            headers: &headers,
+            hint: RateLimitBodyHint::default(),
+            now,
+        })
+        .unwrap()
+    };
+    for category in [
+        error_codes::UPSTREAM_FORBIDDEN,
+        error_codes::UPSTREAM_STATUS,
+        error_codes::UPSTREAM_EDGE_CHALLENGE,
+    ] {
+        let result = cooldown(category);
+        assert_eq!(result.scope, "*", "{category}");
+        assert_eq!(
+            result.retry_at_ms,
+            1_700_000_000_000 + TRANSIENT_FORBIDDEN_COOLDOWN_MS,
+            "{category}"
+        );
+    }
+    for category in [
+        error_codes::UPSTREAM_ACCOUNT_DISABLED,
+        error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED,
+        error_codes::UPSTREAM_REGION_UNSUPPORTED,
+    ] {
+        let result = cooldown(category);
+        assert_eq!(result.scope, "*", "{category}");
+        assert_eq!(
+            result.retry_at_ms,
+            1_700_000_000_000 + MAX_RATE_LIMIT_COOLDOWN_MS,
+            "{category}"
+        );
+    }
 }
 
 #[test]

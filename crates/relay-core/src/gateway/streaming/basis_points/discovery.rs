@@ -13,6 +13,7 @@ use crate::gateway::execution::basis_points::response::stream::{
 use crate::gateway::response::{AccountSseCompletion, CollectedResponse, UpstreamBodyFailure};
 use crate::gateway::streaming::completion::StreamCompletionSettlement;
 use crate::gateway::streaming::upstream_usage::UpstreamUsage;
+use crate::usage::SiwcResponseTransport;
 use crate::{AdapterError, ToolUseDiagnostics, UsageEvent};
 use axum::http::{HeaderMap, StatusCode};
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,7 @@ pub(in crate::gateway::streaming) struct DiscoveryProgress {
     pub budget: crate::scheduler::rotation::SharedRequestBudget,
     pub tool_use: ToolUseDiagnostics,
     pub request_payload: Option<crate::usage::RequestPayloadDiagnostics>,
-    pub socket: Option<crate::runtime::siwc_socket::SocketDiagnostics>,
+    pub siwc_transport: Option<SiwcResponseTransport>,
     pub headers: Option<HeaderMap>,
 }
 
@@ -56,6 +57,7 @@ struct DiscoveryStream {
     tools: NativeTools,
     completion: AccountSseCompletion,
     buffered_body: Vec<u8>,
+    buffer: crate::gateway::buffers::Charge,
     received_bytes: usize,
     output: VecDeque<Value>,
     response_id: Option<String>,
@@ -104,6 +106,11 @@ impl DiscoveryStream {
             .len()
             .min(MAX_DISCOVERY_RESPONSE_BYTES.saturating_sub(self.received_bytes));
         self.received_bytes += count;
+        self.buffer
+            .reserve_reply(&bytes[..count], self.received_bytes, self.received_bytes)
+            .map_err(|_| {
+                AdapterError::upstream_stream_invalid().with_parameter("stream.response_size")
+            })?;
         let mut result = Ok(());
         if self.sse {
             let capture = self.settlement.upstream_usage.clone();
@@ -257,7 +264,7 @@ impl DiscoveryStream {
                 }
             }
             self.emit(event);
-        } else if self.tool_barrier.is_none() && parsed.semantic_output {
+        } else if self.tool_barrier.is_none() && parsed.semantic_output() {
             self.allow_early_call = false;
         }
         Ok(())
@@ -346,9 +353,23 @@ impl DiscoveryStream {
             CollectedResponse::from_bytes(body)
                 .complete_account_json(expected_model, |_, json| self.observe_json_generation(json))
                 .map_err(|failure| self.completion_failure(*failure))?
+                .0
         };
         if let Some(capture) = &self.settlement.upstream_usage {
-            crate::poison::mutex(capture).apply_to(&mut event);
+            let mut capture = crate::poison::mutex(capture);
+            if self.sse {
+                // A sparse terminal can omit the already completed output items.
+                capture.observe_completed_output(&terminal);
+            }
+            capture.apply_to(&mut event);
+        }
+        if let Some(socket) = &self.discovery.socket
+            && let Some(transport) = event
+                .routing
+                .as_mut()
+                .and_then(|routing| routing.transport.as_mut())
+        {
+            socket.observe(transport);
         }
         let released = self.released_call.map(|(index, _)| index);
         if let Some((index, proof)) = self.released_call {
@@ -389,7 +410,7 @@ impl DiscoveryStream {
             self.response_id = terminal["id"].as_str().map(str::to_owned);
         }
         if !next {
-            self.discovery.finish_response(
+            let reusable = self.discovery.finish_response(
                 &self.settlement.runtime,
                 &self.event.local_key_id,
                 &mut terminal,
@@ -418,8 +439,11 @@ impl DiscoveryStream {
             };
             self.offset = 0;
             self.emit(json!({"type":kind,"response":terminal}));
-            if let Some(approval) = catalog_approval {
-                approval.approve();
+            if reusable && let Some(approval) = catalog_approval {
+                approval.approve_public(
+                    &self.settlement.route,
+                    self.discovery.session().siwc_catalog(),
+                );
             }
             self.terminal = true;
             return Ok(());
@@ -461,8 +485,10 @@ impl DiscoveryStream {
             transport.request_payload = None;
         }
         if let Some(approval) = catalog_approval {
-            approval.approve();
+            approval.approve_lookup();
         }
+        crate::poison::mutex(&self.progress).siwc_transport = None;
+        let before = self.discovery.budget.dispatches();
         let response = self
             .discovery
             .dispatch_next(
@@ -472,30 +498,39 @@ impl DiscoveryStream {
                 &self.event,
             )
             .await;
+        if self.discovery.budget.dispatches() != before
+            && let Some((elapsed, phases)) = self.discovery.round_preparation()
+            && let Some(capture) = &self.settlement.upstream_usage
+        {
+            crate::poison::mutex(capture).observe_request_preparation(elapsed, phases);
+        }
         self.update_progress();
         let mut response = response.map_err(|error| {
             DiscoveryFailure::Upstream(Box::new(AttemptFailure::authorized_request(error)))
         })?;
+        self.discovery
+            .observe_dispatch_catalog(&mut response, &mut self.tool_use);
         self.discovery.catalog_approval = response.extensions_mut().remove();
-        let socket = response
-            .extensions()
-            .get::<crate::runtime::siwc_socket::SocketDiagnostics>()
-            .cloned();
+        let mut observation = None;
         if let Some(transport) = self
             .event
             .routing
             .as_mut()
             .and_then(|routing| routing.transport.as_mut())
         {
-            if let Some(socket) = &socket {
-                socket.observe(transport);
+            observation = SiwcResponseTransport::capture(
+                &response,
+                Some(self.started.elapsed().as_millis() as u64),
+            );
+            if let Some(observation) = &observation {
+                observation.observe(transport);
             }
             transport.request_payload = response
                 .extensions()
                 .get::<crate::usage::RequestPayloadDiagnostics>()
                 .cloned();
         }
-        crate::poison::mutex(&self.progress).socket = socket;
+        crate::poison::mutex(&self.progress).siwc_transport = observation;
         self.update_progress();
         self.status = response.status();
         self.headers = response.headers().clone();
@@ -504,7 +539,8 @@ impl DiscoveryStream {
         self.inner = Some(Box::pin(response.bytes_stream()));
         self.deadline = ProgressDeadline::new(self.discovery.progress_timeout());
         self.received_bytes = 0;
-        self.pending.clear();
+        self.pending = Vec::new();
+        self.buffer = crate::gateway::buffers::DESKTOP_BUFFERS.charge();
         self.round_response_id = None;
         self.allow_early_call =
             self.discovery.session().retained_native_prefix_len() == self.offset;
@@ -538,6 +574,7 @@ pub(in crate::gateway::streaming) fn translate_stream(
         tools: NativeTools::default(),
         completion: AccountSseCompletion::default(),
         buffered_body: Vec::new(),
+        buffer: crate::gateway::buffers::DESKTOP_BUFFERS.charge(),
         received_bytes: 0,
         output: VecDeque::new(),
         response_id: None,

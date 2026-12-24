@@ -21,6 +21,7 @@ fn large_runtime(principals: usize) -> GatewayRuntime {
             id: id.clone(),
             weight: 1,
             max_concurrency: 1,
+            requests_per_minute: 0,
         })
         .collect();
     GatewayRuntime::from_pool(
@@ -63,15 +64,18 @@ async fn thousand_request_burst_on_hundred_members() {
     let started = std::time::Instant::now();
     let mut pending = FuturesUnordered::new();
     for principal in 0..REQUESTS {
-        let request = request(&runtime, principal, MODEL);
+        let runtime = &runtime;
+        let request = request(runtime, principal, MODEL);
         let polls = &polls;
-        let mut admission = Box::pin(runtime.admit(request.clone(), now));
         pending.push(async move {
-            let result = std::future::poll_fn(|cx| {
-                polls.set(polls.get() + 1);
-                admission.as_mut().poll(cx)
-            })
-            .await;
+            let result = {
+                let mut admission = std::pin::pin!(runtime.admit(&request, now));
+                std::future::poll_fn(|cx| {
+                    polls.set(polls.get() + 1);
+                    admission.as_mut().poll(cx)
+                })
+                .await
+            };
             (request.budget, result, started.elapsed())
         });
     }
@@ -132,7 +136,7 @@ async fn a_thousand_waiters_drain_after_parallel_releases() {
     let mut held = Vec::with_capacity(MEMBERS);
     for principal in 0..MEMBERS {
         let (_, lease) = runtime
-            .admit(request(&runtime, principal, MODEL), now)
+            .admit(&request(&runtime, principal, MODEL), now)
             .await
             .unwrap();
         lease.begin_rotation_http_dispatch().unwrap();
@@ -146,7 +150,7 @@ async fn a_thousand_waiters_drain_after_parallel_releases() {
             jobs.spawn(async move {
                 let request = request(&runtime, n % MEMBERS, MODEL);
                 let budget = request.budget.clone();
-                let mut admission = std::pin::pin!(runtime.admit(request, now));
+                let mut admission = std::pin::pin!(runtime.admit(&request, now));
                 assert!(poll!(admission.as_mut()).is_pending());
                 parked.try_send(()).unwrap();
                 let (_, lease) = admission.await.expect("healthy slot");
@@ -204,11 +208,11 @@ async fn run_mixed_waiters(per_principal: usize) {
     let runtime = runtime();
     let now = crate::unix_time_ms();
     let (_, held_a) = runtime
-        .admit(request(&runtime, 0, "model-a"), now)
+        .admit(&request(&runtime, 0, "model-a"), now)
         .await
         .unwrap();
     let (_, held_b) = runtime
-        .admit(request(&runtime, 1, "model-b"), now)
+        .admit(&request(&runtime, 1, "model-b"), now)
         .await
         .unwrap();
 
@@ -227,12 +231,12 @@ async fn run_mixed_waiters(per_principal: usize) {
                 ..request(&runtime, principal, model)
             };
             waiter.budget.retain_input_bytes(8 * 1024);
-            expected_retained += waiter.retained_bytes();
+            expected_retained += waiter.wait_charge().retained_bytes();
             let runtime = &runtime;
             let enqueued_at = std::time::Instant::now();
             pending.push(async move {
                 let budget = waiter.budget.clone();
-                let admitted = runtime.admit(waiter, now).await;
+                let admitted = runtime.admit(&waiter, now).await;
                 (principal, budget, admitted, enqueued_at.elapsed())
             });
         }

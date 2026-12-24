@@ -32,7 +32,7 @@ impl RuntimeOrderProjection {
     ) -> Vec<crate::CandidateRuntimeSnapshot> {
         // Global exact visibility intersects key rules; merging deny lists can
         // turn a closed allow list into a legacy partial checkbox snapshot.
-        let mut order = self.scheduler.into_runtime_order(
+        let order = self.scheduler.into_runtime_order(
             scope,
             |model| {
                 models.allows(model) && !self.hidden_models.contains(&crate::model_id_key(model))
@@ -40,15 +40,38 @@ impl RuntimeOrderProjection {
             protocols,
             now_ms,
         );
-        for candidate in &mut order {
-            candidate.runtime_id = self.runtime_id;
-            candidate.activity_revision = self.activity_revision;
+        Self::stamp(order, self.runtime_id, self.activity_revision)
+    }
+
+    fn into_statuses(self, now_ms: u64) -> Vec<crate::CandidateRuntimeSnapshot> {
+        let statuses = self.scheduler.into_runtime_statuses(
+            &CandidateScope::default(),
+            |model| !self.hidden_models.contains(&crate::model_id_key(model)),
+            &crate::WireApi::ALL_NATIVE,
+            now_ms,
+        );
+        Self::stamp(statuses, self.runtime_id, self.activity_revision)
+    }
+
+    fn stamp(
+        mut rows: Vec<crate::CandidateRuntimeSnapshot>,
+        runtime_id: u64,
+        activity_revision: u64,
+    ) -> Vec<crate::CandidateRuntimeSnapshot> {
+        for candidate in &mut rows {
+            candidate.runtime_id = runtime_id;
+            candidate.activity_revision = activity_revision;
         }
-        order
+        rows
     }
 }
 
 impl GatewayRuntime {
+    /// Route presence in this runtime, independent of pool membership and health.
+    pub fn has_configured_source_route(&self, source_id: &str) -> bool {
+        self.source_state.candidate(source_id).is_some()
+    }
+
     /// Builds a scope from all healthy pool protocols without reopening secrets
     /// or replacing a runtime that owns active streams. Request admission still
     /// filters candidates by the caller's selected wire API.
@@ -123,9 +146,20 @@ impl GatewayRuntime {
     }
 
     /// Refresh cadence follows physical members, not protocol-route aliases.
-    /// This read does not build the more expensive routing-preview projection.
+    /// A zero lookback returns only live reservations, including pending sends.
     pub fn active_member_keys(&self, now_ms: u64, recent_ms: u64) -> BTreeSet<String> {
         self.lock_scheduler().active_member_keys(now_ms, recent_ms)
+    }
+
+    pub fn account_last_used_at_ms(&self, account_id: &str) -> Option<u64> {
+        self.lock_scheduler()
+            .candidates()
+            .filter(|row| {
+                row.kind == CandidateKind::OAuthAccount
+                    && row.account_id.as_deref().unwrap_or(&row.id) == account_id
+            })
+            .filter_map(|row| row.last_used_at)
+            .max()
     }
 
     pub fn candidate_runtime_order(&self) -> Vec<crate::CandidateRuntimeSnapshot> {
@@ -135,6 +169,11 @@ impl GatewayRuntime {
             &crate::WireApi::ALL_NATIVE,
             runtime_now_ms(),
         )
+    }
+
+    /// Unranked operational state. Use `candidate_runtime_order` for card order.
+    pub fn candidate_runtime_statuses(&self) -> Vec<crate::CandidateRuntimeSnapshot> {
+        RuntimeOrderProjection::capture(self).into_statuses(runtime_now_ms())
     }
 
     /// Read-only reserve policy: positive ordinary quota on a compatible pool
@@ -185,14 +224,14 @@ impl GatewayRuntime {
                 .map(|(id, _)| id.clone())
                 .collect::<BTreeSet<_>>()
         };
-        let order = projection.into_runtime_order(
+        let statuses = projection.into_runtime_statuses(
             &CandidateScope::default(),
             |model| models.allows(model),
             &[protocol],
             now_ms,
         );
         let mut unknown = false;
-        for candidate in order {
+        for candidate in statuses {
             if candidate.kind != CandidateKind::OAuthAccount
                 || candidate.candidate_id == account_id
                 || !(candidate.available || candidate.capacity_wait)
@@ -222,45 +261,27 @@ impl GatewayRuntime {
         &self,
         key_id: &str,
     ) -> Vec<crate::CandidateRuntimeSnapshot> {
-        let Some(key) = self.keys.iter().find(|key| key.enabled && key.id == key_id) else {
+        let Some(key) = self.enabled_key(key_id) else {
             let mut order = self.candidate_runtime_order();
             for candidate in &mut order {
                 candidate.next_for_new_request = false;
             }
             return order;
         };
-        let scope = crate::poison::read(&key.scope).clone();
-        let protocols = key.client_wire_apis.as_deref().map_or_else(
-            super::super::all_native_wire_apis,
-            super::super::client_wire_apis_to_native,
-        );
+        let scope = key.access.scope_snapshot();
         RuntimeOrderProjection::capture(self).into_order(
             &scope,
-            &key.model_rules,
-            &protocols,
+            &key.access.model_rules,
+            key.access.client_protocols(),
             runtime_now_ms(),
         )
     }
 
-    pub(crate) fn account_candidate_is_active(&self, candidate_id: &str) -> bool {
+    pub fn account_candidate_is_active(&self, candidate_id: &str) -> bool {
         self.account_state
             .executors
             .get(candidate_id)
             .is_some_and(|account| account.active.load(Ordering::Acquire))
-    }
-
-    pub fn set_protected_candidate(
-        &self,
-        candidate_id: Option<&str>,
-        reserve_basis_points: u64,
-    ) -> bool {
-        let changed = self
-            .lock_scheduler()
-            .set_protected_candidate(candidate_id, reserve_basis_points);
-        if changed {
-            self.candidate_availability.notify_waiters();
-        }
-        changed
     }
 
     pub fn clear_candidate_cooldown(&self, candidate_id: &str, model: &str) -> bool {
@@ -299,7 +320,7 @@ mod tests {
     async fn delayed_preview_never_acknowledges_newer_admission_or_release() {
         let runtime = GatewayRuntime::from_pool(
             vec![RuntimeSource::unrestricted(ProviderSource {
-                id: "synthetic-source".into(),
+                id: "synthetic::source".into(),
                 name: "Synthetic source".into(),
                 base_url: "https://example.test/v1".into(),
                 api_key: "synthetic-upstream".into(),
@@ -349,6 +370,13 @@ mod tests {
         );
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2);
+        assert_eq!(idle[0].member_key, "source:synthetic::source");
+        assert_eq!(active[0].member_key, events[0].member_key);
+        assert_eq!(events[1].member_key, events[0].member_key);
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["memberKey"],
+            idle[0].member_key
+        );
         assert_eq!(events[0].active_request_count, 1);
         assert_eq!(events[1].active_request_count, 0);
         assert_eq!(idle[0].active_request_count, 0);
@@ -359,6 +387,7 @@ mod tests {
         for order in [
             runtime.candidate_runtime_order(),
             runtime.candidate_runtime_order_for_key("synthetic-key"),
+            runtime.candidate_runtime_statuses(),
         ] {
             assert_eq!(order[0].runtime_id, events[1].runtime_id);
             assert_eq!(order[0].activity_revision, events[1].revision);

@@ -8,6 +8,36 @@ fn responses() -> ProtocolEvents {
     ProtocolEvents::Responses(Events::new("fixture".into()))
 }
 
+#[test]
+fn setup_is_observation_only_and_cannot_restart_after_output_or_a_tool() {
+    let at = Instant::now();
+    for next in [
+        json!({"type":"response.output_text.delta","delta":"x"}),
+        json!({"type":"response.output_item.added","item":{"type":"function_call"}}),
+        json!({"type":"response.in_progress","response":{"id":"resp_fixture","model":"fixture",
+            "status":"in_progress","usage":{"output_tokens":1}}}),
+    ] {
+        let mut events = Events::new("fixture".into());
+        let progress =
+            json!({"response":{"id":"resp_fixture","model":"fixture","status":"in_progress"}});
+        assert!(!events.setup_only());
+        events
+            .observe_event("response.created", &progress, at)
+            .unwrap();
+        events
+            .observe_event("response.in_progress", &progress, at)
+            .unwrap();
+        assert!(events.setup_only());
+        events
+            .observe_event(next["type"].as_str().unwrap(), &next, at)
+            .unwrap();
+        events
+            .observe_event("response.in_progress", &progress, at)
+            .unwrap();
+        assert!(!events.setup_only());
+    }
+}
+
 fn observe(
     events: &mut ProtocolEvents,
     frame: impl Into<Bytes>,
@@ -16,6 +46,135 @@ fn observe(
     events
         .observe(frame.into(), at)
         .map(|frame| frame.observation)
+}
+
+#[test]
+fn native_messages_overload_keeps_its_protocol_specific_error() {
+    let frame = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Busy\"}}\n\n";
+    let mut messages = ProtocolEvents::Messages(native::Messages::default());
+    let at = Instant::now();
+    assert_eq!(
+        observe(&mut messages, &frame[..], at),
+        Err(HostedExecutionError::OutcomeUnknown(
+            HostedUnknown::MessagesOverloaded
+        ))
+    );
+    assert_eq!(
+        observe(&mut responses(), &frame[..], at),
+        Err(HostedExecutionError::OutcomeUnknown(
+            HostedUnknown::ServiceIssue(crate::gateway::hosted::HostedServiceIssue::Busy)
+        ))
+    );
+}
+
+#[test]
+fn structured_refusals_keep_the_stream_outcome_unknown() {
+    use crate::gateway::hosted::HostedServiceIssue;
+    let at = Instant::now();
+    for (mut events, payload, expected) in [
+        (
+            responses(),
+            json!({"type":"error","code":"api_key_spend_limit_exceeded"}),
+            HostedServiceIssue::Budget,
+        ),
+        (
+            ProtocolEvents::Chat(text_modes::Chat::default()),
+            json!({"error":{"code":"rate_limit_exceeded"}}),
+            HostedServiceIssue::Limit,
+        ),
+        (
+            responses(),
+            json!({"type":"error","status":429,"error":{
+                "code":"future_quota_hint","message":"invalid_api_key or insufficient balance"
+            }}),
+            HostedServiceIssue::Limit,
+        ),
+        (
+            responses(),
+            json!({"type":"error","status":429,"error":{"code":"server_is_overloaded"}}),
+            HostedServiceIssue::Busy,
+        ),
+        (
+            responses(),
+            json!({"type":"error","status":429,"error":{"code":null,"type":"insufficient_quota"}}),
+            HostedServiceIssue::Quota,
+        ),
+        (
+            ProtocolEvents::Interactions(text_modes::Interactions::default()),
+            json!({"event_type":"error","error":{"code":"quota_exceeded"}}),
+            HostedServiceIssue::Quota,
+        ),
+        (
+            ProtocolEvents::Messages(native::Messages::default()),
+            json!({"type":"error","error":{"type":"rate_limit_error",
+                "details":{"error_code":"enforced_spend_limit_reached"}}}),
+            HostedServiceIssue::Budget,
+        ),
+        (
+            ProtocolEvents::Messages(native::Messages::default()),
+            json!({"type":"error","error":{"type":"timeout_error","message":"overloaded"}}),
+            HostedServiceIssue::Timeout,
+        ),
+        (
+            ProtocolEvents::Messages(native::Messages::default()),
+            json!({"type":"error","status":200,"error":{"type":"timeout_error"}}),
+            HostedServiceIssue::Timeout,
+        ),
+        (
+            ProtocolEvents::Gemini(native::Gemini::default()),
+            json!({"error":{"code":504,"status":"DEADLINE_EXCEEDED"}}),
+            HostedServiceIssue::Timeout,
+        ),
+        (
+            ProtocolEvents::Gemini(native::Gemini::default()),
+            json!({"status":200,"error":{"code":504,"status":"DEADLINE_EXCEEDED"}}),
+            HostedServiceIssue::Timeout,
+        ),
+        (
+            ProtocolEvents::Interactions(text_modes::Interactions::default()),
+            json!({"event_type":"error","error":{"code":"deadline_exceeded"}}),
+            HostedServiceIssue::Timeout,
+        ),
+        (
+            ProtocolEvents::Gemini(native::Gemini::default()),
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+                {"@type":"type.googleapis.com/google.rpc.QuotaFailure",
+                 "violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}
+            ]}}),
+            HostedServiceIssue::Daily,
+        ),
+    ] {
+        assert_eq!(
+            observe(&mut events, format!("data: {payload}\n\n"), at),
+            Err(HostedExecutionError::OutcomeUnknown(
+                HostedUnknown::ServiceIssue(expected)
+            ))
+        );
+    }
+}
+
+#[test]
+fn failed_response_keeps_its_terminal_usage_and_service_issue() {
+    let mut events = responses();
+    let at = Instant::now();
+    observe(&mut events, CREATED, at).unwrap();
+    let data = json!({"type":"response.failed","response":{
+        "id":"resp_fixture","model":"fixture","status":"failed","output":[],
+        "error":{"code":"project_spend_limit_exceeded"},
+        "usage":{"input_tokens":8,"output_tokens":2}
+    }});
+    let frame = events
+        .observe(format!("data: {data}\n\n").into(), at)
+        .unwrap();
+    assert_eq!(
+        frame.failure_issue(),
+        Some(crate::gateway::hosted::HostedServiceIssue::Budget)
+    );
+    let HostedStreamObservation::Terminal { kind, usage, .. } = frame.observation else {
+        panic!("failed response did not settle");
+    };
+    assert_eq!(kind, HostedTerminalKind::Failed);
+    assert_eq!(usage.counts[0], Some(8));
 }
 
 #[test]
@@ -87,6 +246,42 @@ fn native_sse_uses_the_last_label_and_keeps_gemini_data_only() {
         assert_eq!(
             observe(&mut events, b"data: {\"candidates\":[]}\n\n".as_slice(), at),
             Err(INVALID_RESPONSE)
+        );
+    }
+}
+
+#[test]
+fn gemini_sse_tracks_answer_text_before_the_stop_frame() {
+    let at = Instant::now();
+    for (part, text_delta) in [
+        (json!({"text":"Fixture thought","thought":true}), false),
+        (json!({"text":" \n"}), false),
+        (json!({"text":"OK"}), true),
+    ] {
+        let mut events = ProtocolEvents::Gemini(native::Gemini::default());
+        let chunk = json!({"candidates":[{"content":{"parts":[part]}}]});
+        assert_eq!(
+            observe(&mut events, format!("data: {chunk}\n\n"), at),
+            Ok(HostedStreamObservation::None)
+        );
+        observe(
+            &mut events,
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+            at,
+        )
+        .unwrap();
+        let ProtocolEvents::Gemini(mut gemini) = events else {
+            unreachable!()
+        };
+        assert!(gemini.finished());
+        assert_eq!(
+            gemini.finish().unwrap().observation,
+            HostedStreamObservation::Terminal {
+                kind: HostedTerminalKind::Completed,
+                usage: HostedUsage::default(),
+                text_delta,
+                generation: None,
+            }
         );
     }
 }

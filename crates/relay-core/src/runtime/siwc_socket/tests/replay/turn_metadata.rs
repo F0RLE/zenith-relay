@@ -1,6 +1,8 @@
 use super::*;
 use crate::usage::{SocketOutputReconciliation, SocketReplayField};
 
+mod catalog;
+
 const TRACE: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 const NATIVE: &str = "internal_chat_message_metadata_passthrough";

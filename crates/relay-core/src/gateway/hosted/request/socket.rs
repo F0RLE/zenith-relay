@@ -114,16 +114,23 @@ pub(super) fn body(
     let body = serde_json::to_vec(&v).ok()?;
     Some(HostedTextRequest {
         wire: WireApi::Responses,
+        reasoning: crate::gateway::request::latency_reasoning(&v, WireApi::Responses),
         model,
         input_bytes: body.len(),
+        http_features: Default::default(),
+        http_conversion: false,
+        tool_history: false,
         max_output_tokens: if generate { output } else { 0 },
         cache_policy: cache.policy(),
         cache_prewarm: cache.prewarm,
         gemini_can_stop_empty: false,
-        responses_cache_routing_key: None,
+        cache_routing_key: None,
+        dialog: None,
         gemini_cache: None,
         gemini_continuation: None,
+        stored_interaction: false,
         message_thread: None,
+        claude: Default::default(),
         stream: true,
         body,
     })
@@ -258,17 +265,35 @@ fn reasoning_parts(parts: &Value, kind: &str) -> Option<()> {
     Some(())
 }
 
-fn validate_tools(tools: Option<&Value>, choice: Option<&Value>) -> Option<()> {
+pub(super) fn validate_tools(tools: Option<&Value>, choice: Option<&Value>) -> Option<()> {
+    validate_functions(tools, choice, false)
+}
+
+pub(super) fn validate_functions(
+    tools: Option<&Value>,
+    choice: Option<&Value>,
+    nested: bool,
+) -> Option<()> {
     let mut names = HashSet::new();
     if let Some(tools) = tools {
         for tool in tools.as_array()? {
-            only(
-                tool,
-                &["type", "name", "description", "parameters", "strict"],
-            )?;
+            if tool["type"] != "function" {
+                return None;
+            }
+            let tool = if nested {
+                only(tool, &["type", "function"])?;
+                let function = &tool["function"];
+                only(function, &["name", "description", "parameters", "strict"])?;
+                function
+            } else {
+                only(
+                    tool,
+                    &["type", "name", "description", "parameters", "strict"],
+                )?;
+                tool
+            };
             let name = tool["name"].as_str()?;
-            if tool["type"] != "function"
-                || !is_ascii_token(name, 64)
+            if !is_ascii_token(name, 64)
                 || !names.insert(name)
                 || tool
                     .get("description")
@@ -289,8 +314,15 @@ fn validate_tools(tools: Option<&Value>, choice: Option<&Value>) -> Option<()> {
             Some("none" | "auto") => (),
             Some("required") if !names.is_empty() => (),
             _ => {
-                only(choice, &["type", "name"])?;
-                if choice["type"] != "function" || !names.contains(choice["name"].as_str()?) {
+                let function = if nested {
+                    only(choice, &["type", "function"])?;
+                    only(&choice["function"], &["name"])?;
+                    &choice["function"]
+                } else {
+                    only(choice, &["type", "name"])?;
+                    choice
+                };
+                if choice["type"] != "function" || !names.contains(function["name"].as_str()?) {
                     return None;
                 }
             }

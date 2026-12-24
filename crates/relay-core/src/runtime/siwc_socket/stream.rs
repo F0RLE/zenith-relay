@@ -1,50 +1,29 @@
 use super::*;
+use crate::usage::{
+    SocketTiming, WebsocketReadDiagnostics, WebsocketStreamDetail, WebsocketStreamFailure,
+};
 use axum::body::Bytes;
 use reqwest::ResponseBuilderExt;
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SiwcStreamError {
-    Eof,
-    PeerClosed,
-    Read,
-    UnexpectedFrame,
-    HeartbeatTimeout,
-    Heartbeat,
-    InvalidJson,
-    InvalidEventType,
-    InvalidResponseId,
-    ResponseIdChanged,
+// A tool-disabled delta must not release an inherited call, even if the
+// upstream ignores tool_choice. Check fragments as well as terminal snapshots.
+fn text_only_event(kind: &str, event: &Value) -> bool {
+    let allowed = |item: &Value| matches!(item["type"].as_str(), Some("message" | "reasoning"));
+    !kind.contains("_call")
+        && event.get("item").is_none_or(allowed)
+        && event["response"].get("output").is_none_or(|items| {
+            items.is_null()
+                || items
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(allowed))
+        })
 }
-
-impl SiwcStreamError {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Eof => "eof_before_terminal",
-            Self::PeerClosed => "close_before_terminal",
-            Self::Read => "read_failed",
-            Self::UnexpectedFrame => "unexpected_frame",
-            Self::HeartbeatTimeout => "heartbeat_timeout",
-            Self::Heartbeat => "heartbeat_failed",
-            Self::InvalidJson => "invalid_event_json",
-            Self::InvalidEventType => "invalid_event_type",
-            Self::InvalidResponseId => "invalid_response_id",
-            Self::ResponseIdChanged => "response_id_changed",
-        }
-    }
-}
-
-impl std::fmt::Display for SiwcStreamError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.label())
-    }
-}
-
-impl std::error::Error for SiwcStreamError {}
 
 impl PendingSocket {
     pub(crate) async fn send(mut self) -> Result<Response, AuthorizedRequestError> {
         let payload = std::mem::take(&mut self.plan.payload);
+        let send_started = self.diagnostics.timing.as_ref().map(|_| Instant::now());
         let Ok(Ok(sent)) = tokio::time::timeout(
             Duration::from_secs(30),
             self.connection.socket.send_request(payload),
@@ -54,61 +33,76 @@ impl PendingSocket {
             return Err(AuthorizedRequestError::WebsocketSend);
         };
         if let Some(payload) = self.payload_diagnostics.as_mut() {
+            payload.socket_frame_bytes = self.plan.frame_bytes.as_ref().map(|frame| frame.parts);
+            payload.socket_repeated_tools_bytes = self.plan.repeated_tools_bytes();
             payload.body_bytes = sent.body_bytes;
             payload.content_encoding = sent.content_encoding;
-            payload.web_search_declared = self.plan.web_search_declared;
+            payload.web_search_declared = self.plan.state.web_search_declared;
+            payload.socket_previous_web_search_declared = self.plan.previous_web_search_declared;
         }
         let diagnostics = self.diagnostics.clone();
         let payload_diagnostics = self.payload_diagnostics.clone();
         let catalog_approval = self.catalog_approval.clone();
+        let catalog_tools = self.plan.state.catalog_tools.clone();
         let url = self.url.clone();
-        let stream = futures_util::stream::try_unfold(Some(self), |state| async move {
-            let Some(mut state) = state else {
-                return Ok(None);
+        let reads = send_started.map(|_| Box::<WebsocketReadDiagnostics>::default());
+        let initial = Some((self, reads, None));
+        let stream = futures_util::stream::try_unfold(initial, move |state| async move {
+            let Some((mut state, mut reads, mut last_read)) = state else {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
             };
+            let offset = || send_started.map(|start| start.elapsed().as_millis() as u64);
             loop {
                 // Match native generation: reasoning has no arbitrary idle
                 // deadline. Dropping the downstream body cancels this read.
+                let read_start = offset();
                 let message = state
                     .connection
                     .socket
-                    .next()
+                    .next_observed()
                     .await
-                    .ok_or(SiwcStreamError::Eof)?
-                    .map_err(|_| SiwcStreamError::Read)?;
+                    .ok_or(WebsocketStreamFailure::EofBeforeTerminal)??;
+                // Timestamp decoded messages before JSON validation or downstream polling.
+                if let (Some(reads), Some(start), Some(end)) = (&mut reads, read_start, offset()) {
+                    reads.observe_read(last_read, start, end);
+                    last_read = Some(end);
+                }
                 let text = match message {
                     Message::Text(text) => text,
                     Message::Ping(_) | Message::Pong(_) => {
                         tokio::time::timeout(CONNECT_TIMEOUT, state.connection.socket.flush())
                             .await
-                            .map_err(|_| SiwcStreamError::HeartbeatTimeout)?
-                            .map_err(|_| SiwcStreamError::Heartbeat)?;
+                            .map_err(|_| WebsocketStreamFailure::HeartbeatTimeout)?
+                            .map_err(|_| WebsocketStreamFailure::HeartbeatFailed)?;
                         continue;
                     }
-                    Message::Close { .. } => {
-                        state.peer_close.observe();
-                        return Err(SiwcStreamError::PeerClosed);
+                    Message::Close { code, .. } => {
+                        let detail = WebsocketStreamDetail::close(u16::from(code));
+                        let _ = state.peer_close.set(detail);
+                        return Err(detail.into());
                     }
-                    Message::Binary(_) => return Err(SiwcStreamError::UnexpectedFrame),
+                    Message::Binary(_) => {
+                        return Err(WebsocketStreamFailure::UnexpectedFrame.into());
+                    }
                 };
-                let event =
-                    crate::strict_json::parse(&text).map_err(|_| SiwcStreamError::InvalidJson)?;
+                let event = crate::strict_json::parse(&text)
+                    .map_err(|_| WebsocketStreamFailure::InvalidEventJson)?;
                 let kind = event
                     .get("type")
                     .and_then(Value::as_str)
-                    .ok_or(SiwcStreamError::InvalidEventType)?;
+                    .ok_or(WebsocketStreamFailure::InvalidEventType)?;
                 if !kind
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
                 {
-                    return Err(SiwcStreamError::InvalidEventType);
+                    return Err(WebsocketStreamFailure::InvalidEventType.into());
                 }
                 if !state.accept_response_identity(&event)? {
                     continue;
                 }
-                state
-                    .completed_output
-                    .validate_for_replay(&event, state.plan.source_model.as_deref());
+                if state.plan.state.catalog_disabled && !text_only_event(kind, &event) {
+                    return Err(WebsocketStreamFailure::UnexpectedTextOnlyOutput.into());
+                }
                 let terminal = matches!(
                     kind,
                     "response.completed"
@@ -118,10 +112,25 @@ impl PendingSocket {
                         | "response.canceled"
                         | "error"
                 );
+                if let (Some(reads), Some(read_ms)) = (&mut reads, last_read) {
+                    reads.observe_event(kind, &event, read_ms);
+                }
+                if terminal
+                    && let (Some(timer), Some(reads), Some(terminal_ms)) =
+                        (&state.diagnostics.timing, reads.take(), offset())
+                {
+                    let _ = timer.set(SocketTiming {
+                        terminal_ms,
+                        reads: *reads,
+                    });
+                }
+                state
+                    .completed_output
+                    .validate_for_replay(&event, state.plan.source_model.as_deref());
                 let bytes = Bytes::from(format!("event: {kind}\ndata: {event}\n\n"));
                 if !terminal {
                     state.completed_output.observe(&event);
-                    return Ok(Some((bytes, Some(state))));
+                    return Ok(Some((bytes, Some((state, reads, last_read)))));
                 }
                 state.lane.reset_reason = Some(if kind == "response.completed" {
                     ConnectionResetReason::UnprovenOutput
@@ -134,6 +143,19 @@ impl PendingSocket {
                         .finish(event.get("response").cloned(), state.response_id.as_deref())
                     && let Some(mut checkpoint) = state.plan.state.complete(&response)
                 {
+                    if checkpoint.can_attest_output()
+                        && let Some(approval) = state.catalog_approval.as_ref()
+                    {
+                        approval.mark_complete_chain();
+                    }
+                    if let Some(proof) = checkpoint.reusable_catalog()
+                        && let Some(approval) = state.catalog_approval.as_ref()
+                    {
+                        state.lane.pending_catalog = Some(PendingCatalogMemory {
+                            proof,
+                            approval: approval.clone(),
+                        });
+                    }
                     checkpoint.catalog_approval = state.catalog_approval;
                     state.connection.checkpoint = Some(checkpoint);
                     state.lane.touched = Instant::now();
@@ -157,10 +179,13 @@ impl PendingSocket {
         if let Some(approval) = catalog_approval {
             response.extensions_mut().insert(approval);
         }
+        if !catalog_tools.is_empty() {
+            response.extensions_mut().insert(catalog_tools);
+        }
         Ok(response)
     }
 
-    fn accept_response_identity(&mut self, event: &Value) -> Result<bool, SiwcStreamError> {
+    fn accept_response_identity(&mut self, event: &Value) -> Result<bool, WebsocketStreamFailure> {
         let mut observed = None;
         for id in [
             event.get("response_id"),
@@ -174,9 +199,9 @@ impl PendingSocket {
             let id = id
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 256)
-                .ok_or(SiwcStreamError::InvalidResponseId)?;
+                .ok_or(WebsocketStreamFailure::InvalidResponseId)?;
             if observed.replace(id).is_some_and(|first| first != id) {
-                return Err(SiwcStreamError::ResponseIdChanged);
+                return Err(WebsocketStreamFailure::ResponseIdChanged);
             }
         }
         let Some(id) = observed else {
@@ -196,7 +221,7 @@ impl PendingSocket {
             .as_deref()
             .is_some_and(|expected| expected != id)
         {
-            return Err(SiwcStreamError::ResponseIdChanged);
+            return Err(WebsocketStreamFailure::ResponseIdChanged);
         }
         self.response_id.get_or_insert_with(|| id.to_owned());
         Ok(true)

@@ -1,5 +1,6 @@
 use super::*;
-use crate::scheduler::rotation::SharedRequestBudget;
+use crate::runtime::AdmissionRoute;
+use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
 use crate::{
     GatewayRuntimeOptions, LocalGatewayKey, ProviderSource, RuntimeLocalKey, RuntimeSource, WireApi,
 };
@@ -54,11 +55,16 @@ async fn image_state_with_gate(
         .unwrap();
     let budget = SharedRequestBudget::for_incoming_request(3);
     let (_, lease) = runtime
-        .select_and_reserve_image_with_budget(
-            &key,
-            "gpt-image-test",
-            &[WireApi::Responses],
-            &HashSet::new(),
+        .select_and_reserve_route(
+            AdmissionRoute {
+                key: &key,
+                model: "gpt-image-test",
+                protocols: &[WireApi::Responses],
+                tried: &HashSet::new(),
+                response_affinity: None,
+                operation: RotationOperation::Image,
+            },
+            None,
             now_ms(),
             &budget,
         )

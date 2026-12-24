@@ -21,6 +21,8 @@ mod listing;
 mod member_quota;
 mod native_protocol;
 mod policy;
+mod request_ownership;
+mod revisions;
 mod rotation_debug;
 mod usage_observations;
 
@@ -149,24 +151,18 @@ fn quota_account(snapshot: QuotaSnapshot) -> RuntimeChatGptAccount {
         source_id: "openai-codex".to_string(),
         chatgpt_account_id: "account-1".to_string(),
         chatgpt_user_id: None,
+        device_identity: crate::providers::chatgpt::AccountDeviceIdentity::new(
+            "synthetic-test-account",
+        ),
         responses_url: "https://example.test/v1/responses".to_string(),
         basis_points_headers: None,
         models: vec!["gpt-test".to_string()],
-        enabled: true,
-        draining: false,
-        priority: 0,
-        weight: 1,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
+        policy: RuntimeCandidatePolicy::default(),
         health: CandidateHealth::Healthy,
         quota: CandidateQuota::from_snapshot(&snapshot, 1_000, QUOTA_STALE_AFTER_MS),
-        quota_updated_at_ms: snapshot.updated_at_ms,
         quota_snapshot: snapshot,
         subscription_plan_type: None,
-        subscription_expires_at_ms: None,
         last_used_at_ms: None,
-        cooldowns: BTreeMap::new(),
-        consecutive_failures: 0,
         proxy: None,
         proxy_timezone: None,
     }
@@ -187,33 +183,113 @@ fn account_runtime(
     account: RuntimeChatGptAccount,
     agent: Option<AgentIdentityCredential>,
 ) -> GatewayRuntime {
+    account_runtime_with_keys(
+        account,
+        agent,
+        vec![RuntimeLocalKey::unrestricted(key("key-1", "local-secret")).into()],
+    )
+}
+
+fn account_runtime_with_keys(
+    account: RuntimeChatGptAccount,
+    agent: Option<AgentIdentityCredential>,
+    keys: Vec<RuntimeMixedLocalKey>,
+) -> GatewayRuntime {
     GatewayRuntime::from_mixed_pool(
         Vec::new(),
         vec![account],
-        vec![RuntimeMixedLocalKey {
-            key: key("key-1", "local-secret"),
-            enabled: true,
-            source_ids: None,
-            account_ids: None,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
-            model_prefix: None,
-            wire_apis: None,
-        }],
-        RuntimeChatGptAuth {
-            token_authority: Arc::new(TokenAuthority::new(1).unwrap()),
-            refresh_adapter: Arc::new(NeverRefresh),
-            persistence_adapter: Arc::new(NoopPersistence),
-            refresh_skew_ms: 60_000,
-            agent_identities: agent
-                .into_iter()
-                .map(|agent| ("account-1".to_string(), agent))
-                .collect(),
-        },
+        keys,
+        test_auth(agent),
         GatewayRuntimeOptions::default(),
         Arc::new(|_| {}),
     )
     .unwrap()
+}
+
+fn test_auth(agent: Option<AgentIdentityCredential>) -> RuntimeChatGptAuth {
+    RuntimeChatGptAuth {
+        token_authority: Arc::new(TokenAuthority::new(1).unwrap()),
+        refresh_adapter: Arc::new(NeverRefresh),
+        persistence_adapter: Arc::new(NoopPersistence),
+        refresh_skew_ms: 60_000,
+        agent_identities: agent
+            .into_iter()
+            .map(|agent| ("account-1".to_string(), agent))
+            .collect(),
+    }
+}
+
+impl GatewayRuntime {
+    /// Exercise Desktop admission, dispatch and accounting with the real issuer
+    /// URL but trust only the loopback TLS fixture. Any replacement client must
+    /// fail locally rather than connecting to the issuer.
+    pub(crate) fn synthetic_key_gateway(
+        mut source: ProviderSource,
+        access: crate::providers::keys::KeyAccess,
+        tls: reqwest::Client,
+        local_keys: &[(&str, &str)],
+        revision: Option<crate::providers::partner::AuthorizationRevision>,
+        usage: UsageCallback,
+    ) -> Self {
+        source.proxy_url = Some("http://127.0.0.1:1".into());
+        let mut configured = RuntimeSource::unrestricted(source);
+        configured.protocol_config.endpoint_hint = Some(configured.source.wire_api);
+        if access.connector
+            == crate::providers::keys::KeyConnector::Partner(
+                crate::providers::partner::Provider::Copilot,
+            )
+        {
+            // A transport pin alone is not this account's model catalog.
+            let source = &configured.source;
+            let observations = source.models.iter().map(|id| {
+                let mut endpoint = crate::sources::ModelEndpointCapability::catalog_observation(
+                    id,
+                    source.wire_api,
+                    1,
+                );
+                endpoint.status = crate::sources::CapabilityStatus::Declared;
+                endpoint
+            });
+            configured
+                .protocol_config
+                .merge_catalog(observations.collect());
+        }
+        let prepared = configured
+            .prepare(None)
+            .unwrap()
+            .bind_key_access(access, Default::default())
+            .unwrap()
+            .with_authorization_revision(revision);
+        assert!(prepared.is_routable());
+        let mut runtime = Self::from_mixed_pool_allow_unroutable(
+            vec![prepared],
+            Vec::new(),
+            local_keys
+                .iter()
+                .map(|(id, secret)| RuntimeLocalKey::unrestricted(key(id, secret)).into())
+                .collect(),
+            test_auth(None),
+            GatewayRuntimeOptions {
+                max_retry_candidates: 1,
+                diagnostics_enabled: || true,
+                ..Default::default()
+            },
+            usage,
+        )
+        .unwrap();
+        let clients = runtime
+            .source_state
+            .sources
+            .values_mut()
+            .next()
+            .unwrap()
+            .proxy_clients
+            .as_mut()
+            .unwrap();
+        clients.http = tls.clone();
+        clients.websocket = tls;
+        runtime
+    }
 }
 
 #[derive(Default)]
@@ -222,6 +298,9 @@ struct RecordedResponseAffinityStore {
     restored_binding: Mutex<Option<ResponseAffinityBinding>>,
     upserts: Mutex<Vec<ResponseAffinityBinding>>,
     deletes: Mutex<Vec<String>>,
+    atomic: bool,
+    fail_joint: bool,
+    batches: Mutex<Vec<usize>>,
 }
 
 impl ResponseAffinityStore for RecordedResponseAffinityStore {
@@ -241,6 +320,22 @@ impl ResponseAffinityStore for RecordedResponseAffinityStore {
     fn upsert(&self, binding: &ResponseAffinityBinding) -> std::result::Result<(), String> {
         crate::poison::mutex(&self.upserts).push(binding.clone());
         Ok(())
+    }
+
+    fn atomic_batches(&self) -> bool {
+        self.atomic
+    }
+
+    fn upsert_batch(
+        &self,
+        bindings: &[ResponseAffinityBinding],
+    ) -> std::result::Result<Option<std::time::Duration>, String> {
+        crate::poison::mutex(&self.batches).push(bindings.len());
+        if self.fail_joint && bindings.iter().any(|b| b.key.starts_with("cache:")) {
+            return Err("synthetic rollback".into());
+        }
+        crate::poison::mutex(&self.upserts).extend_from_slice(bindings);
+        Ok(self.atomic.then_some(std::time::Duration::ZERO))
     }
 
     fn delete(&self, key: &str) -> std::result::Result<(), String> {

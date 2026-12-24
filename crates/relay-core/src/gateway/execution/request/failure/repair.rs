@@ -11,33 +11,32 @@ pub(super) enum Repair {
 
 pub(super) fn try_repair(
     rejection: &mut CollectedRejection<'_>,
+    body: &RejectionBody<'_>,
 ) -> Result<Option<Repair>, AdapterError> {
     let failure = rejection.failure;
     let carry = &mut rejection.carry;
-    if failure.execution.certainty != ExecutionCertainty::NotSent
-        || carry.client_wire_api != WireApi::Responses
-    {
+    if !failure.execution.is_pre_execution() || carry.client_wire_api != WireApi::Responses {
         return Ok(None);
     }
     let continuation = &mut carry.state.continuation;
     let request = &mut *carry.request;
-    let bytes = rejection.bytes.as_slice();
+    let bytes = body.bytes();
     let status = rejection.status;
     let runtime = rejection.runtime;
     let local_key_id = rejection.local_key_id;
     let route = rejection.route;
     if carry.adapter_is_passthrough
-        && continuation.repair_http_identifiers(request, bytes, status.is_client_error())
+        && continuation.repair_http_identifiers(request, body, status.is_client_error())
     {
         return Ok(Some(Repair::Identifiers));
     }
     if carry.has_previous_response_id {
         let replay_needed = carry.adapter_is_passthrough
             && !continuation.repairs.native_replay
-            && (previous_response_requires_websocket(bytes)
+            && (body.previous_response_requires_websocket()
                 || (status == StatusCode::BAD_REQUEST
                     && contains_tool_call_output(request)
-                    && responses_function_call_output_has_invalid_call_id(bytes)));
+                    && body.tool_rejection().invalid_output_call_id));
         let replayed = replay_needed
             && replay_native_on_selected_route(
                 runtime,
@@ -45,7 +44,7 @@ pub(super) fn try_repair(
                 request,
                 route,
                 carry.stream,
-                &mut continuation.repairs.native_replay,
+                &mut continuation.repairs,
             )?;
         if replayed
             || continuation.repairs.recover_stale_tool_history(

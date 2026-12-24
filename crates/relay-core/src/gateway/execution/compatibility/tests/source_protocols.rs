@@ -52,6 +52,72 @@ fn dual_protocol_source() -> RuntimeSource {
     source
 }
 
+#[test]
+fn relay_fast_autoroutes_requests_with_schemas_that_interactions_cannot_preserve() {
+    let model = "gemini-test";
+    let mut relay_fast = source(None);
+    relay_fast.source.base_url = "https://relay.fast/v1".into();
+    relay_fast.source.models = vec![model.into()];
+    let mut interactions = relay_fast.clone();
+    interactions.source.id = "interactions-source".into();
+    interactions.source.base_url = "https://api.example.test/v1beta/interactions".into();
+    let runtime = runtime_with_sources(
+        vec![interactions, relay_fast],
+        r#"{"google/gemini-test":{"name":"Synthetic Gemini","family":"gemini"}}"#,
+    );
+    let request = json!({
+        "input":"Test",
+        "tools":[{"type":"function","name":"lookup","parameters":{
+            "type":"object","properties":{"label":{"type":"string","maxLength":24}}
+        }}]
+    });
+    let tier_policy = ServiceTierPolicy::pool_owned(&request);
+    for (policy, upstream, path) in [
+        (
+            crate::UpstreamProtocolPolicy::Auto,
+            WireApi::Gemini,
+            "/v1beta/models/gemini-test:streamGenerateContent",
+        ),
+        (
+            crate::UpstreamProtocolPolicy::ChatCompletions,
+            WireApi::ChatCompletions,
+            "/v1/chat/completions",
+        ),
+    ] {
+        assert!(runtime.set_key_upstream_protocol("synthetic-key", policy));
+        let key = runtime.authenticate_secret("synthetic-secret").unwrap();
+        let (excluded, admitted, error) = incompatible_routes(RouteCompatibility {
+            runtime: &runtime,
+            key: &key,
+            model,
+            client: WireApi::Responses,
+            request: &request,
+            dialog: None,
+            message_thread: None,
+            stream: true,
+            tier_policy: &tier_policy,
+            now_ms: 2,
+        });
+        if policy == crate::UpstreamProtocolPolicy::Auto {
+            assert!(excluded.contains("interactions-source"));
+            assert_eq!(
+                error.and_then(AdapterError::parameter),
+                Some("tools[].parameters")
+            );
+        }
+        assert_eq!(admitted.len(), 1);
+        let route = &admitted["synthetic-source"];
+        assert_eq!(
+            route
+                .adapter
+                .upstream_protocol(WireApi::Responses)
+                .wire_api(),
+            upstream
+        );
+        assert_eq!(route.upstream_url.path(), path);
+    }
+}
+
 fn runtime_with_source(source: RuntimeSource) -> GatewayRuntime {
     runtime_with_sources(
         vec![source],
@@ -87,6 +153,7 @@ fn application_protocol_selects_the_exact_upstream_before_rotation() {
         model: "glm-test",
         client: WireApi::Responses,
         request: &request,
+        dialog: None,
         message_thread: None,
         stream: false,
         tier_policy: &policy,
@@ -318,6 +385,82 @@ fn runtime_with_sources_and_keys(
 }
 
 #[test]
+fn codex_ultra_override_needs_both_the_fixed_effort_and_max_permission() {
+    let model = "gpt-6.2-astra";
+    let mut endpoint = source(None);
+    endpoint.source.base_url = "https://example.invalid/v1/responses".into();
+    endpoint.source.models = vec![model.into()];
+    let runtime = runtime_with_sources(
+        vec![endpoint],
+        r#"{"gpt-6.2-astra":{"tool_call":true,"reasoning_effort_levels":["xhigh","max"]}}"#,
+    );
+    let key = runtime.authenticate_secret("synthetic-secret").unwrap();
+    let accepts = |request: &Value| {
+        let (_, routes, error) = incompatible_routes(RouteCompatibility {
+            runtime: &runtime,
+            key: &key,
+            model,
+            client: WireApi::Responses,
+            request,
+            dialog: None,
+            message_thread: None,
+            stream: true,
+            tier_policy: &ServiceTierPolicy::pool_owned(request),
+            now_ms: 2,
+        });
+        if routes.is_empty() {
+            use crate::usage::ReasoningLevel;
+            let detail = error.unwrap().reasoning_rejection().unwrap();
+            let ultra = codex_turn_mode(request).is_some();
+            assert_eq!(detail.codex_mode, ultra.then_some(ReasoningLevel::Ultra));
+            assert_eq!(
+                detail.effort,
+                Some(ReasoningLevel::observed(
+                    request["reasoning"]["effort"].as_str().unwrap()
+                ))
+            );
+        }
+        !routes.is_empty()
+    };
+    let mut request = json!({
+        "model":model,"input":"Test","reasoning":{"effort":"xhigh"},
+        "tools":[{"type":"namespace","name":"collaboration","tools":[
+            {"type":"function","name":"spawn_agent"},{"type":"function","name":"wait_agent"}
+        ]}],
+        "client_metadata":{"x-codex-turn-metadata":r#"{"reasoning_effort":"ultra"}"#}
+    });
+    assert!(!accepts(&request));
+    runtime.set_official_codex_ultra_models(BTreeMap::from([(
+        model.to_owned(),
+        json!({"slug":model,"supported_reasoning_levels":[{"effort":"ultra"}],
+            "multi_agent_version":"v2","multi_agent_reasoning_effort":"xhigh"}),
+    )]));
+    for (levels, fixed, ultra) in [
+        (&["xhigh"][..], true, false),
+        (&["max"][..], false, false),
+        (&["xhigh", "max"][..], true, true),
+    ] {
+        runtime
+            .set_model_reasoning_allowed_levels(BTreeMap::from([(
+                "group:openai".into(),
+                levels.iter().copied().map(str::to_owned).collect(),
+            )]))
+            .unwrap();
+        for (marker, expected) in [("xhigh", fixed), ("ultra", ultra)] {
+            request["client_metadata"] = json!({
+                "x-codex-turn-metadata": json!({"reasoning_effort":marker}).to_string()
+            });
+            assert_eq!(accepts(&request), expected, "{levels:?} {marker}");
+        }
+    }
+    request["reasoning"]["effort"] = json!("max");
+    assert!(
+        !accepts(&request),
+        "Ultra must use this card's XHigh override"
+    );
+}
+
+#[test]
 fn source_output_limits_filter_only_the_owning_route_before_execution() {
     let mut small = source(Some((
         CapabilityStatus::Declared,
@@ -376,6 +519,7 @@ fn source_output_limits_filter_only_the_owning_route_before_execution() {
             model: "glm-test",
             client: WireApi::Responses,
             request: &request,
+            dialog: None,
             message_thread: None,
             stream,
             tier_policy: &policy,
@@ -409,6 +553,7 @@ fn reasoning_conflicts_reject_controls_but_preserve_native_provider_defaults() {
             model: "glm-test",
             client: WireApi::Responses,
             request: &request,
+            dialog: None,
             message_thread: None,
             stream: false,
             tier_policy: &policy,
@@ -519,6 +664,7 @@ fn admitted(runtime: &GatewayRuntime, request: &Value, stream: bool) -> Vec<Exec
         model: "glm-test",
         client: WireApi::Responses,
         request,
+        dialog: None,
         message_thread: None,
         stream,
         tier_policy: &tier_policy,

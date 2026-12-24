@@ -135,12 +135,15 @@ fn quota_exhaustion_scope_is_global_without_a_global_body_hint() {
 
 #[test]
 fn websocket_lifetime_is_not_account_quota() {
-    let hint = cooldown::rate_limit_body_hint_at(
-        br#"{"error":{"code":"websocket_connection_limit_reached"}}"#,
-        UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-    );
+    let body = br#"{"error":{"code":"websocket_connection_limit_reached"}}"#;
+    let hint =
+        cooldown::rate_limit_body_hint_at(body, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
     assert!(!hint.global);
     let category = crate::error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT;
+    assert_eq!(
+        classify_upstream_error(StatusCode::TOO_MANY_REQUESTS, Some(body)).category,
+        category
+    );
     assert!(!failure_category_requires_cooldown(category));
     assert!(!retryable_failure(StatusCode::BAD_REQUEST, category, false));
 }

@@ -5,11 +5,9 @@ pub(super) use super::super::super::continuation::{
 pub(super) use super::super::super::errors::{
     AttemptFailure, RejectionBody, api_error, apply_failure_state, can_retry_http_rejection,
     classify_route_rejection, cooldown_error, failure_category_is_request_terminal,
-    failure_category_requires_cooldown, previous_response_not_found,
-    previous_response_requires_websocket, prompt_cache_write_rejected,
-    recoverable_response_affinity_miss, recoverable_response_model_switch,
-    responses_function_call_output_has_invalid_call_id, retryable_route_failure,
-    retryable_route_status, settle_route_failure, transport_forbids_fallback,
+    failure_category_requires_cooldown, prompt_cache_write_rejected,
+    recoverable_response_affinity_miss, recoverable_response_model_switch, retryable_route_status,
+    settle_route_failure, transport_forbids_fallback,
 };
 pub(super) use super::super::super::now_ms;
 pub(super) use super::super::super::request::{

@@ -21,12 +21,15 @@ impl AuthorizedLease {
             .unwrap();
         let budget = SharedRequestBudget::for_incoming_request(3);
         let lease = runtime
-            .select_and_reserve_with_budget(
-                &key,
-                "gpt-test",
-                &[WireApi::Responses],
-                &Default::default(),
-                (None, None),
+            .select_and_reserve_route(
+                AdmissionRoute::text(
+                    &key,
+                    "gpt-test",
+                    &[WireApi::Responses],
+                    &Default::default(),
+                    None,
+                ),
+                None,
                 crate::unix_time_ms(),
                 &budget,
             )

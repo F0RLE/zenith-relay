@@ -1,3 +1,4 @@
+use crate::protocol::client_metadata::correlation_header;
 use crate::runtime::CodexTurnStateScope;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
@@ -15,17 +16,9 @@ const SESSION_HEADERS: &[&str] = &[
 ];
 
 fn client_session_id(headers: &HeaderMap) -> Option<&str> {
-    SESSION_HEADERS.iter().find_map(|header_name| {
-        let mut values = headers.get_all(*header_name).iter();
-        let session_id = values.next()?.to_str().ok()?.trim();
-        if values.next().is_some() {
-            return None;
-        }
-        (!session_id.is_empty()
-            && session_id.len() <= 256
-            && !session_id.chars().any(char::is_control))
-        .then_some(session_id)
-    })
+    SESSION_HEADERS
+        .iter()
+        .find_map(|header_name| correlation_header(headers, header_name))
 }
 
 pub(super) fn request_scope<'a>(

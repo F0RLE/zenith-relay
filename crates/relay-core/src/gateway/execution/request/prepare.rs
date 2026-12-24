@@ -1,11 +1,15 @@
 use super::super::super::request::ServiceTierPolicy;
+use super::super::basis_points::discovery::native::CatalogRequest;
 use super::super::compatibility::basis_points_admission_error;
 use super::super::preparation::{PreparationError, encode_body};
 use super::super::state::RetryState;
-use super::super::transport_policy::{prepare_siwc_body, responses_lite_header};
+use super::super::transport_policy::{
+    prepare_siwc_body, prepare_siwc_compaction, responses_lite_header,
+};
 use super::prelude::*;
 use crate::protocol::BridgedCompaction;
 use crate::runtime::{ExecutorRoute, RouteAttemptContext};
+use crate::scheduler::rotation::SharedRequestBudget;
 use crate::usage::{RequestPreparationDiagnostics, ToolUseDiagnostics};
 
 pub(super) struct PreparedRequestAttempt {
@@ -21,7 +25,7 @@ pub(super) struct PreparedRequestAttempt {
     pub(super) summarize: bool,
     pub(super) adapter_request: PreparedAdapterRequest,
     pub(super) basis_points_request: Option<super::super::basis_points::PreparedClientRequest>,
-    pub(super) siwc_catalog_request: Option<Value>,
+    pub(super) siwc_catalog_request: Option<CatalogRequest>,
     pub(super) reasoning_effort: ReasoningEffortDiagnostics,
     pub(super) adapter_is_passthrough: bool,
     /// BPS is encoded only after catalog preparation and image resolution.
@@ -43,6 +47,7 @@ pub(super) struct RequestPrepareInput<'a> {
     pub(super) tool_policy: &'a mut RequestToolPolicy,
     pub(super) candidate_id: &'a str,
     pub(super) attempt: RouteAttemptContext,
+    pub(super) budget: &'a SharedRequestBudget,
     pub(super) retry: &'a mut RetryState,
 }
 
@@ -65,6 +70,7 @@ pub(super) fn prepare_request_attempt(
         tool_policy,
         candidate_id,
         attempt,
+        budget,
         retry,
     } = request_prepare_input;
     let RetryState {
@@ -91,6 +97,12 @@ pub(super) fn prepare_request_attempt(
     let previous_continuation = load_prepared_continuation(runtime, &route, &key.id, request)
         .map_err(PreparationError::Reject)?;
     let client_stream = stream;
+    // Never mutate the original: another candidate may support the search tool.
+    let adjusted = route
+        .profile_request(request)
+        .map_err(|error| PreparationError::skip(error, last_adapter_error))?;
+    let filtered = crate::gateway::request::profile::filtered_count(request, &adjusted);
+    let request = adjusted.as_ref();
     let compaction_plan =
         prepare_attempt_compaction(client_wire_api, &route, request, last_adapter_error)?;
     let should_summarize = compaction_plan.summarize();
@@ -119,22 +131,41 @@ pub(super) fn prepare_request_attempt(
             resolved_model,
             route.attempt.client_context_id.as_deref(),
         );
+    }
+    if account_route {
         runtime.apply_request_timezone(candidate_id, adapter_request.upstream_body_mut());
     }
-    tool_policy.capture_forwarded_catalog(adapter_request.upstream_body());
-    let siwc_catalog_request = (siwc_route
-        && !should_summarize
-        && super::super::basis_points::discovery::native::eligible(
-            adapter_request.upstream_body(),
-        ))
-    .then(|| adapter_request.upstream_body().clone());
+    let siwc_catalog_request = if siwc_route && !should_summarize {
+        // Include the hosted clock before discovery snapshots the root tools.
+        if client_wire_api == WireApi::Responses
+            && crate::gateway::request::prepare_siwc_codex_persistent(
+                adapter_request.upstream_body_mut(),
+                &source_model,
+            )
+        {
+            runtime.bind_siwc_persistent(&mut route);
+        }
+        CatalogRequest::select(adapter_request.upstream_body(), budget)
+    } else {
+        None
+    };
+    if !siwc_route {
+        tool_policy.capture_forwarded_catalog(adapter_request.upstream_body());
+    }
     let mut preparation = RequestPreparationDiagnostics::default();
+    if route.diagnostics_enabled
+        && let PreparedAdapterRequest::Translated { request } = &adapter_request
+    {
+        preparation.conversion = Some(request.diagnostics());
+    }
     if siwc_route {
+        preparation.siwc_summary = route.diagnostics_enabled.then_some(should_summarize);
         preparation.siwc_output_limit_omitted = prepare_siwc_body(
             adapter_request.upstream_body_mut(),
+            &mut route,
             &key.id,
             resolved_model,
-            route.attempt.client_context_id.as_deref(),
+            should_summarize.then_some(budget),
         )
         .map_err(|error| {
             if error.parameter() == Some("previous_response_id") {
@@ -143,6 +174,9 @@ pub(super) fn prepare_request_attempt(
                 PreparationError::from_adapter(error, last_adapter_error)
             }
         })?;
+        if siwc_catalog_request.is_none() {
+            tool_policy.capture_forwarded_catalog(adapter_request.upstream_body());
+        }
     }
     let basis_points_request = if basis_points_route {
         let original = rewrite_basis_points_body(
@@ -171,11 +205,17 @@ pub(super) fn prepare_request_attempt(
         )
     };
     let adapter_is_passthrough = adapter_request.is_passthrough();
-    tool_policy.observe_cache_context(runtime, &mut route, adapter_request.upstream_body_mut());
-    let request_body = (!basis_points_route)
-        .then(|| encode_body(adapter_request.upstream_body()))
-        .transpose()?;
-    let tool_use = tool_policy.diagnostics.clone();
+    // Discovery observes and encodes the final wire body at dispatch.
+    let request_body = if siwc_catalog_request.is_none() {
+        tool_policy.observe_cache_context(runtime, &mut route, adapter_request.upstream_body_mut());
+        (!basis_points_route)
+            .then(|| encode_body(adapter_request.upstream_body()))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut tool_use = tool_policy.diagnostics.clone();
+    tool_use.filtered_tool_count = filtered;
     Ok(Box::new(PreparedRequestAttempt {
         preparation,
         route,
@@ -248,13 +288,12 @@ fn prepare_attempt_compaction(
     if client_wire_api != WireApi::Responses || (route.adapter.is_passthrough() && !siwc_route) {
         return Ok(BridgedCompaction::Unchanged);
     }
-    crate::protocol::prepare_bridged_compaction(request).map_err(|error| {
-        if siwc_route {
-            PreparationError::Reject(error)
-        } else {
-            PreparationError::from_adapter(error, last_adapter_error)
-        }
-    })
+    if siwc_route {
+        prepare_siwc_compaction(request).map_err(PreparationError::Reject)
+    } else {
+        crate::protocol::prepare_bridged_compaction(request)
+            .map_err(|error| PreparationError::from_adapter(error, last_adapter_error))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,9 +309,9 @@ fn translate_prepared_request(
     request_id: &str,
     last_adapter_error: &mut Option<AdapterError>,
 ) -> Result<PreparedAdapterRequest, PreparationError> {
-    let capabilities = runtime
-        .model_capabilities(source_model)
-        .for_route(route.route_capability.as_ref());
+    let capabilities = route
+        .projection(runtime.reference_catalog_snapshot().as_deref())
+        .capabilities;
     route
         .adapter
         .prepare_request_with_capabilities(

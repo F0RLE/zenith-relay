@@ -39,3 +39,13 @@ fn replay_model_validation_accepts_missing_metadata_snapshots_and_generated_mode
         assert_eq!(capture.finish(Some(response()), None), Some(response()));
     }
 }
+
+#[test]
+fn replay_rejects_embedded_failure_even_without_an_expected_model() {
+    let mut capture = NativeReplayCapture::default();
+    capture.validate_for_replay(
+        &json!({"type":"response.in_progress","body":{"error":{"code":"synthetic_failure"}}}),
+        None,
+    );
+    assert!(capture.finish(Some(response()), None).is_none());
+}

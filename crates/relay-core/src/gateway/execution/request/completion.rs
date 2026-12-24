@@ -103,6 +103,7 @@ pub(super) async fn complete_buffered_response(
     let CompletedResponseBody {
         original,
         json: completion_body,
+        buffer,
     } = match read_completed_body(
         upstream,
         CompletedBodyRead {
@@ -286,6 +287,7 @@ pub(super) async fn complete_buffered_response(
         response_headers,
         forwarded_headers,
         translated.wire,
+        buffer,
         account_route,
         adapter_is_passthrough,
     ))
@@ -296,19 +298,27 @@ fn buffered_client_response(
     response_headers: &HeaderMap,
     forwarded_headers: &HeaderMap,
     wire: ClientWireBody,
+    buffer: crate::gateway::buffers::Charge,
     account_route: bool,
     adapter_is_passthrough: bool,
 ) -> Response<Body> {
     let account_headers = matches!(&wire, ClientWireBody::ResponsesStream(_))
         || (account_route && adapter_is_passthrough);
-    let mut response = match wire {
-        ClientWireBody::ResponsesStream(bytes) | ClientWireBody::CompactStream(bytes) => {
-            proxy_sse_response(status, response_headers, Body::from(bytes))
-        }
-        ClientWireBody::Json(bytes) if account_route || !adapter_is_passthrough => {
-            proxy_json_response(status, response_headers, Body::from(bytes))
-        }
-        ClientWireBody::Json(bytes) => proxy_response(status, response_headers, Body::from(bytes)),
+    let stream = !matches!(&wire, ClientWireBody::Json(_));
+    let bytes = match wire {
+        ClientWireBody::ResponsesStream(bytes)
+        | ClientWireBody::CompactStream(bytes)
+        | ClientWireBody::Json(bytes) => bytes,
+    };
+    let Ok(body) = buffer.into_body(bytes) else {
+        return crate::gateway::buffers::undeliverable();
+    };
+    let mut response = if stream {
+        proxy_sse_response(status, response_headers, body)
+    } else if account_route || !adapter_is_passthrough {
+        proxy_json_response(status, response_headers, body)
+    } else {
+        proxy_response(status, response_headers, body)
     };
     if account_headers {
         relay_account_response_header(forwarded_headers, response_headers, &mut response);

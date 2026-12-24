@@ -24,7 +24,7 @@ pub fn is_hosted_model_id(id: &str) -> bool {
     hosted_model_id(id, b"._:/-")
 }
 
-/// Hosted Messages and Gemini model IDs have no provider prefix or variant separator.
+/// Path segments and non-router Messages IDs have no provider prefix or variant separator.
 pub fn is_hosted_bare_model_id(id: &str) -> bool {
     hosted_model_id(id, b"._-")
 }

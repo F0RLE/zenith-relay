@@ -310,6 +310,54 @@ async fn generation_access_does_not_wait_for_a_slow_peer() {
 }
 
 #[tokio::test]
+async fn hosted_preflight_allows_cold_discovery_but_not_an_unlisted_model_or_a_peer() {
+    for allowed in [true, false] {
+        let listed = if allowed { "gpt-test" } else { "gpt-other" };
+        let server = AccessServer::start(json!([{"id":listed}]), false).await;
+        let runtime = Arc::new(retry_admission::pool_runtime(&server, 2, false).await);
+        let owner = "synthetic-account-0";
+        let peer = "synthetic-account-1";
+        let ready = |id| {
+            runtime.account_text_ready_for_secret(
+                "local-secret",
+                id,
+                "gpt-test",
+                crate::unix_time_ms(),
+            )
+        };
+        assert!(!ready(owner)); // A general pool key cannot authorize a bound dispatch.
+        assert!(runtime.update_key_scope(
+            "key-1",
+            CandidateScope {
+                account_ids: Some([owner.into()].into()),
+                ..CandidateScope::default()
+            },
+        ));
+        assert!(ready(owner));
+        assert!(!ready(peer));
+        assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 0);
+
+        let (base, task) = recovery::gateway(runtime.clone()).await;
+        let response = retry_admission::bounded_client()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .json(&json!({"model":"gpt-test","input":"Synthetic input"}))
+            .send()
+            .await
+            .unwrap();
+        task.abort();
+        assert_eq!(response.status().is_success(), allowed);
+        assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            server.state.generation_requests.load(Ordering::SeqCst),
+            usize::from(allowed)
+        );
+        assert!(runtime.fresh_basis_points_access(peer).is_none());
+        assert_eq!(ready(owner), allowed);
+    }
+}
+
+#[tokio::test]
 async fn generation_access_does_not_reuse_expired_permissions_after_denial() {
     let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
     let runtime = Arc::new(runtime(&server).await);

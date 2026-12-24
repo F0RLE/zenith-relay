@@ -10,9 +10,11 @@ mod selection;
 mod success;
 
 use super::super::continuation::prepare_response_continuation;
+use super::super::errors::cooldown_error;
 use super::super::now_ms;
 use super::super::request::{
-    AccountEndpoint, RequestToolPolicy, ServiceTierPolicy, client_request_identity, request_id,
+    AccountEndpoint, CodexCompactionIngress, RequestToolPolicy, ServiceTierPolicy,
+    client_request_identity, recover_siwc_codex_compaction, request_id,
 };
 use super::super::response::{UsageAttempt, attach_request_id, usage_event};
 use super::CandidateRecovery;
@@ -25,6 +27,7 @@ use crate::runtime::{
     AdmissionRoute, AuthenticatedKey, CandidateLease, ExecutorRoute, RouteAttemptContext,
 };
 use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
+use crate::usage::workload::CodexUsageTask;
 use crate::{ErrorOrigin, GatewayRuntime, UsageEvent, WireApi};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -54,12 +57,11 @@ pub(in crate::gateway) struct AccountExecution {
     /// Optional internal origin attached to the request's usage record.  This
     /// keeps scheduler-owned work distinguishable from customer traffic while
     /// preserving the same account execution and retry pipeline.
-    pub(in crate::gateway) request_origin: Option<&'static str>,
+    pub(in crate::gateway) request_origin: Option<&'static CodexUsageTask>,
 }
 
 struct ReturnedAccountAttempt<'a> {
     status: StatusCode,
-    bytes: Vec<u8>,
     endpoint: AccountEndpoint,
     runtime: &'a GatewayRuntime,
     lease: &'a CandidateLease,
@@ -79,7 +81,14 @@ pub(in crate::gateway) async fn execute_account_endpoint(
     let budget =
         SharedRequestBudget::for_incoming_request(context.runtime.request_dispatch_budget());
     let scope = context.runtime.track_request_usage(&request_id, &budget);
-    let mut response = execute_account_endpoint_inner(context, request_id.clone(), budget).await;
+    let wake = context.endpoint == AccountEndpoint::Wake;
+    let mut response =
+        execute_account_endpoint_inner(context, request_id.clone(), budget.clone()).await;
+    if wake && !response.status().is_success() && budget.dispatches() == 0 {
+        response
+            .extensions_mut()
+            .insert(super::super::WakeNotDispatched);
+    }
     attach_request_id(&mut response, &request_id);
     // Account-only endpoints collect upstream bodies before returning a response.
     scope.finish(response.status().as_u16(), false);
@@ -89,7 +98,7 @@ pub(in crate::gateway) async fn execute_account_endpoint(
 async fn execute_account_endpoint_inner(
     context: AccountExecution,
     request_id: String,
-    budget: SharedRequestBudget,
+    mut budget: SharedRequestBudget,
 ) -> Response<Body> {
     let started = std::time::Instant::now();
     let AccountExecution {
@@ -126,29 +135,37 @@ async fn execute_account_endpoint_inner(
         RequestToolPolicy::new(&runtime, &request)
     };
     let client_identity = client_request_identity(&client_headers, &request);
-    let client_context_id = client_identity.context_id;
+    let client_context_id = client_identity.context_id.as_deref();
     let rejection = RejectedRequest {
         request_id: &request_id,
         attempt: 0,
         local_key_id: &key.id,
         requested_model: &requested_model,
         resolved_model: Some(&resolved_model),
-        client_context_id: client_context_id.as_deref(),
+        client_context_id,
         wire_api: WireApi::Responses,
         transport: crate::UsageTransport::Http,
         service_tier: service_tier_policy.selected_tier(),
     };
-    let prompt_affinity_key = runtime.prompt_affinity_key(
-        &key.id,
-        &resolved_model,
-        request.get("prompt_cache_key").and_then(Value::as_str),
-        client_identity.affinity_id.as_deref(),
-    );
+    let prompt_affinity_key =
+        client_identity.prompt_affinity_key(&runtime, &key.id, &resolved_model, &request);
     let continuation =
         match prepare_response_continuation(&runtime, &key.id, &mut request, now_ms(), None) {
             Ok(continuation) => continuation,
             Err(()) => return rejection.respond_continuation(&runtime, started),
         };
+    if endpoint == AccountEndpoint::Compact
+        && let Err(error) = recover_siwc_codex_compaction(
+            &runtime,
+            &key,
+            &resolved_model,
+            &client_headers,
+            &mut request,
+            CodexCompactionIngress::AccountCompact,
+        )
+    {
+        return rejection.respond_adapter(&runtime, error, started);
+    }
     let mut state = AttemptState::from_prepared(continuation);
     // Account-only endpoints cannot manufacture another provider protocol.
     // Retained response/tool ownership may still keep an already-started chain.
@@ -174,17 +191,22 @@ async fn execute_account_endpoint_inner(
             Some(&request_id),
         );
     }
-    let account_only_exclusions = runtime.api_source_candidate_ids();
+    // The internal wake key already excludes every API source. Listing them
+    // as tried would turn its first dispatch into an ineligible retry wave.
+    let account_only_exclusions = if endpoint == AccountEndpoint::Wake {
+        Default::default()
+    } else {
+        runtime.api_source_candidate_ids()
+    };
     state.retry.tried = account_only_exclusions.clone();
     let operation = if endpoint == AccountEndpoint::Compact {
         RotationOperation::Compaction
     } else {
         RotationOperation::Text
     };
+    budget.reasoning = crate::gateway::request::latency_reasoning(&request, WireApi::Responses);
     loop {
-        budget.retain_input_bytes(crate::gateway::request_body::retained_request_bytes(
-            &request,
-        ));
+        crate::gateway::request_body::account_for_work(&mut budget, &request);
         budget.configure_retry_window(
             runtime.route_recovery_window_ms(),
             wait_for_candidate_availability && runtime.route_recovery_enabled(),
@@ -196,9 +218,16 @@ async fn execute_account_endpoint_inner(
         if endpoint != AccountEndpoint::Wake {
             state.continuation.repairs.try_quota_handoff(
                 &runtime,
-                &key,
-                (&resolved_model, &[WireApi::Responses]),
-                &state.retry.tried,
+                AdmissionRoute {
+                    key: &key,
+                    model: &resolved_model,
+                    protocols: &[WireApi::Responses],
+                    tried: &state.retry.tried,
+                    response_affinity: None,
+                    operation,
+                },
+                prompt_affinity_key.as_deref(),
+                &budget,
                 &mut state.continuation.ownership,
                 &mut request,
             );
@@ -216,18 +245,23 @@ async fn execute_account_endpoint_inner(
         retry_exclusions.extend(state.retry.preparation_exclusions.iter().cloned());
         let mut selection_exclusions = state.retry.tried.clone();
         selection_exclusions.extend(retry_exclusions.iter().cloned());
+        let recovery = CandidateRecovery {
+            runtime: &runtime,
+            key: &key,
+            resolved_model: &resolved_model,
+            protocols: &[WireApi::Responses],
+            operation,
+            exclusions: &retry_exclusions,
+            budget: &budget,
+        };
         let Some((selected_candidate, lease)) = runtime
-            .select_and_reserve_operation_with_budget(
-                &key,
-                &resolved_model,
-                &[WireApi::Responses],
-                &selection_exclusions,
-                (
+            .select_and_reserve_route(
+                recovery.route(
+                    &selection_exclusions,
                     state.continuation.ownership.affinity_key.as_deref(),
-                    prompt_affinity_key.as_deref(),
                 ),
+                prompt_affinity_key.as_deref(),
                 now_ms(),
-                operation,
                 &budget,
             )
             .await
@@ -239,15 +273,7 @@ async fn execute_account_endpoint_inner(
                 request: &mut request,
                 state: &mut state,
                 has_previous_response_id,
-                recovery: CandidateRecovery {
-                    runtime: &runtime,
-                    key: &key,
-                    resolved_model: &resolved_model,
-                    protocols: &[WireApi::Responses],
-                    operation,
-                    exclusions: &retry_exclusions,
-                    budget: &budget,
-                },
+                recovery,
                 has_preparation_error,
                 wait_for_candidate_availability,
             })
@@ -285,8 +311,9 @@ async fn execute_account_endpoint_inner(
                 selected_candidate.half_open_probe,
                 selected_candidate.diagnostics,
                 crate::UsageTransport::Http,
-                client_context_id.as_deref(),
+                client_context_id,
             ),
+            budget: &budget,
             retry: &mut state.retry,
         }) {
             Ok(prepared) => *prepared,
@@ -351,8 +378,10 @@ async fn execute_account_endpoint_inner(
             bps_catalog,
             route,
             status,
+            unproven_authorization,
             response_headers,
             bytes,
+            buffer,
             attempt,
             started,
             reasoning_effort,
@@ -380,7 +409,6 @@ async fn execute_account_endpoint_inner(
         }
         let response = ReturnedAccountAttempt {
             status,
-            bytes,
             endpoint,
             runtime: &runtime,
             lease: &lease,
@@ -393,14 +421,18 @@ async fn execute_account_endpoint_inner(
             event,
         };
         if !status.is_success() {
-            match handle_account_status_failure(AccountStatusFailureInput {
-                response,
-                request: &mut request,
-                resolved_model: &resolved_model,
-                response_affinity_hit,
-                has_previous_response_id,
-                state: &mut state,
-            }) {
+            match handle_account_status_failure(
+                AccountStatusFailureInput {
+                    response,
+                    unproven_authorization,
+                    request: &mut request,
+                    resolved_model: &resolved_model,
+                    response_affinity_hit,
+                    has_previous_response_id,
+                    state: &mut state,
+                },
+                &bytes,
+            ) {
                 AccountStatusFailure::Continue => continue,
                 AccountStatusFailure::Respond(response) => {
                     state.continuation.release_repair_owner(&runtime);
@@ -408,12 +440,16 @@ async fn execute_account_endpoint_inner(
                 }
             }
         }
-        let response = complete_account_response(AccountSuccessInput {
-            response,
-            bps_catalog,
-            request: &request,
-            prompt_affinity_key: prompt_affinity_key.as_deref(),
-        });
+        let response = complete_account_response(
+            AccountSuccessInput {
+                response,
+                buffer,
+                bps_catalog,
+                request: &request,
+                prompt_affinity_key: prompt_affinity_key.as_deref(),
+            },
+            bytes,
+        );
         state.continuation.release_repair_owner(&runtime);
         return response;
     }
@@ -430,18 +466,26 @@ async fn execute_account_endpoint_inner(
         }
         .respond_adapter(&runtime, error, started);
     }
-    finish_exhausted_request(
-        &runtime,
-        &budget,
-        AdmissionRoute {
-            key: &key,
-            model: &resolved_model,
-            protocols: &[WireApi::Responses],
-            tried: &account_only_exclusions,
-            response_affinity: state.continuation.ownership.affinity_key.as_deref(),
-            operation,
-        },
-        &state.retry,
-        &request_id,
-    )
+    let route = AdmissionRoute {
+        key: &key,
+        model: &resolved_model,
+        protocols: &[WireApi::Responses],
+        tried: &account_only_exclusions,
+        response_affinity: state.continuation.ownership.affinity_key.as_deref(),
+        operation,
+    };
+    if endpoint == AccountEndpoint::Wake
+        && budget.dispatches() == 0
+        && state.retry.last_failure.is_none()
+        && let Some((retry_at, reason)) = runtime.all_applicable_cooldown(route, now_ms())
+    {
+        return cooldown_error(
+            retry_at,
+            None,
+            reason,
+            ErrorOrigin::Relay,
+            Some(&request_id),
+        );
+    }
+    finish_exhausted_request(&runtime, &budget, route, &state.retry, &request_id)
 }

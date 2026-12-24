@@ -1,10 +1,14 @@
+use super::super::events::inspect_event;
 use super::super::*;
 use super::terminal::{finish_incomplete, finish_terminal};
 use super::{BridgeState, LiveBridge};
+use crate::gateway::errors::{EventEvidence, RejectionBody, UpstreamEvent};
+use crate::gateway::served_model::served_model_mismatch;
 
 pub(super) struct UpstreamPayload {
     delta: Option<crate::gateway::streaming::FastResponseDelta>,
     json: Option<Value>,
+    output: FrameOutput,
     terminal: EventTerminal,
 }
 
@@ -42,17 +46,33 @@ impl UpstreamPayload {
         } else {
             None
         };
-        let terminal = json.as_ref().map_or_else(
-            || EventTerminal {
+        let (output, terminal) = if let Some(payload) = json.as_ref() {
+            let (output, mut terminal) = inspect_event(payload);
+            if terminal.outcome == Some(TerminalOutcome::Failure)
+                && crate::strict_json::validate_slice(bytes).is_err()
+            {
+                terminal.error_category =
+                    Some(UpstreamEvent::new(payload).ambiguous_failure_category());
+                terminal.evidence = EventEvidence::Ambiguous;
+                terminal.body_hint = Default::default();
+                terminal.headers.clear();
+                terminal.deactivated_workspace = false;
+                terminal.status = None;
+                terminal.upstream_error = None;
+            }
+            (output, terminal)
+        } else {
+            let terminal = EventTerminal {
                 // A malformed frame is not proof of pre-execution rejection.
                 generation_evidence: startup,
                 ..EventTerminal::default()
-            },
-            event_terminal,
-        );
+            };
+            (FrameOutput::default(), terminal)
+        };
         Self {
             delta,
             json,
+            output,
             terminal,
         }
     }
@@ -77,15 +97,17 @@ impl UpstreamPayload {
         self.json.as_ref().is_some_and(|payload| {
             let kind = payload.get("type").and_then(Value::as_str);
             kind == Some("response.incomplete")
-                && is_empty_responses_terminal(payload, has_semantic_output(payload, kind), 0)
+                && is_empty_responses_terminal(payload, self.output.semantic, 0)
         })
     }
 
     fn serves_rejected_model(&self, expected: &str) -> bool {
         self.delta.is_none()
-            && self.json.as_ref().is_some_and(|payload| {
-                crate::gateway::streaming::served_model_is_rejected(payload, expected)
-            })
+            && !self.terminal.payload_failure
+            && self
+                .json
+                .as_ref()
+                .is_some_and(|payload| served_model_mismatch(payload, expected))
     }
 
     fn is_response(&self) -> bool {
@@ -98,19 +120,26 @@ impl UpstreamPayload {
                 .is_some_and(|event_type| event_type.starts_with("response."))
     }
 
+    fn visible_output(&self) -> bool {
+        // A reconnect must not replay unknown or malformed frames seen by the client.
+        self.delta.is_some()
+            || self
+                .json
+                .as_ref()
+                .is_none_or(|payload| visible_output_value(payload, Some(self.output)))
+    }
+
     pub(super) fn observe(self, state: &mut BridgeState) -> ObservedPayload {
         let delivery = DeliveryPolicy {
             model_mismatch: state.in_flight.as_ref().is_some_and(|in_flight| {
                 in_flight.route.account_id.is_some()
                     && self.serves_rejected_model(&in_flight.route.source_model)
             }),
-            // A reconnect must not replay unknown or malformed frames seen by the client.
-            visible_output: self.delta.is_some()
-                || self.json.as_ref().is_none_or(semantic_output_value),
+            visible_output: self.visible_output(),
         };
         match (&self.delta, &self.json) {
             (Some(delta), _) => record_fast_response_delta(state, delta),
-            (None, Some(payload)) => observe_parsed_event(payload, state),
+            (None, Some(payload)) => observe_parsed_event(payload, self.output, state),
             (None, None) => {
                 if let Some(in_flight) = state.in_flight.as_mut() {
                     in_flight.native_replay_capture.mark_unmaterialized();
@@ -137,6 +166,16 @@ impl UpstreamPayload {
 impl ObservedPayload {
     pub(super) fn terminal(&self) -> &EventTerminal {
         self.payload.terminal()
+    }
+
+    pub(super) fn rejection_body<'a>(&'a self, bytes: &'a [u8]) -> Option<RejectionBody<'a>> {
+        if self.terminal().outcome != Some(TerminalOutcome::Failure) {
+            return None;
+        }
+        self.payload
+            .json
+            .as_ref()
+            .map(|json| RejectionBody::from_json(bytes, json))
     }
 
     pub(super) fn into_terminal(mut self) -> EventTerminal {
@@ -166,8 +205,14 @@ impl ObservedPayload {
             delivery,
         } = self;
         let terminal = payload.take_forward_terminal();
-        let replacement =
-            prefix_websocket_error_payload(payload, &terminal, bridge.bridge_state.upstream_origin);
+        let state = &bridge.bridge_state;
+        let replacement = prefix_websocket_error_payload(
+            payload,
+            &terminal,
+            state.upstream_origin,
+            state.request_id(),
+            state.request_stream_id(),
+        );
         let message = match (message, replacement) {
             (Message::Text(text), Some(bytes)) => {
                 Message::Text(String::from_utf8(bytes).map_or(text, Into::into))
@@ -224,7 +269,18 @@ fn prefix_websocket_error_payload(
     payload: UpstreamPayload,
     terminal: &EventTerminal,
     origin: crate::ErrorOrigin,
+    request_id: Option<&str>,
+    stream_id: Option<&str>,
 ) -> Option<Vec<u8>> {
+    if terminal.evidence == EventEvidence::Ambiguous {
+        let failure = GatewayFailure::classified(
+            StatusCode::BAD_GATEWAY,
+            error_codes::STREAM_INVALID,
+            origin,
+        );
+        let event = super::super::failure::gateway_error_event(&failure, request_id, stream_id);
+        return Some(event.to_string().into_bytes());
+    }
     if !matches!(
         terminal.outcome,
         Some(TerminalOutcome::Failure | TerminalOutcome::Incomplete)
@@ -313,50 +369,62 @@ fn record_fast_response_delta(
     }
 }
 
-pub(in crate::gateway::websocket) fn semantic_output_payload(upstream_frame: &[u8]) -> bool {
-    let Ok(event_payload) = serde_json::from_slice::<Value>(upstream_frame) else {
-        return true;
-    };
-    semantic_output_value(&event_payload)
+#[cfg(test)]
+pub(in crate::gateway::websocket) fn visible_output_payload(upstream_frame: &[u8]) -> bool {
+    UpstreamPayload::parse(upstream_frame).visible_output()
 }
 
-pub(in crate::gateway::websocket) fn semantic_output_value(event_payload: &Value) -> bool {
+pub(in crate::gateway::websocket) fn visible_output_value(
+    event_payload: &Value,
+    output: Option<FrameOutput>,
+) -> bool {
     let event_type = event_payload.get("type").and_then(Value::as_str);
-    if has_semantic_output(event_payload, event_type) {
-        return true;
-    }
-    // Compaction and known lifecycle notifications are setup/state. A future
-    // event is safer to classify as visible than to replay it to a client.
-    !is_known_non_output_event(event_payload, event_type)
+    let output = output.unwrap_or_else(|| FrameOutput::classify(event_payload, event_type));
+    // Unknown events remain visible for replay safety, not for timing.
+    output.semantic
+        || !output.compaction
+            && !matches!(
+                event_type,
+                Some(
+                    "response.created"
+                        | "response.in_progress"
+                        | "response.queued"
+                        | "codex.rate_limits"
+                        | "codex.response.metadata"
+                )
+            )
 }
 
 pub(super) fn observe_upstream_timing(upstream_frame: &[u8], state: &mut BridgeState) {
-    if let Ok(payload) = serde_json::from_slice::<Value>(upstream_frame) {
-        observe_parsed_event(&payload, state);
+    if let Ok(payload) = serde_json::from_slice::<Value>(upstream_frame)
+        && payload["type"] == "responsesapi.websocket_timing"
+        && let Some(in_flight) = state.in_flight.as_mut()
+    {
+        observe_timing_notification(&payload, in_flight);
     }
 }
 
-fn observe_parsed_event(event_payload: &Value, state: &mut BridgeState) {
+fn observe_timing_notification(payload: &Value, in_flight: &mut super::InFlight) {
+    if in_flight.route.account_id.is_some()
+        && in_flight.route.account_transport == crate::runtime::AccountTransport::NativeResponses
+        && crate::runtime::catalog_hints::native_codex_responses_url(&in_flight.route.upstream_url)
+        && let Some(transport) = in_flight
+            .event
+            .routing
+            .as_mut()
+            .and_then(|routing| routing.transport.as_mut())
+    {
+        transport.observe_codex_server_timing(payload, in_flight.response_id.as_deref());
+    }
+}
+
+fn observe_parsed_event(event_payload: &Value, output: FrameOutput, state: &mut BridgeState) {
     let event_type = event_payload.get("type").and_then(Value::as_str);
     if let Some(in_flight) = state.in_flight.as_mut() {
         // A timing notification is not a response event. In particular, a late
         // notification must never replace the active response's identity.
         if event_type == Some("responsesapi.websocket_timing") {
-            if in_flight.route.account_id.is_some()
-                && in_flight.route.account_transport
-                    == crate::runtime::AccountTransport::NativeResponses
-                && crate::runtime::catalog_hints::native_codex_responses_url(
-                    &in_flight.route.upstream_url,
-                )
-                && let Some(transport) = in_flight
-                    .event
-                    .routing
-                    .as_mut()
-                    .and_then(|routing| routing.transport.as_mut())
-            {
-                transport
-                    .observe_codex_server_timing(event_payload, in_flight.response_id.as_deref());
-            }
+            observe_timing_notification(event_payload, in_flight);
             return;
         }
         if let Some(transport) = in_flight
@@ -373,7 +441,9 @@ fn observe_parsed_event(event_payload: &Value, state: &mut BridgeState) {
                     in_flight.started.elapsed().as_millis() as u64,
                 );
         }
-        in_flight.native_replay_capture.observe(event_payload);
+        in_flight
+            .native_replay_capture
+            .observe_event(event_payload, Some(output));
         in_flight
             .tool_call_capture
             .observe(event_payload, WireApi::Responses);
@@ -382,7 +452,7 @@ fn observe_parsed_event(event_payload: &Value, state: &mut BridgeState) {
             .tool_use
             .observe_stream_payload(event_payload);
         in_flight.event.observe_response_metadata(event_payload);
-        if has_output_delta(event_payload, event_type) && in_flight.event.ttft_ms.is_none() {
+        if output.delta && in_flight.event.ttft_ms.is_none() {
             in_flight.event.ttft_ms = Some(in_flight.started.elapsed().as_millis() as u64);
         }
         apply_stream_usage(

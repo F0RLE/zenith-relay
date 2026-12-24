@@ -86,6 +86,45 @@ async fn bootstrap_preserves_a_json_refusal_instead_of_hiding_it_as_incomplete()
 }
 
 #[tokio::test]
+async fn json_bootstrap_uses_its_own_event_type_and_keeps_header_ids_in_diagnostics() {
+    use reqwest::ResponseBuilderExt;
+
+    const REQUEST_ID: &str = "req_synthetic_header";
+    for (field, category) in [
+        ("event_type", error_codes::STREAM_INCOMPLETE),
+        ("type", error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED),
+    ] {
+        let mut payload = json!({"code":"budget_reached","message":"Synthetic session budget"});
+        payload[field] = json!("error");
+        let upstream = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("x-request-id", REQUEST_ID)
+            .url("http://127.0.0.1/v1/responses".parse().unwrap())
+            .body(reqwest::Body::from(payload.to_string()))
+            .unwrap()
+            .into();
+        let failure = bootstrap_stream(upstream, None).await.err().unwrap();
+        assert_eq!(failure.failure.category, category);
+        if field == "type" {
+            assert_eq!(failure.failure.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                failure.failure.execution,
+                crate::scheduler::rotation::ExecutionObservation::unknown()
+            );
+            let details = failure.upstream_error.unwrap();
+            assert_eq!(details.http_status, Some(200));
+            assert_eq!(details.request_id.as_deref(), Some(REQUEST_ID));
+            assert_eq!(
+                failure.preserved.unwrap().message,
+                "Synthetic session budget"
+            );
+        } else {
+            assert!(failure.preserved.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn bootstrap_eof_diagnostics_never_persist_unframed_provider_content() {
     for body in [
         "",
@@ -115,14 +154,17 @@ async fn bootstrap_eof_diagnostics_never_persist_unframed_provider_content() {
 
 #[tokio::test]
 async fn siwc_websocket_bootstrap_keeps_transport_cause_without_authorizing_retry() {
-    use crate::runtime::siwc_socket::SiwcStreamError;
+    use crate::usage::WebsocketStreamFailure;
     use reqwest::ResponseBuilderExt;
 
     const PROGRESS: &[u8] = b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"synthetic-private-id\",\"usage\":{\"output_tokens\":1}}}\n\n";
-    for (cause, label) in [
-        (SiwcStreamError::PeerClosed, "close_before_terminal"),
-        (SiwcStreamError::InvalidJson, "invalid_event_json"),
-        (SiwcStreamError::ResponseIdChanged, "response_id_changed"),
+    for cause in [
+        WebsocketStreamFailure::CloseBeforeTerminal,
+        WebsocketStreamFailure::EofBeforeTerminal,
+        WebsocketStreamFailure::ReadFailed,
+        WebsocketStreamFailure::HeartbeatTimeout,
+        WebsocketStreamFailure::InvalidEventJson,
+        WebsocketStreamFailure::ResponseIdChanged,
     ] {
         let upstream = axum::http::Response::builder()
             .header("content-type", "text/event-stream")
@@ -140,9 +182,64 @@ async fn siwc_websocket_bootstrap_keeps_transport_cause_without_authorizing_retr
         );
         assert_eq!(failure.partial_body, PROGRESS);
         let details = failure.upstream_error.unwrap();
+        assert_eq!(details.websocket_stream_failure, Some(cause));
         let message = details.message.unwrap();
-        assert!(message.ends_with(&format!("siwc={label}")), "{message}");
+        assert!(message.ends_with(&format!("siwc={cause}")), "{message}");
+        assert_eq!(
+            message.contains("timeout=true"),
+            cause == WebsocketStreamFailure::HeartbeatTimeout
+        );
         assert!(!message.contains("synthetic-private"));
+    }
+}
+
+#[tokio::test]
+async fn observed_socket_details_survive_storage_without_granting_replay() {
+    use crate::usage::{UpstreamErrorDetails, WebsocketStreamDetail, WebsocketStreamFailure};
+    use reqwest::ResponseBuilderExt;
+
+    for detail in [
+        WebsocketStreamDetail::ReadReset,
+        WebsocketStreamDetail::ReadTimeout,
+        WebsocketStreamDetail::close(1012),
+        WebsocketStreamDetail::close(4123),
+    ] {
+        let interrupted = stream::iter([Err::<Bytes, _>(detail)]);
+        let upstream = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .url("http://127.0.0.1/v1/responses".parse().unwrap())
+            .body(reqwest::Body::wrap_stream(interrupted))
+            .unwrap()
+            .into();
+        let failure = bootstrap_stream(upstream, None).await.err().unwrap();
+        let public = failure.failure.message;
+        assert!(!public.contains("timeout="));
+        assert!(!public.contains("4123"));
+        assert_eq!(
+            public.contains("restart"),
+            detail == WebsocketStreamDetail::CloseRestart
+        );
+        assert_eq!(
+            public.contains("timed out"),
+            detail == WebsocketStreamDetail::ReadTimeout
+        );
+        assert_eq!(
+            failure.failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Unknown
+        );
+        let error = failure.upstream_error.unwrap().sanitized();
+        let mut stored = serde_json::to_value(&error).unwrap();
+        assert!(!stored.to_string().contains("4123"));
+        assert_eq!(error.websocket_stream_failure, Some(detail.failure()));
+        assert_eq!(error.websocket_stream_detail, Some(detail));
+        assert_eq!(UpstreamErrorDetails::from(stored.clone()), error);
+        let foreign = UpstreamErrorDetails::from_value(None, &stored);
+        assert_eq!(foreign.websocket_stream_detail, None);
+        stored["websocketStreamFailure"] = json!(WebsocketStreamFailure::InvalidEventJson);
+        assert_eq!(
+            UpstreamErrorDetails::from(stored).websocket_stream_detail,
+            None
+        );
     }
 }
 

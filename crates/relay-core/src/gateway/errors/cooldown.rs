@@ -98,6 +98,7 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
     // A relayed ChatGPT subscription reset is not the API key's own quota window.
     let relayed_subscription = status == StatusCode::TOO_MANY_REQUESTS
         && hint.chatgpt_subscription
+        && error_codes::ProviderLimit::for_category(category).is_none()
         && !runtime.is_chatgpt_account(candidate_id);
     let category = if relayed_subscription {
         error_codes::UPSTREAM_RATE_LIMITED
@@ -141,15 +142,25 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
     } else {
         "*"
     };
-    let fallback = if scope == "*"
+    let transient_forbidden = category == error_codes::UPSTREAM_EDGE_CHALLENGE
+        || status == StatusCode::FORBIDDEN
+            && matches!(
+                category,
+                error_codes::UPSTREAM_FORBIDDEN | error_codes::UPSTREAM_STATUS
+            );
+    let fallback = if transient_forbidden {
+        TRANSIENT_FORBIDDEN_COOLDOWN_MS
+    } else if scope == "*"
         && matches!(
             status,
             StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN
         )
+        || error_codes::ProviderLimit::for_category(category).is_some()
         || matches!(
             category,
             error_codes::UPSTREAM_QUOTA_EXHAUSTED | error_codes::UPSTREAM_ROUTE_DEGRADED
-        ) {
+        )
+    {
         MAX_RATE_LIMIT_COOLDOWN_MS
     } else if status == StatusCode::TOO_MANY_REQUESTS {
         if basis_points_rate_limit {
@@ -170,6 +181,17 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
     }
     if basis_points_model_permission {
         duration_ms = duration_ms.max(30 * 60 * 1_000);
+    }
+    // SIWC owns its short transient retry backoff for an explicit temporary
+    // rejection; a behavior-wide cooldown would park that retry behind it.
+    let siwc_transient_retry =
+        runtime.is_siwc_account(candidate_id) && hint.explicit_transient_rejection;
+    if reason.is_rate_limit()
+        && provider_clock.is_none()
+        && !siwc_transient_retry
+        && let Some(behavior) = runtime.candidate_behavior(candidate_id)
+    {
+        duration_ms = duration_ms.max(behavior.cooldown_ms);
     }
     let retry_at_ms = now.saturating_add(source_cooldown_ms(
         duration_ms,
@@ -200,10 +222,12 @@ pub(crate) fn current_failure_state(
 }
 
 pub(super) fn rate_limit_scope<'a>(category: &str, global_hint: bool, model: &'a str) -> &'a str {
-    if global_hint || category == error_codes::UPSTREAM_QUOTA_EXHAUSTED {
-        "*"
-    } else {
-        model
+    use error_codes::ProviderLimit;
+    match ProviderLimit::for_category(category) {
+        Some(ProviderLimit::Daily | ProviderLimit::Quota) => model,
+        Some(_) => "*",
+        None if global_hint || category == error_codes::UPSTREAM_QUOTA_EXHAUSTED => "*",
+        None => model,
     }
 }
 
@@ -212,7 +236,16 @@ pub(crate) fn failure_cooldown_reason(
     category: &str,
     explicit_retry_after: bool,
 ) -> CooldownReason {
+    if category == error_codes::UPSTREAM_BILLING_ERROR {
+        return CooldownReason::Billing;
+    }
+    if category == error_codes::UPSTREAM_INSUFFICIENT_BALANCE {
+        return CooldownReason::InsufficientBalance;
+    }
     if status == StatusCode::TOO_MANY_REQUESTS {
+        if let Some(limit) = error_codes::ProviderLimit::for_category(category) {
+            return CooldownReason::ProviderLimit(limit);
+        }
         return if category == error_codes::UPSTREAM_QUOTA_EXHAUSTED {
             CooldownReason::QuotaExhausted
         } else {
@@ -237,6 +270,7 @@ pub(crate) fn failure_cooldown_reason(
                 | error_codes::UPSTREAM_ROUTE_DEGRADED
                 | error_codes::UPSTREAM_MODEL_CAPACITY
                 | error_codes::UPSTREAM_CANDIDATE_REJECTED
+                | error_codes::UPSTREAM_EDGE_CHALLENGE
                 | error_codes::IMAGE_GENERATION_NOT_ENABLED
         )
     {

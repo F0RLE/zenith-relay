@@ -31,6 +31,37 @@ fn native_runtime(source: RuntimeSource) -> GatewayRuntime {
     .unwrap()
 }
 
+#[test]
+fn hosted_builds_only_the_qualified_wire_while_local_keeps_the_shared_adapters() {
+    for wire in WireApi::ALL_NATIVE {
+        let mut provider = source("qualified", "fixture-key", &["fixture-model"]);
+        provider.wire_api = wire;
+        let hosted = GatewayRuntime::hosted_text_source(provider.clone()).unwrap();
+        let bindings = hosted.source_state.sources["qualified"]
+            .connector
+            .protocol_bindings();
+        assert_eq!(bindings.len(), 1, "{wire:?}");
+        assert_eq!(bindings[0].wire_api, wire);
+        assert_eq!(bindings[0].adapter, SourceAdapter::Native);
+        assert_eq!(bindings[0].model_ids, provider.models);
+
+        let mut local = RuntimeSource::unrestricted(provider);
+        local.protocol_config.endpoint_hint = Some(wire);
+        let runtime = native_runtime(local);
+        let bindings = runtime.source_state.sources["qualified"]
+            .connector
+            .protocol_bindings();
+        for client in WireApi::ALL_NATIVE {
+            let adapter = SourceAdapter::between(client, wire).unwrap();
+            assert!(
+                bindings
+                    .iter()
+                    .any(|b| b.wire_api == client && b.adapter == adapter)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn source_projections_keep_the_selected_upstreams_evidence_and_credentials() {
     let mut configured =
@@ -129,6 +160,66 @@ fn discovery_only_connector_cannot_act_as_a_candidate() {
         ),
         Err(ExecutorPrepareError::Authentication)
     ));
+}
+
+#[test]
+fn prepared_sources_keep_their_routes_when_the_reference_catalog_changes() {
+    use crate::model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogHandle};
+
+    let catalog = ModelMetadataCatalogHandle::new(ModelMetadataCatalog::empty());
+    let configured = RuntimeSource::unrestricted(source(
+        "prepared-source",
+        "synthetic-source-key",
+        &["sonnet-test"],
+    ));
+    let prepared = configured
+        .clone()
+        .prepare(Some(&catalog.snapshot()))
+        .unwrap();
+    assert!(prepared.is_routable());
+
+    catalog.replace(native_catalog());
+    assert!(
+        !configured
+            .prepare(Some(&catalog.snapshot()))
+            .unwrap()
+            .is_routable()
+    );
+    let mut local_key = RuntimeLocalKey::unrestricted(key("key", "synthetic-local"));
+    local_key.source_ids = Some(vec!["prepared-source".into()]);
+    let runtime = GatewayRuntime::from_mixed_pool_allow_unroutable(
+        vec![prepared],
+        Vec::new(),
+        vec![local_key.into()],
+        RuntimeChatGptAuth {
+            token_authority: Arc::new(TokenAuthority::new(1).unwrap()),
+            refresh_adapter: Arc::new(NeverRefresh),
+            persistence_adapter: Arc::new(NoopPersistence),
+            refresh_skew_ms: 60_000,
+            agent_identities: HashMap::new(),
+        },
+        GatewayRuntimeOptions {
+            model_metadata_catalog: Some(catalog),
+            ..Default::default()
+        },
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.visible_models_for_secret("synthetic-local", &[WireApi::Responses], 1),
+        ["sonnet-test"]
+    );
+    let route = runtime
+        .executor_route(
+            "prepared-source",
+            "sonnet-test",
+            &CandidateScope::default(),
+            &[WireApi::Responses],
+            false,
+        )
+        .unwrap();
+    assert_eq!(route.adapter, SourceAdapter::Native);
+    assert_eq!(route.upstream_url.path(), "/v1/responses");
 }
 
 #[test]

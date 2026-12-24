@@ -1,13 +1,21 @@
 use super::failure::zenith_gateway_invalid_request_value;
 use super::{RejectionBody, upstream_failure_message};
 use crate::error_codes;
+use crate::failure_policy::limits::{exhausted_balance, turn_rate_limited};
+pub(in crate::gateway) use crate::failure_policy::limits::{google_retry_ms, limit_category};
+pub(super) use crate::failure_policy::limits::{
+    limit_code, primary_error_envelope, session_budget_exceeded,
+};
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
 mod scoped;
+mod service;
 mod siwc;
 mod terminal;
 mod text;
+pub(in crate::gateway) use service::event_service_category;
+pub(super) use service::{legacy_event_category, relay_outcome};
 pub(super) use siwc::error_code as siwc_error_code;
 pub(super) use terminal::provider_request_terminal_category;
 use text::classify_upstream_error_text;
@@ -18,6 +26,43 @@ pub(in crate::gateway) struct UpstreamErrorClassification {
     pub(in crate::gateway) message: &'static str,
 }
 
+impl UpstreamErrorClassification {
+    fn new(category: &'static str) -> Self {
+        Self {
+            category,
+            message: upstream_failure_message(category),
+        }
+    }
+}
+
+pub(super) fn error_envelope(payload: &Value) -> &Value {
+    ["/error", "/response/error", "/body/error"]
+        .into_iter()
+        .find_map(|path| payload.pointer(path).filter(|error| !error.is_null()))
+        .unwrap_or(payload)
+}
+
+/// Only the error envelope can veto a retry, never arbitrary nested content.
+/// A positive suggestion is not evidence that execution was refused.
+pub(super) fn retry_veto(payload: &Value) -> bool {
+    [Some(payload), payload.get("body"), payload.get("response")]
+        .into_iter()
+        .flatten()
+        .flat_map(|envelope| [Some(envelope), envelope.get("error")])
+        .flatten()
+        .any(|fields| {
+            fields.get("retryable").and_then(Value::as_bool) == Some(false)
+                || fields
+                    .get("headers")
+                    .and_then(Value::as_object)
+                    .is_some_and(|headers| {
+                        headers.iter().any(|(name, value)| {
+                            name.eq_ignore_ascii_case("x-should-retry") && value == "false"
+                        })
+                    })
+        })
+}
+
 pub(in crate::gateway) fn classify_upstream_error(
     status: StatusCode,
     response_body: Option<&[u8]>,
@@ -26,15 +71,17 @@ pub(in crate::gateway) fn classify_upstream_error(
 }
 
 fn classify_body(status: StatusCode, body: &RejectionBody<'_>) -> UpstreamErrorClassification {
-    match body.json() {
-        Some(error_payload) => {
-            let classification = classify_upstream_error_value(status, error_payload);
-            if requires_strict_scope_evidence(classification.category)
-                && body.strict_json().is_none()
-            {
-                return classify_upstream_error_text(status, "");
-            }
-            classification
+    // Prose, partial JSON and duplicate discriminators cannot prove that a
+    // failed service rejected the request before execution.
+    match body.strict_json() {
+        Some(error_payload) => classify_upstream_error_value(status, error_payload),
+        None if body.json().is_some()
+            || status == StatusCode::PAYMENT_REQUIRED
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+            || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT) =>
+        {
+            classify_upstream_error_text(status, "")
         }
         None => {
             if status == StatusCode::FORBIDDEN
@@ -52,6 +99,9 @@ fn classify_body(status: StatusCode, body: &RejectionBody<'_>) -> UpstreamErrorC
 }
 
 fn requires_strict_scope_evidence(category: &str) -> bool {
+    if error_codes::ProviderLimit::for_category(category).is_some() {
+        return true;
+    }
     matches!(
         category,
         error_codes::UPSTREAM_INVALID_WORKSPACE
@@ -107,31 +157,40 @@ pub(in crate::gateway) fn classify_upstream_error_value(
     status: StatusCode,
     error_payload: &Value,
 ) -> UpstreamErrorClassification {
+    if let Some(category) = relay_outcome(error_payload) {
+        return UpstreamErrorClassification::new(category);
+    }
+    if status == StatusCode::CONFLICT
+        && error_envelope(error_payload)["code"] == error_codes::RESPONSE_CONTINUATION_UNAVAILABLE
+    {
+        return UpstreamErrorClassification::new(error_codes::RESPONSE_AFFINITY_MISS);
+    }
+    if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return classify_upstream_error_text(status, "");
+    }
     if let Some(category) = provider_request_terminal_category(Some(status), error_payload) {
-        return UpstreamErrorClassification {
-            category,
-            message: upstream_failure_message(category),
-        };
+        return UpstreamErrorClassification::new(category);
     }
     if status == StatusCode::FORBIDDEN
         && selected_workspace_error_code(error_payload) == Some("invalid_workspace_selected")
     {
-        return UpstreamErrorClassification {
-            category: error_codes::UPSTREAM_INVALID_WORKSPACE,
-            message: upstream_failure_message(error_codes::UPSTREAM_INVALID_WORKSPACE),
-        };
+        return UpstreamErrorClassification::new(error_codes::UPSTREAM_INVALID_WORKSPACE);
     }
     if status == StatusCode::BAD_REQUEST && session_budget_exceeded(error_payload) {
-        return UpstreamErrorClassification {
-            category: error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED,
-            message: upstream_failure_message(error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED),
-        };
+        return UpstreamErrorClassification::new(error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED);
     }
     if let Some(category) = siwc::category(status, error_payload) {
-        return UpstreamErrorClassification {
-            category,
-            message: upstream_failure_message(category),
-        };
+        return UpstreamErrorClassification::new(category);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        // A diagnostic or an echoed error cannot suspend a credential or change
+        // the scope of an observed throttle.
+        return UpstreamErrorClassification::new(
+            limit_category(error_payload).unwrap_or(error_codes::UPSTREAM_RATE_LIMITED),
+        );
     }
     // Keep known stream failures without letting their body override an HTTP refusal.
     if status == StatusCode::BAD_GATEWAY
@@ -139,41 +198,40 @@ pub(in crate::gateway) fn classify_upstream_error_value(
     {
         return classification;
     }
-    if [
-        "/code",
-        "/error_code",
-        "/error/code",
-        "/detail/code",
-        "/body/code",
-        "/body/error/code",
-        "/response/code",
-        "/response/error/code",
-    ]
-    .iter()
-    .filter_map(|path| error_payload.pointer(path).and_then(Value::as_str))
-    .any(|code| code.eq_ignore_ascii_case("turn_rate_limit_exceeded"))
-    {
-        return UpstreamErrorClassification {
-            category: error_codes::UPSTREAM_TURN_RATE_LIMITED,
-            message: upstream_failure_message(error_codes::UPSTREAM_TURN_RATE_LIMITED),
-        };
+    if status.is_server_error() {
+        return service::server_failure(status, error_payload);
+    }
+    if status == StatusCode::PAYMENT_REQUIRED {
+        // A billing refusal is not proof of depleted credit. Keep the more
+        // specific balance diagnosis only for a provider discriminator.
+        let error = primary_error_envelope(error_payload);
+        let code = error
+            .get("code")
+            .filter(|code| !code.is_null())
+            .or_else(|| error.get("type"))
+            .and_then(Value::as_str);
+        return UpstreamErrorClassification::new(match code {
+            Some(code) if exhausted_balance(code) => error_codes::UPSTREAM_INSUFFICIENT_BALANCE,
+            Some("account_deactivated" | "account_disabled" | "deactivated_workspace") => {
+                error_codes::UPSTREAM_ACCOUNT_DISABLED
+            }
+            None if is_deactivated_workspace_value(error_payload) => {
+                error_codes::UPSTREAM_ACCOUNT_DISABLED
+            }
+            _ => error_codes::UPSTREAM_BILLING_ERROR,
+        });
+    }
+    if turn_rate_limited(error_payload) {
+        return UpstreamErrorClassification::new(error_codes::UPSTREAM_TURN_RATE_LIMITED);
     }
     if zenith_gateway_invalid_request_value(error_payload) {
-        return UpstreamErrorClassification {
-            // Return this rejection without cooling the candidate or replaying
-            // the request on another route.
-            category: error_codes::UPSTREAM_INVALID_REQUEST,
-            message: upstream_failure_message(error_codes::UPSTREAM_INVALID_REQUEST),
-        };
+        return UpstreamErrorClassification::new(error_codes::UPSTREAM_INVALID_REQUEST);
     }
     let classification = classify_upstream_error_text(status, &upstream_error_text(error_payload));
     if let Some(category) =
         scoped::capacity_category(status, error_payload, classification.category)
     {
-        return UpstreamErrorClassification {
-            category,
-            message: upstream_failure_message(category),
-        };
+        return UpstreamErrorClassification::new(category);
     }
     // Narrow compatibility evidence may refine a generic refusal, never hide
     // an explicit account, workspace, quota or policy discriminator.
@@ -185,10 +243,7 @@ pub(in crate::gateway) fn classify_upstream_error_value(
             | error_codes::UPSTREAM_EDGE_CHALLENGE
     ) && let Some(category) = scoped::forbidden_category(status, error_payload)
     {
-        return UpstreamErrorClassification {
-            category,
-            message: upstream_failure_message(category),
-        };
+        return UpstreamErrorClassification::new(category);
     }
     classification
 }
@@ -246,22 +301,6 @@ pub(super) fn selected_workspace_error_code(error_payload: &Value) -> Option<&st
     ["/detail/code", "/error/code"]
         .into_iter()
         .find_map(|path| error_payload.pointer(path).and_then(Value::as_str))
-}
-
-pub(super) fn session_budget_exceeded(error_payload: &Value) -> bool {
-    [
-        "/code",
-        "/error_code",
-        "/error/code",
-        "/detail/code",
-        "/body/code",
-        "/body/error/code",
-        "/response/code",
-        "/response/error/code",
-    ]
-    .into_iter()
-    .find_map(|path| error_payload.pointer(path).and_then(Value::as_str))
-        == Some("budget_reached")
 }
 
 pub(crate) fn is_deactivated_workspace_value(error_payload: &Value) -> bool {

@@ -7,8 +7,7 @@ use super::telemetry::{
 };
 use super::{ConnectProgress, ConnectScope};
 use crate::gateway::errors::{
-    RejectionBody, blocks_rejection_repair, previous_response_not_found_value,
-    prompt_cache_write_rejected, retryable_failure,
+    RejectionBody, blocks_rejection_repair, prompt_cache_write_rejected, retryable_failure,
 };
 
 pub(super) enum UpgradeAction {
@@ -49,11 +48,11 @@ pub(super) async fn handle_upgrade_rejection(
         record_connect_returned_failure(&scope.trace(), &failure);
         return Ok(UpgradeAction::Fail(failure));
     }
-    if error_body.as_deref().is_some_and(|body| {
-        scope
+    if body.is_present()
+        && scope
             .request
-            .repair_legacy_tool_links(progress.repairs, body)
-    }) {
+            .repair_legacy_tool_links(progress.repairs, &body)
+    {
         reopen_reserved_candidate(progress, lease);
         return Ok(UpgradeAction::ContinueCandidates);
     }
@@ -68,13 +67,7 @@ pub(super) async fn handle_upgrade_rejection(
         *progress.last_failure = Some(GatewayFailure::websocket_http_fallback(source_error_origin));
         return Ok(UpgradeAction::ContinueCandidates);
     }
-    let rejection = ContinuationRejection::new(
-        status,
-        failure.category,
-        body.bytes(),
-        body.json().is_some_and(previous_response_not_found_value),
-        scope.request,
-    );
+    let rejection = ContinuationRejection::new(status, failure.category, &body, scope.request);
     if let Some(repair) = rejection.try_repair(scope, progress.repairs)? {
         match repair {
             ContinuationRepair::MissingParent => {

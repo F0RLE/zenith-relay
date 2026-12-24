@@ -99,7 +99,12 @@ async fn a_new_driver_keeps_physical_attempt_history_but_explicit_repair_can_ret
     drop(handoff_attempt);
     first.allow_rotation_repair();
     assert_eq!(handoff.dispatches(), 1, "repair never refunds a dispatch");
-    let repair = reserve(&runtime, &handoff, WireApi::Responses).await;
+    assert!(handoff.attempted_members().is_empty());
+    // Repair makes A eligible again; it does not take B's unspent turn.
+    let next = reserve(&runtime, &handoff, WireApi::Responses).await;
+    assert_eq!(next.member_key, "source:source-b");
+    drop(next);
+    let repair = reserve_from(&runtime, &handoff, WireApi::Responses, "source-a").await;
     assert_eq!(repair.member_key, "source:source-a");
     repair.begin_rotation_dispatch().unwrap();
     repair.settle_rotation_unknown(crate::unix_time_ms());
@@ -120,12 +125,15 @@ async fn local_route_incompatibility_does_not_visit_or_exclude_its_member() {
     let incompatible = HashSet::from([first.candidate_id().to_owned()]);
     drop(first);
     let (selection, alias) = runtime
-        .select_and_reserve_with_budget(
-            &key(&runtime),
-            "model-a",
-            &[WireApi::Responses, WireApi::ChatCompletions],
-            &incompatible,
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key(&runtime),
+                "model-a",
+                &[WireApi::Responses, WireApi::ChatCompletions],
+                &incompatible,
+                None,
+            ),
+            None,
             crate::unix_time_ms(),
             &budget,
         )

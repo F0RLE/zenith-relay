@@ -82,7 +82,7 @@ pub(super) async fn prepare_request(
 
     let requested_model = optional_text_field(&request_fields, "model")?
         .map(str::to_string)
-        .unwrap_or_else(|| match key.model_prefix.as_deref() {
+        .unwrap_or_else(|| match key.model_prefix() {
             Some(prefix) => format!("{prefix}/{IMAGE_API_MODEL}"),
             None => IMAGE_API_MODEL.to_string(),
         });

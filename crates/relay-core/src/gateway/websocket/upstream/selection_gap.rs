@@ -87,12 +87,13 @@ pub(super) async fn recover_without_candidate(gap: &mut SelectionGap<'_>) -> Gap
             &owner_candidate_id,
             &owner_model,
         ) {
-            Ok(true) => {
+            Ok(Some(origin)) => {
                 *native_replay_attempted = true;
+                repairs.siwc_origin = origin;
                 tried.clear();
                 return GapAction::Continue;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(failure) => return GapAction::Fail(failure),
         }
     }

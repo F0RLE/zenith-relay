@@ -19,7 +19,7 @@ fn basis_points_headers_match_excel_client_contract() {
         values: vec!["captured-agent/1".to_string()],
     }])
     .unwrap();
-    let headers = basis_points_headers("account-1", Some("user-1"), Some(&captured));
+    let headers = basis_points_headers("account-1", Some("user-1"), Some(&captured), None);
     assert_eq!(
         headers
             .get("x-openai-internal-basispoints-client-host")
@@ -104,6 +104,67 @@ fn ordinary_accounts_use_native_responses() {
         AccountTransport::NativeResponses,
     );
 }
+
+#[tokio::test]
+async fn siwc_model_listing_uses_public_endpoint_and_account_grant() {
+    use crate::providers::chatgpt::OAuthClientKind;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer synthetic-catalog-access");
+            assert!(!headers.contains_key("chatgpt-account-id"));
+            axum::Json(serde_json::json!({"models": [{"slug": "gpt-test"}]}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut account = quota_account(QuotaSnapshot::default());
+    account.oauth_client_kind = OAuthClientKind::Siwc;
+    let mut runtime = account_runtime(account, None);
+    let executor = runtime
+        .account_state
+        .executors
+        .get_mut("account-1")
+        .unwrap();
+    // The production SIWC route always targets OpenAI; keep this fixture on loopback.
+    executor.responses_url = Url::parse(&format!("http://{address}/v1/responses")).unwrap();
+    executor
+        .token_authority
+        .register(
+            "account-1",
+            TokenSet::access_only("synthetic-catalog-access", None, 1).unwrap(),
+            AccountAuthState::Active,
+        )
+        .await
+        .unwrap();
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let routes = runtime.codex_models_routes(&key, runtime_now_ms()).await;
+    assert_eq!(
+        routes,
+        [(
+            "account-1".into(),
+            Url::parse(&format!("http://{address}/v1/models")).unwrap()
+        )]
+    );
+    let (candidate, url) = routes.into_iter().next().unwrap();
+    let response = runtime
+        .send_codex_model_manifest(
+            &candidate,
+            url,
+            &crate::providers::chatgpt::configured_codex_client_version(),
+        )
+        .await
+        .unwrap()
+        .response
+        .error_for_status()
+        .unwrap();
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["models"][0]["slug"], "gpt-test");
+    server.abort();
+}
+
 #[tokio::test]
 async fn prepared_oauth_replacement_cannot_dispatch_an_old_lease() {
     use crate::accounts::{AccountAuthState, TokenSet};
@@ -121,12 +182,15 @@ async fn prepared_oauth_replacement_cannot_dispatch_an_old_lease() {
         .unwrap();
     let budget = SharedRequestBudget::for_incoming_request(3);
     let lease = runtime
-        .select_and_reserve_with_budget(
-            &key,
-            "gpt-test",
-            &[WireApi::Responses],
-            &HashSet::new(),
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key,
+                "gpt-test",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                None,
+            ),
+            None,
             crate::unix_time_ms(),
             &budget,
         )
@@ -178,12 +242,15 @@ async fn removed_and_readded_oauth_slot_rejects_pending_http_and_websocket_dispa
         .unwrap();
     let budget = SharedRequestBudget::for_incoming_request(3);
     let lease = runtime
-        .select_and_reserve_with_budget(
-            &key,
-            "gpt-test",
-            &[WireApi::Responses],
-            &HashSet::new(),
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key,
+                "gpt-test",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                None,
+            ),
+            None,
             crate::unix_time_ms(),
             &budget,
         )
@@ -237,12 +304,15 @@ async fn agent_task_replacement_and_aba_revoke_prepared_dispatch() {
         .unwrap();
     let budget = SharedRequestBudget::for_incoming_request(3);
     let lease = runtime
-        .select_and_reserve_with_budget(
-            &key,
-            "gpt-test",
-            &[WireApi::Responses],
-            &HashSet::new(),
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key,
+                "gpt-test",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                None,
+            ),
+            None,
             crate::unix_time_ms(),
             &budget,
         )
@@ -377,12 +447,9 @@ async fn model_inventory_refresh_keeps_live_capacity_health_and_exact_dispatch_o
         now: u64,
     ) -> Option<(crate::Selection, CandidateLease)> {
         runtime
-            .select_and_reserve_with_budget(
-                key,
-                model,
-                &[WireApi::Responses],
-                &HashSet::new(),
-                (None, None),
+            .select_and_reserve_route(
+                AdmissionRoute::text(key, model, &[WireApi::Responses], &HashSet::new(), None),
+                None,
                 now,
                 budget,
             )
@@ -414,6 +481,7 @@ async fn model_inventory_refresh_keeps_live_capacity_health_and_exact_dispatch_o
                 id: "account-1".into(),
                 weight: 1,
                 max_concurrency: 1,
+                requests_per_minute: 0,
             }],
             ..PoolRoutingPolicy::default()
         })
@@ -562,12 +630,15 @@ async fn removed_and_reintroduced_model_cannot_reuse_an_old_pending_lease() {
         let key = &key;
         async move {
             runtime
-                .select_and_reserve_with_budget(
-                    key,
-                    "gpt-test",
-                    &[WireApi::Responses],
-                    &HashSet::new(),
-                    (None, None),
+                .select_and_reserve_route(
+                    AdmissionRoute::text(
+                        key,
+                        "gpt-test",
+                        &[WireApi::Responses],
+                        &HashSet::new(),
+                        None,
+                    ),
+                    None,
                     crate::unix_time_ms(),
                     &budget,
                 )
@@ -594,7 +665,7 @@ async fn removed_and_reintroduced_model_cannot_reuse_an_old_pending_lease() {
 }
 #[tokio::test]
 async fn image_inventory_change_revokes_pending_dispatch_without_charging_a_generation() {
-    use crate::scheduler::rotation::{DispatchStartError, SharedRequestBudget};
+    use crate::scheduler::rotation::{DispatchStartError, RotationOperation, SharedRequestBudget};
 
     let runtime = quota_runtime(QuotaSnapshot::default());
     assert!(runtime.update_account_models("account-1", &["gpt-5.4".into(), "gpt-5.6-sol".into()]));
@@ -604,16 +675,17 @@ async fn image_inventory_change_revokes_pending_dispatch_without_charging_a_gene
     let scope = key.scope_snapshot();
     let protocols = [WireApi::ChatCompletions];
     let now = crate::unix_time_ms();
+    let route = AdmissionRoute {
+        key: &key,
+        model: IMAGE_API_MODEL,
+        protocols: &protocols,
+        tried: &HashSet::new(),
+        response_affinity: None,
+        operation: RotationOperation::Image,
+    };
     let pending_budget = SharedRequestBudget::for_incoming_request(3);
     let (_, pending) = runtime
-        .select_and_reserve_image_with_budget(
-            &key,
-            IMAGE_API_MODEL,
-            &protocols,
-            &HashSet::new(),
-            now,
-            &pending_budget,
-        )
+        .select_and_reserve_route(route, None, now, &pending_budget)
         .await
         .unwrap();
     assert_eq!(
@@ -637,14 +709,7 @@ async fn image_inventory_change_revokes_pending_dispatch_without_charging_a_gene
 
     let fresh_budget = SharedRequestBudget::for_incoming_request(3);
     let (_, fresh) = runtime
-        .select_and_reserve_image_with_budget(
-            &key,
-            IMAGE_API_MODEL,
-            &protocols,
-            &HashSet::new(),
-            now,
-            &fresh_budget,
-        )
+        .select_and_reserve_route(route, None, now, &fresh_budget)
         .await
         .unwrap();
     assert_eq!(

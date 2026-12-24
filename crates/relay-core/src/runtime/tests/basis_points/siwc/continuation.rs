@@ -138,10 +138,34 @@ async fn siwc_http_continuation_materializes_the_owned_tool_turn_before_dispatch
 
 #[tokio::test]
 async fn siwc_headerless_websocket_continues_on_the_same_upstream_connection() {
+    websocket_tool_continuation(false).await;
+}
+
+#[tokio::test]
+async fn siwc_websocket_quota_refusal_replays_owned_tool_turn_once() {
+    websocket_tool_continuation(true).await;
+}
+
+async fn websocket_tool_continuation(refuse: bool) {
     let siwc = AccessServer::start(json!([]), false).await;
     let native = AccessServer::start(json!([]), false).await;
     siwc.state.stream_generations.store(true, Ordering::SeqCst);
-    let runtime = runtime(&siwc, &native).await;
+    let mut runtime = runtime(&siwc, &native).await;
+    if refuse {
+        runtime.set_route_recovery_enabled(true);
+        let settings = Arc::get_mut(&mut runtime).unwrap();
+        settings.preserve_oauth_request_ownership = true;
+        settings
+            .account_state
+            .executors
+            .get_mut("synthetic-account-1")
+            .unwrap()
+            .transport = OAuthClientKind::Siwc.transport();
+        native
+            .state
+            .stream_generations
+            .store(true, Ordering::SeqCst);
+    }
     let (base, task) = recovery::gateway(runtime).await;
     let mut socket = retry_admission::bounded_client()
         .get(format!("{base}/v1/responses"))
@@ -154,10 +178,22 @@ async fn siwc_headerless_websocket_continues_on_the_same_upstream_connection() {
         .await
         .unwrap();
     let first_input = json!([{"role":"user","content":"Synthetic socket first turn"}]);
-    let call = json!({"type":"custom_tool_call","id":"ctc_synthetic_edit","name":"edit","call_id":"call_synthetic_edit",
-        "input":"Synthetic patch","status":"completed"});
-    let result = json!({"type":"custom_tool_call_output","call_id":"call_synthetic_edit",
-        "output":"Synthetic result"});
+    let (tool, call, output_kind) = if refuse {
+        (
+            json!({"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}),
+            json!({"type":"function_call","id":"fc_synthetic_lookup","name":"lookup",
+                "call_id":"call_synthetic_lookup","arguments":"{}","status":"completed"}),
+            "function_call_output",
+        )
+    } else {
+        (
+            json!({"type":"custom","name":"edit","format":{"type":"text"}}),
+            json!({"type":"custom_tool_call","id":"ctc_synthetic_edit","name":"edit",
+                "call_id":"call_synthetic_edit","input":"Synthetic patch","status":"completed"}),
+            "custom_tool_call_output",
+        )
+    };
+    let result = json!({"type":output_kind,"call_id":call["call_id"],"output":"Synthetic result"});
     for turn in 0..2 {
         *crate::poison::mutex(&siwc.state.generation_body) = if turn == 0 {
             json!({"id":"resp_synthetic_siwc_ws_first","status":"completed","model":"gpt-test",
@@ -169,10 +205,19 @@ async fn siwc_headerless_websocket_continues_on_the_same_upstream_connection() {
             }]}]})
         };
         let mut request = json!({"type":"response.create","model":"gpt-test","input":first_input,
-            "tools":[{"type":"custom","name":"edit","format":{"type":"text"}}]});
+            "tools":[tool]});
         if turn == 1 {
             request["previous_response_id"] = json!("resp_synthetic_siwc_ws_first");
             request["input"] = json!([result]);
+            if refuse {
+                *crate::poison::mutex(&native.state.generation_body) =
+                    super::json::completed_response();
+                let failure = json!({"type":"response.failed","response":{"status":"failed",
+                    "error":{"type":"invalid_request_error",
+                    "code":"subscription_sharing_usage_limit_exceeded","message":"Quota exceeded"}}});
+                crate::poison::mutex(&siwc.state.stream_prefixes)
+                    .push_back(format!("data: {failure}\n\n").into_bytes());
+            }
         }
         socket
             .send(Message::Text(request.to_string()))
@@ -182,7 +227,10 @@ async fn siwc_headerless_websocket_continues_on_the_same_upstream_connection() {
             while let Some(message) = socket.next().await {
                 if let Message::Text(text) = message.unwrap() {
                     let event: Value = serde_json::from_str(&text).unwrap();
-                    if event["type"] == "response.completed" || event["type"] == "error" {
+                    if event["type"] == "response.completed"
+                        || event["type"] == "error"
+                        || event["type"] == "response.failed"
+                    {
                         return event;
                     }
                 }
@@ -216,7 +264,12 @@ async fn siwc_headerless_websocket_continues_on_the_same_upstream_connection() {
     assert_eq!(bodies[1]["input"][1], first_input[0]);
     assert_eq!(bodies[1]["input"][2], call);
     assert_eq!(bodies[1]["input"][3], result);
-    assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
+    let fallback = crate::poison::mutex(&native.state.generation_bodies);
+    assert_eq!(fallback.len(), usize::from(refuse));
+    if refuse {
+        assert!(fallback[0].get("previous_response_id").is_none());
+        assert_eq!(fallback[0]["input"], bodies[1]["input"]);
+    }
     task.abort();
 }
 

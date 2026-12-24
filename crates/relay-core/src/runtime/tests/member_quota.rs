@@ -1,4 +1,5 @@
 use super::*;
+use crate::scheduler::rotation::RotationOperation;
 
 #[tokio::test]
 async fn active_image_only_account_reports_capacity_wait_for_the_system_pool_key() {
@@ -39,11 +40,16 @@ async fn active_image_only_account_reports_capacity_wait_for_the_system_pool_key
     .unwrap();
     let key = runtime.authenticated_key(&runtime.keys[0]);
     let (_, image) = runtime
-        .select_and_reserve_image_with_budget(
-            &key,
-            IMAGE_API_MODEL,
-            &[WireApi::Responses],
-            &HashSet::new(),
+        .select_and_reserve_route(
+            AdmissionRoute {
+                key: &key,
+                model: IMAGE_API_MODEL,
+                protocols: &[WireApi::Responses],
+                tried: &HashSet::new(),
+                response_affinity: None,
+                operation: RotationOperation::Image,
+            },
+            None,
             current_time_ms(),
             &SharedRequestBudget::for_incoming_request(1),
         )
@@ -72,7 +78,18 @@ async fn active_image_only_account_reports_capacity_wait_for_the_system_pool_key
 
 #[test]
 fn image_only_account_availability_respects_key_permissions_without_text_ranking() {
-    let mut runtime = quota_runtime(QuotaSnapshot::default());
+    let runtime = account_runtime_with_keys(
+        quota_account(QuotaSnapshot::default()),
+        None,
+        vec![
+            RuntimeLocalKey::unrestricted(key("key-1", "local-secret")).into(),
+            RuntimeLocalKey {
+                allowed_models: vec!["gpt-test".into()],
+                ..RuntimeLocalKey::unrestricted(key("text-only", "synthetic-text-key"))
+            }
+            .into(),
+        ],
+    );
     assert!(runtime.update_account_models("account-1", &[]));
     let order = runtime.candidate_runtime_order_for_key("key-1");
     assert_eq!(order.len(), 1);
@@ -92,9 +109,7 @@ fn image_only_account_availability_respects_key_permissions_without_text_ranking
     assert!(!runtime.candidate_runtime_order()[0].available);
     runtime.set_hidden_models(Vec::new());
     assert!(runtime.candidate_runtime_order_for_key("key-1")[0].available);
-    runtime.keys[0].model_rules.allowed = BTreeSet::from(["gpt-test".into()]);
-    assert!(!runtime.candidate_runtime_order_for_key("key-1")[0].available);
-    runtime.keys[0].model_rules.allowed.clear();
+    assert!(!runtime.candidate_runtime_order_for_key("text-only")[0].available);
     runtime.update_key_scope(
         "key-1",
         CandidateScope {
@@ -127,22 +142,34 @@ async fn mixed_text_and_image_activity_keeps_counts_until_each_lease_is_released
         .await
         .unwrap();
     let (_, image) = runtime
-        .select_and_reserve_image_with_budget(
-            &key,
-            IMAGE_API_MODEL,
-            &[WireApi::Responses],
-            &HashSet::new(),
+        .select_and_reserve_route(
+            AdmissionRoute {
+                key: &key,
+                model: IMAGE_API_MODEL,
+                protocols: &[WireApi::Responses],
+                tried: &HashSet::new(),
+                response_affinity: None,
+                operation: RotationOperation::Image,
+            },
+            None,
             now,
             &SharedRequestBudget::for_incoming_request(1),
         )
         .await
         .unwrap();
     let active = runtime.candidate_runtime_order_for_key("key-1");
+    let account = BTreeSet::from(["account:account-1".to_owned()]);
+    assert_eq!(runtime.active_member_keys(now, 0), account);
+    assert_eq!(
+        runtime.account_last_used_at_ms("account-1"),
+        active[0].last_used_at_ms
+    );
     assert_eq!(active[0].in_flight, 1);
     assert_eq!(active[0].active_request_count, 2);
     assert_eq!(active[0].active_models.len(), 2);
     drop(text);
     let image_only = runtime.candidate_runtime_order_for_key("key-1");
+    assert_eq!(runtime.active_member_keys(now, 0), account);
     assert_eq!(image_only[0].in_flight, 0);
     assert_eq!(image_only[0].active_request_count, 1);
     assert_eq!(image_only[0].active_models[0].model, IMAGE_API_MODEL);
@@ -152,6 +179,7 @@ async fn mixed_text_and_image_activity_keeps_counts_until_each_lease_is_released
     assert!(!blocked[0].available);
     assert_eq!(blocked[0].active_request_count, 1);
     drop(image);
+    assert!(runtime.active_member_keys(now, 0).is_empty());
     let released = runtime.candidate_runtime_order_for_key("key-1");
     assert!(!released[0].available);
     assert_eq!(released[0].active_request_count, 0);
@@ -354,12 +382,9 @@ async fn recovery_probe_waits_for_its_owner_and_snapshots_match_activity_version
     let now = current_time_ms();
     let budget = crate::scheduler::rotation::SharedRequestBudget::for_incoming_request(3);
     let (_, failed) = runtime
-        .select_and_reserve_with_budget(
-            &key,
-            "gpt-test",
-            &[WireApi::Responses],
-            &tried,
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(&key, "gpt-test", &[WireApi::Responses], &tried, None),
+            None,
             now - 1_000,
             &budget,
         )
@@ -660,6 +685,50 @@ async fn image_http_responses_cannot_overwrite_the_text_quota_ledger() {
         Some(0),
     );
     server.abort();
+}
+
+#[test]
+fn runtime_build_and_refresh_only_time_the_fresh_blocking_windows() {
+    use crate::quota::{QuotaWindow, QuotaWindowKind};
+
+    let now = current_time_ms();
+    let reset = now + 60_000;
+    let window = |kind, observed_at_ms, reset_at_ms| QuotaWindow {
+        kind,
+        provider_cycle_id: None,
+        window_start_ms: None,
+        available_basis_points: Some(0),
+        explicitly_full: None,
+        reset_at_ms,
+        window_minutes: None,
+        observed_at_ms,
+        full_transition_fingerprint: None,
+        exhaustion_transition_fingerprint: None,
+    };
+    for other_at in [now - QUOTA_STALE_AFTER_MS - 1, now + 60_000] {
+        for other_reset in [None, Some(now + 86_400_000)] {
+            let snapshot = QuotaSnapshot {
+                primary: Some(window(QuotaWindowKind::Primary, now, Some(reset))),
+                secondary: Some(window(QuotaWindowKind::Secondary, other_at, other_reset)),
+                updated_at_ms: Some(now),
+                ..Default::default()
+            };
+            let mut account = quota_account(snapshot.clone());
+            account.quota = CandidateQuota::from_snapshot(&snapshot, now, QUOTA_STALE_AFTER_MS);
+            let runtime = account_runtime(account, None);
+            for refresh in [false, true] {
+                if refresh {
+                    assert!(runtime.sync_account_quota_snapshot("account-1", &snapshot, now));
+                }
+                let scheduler = runtime.lock_scheduler();
+                let status = &scheduler.runtime_order(now)[0];
+                assert!(!status.available && status.quota_wait);
+                assert_eq!(status.next_retry_at_ms, Some(reset));
+                let account = scheduler.candidate("account-1").unwrap();
+                assert_eq!(account.quota_updated_at_ms, Some(now));
+            }
+        }
+    }
 }
 
 #[test]

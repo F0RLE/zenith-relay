@@ -55,11 +55,12 @@ pub(super) async fn drive_selected_candidate(
     if route.client_wire_api != WireApi::Responses {
         return Ok(DrivenConnect::Continue(request));
     }
-    // These account transports use HTTP/SSE. Keep their admission when handing
-    // off to the HTTP executor: reservation already advanced the pool cursor.
-    let basis_points = route.account_transport == AccountTransport::ExcelBasisPoints;
-    let siwc = route.account_transport == AccountTransport::Siwc;
-    if basis_points || siwc {
+    // These transports use the shared request executor. Keep their admission:
+    // reservation already advanced the pool cursor.
+    if matches!(
+        route.account_transport,
+        AccountTransport::ExcelBasisPoints | AccountTransport::Siwc
+    ) {
         return Ok(DrivenConnect::Http(Box::new(HttpFallback::for_candidate(
             request,
             key,
@@ -79,8 +80,9 @@ pub(super) async fn drive_selected_candidate(
         selected.half_open_probe,
         selected.diagnostics.clone(),
         crate::UsageTransport::Websocket,
-        request.client_context_id.as_deref(),
+        request.client_identity.context_id.as_deref(),
     );
+    route.attempt.explicit_dialog = request.client_identity.explicit_dialog;
     let started = Instant::now();
     // Reads the current attempt. The dispatch number changes after the request is sent.
     macro_rules! connect_trace {

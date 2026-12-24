@@ -1,6 +1,57 @@
 use super::*;
 
 #[tokio::test]
+async fn socket_restart_has_one_safe_terminal_in_each_client_protocol() {
+    use crate::usage::WebsocketStreamDetail;
+
+    for wire in [
+        WireApi::Responses,
+        WireApi::ChatCompletions,
+        WireApi::Messages,
+        WireApi::Gemini,
+        WireApi::GeminiInteractions,
+    ] {
+        let mut event = test_usage_event();
+        event.wire_api = wire;
+        let id = event.request_id.clone();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let capture = recorded.clone();
+        let mut stream = UsageStream::new(
+            stream::iter([Err::<Bytes, _>(WebsocketStreamDetail::CloseRestart)]),
+            Arc::new(move |event| capture.lock().unwrap().push(event)),
+            event,
+            Instant::now(),
+            Arc::new(|_, _, _| {}),
+        );
+        let frame = stream.next().await.unwrap().unwrap();
+        let text = std::str::from_utf8(&frame).unwrap();
+        let data = text.split_once("data: ").unwrap().1;
+        let value: Value = serde_json::from_str(data).unwrap();
+        assert!(text.contains("service restart signal"));
+        assert!(!text.contains("timeout=") && !text.contains("siwc="));
+        match wire {
+            WireApi::Responses => assert_eq!(value["type"], "response.failed"),
+            WireApi::ChatCompletions => assert_eq!(value["error"]["code"], "upstream_stream"),
+            WireApi::Messages => {
+                assert_eq!(value["request_id"], id);
+                assert_eq!(value["error"]["type"], "api_error");
+            }
+            WireApi::Gemini => assert_eq!(value["error"]["status"], "UNAVAILABLE"),
+            WireApi::GeminiInteractions => assert_eq!(value["event_type"], "error"),
+        }
+        assert!(stream.next().await.is_none());
+        let events = recorded.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let details = events[0].upstream_error.as_ref().unwrap();
+        assert_eq!(
+            details.websocket_stream_detail,
+            Some(WebsocketStreamDetail::CloseRestart)
+        );
+        assert!(!events[0].success);
+    }
+}
+
+#[tokio::test]
 async fn native_passthrough_observations_include_late_text_and_terminal() {
     for fast in [true, false] {
         let mut event = test_usage_event();
@@ -506,6 +557,25 @@ async fn usage_stream_preserves_upstream_terminal_failures_after_output() {
 
     assert_eq!(stream.next().await.unwrap().unwrap(), first);
     assert_eq!(stream.next().await.unwrap().unwrap(), failure);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn duplicate_failure_codes_cannot_become_an_overload_on_the_next_hop() {
+    let frame = Bytes::from_static(
+        b"event: error\ndata: {\"type\":\"error\",\"code\":\"relay_outcome_pending\",\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}\n\n",
+    );
+    let mut stream = UsageStream::new(
+        stream::iter([Ok::<_, Infallible>(frame)]),
+        Arc::new(|_| {}),
+        test_usage_event(),
+        Instant::now(),
+        Arc::new(|_, _, _| {}),
+    );
+    let forwarded = stream.next().await.unwrap().unwrap();
+    let next = parse_sse_event(&forwarded).into_body_failure(false).failure;
+    assert_eq!(next.category, error_codes::STREAM_INVALID);
+    assert_eq!(next.downstream_retry_advice(), Some(false));
     assert!(stream.next().await.is_none());
 }
 

@@ -1,10 +1,13 @@
 use crate::error_codes;
 mod account;
+mod codex_compaction_recovery;
 mod codex_models;
+mod codex_modes;
 mod codex_page_context;
 mod headers;
 mod identity;
 mod normalization;
+pub(in crate::gateway) mod profile;
 
 mod background;
 mod dispatch;
@@ -44,13 +47,21 @@ pub(super) use headers::{
     forwarded_messages_headers, forwarded_responses_headers, grok_cache_header,
     is_managed_codex_client,
 };
-pub(in crate::gateway) use identity::history_affinity_fingerprint;
 #[cfg(any(debug_assertions, test))]
 pub(crate) use identity::siwc_probe_contexts;
-pub(super) use identity::{client_context_fingerprint, client_request_identity};
+pub(super) use identity::{
+    ClientRequestIdentity, client_context_fingerprint, client_request_identity,
+    message_affinity_hint,
+};
 mod codex_reasoning;
+pub(in crate::gateway) use codex_compaction_recovery::{
+    CodexCompactionIngress, recover_siwc_codex_compaction,
+};
 pub(in crate::gateway) use codex_page_context::normalize_codex_page_context;
-pub(in crate::gateway) use codex_reasoning::normalize_codex_reasoning_placeholder;
+pub(in crate::gateway) use codex_reasoning::{
+    codex_turn_mode, latency_reasoning, normalize_codex_reasoning_placeholder,
+    prepare_siwc_codex_persistent,
+};
 pub(in crate::gateway) use normalization::coerce_responses_input_array;
 pub(super) use normalization::{
     ServiceTierPolicy, apply_account_prompt_cache_key, normalize_account_request,

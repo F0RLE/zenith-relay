@@ -6,7 +6,8 @@ use super::super::errors::{
     preserved_error_details,
 };
 use super::super::response::{
-    emit_usage, populate_decoded_tokens, proxy_error_response, route_error_origin,
+    attach_retry_advice, emit_usage, populate_decoded_tokens, proxy_error_response,
+    route_error_origin,
 };
 use super::super::turn_state::relay_account_response_header;
 use super::state::RetryState;
@@ -18,7 +19,7 @@ use crate::{
     WireApi,
 };
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, Response, StatusCode};
 use serde_json::json;
 use std::time::Instant;
 
@@ -33,9 +34,14 @@ pub(super) fn observe_upstream_rejection(
 ) -> Option<PreservedUpstreamError> {
     populate_decoded_tokens(event, body.bytes(), body.json());
     event.error_category = Some(failure.category.to_owned());
+    event.record_returned_failure(failure.execution.certainty);
     let details = body.error_details(Some(event.http_status));
     // Header request IDs belong in telemetry, not the preserved client message.
-    let preserved = preserved_error_details(failure, &details);
+    let preserved = if body.ambiguous_json() {
+        None
+    } else {
+        preserved_error_details(failure.status, failure.category, &details)
+    };
     event.upstream_error = Some(details.with_response_headers(response_headers));
     preserved
 }
@@ -110,7 +116,17 @@ impl RejectedRequest<'_> {
     ) {
         let status = adapter_error_status(error).as_u16();
         let mut event = self.event(status, error.code(), started);
-        event.upstream_error = Some(adapter_error_details(error, status));
+        let mut details = adapter_error_details(error, status);
+        details.reasoning_rejection = error.reasoning_rejection();
+        details.native_replay_miss = error.native_replay_miss();
+        details.continuation_mismatch =
+            error
+                .mismatch_reason()
+                .map(|reason| crate::usage::ContinuationRejection {
+                    reason,
+                    runtime_retired: runtime.is_retired(),
+                });
+        event.upstream_error = Some(details);
         emit_usage(runtime, event);
     }
 
@@ -192,6 +208,7 @@ impl RejectedRequest<'_> {
 fn adapter_error_status(error: &AdapterError) -> StatusCode {
     match error.code() {
         NOT_FOUND => StatusCode::NOT_FOUND,
+        RESPONSE_CONTINUATION_UNAVAILABLE_CODE => StatusCode::CONFLICT,
         _ if error.is_upstream_failure() => StatusCode::BAD_GATEWAY,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -245,7 +262,7 @@ pub(super) fn reject_adapter_attempt(
     response
 }
 
-pub(super) fn adapter_error_response(
+pub(in crate::gateway) fn adapter_error_response(
     error: AdapterError,
     request_id: Option<&str>,
 ) -> Response<Body> {
@@ -258,7 +275,10 @@ pub(super) fn adapter_error_response_for_origin(
     request_id: Option<&str>,
 ) -> Response<Body> {
     let status = adapter_error_status(&error);
-    if matches!(error.code(), NOT_FOUND | UNSUPPORTED) {
+    if matches!(
+        error.code(),
+        NOT_FOUND | UNSUPPORTED | crate::error_codes::THREAD_FINGERPRINT_MISMATCH
+    ) {
         return crate::gateway::continuation::messages::error_response(
             status,
             error.message(),
@@ -280,12 +300,11 @@ pub(super) fn adapter_error_response_for_origin(
         request_id,
         error.parameter(),
     );
-    if upstream_failure {
-        // Inference already ran; an HTTP retry would start another generation.
-        response
-            .headers_mut()
-            .insert("x-should-retry", HeaderValue::from_static("false"));
-    } else {
+    // A retry would repeat a generation or resend history this route cannot use.
+    if upstream_failure || error.code() == crate::error_codes::ADAPTER_COMPACTION_UNSUPPORTED {
+        attach_retry_advice(&mut response, Some(false));
+    }
+    if !upstream_failure {
         // Pass the typed error through the internal HTTP-to-WebSocket bridge.
         response.extensions_mut().insert(error);
     }

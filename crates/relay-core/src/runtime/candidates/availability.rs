@@ -3,6 +3,53 @@ use crate::quota::AccountQuotaLimits;
 use crate::{AccountSchedulingResources, CandidateHealth, CandidateQuota, CandidateQuotaState};
 
 impl GatewayRuntime {
+    pub fn invalidate_provider_quota(
+        &self,
+        source_id: &str,
+        connector: crate::providers::keys::KeyConnector,
+        read_started_ms: u64,
+    ) -> bool {
+        let changed =
+            self.lock_scheduler()
+                .invalidate_provider_quota(source_id, connector, read_started_ms);
+        if changed {
+            self.candidate_availability.notify_waiters();
+        }
+        changed
+    }
+
+    pub fn update_provider_quota(
+        &self,
+        source_id: &str,
+        connector: crate::providers::keys::KeyConnector,
+        quota: crate::quota::ProviderQuota,
+    ) -> bool {
+        let updated = self
+            .lock_scheduler()
+            .update_provider_quota(source_id, connector, quota);
+        if updated {
+            self.candidate_availability.notify_waiters();
+        }
+        updated
+    }
+
+    /// A failed checkpoint must not expose an intermediate unblocked route
+    /// between revoking the previous sample and adopting the new denials.
+    pub fn reject_provider_quota_checkpoint(
+        &self,
+        source_id: &str,
+        connector: crate::providers::keys::KeyConnector,
+        quota: crate::quota::ProviderQuota,
+    ) -> bool {
+        let changed = self
+            .lock_scheduler()
+            .reject_provider_quota_checkpoint(source_id, connector, quota);
+        if changed {
+            self.candidate_availability.notify_waiters();
+        }
+        changed
+    }
+
     pub fn set_account_quota_limits(&self, account_id: &str, limits: AccountQuotaLimits) {
         if self
             .lock_scheduler()
@@ -13,9 +60,6 @@ impl GatewayRuntime {
     }
 
     pub fn set_account_scheduling_resources(&self, mut resources: AccountSchedulingResources) {
-        resources
-            .siwc_without_plan
-            .retain(|id| self.is_siwc_account(id));
         resources
             .quota_references
             .retain(|id, _| self.is_siwc_account(id));

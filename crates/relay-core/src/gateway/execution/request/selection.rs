@@ -2,6 +2,7 @@ use super::super::RecoveryWait;
 use super::super::state::{AttemptState, HistoryResetAffinity};
 use super::prelude::*;
 use super::recovery::should_wait_for_candidate_availability;
+use crate::gateway::errors::api_error_with_origin;
 
 pub(super) enum SelectionMiss {
     Continue,
@@ -11,6 +12,7 @@ pub(super) enum SelectionMiss {
 }
 
 pub(super) struct SelectionMissInput<'a> {
+    pub(super) request_id: &'a str,
     pub(super) recovery: CandidateRecovery<'a>,
     pub(super) client_wire_api: WireApi,
     pub(super) stream: bool,
@@ -94,7 +96,7 @@ fn replay_pinned_continuation(input: &mut SelectionMissInput<'_>) -> Option<Sele
         .affinity_key
         .as_deref()
         .and_then(|affinity| recovery.runtime.response_affinity_candidate(affinity, now))?;
-    match recovery.runtime.materialize_native_responses_request(
+    match recovery.runtime.materialize_native_with_origin(
         &recovery.key.id,
         &candidate_id,
         input.request_json,
@@ -102,9 +104,10 @@ fn replay_pinned_continuation(input: &mut SelectionMissInput<'_>) -> Option<Sele
         input.stream,
         now,
     ) {
-        Ok(Some(materialized)) => {
+        Ok(Some((materialized, origin))) => {
             *input.request_json = materialized;
             continuation.repairs.native_replay = true;
+            continuation.repairs.siwc_origin = origin;
             continuation.ownership.clear_materialized();
             Some(SelectionMiss::Continue)
         }
@@ -123,10 +126,12 @@ fn reject_unavailable_pinned_owner(input: &SelectionMissInput<'_>) -> Option<Sel
     if !unavailable {
         return None;
     }
-    Some(SelectionMiss::Respond(api_error(
+    Some(SelectionMiss::Respond(api_error_with_origin(
         StatusCode::CONFLICT,
         RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
         RESPONSE_CONTINUATION_UNAVAILABLE_CODE,
+        crate::ErrorOrigin::Relay,
+        Some(input.request_id),
     )))
 }
 
@@ -145,8 +150,9 @@ fn first_attempt_cooldown(input: &SelectionMissInput<'_>) -> Option<SelectionMis
     Some(SelectionMiss::Respond(cooldown_error(
         retry_at,
         None,
-        reason.is_rate_limit(),
+        reason,
         crate::ErrorOrigin::Relay,
+        Some(input.request_id),
     )))
 }
 

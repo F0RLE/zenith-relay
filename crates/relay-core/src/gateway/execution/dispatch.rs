@@ -4,7 +4,7 @@ use super::super::response::{UsageAttempt, emit_usage, usage_event};
 use super::attempt_error_response;
 use super::basis_points::discovery::{DiscoveryExecution, DiscoverySession};
 use super::state::RetryState;
-use crate::runtime::siwc_socket::CatalogReplay;
+use crate::runtime::siwc_socket::NativeCatalog;
 use crate::runtime::{
     AccountTransport, AuthenticatedKey, AuthorizationDispatch, AuthorizationIdentityPolicy,
     AuthorizationIncarnation, AuthorizedRequestError, AuthorizedResponse, CandidateLease,
@@ -86,7 +86,7 @@ impl TextDispatch<'_> {
         tool_use: &ToolUseDiagnostics,
         turn_scope: Option<&CodexTurnStateScope<'_>>,
         attachment_owner: Option<&AuthorizationIncarnation>,
-        siwc_catalog: Option<&CatalogReplay>,
+        siwc_catalog: Option<&dyn NativeCatalog>,
     ) -> Result<AuthorizedResponse, AuthorizedRequestError> {
         let event = self.attempt_usage(route, u16::from(self.budget.dispatches()), tool_use, None);
         let (client_version, identity_policy) =
@@ -101,6 +101,7 @@ impl TextDispatch<'_> {
         self.runtime
             .send_authorized_request_for_route(
                 route,
+                self.key,
                 request,
                 AuthorizationDispatch {
                     client_version,
@@ -111,6 +112,7 @@ impl TextDispatch<'_> {
                     usage_event: Some(
                         DispatchUsage::tracked(&event, self.started)
                             .with_siwc_socket_context(route.siwc_socket_context.as_deref())
+                            .with_siwc_attempt(&route.attempt)
                             .with_siwc_catalog(siwc_catalog),
                     ),
                 },
@@ -229,8 +231,11 @@ fn text_dispatch_failure_outcome(
 ) -> AttemptOutcome {
     if error.execution_certainty() == ExecutionCertainty::Unknown {
         AttemptOutcome::ExecutionUncertain
-    } else if matches!(error, AuthorizedRequestError::DispatchBudgetExhausted)
-        || transport == AccountTransport::Siwc
+    } else if matches!(
+        error,
+        AuthorizedRequestError::DispatchBudgetExhausted
+            | AuthorizedRequestError::UnsupportedPartnerRequest
+    ) || transport == AccountTransport::Siwc
         || (attachment_bound && matches!(error, AuthorizedRequestError::NotReplayable))
     {
         AttemptOutcome::ReturnedFailure

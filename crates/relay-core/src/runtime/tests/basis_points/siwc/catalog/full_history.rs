@@ -100,6 +100,20 @@ async fn siwc_full_history_keeps_each_sessions_prefix_without_retrying_cache_una
             assert!(event.success);
             assert_eq!(event.cached_input_tokens, Some(0));
             assert_eq!(event.cache_write_input_tokens, Some(0));
+            let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
+            let preparation = transport.request_preparation.as_ref().unwrap();
+            let measured = preparation.catalog_ms.unwrap() + preparation.cache_context_ms.unwrap();
+            assert!(measured <= transport.request_preparation_ms.unwrap());
+            assert_eq!(transport.stream_settlement_ms.is_some(), stream);
+            if stream {
+                assert_eq!(
+                    event.ttft_ms,
+                    transport
+                        .stream_response
+                        .as_ref()
+                        .and_then(|stream| stream.upstream_output_first_ms)
+                );
+            }
         }
         task.abort();
     }

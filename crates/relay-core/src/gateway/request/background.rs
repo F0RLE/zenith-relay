@@ -1,4 +1,5 @@
-use crate::runtime::CodexBackgroundTask;
+use crate::protocol::client_metadata::TURN_METADATA_HEADER;
+use crate::runtime::{CodexBackgroundTask, CodexMemoryStage};
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
 
@@ -97,7 +98,7 @@ fn codex_background_client(headers: &HeaderMap) -> bool {
 fn background_metadata(headers: &HeaderMap, request: &Value) -> Vec<Value> {
     let mut documents = Vec::new();
     if let Some(metadata) = headers
-        .get("x-codex-turn-metadata")
+        .get(TURN_METADATA_HEADER)
         .and_then(|header_value| header_value.to_str().ok())
         .and_then(parse_metadata_text)
     {
@@ -108,7 +109,7 @@ fn background_metadata(headers: &HeaderMap, request: &Value) -> Vec<Value> {
         .filter(|metadata_value| metadata_value.is_object())
     {
         if let Some(metadata) = client_metadata
-            .get("x-codex-turn-metadata")
+            .get(TURN_METADATA_HEADER)
             .and_then(parse_metadata_value)
         {
             documents.push(metadata);
@@ -168,7 +169,7 @@ fn metadata_kind_value(metadata_value: &Value) -> Option<CodexBackgroundTask> {
         Value::Object(object)
             if object.get("request_kind").and_then(Value::as_str) == Some("memory") =>
         {
-            Some(CodexBackgroundTask::MemoryExtraction)
+            Some(CodexBackgroundTask::Memory(CodexMemoryStage::Extraction))
         }
         Value::Object(object) => object.iter().find_map(|(key, nested_value)| {
             let relevant = metadata_operation_key(key);
@@ -196,7 +197,9 @@ fn metadata_kind_text(text: &str) -> Option<CodexBackgroundTask> {
     let normalized = text.trim().to_ascii_lowercase().replace('-', "_");
     let normalized = normalized.replace(' ', "_");
     match normalized.as_str() {
-        "memory_consolidation" => Some(CodexBackgroundTask::MemoryConsolidation),
+        "memory_consolidation" => {
+            Some(CodexBackgroundTask::Memory(CodexMemoryStage::Consolidation))
+        }
         "activity_summary" | "summarize_activity" | "thread_summary" | "thread_description" => {
             Some(CodexBackgroundTask::ActivitySummary)
         }

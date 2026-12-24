@@ -53,6 +53,9 @@ pub(super) async fn native_error_response(
     parts
         .headers
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str);
     let body = match wire {
         WireApi::Messages => {
             let id = parts
@@ -64,16 +67,16 @@ pub(super) async fn native_error_response(
             let id_header = HeaderValue::from_str(&id).expect("validated or generated request ID");
             parts.headers.insert("request-id", id_header.clone());
             parts.headers.insert("x-zenith-relay-request-id", id_header);
-            messages_http_error(parts.status.as_u16(), &message, None, &id)
+            let detail = code.filter(|code| {
+                matches!(
+                    *code,
+                    "enforced_spend_limit_reached" | "contract_spend_limit_reached"
+                )
+            });
+            messages_http_error(parts.status.as_u16(), &message, detail, &id)
         }
         WireApi::Gemini => gemini_error(parts.status.as_u16(), &message),
-        WireApi::GeminiInteractions => interactions_error(
-            parts.status,
-            error
-                .and_then(|error| error.get("code"))
-                .and_then(Value::as_str),
-            &message,
-        ),
+        WireApi::GeminiInteractions => interactions_error(parts.status, code, &message),
         _ => unreachable!(),
     };
     Response::from_parts(parts, Body::from(body.to_string()))
@@ -86,15 +89,75 @@ mod tests {
     use axum::{body::to_bytes, http::StatusCode};
 
     #[tokio::test]
+    async fn hard_limits_keep_native_codes_and_disallow_immediate_retry() {
+        use crate::error_codes::*;
+        for (wire, category, path, expected) in [
+            (
+                WireApi::Messages,
+                UPSTREAM_ENFORCED_SPEND_LIMIT,
+                "/error/details/error_code",
+                "enforced_spend_limit_reached",
+            ),
+            (
+                WireApi::GeminiInteractions,
+                UPSTREAM_DAILY_QUOTA,
+                "/error/code",
+                "quota_exceeded",
+            ),
+            (
+                WireApi::Gemini,
+                UPSTREAM_DAILY_QUOTA,
+                "/error/status",
+                "RESOURCE_EXHAUSTED",
+            ),
+            (
+                WireApi::Responses,
+                UPSTREAM_KEY_SPEND_LIMIT,
+                "/error/code",
+                "api_key_spend_limit_exceeded",
+            ),
+            (
+                WireApi::ChatCompletions,
+                UPSTREAM_PROJECT_SPEND_LIMIT,
+                "/error/code",
+                "project_spend_limit_exceeded",
+            ),
+        ] {
+            let response = native_error_response(
+                wire,
+                api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    upstream_message(category),
+                    category,
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), 429);
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body.pointer(path).and_then(Value::as_str), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn local_errors_keep_http_status_retry_metadata_and_the_client_schema() {
         for (wire, status, field, expected) in [
             (WireApi::Messages, 402, "/error/type", "billing_error"),
+            (WireApi::Messages, 408, "/error/type", "timeout_error"),
             (WireApi::Messages, 409, "/error/type", "conflict_error"),
             (WireApi::Messages, 413, "/error/type", "request_too_large"),
             (WireApi::Messages, 504, "/error/type", "timeout_error"),
             (WireApi::Messages, 529, "/error/type", "overloaded_error"),
             (WireApi::Gemini, 429, "/error/status", "RESOURCE_EXHAUSTED"),
+            (WireApi::Gemini, 408, "/error/status", "DEADLINE_EXCEEDED"),
             (WireApi::Gemini, 504, "/error/status", "DEADLINE_EXCEEDED"),
+            (
+                WireApi::GeminiInteractions,
+                408,
+                "/error/code",
+                "deadline_exceeded",
+            ),
             (
                 WireApi::GeminiInteractions,
                 416,

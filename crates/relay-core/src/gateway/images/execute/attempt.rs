@@ -2,16 +2,17 @@ use super::super::super::errors::{
     AttemptFailure, api_error, apply_failure_state, current_failure_state, settle_attempt_failure,
 };
 use super::super::super::now_ms;
-use super::super::super::response::emit_usage;
+use super::super::super::response::{emit_usage, route_error_origin};
 use super::super::account::{
     ImageAttempt, direct_account_request_body, direct_request_body, image_endpoint_url,
 };
 use super::super::{ImageEndpoint, PreparedImageRequest};
-use super::ImageAttemptStep;
 use super::response::handle_collected_image;
+use super::{ImageAttemptStep, attempt_error_response};
 use crate::GatewayRuntime;
 use crate::runtime::{
     AccountTransport, AuthenticatedKey, AuthorizationIdentityPolicy, CandidateLease, ExecutorRoute,
+    has_unproven_authorization_rejection,
 };
 use crate::scheduler::rotation::SharedRequestBudget;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
@@ -140,6 +141,7 @@ pub(super) async fn run_selected_attempt(
     let upstream_result = runtime
         .send_authorized_request_for_route(
             &route,
+            key,
             upstream,
             crate::runtime::AuthorizationDispatch {
                 client_version: None,
@@ -174,31 +176,25 @@ pub(super) async fn run_selected_attempt(
                 prepared,
                 started,
             };
-            let uncertain = error.execution_certainty()
-                == crate::scheduler::rotation::ExecutionCertainty::Unknown;
-            let exhausted = matches!(
+            let terminal = matches!(
                 error,
                 crate::runtime::AuthorizedRequestError::DispatchBudgetExhausted
+                    | crate::runtime::AuthorizedRequestError::UnsupportedPartnerRequest
             );
             let failure = AttemptFailure::authorized_request(error);
-            if uncertain || exhausted {
-                if uncertain {
+            if terminal || !failure.execution.is_pre_execution() {
+                if !failure.execution.is_pre_execution() {
                     lease.settle_rotation_unknown(now_ms());
                 }
                 let mut event =
                     observed.event(false, failure.status, Some(failure.category.to_string()));
-                if let Some(routing) = event.routing.as_mut() {
-                    routing.attempt_outcome = Some(if uncertain {
-                        crate::AttemptOutcome::ExecutionUncertain
-                    } else {
-                        crate::AttemptOutcome::ReturnedFailure
-                    });
-                }
+                event.record_returned_failure(failure.execution.certainty);
                 emit_usage(runtime, event);
-                return ImageAttemptStep::Respond(api_error(
-                    failure.status,
-                    failure.message,
-                    failure.category,
+                return ImageAttemptStep::Respond(attempt_error_response(
+                    failure,
+                    None,
+                    route_error_origin(&route),
+                    request_id,
                 ));
             }
             let failure_state = settle_attempt_failure(
@@ -216,6 +212,7 @@ pub(super) async fn run_selected_attempt(
         }
     };
     let status = upstream.status();
+    let unproven_authorization = has_unproven_authorization_rejection(&upstream);
     let response_headers = upstream.headers().clone();
     if status.is_success() && prepared.stream {
         let event = ImageAttempt {
@@ -277,14 +274,13 @@ pub(super) async fn run_selected_attempt(
                 envelope.observe_usage(&mut event);
             }
             apply_failure_state(&mut event, failure_state);
-            if let Some(routing) = event.routing.as_mut() {
-                routing.attempt_outcome = Some(crate::AttemptOutcome::ExecutionUncertain);
-            }
+            event.record_returned_failure(failure.execution.certainty);
             emit_usage(runtime, event);
-            return ImageAttemptStep::Respond(api_error(
-                failure.status,
-                failure.message,
-                failure.category,
+            return ImageAttemptStep::Respond(attempt_error_response(
+                failure,
+                None,
+                route_error_origin(&route),
+                request_id,
             ));
         }
     };
@@ -295,6 +291,7 @@ pub(super) async fn run_selected_attempt(
         prepared,
         observed,
         status,
+        unproven_authorization,
         response_headers,
         bytes,
     )

@@ -1,4 +1,5 @@
-use super::{has_semantic_output, is_compaction_payload};
+use super::FrameOutput;
+use crate::gateway::{errors::UpstreamEvent, served_model::served_model_mismatch};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -23,20 +24,22 @@ impl NativeReplayCapture {
         if self.disabled {
             return;
         }
-        let has_model = crate::protocol::response_models::declared(event)
-            .next()
-            .is_some();
-        if super::upstream_event_failure_category(event.get("type").and_then(Value::as_str), event)
-            .is_some()
-            || has_model
-                && expected_model
-                    .is_some_and(|expected| super::served_model_is_rejected(event, expected))
+        if UpstreamEvent::new(event).has_payload_failure()
+            || expected_model.is_some_and(|expected| served_model_mismatch(event, expected))
         {
             self.disable();
         }
     }
 
     pub(crate) fn observe(&mut self, event_payload: &Value) {
+        self.observe_event(event_payload, None);
+    }
+
+    pub(in crate::gateway) fn observe_event(
+        &mut self,
+        event_payload: &Value,
+        output: Option<FrameOutput>,
+    ) {
         if self.disabled {
             return;
         }
@@ -94,12 +97,15 @@ impl NativeReplayCapture {
                 self.captured_items
                     .push((output_index, output_item.clone()));
             }
-        } else if has_semantic_output(event_payload, event_type)
-            || is_compaction_payload(event_payload, event_type)
-            || event_type == Some("response.output_item.added")
+        } else if event_type == Some("response.output_item.added")
             || event_type.is_some_and(|event_type| {
                 event_type.starts_with("response.") && event_type.ends_with(".delta")
             })
+            || {
+                let output =
+                    output.unwrap_or_else(|| FrameOutput::classify(event_payload, event_type));
+                output.semantic || output.compaction
+            }
         {
             self.observe_response_delta(output_index);
         }

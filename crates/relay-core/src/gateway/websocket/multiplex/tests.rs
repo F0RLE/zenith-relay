@@ -21,6 +21,40 @@ fn create(lane: &str, input: &str) -> Message {
 }
 
 #[tokio::test]
+async fn idle_physical_socket_observes_retirement_before_or_during_the_wait() {
+    for retire_first in [true, false] {
+        let runtime = Arc::new(super::super::tests::runtime_with_source(
+            "https://example.test/v1",
+            Arc::new(|_| panic!("idle connection cannot send")),
+        ));
+        let key = runtime
+            .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
+            .unwrap();
+        if retire_first {
+            runtime.retire_for_replacement();
+        }
+        let mut reader = stream::pending();
+        let mut writer = sink::drain();
+        let socket = serve_http_io(
+            &mut reader,
+            &mut writer,
+            runtime.clone(),
+            key,
+            HeaderMap::new(),
+        );
+        tokio::pin!(socket);
+        if !retire_first {
+            assert!(futures_util::poll!(&mut socket).is_pending());
+            runtime.retire_for_replacement();
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(1), socket).await.unwrap(),
+            Exit::Retired
+        );
+    }
+}
+
+#[tokio::test]
 async fn stalled_client_write_does_not_block_sibling_admission_or_disconnect() {
     const DEADLINE: Duration = Duration::from_secs(3);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

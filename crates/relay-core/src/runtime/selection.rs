@@ -1,7 +1,7 @@
 use super::admission::AdmissionRequest;
 use super::*;
-use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
-use crate::{Selection, SelectionRequest, scheduler::CooldownReason};
+use crate::scheduler::rotation::SharedRequestBudget;
+use crate::{Selection, scheduler::CooldownReason};
 
 mod capacity;
 mod retry;
@@ -68,116 +68,31 @@ impl GatewayRuntime {
         now_ms: u64,
     ) -> Option<(Selection, CandidateLease)> {
         let budget = SharedRequestBudget::for_incoming_request(self.request_dispatch_budget());
-        self.select_and_reserve_with_budget(
-            key,
-            model,
-            allowed_protocols,
-            tried,
-            affinity_keys,
+        let (response_affinity_key, prompt_affinity_key) = affinity_keys;
+        self.select_and_reserve_route(
+            AdmissionRoute::text(key, model, allowed_protocols, tried, response_affinity_key),
+            prompt_affinity_key,
             now_ms,
             &budget,
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Admission carries exact route, key scope, affinity and the shared request budget."
-    )]
-    pub(crate) async fn select_and_reserve_with_budget(
-        &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        affinity_keys: (Option<&str>, Option<&str>),
-        now_ms: u64,
-        budget: &SharedRequestBudget,
-    ) -> Option<(Selection, CandidateLease)> {
-        self.select_and_reserve_operation_with_budget(
-            key,
-            model,
-            allowed_protocols,
-            tried,
-            affinity_keys,
-            now_ms,
-            RotationOperation::Text,
-            budget,
-        )
-        .await
-    }
-
-    pub(crate) async fn select_and_reserve_image_with_budget(
-        &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        now_ms: u64,
-        budget: &SharedRequestBudget,
-    ) -> Option<(Selection, CandidateLease)> {
-        self.select_and_reserve_operation_with_budget(
-            key,
-            model,
-            allowed_protocols,
-            tried,
-            (None, None),
-            now_ms,
-            RotationOperation::Image,
-            budget,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Admission carries exact route, operation, key scope and the shared request budget."
-    )]
-    pub(crate) async fn select_and_reserve_operation_with_budget(
-        &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        affinity_keys: (Option<&str>, Option<&str>),
-        now_ms: u64,
-        operation: RotationOperation,
-        budget: &SharedRequestBudget,
-    ) -> Option<(Selection, CandidateLease)> {
-        let (response_affinity_key, prompt_affinity_key) = affinity_keys;
-        self.select_and_wait_for_capacity(
-            AdmissionRoute {
-                key,
-                model,
-                protocols: allowed_protocols,
-                tried,
-                response_affinity: response_affinity_key,
-                operation,
-            },
-            prompt_affinity_key,
-            now_ms,
-            budget,
-        )
-        .await
-    }
-
     pub(crate) fn automatic_response_owner_should_yield(
         &self,
-        key: &AuthenticatedKey,
+        route: AdmissionRoute<'_>,
         affinity_key: &str,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        now_ms: u64,
+        prompt: Option<&str>,
+        budget: &SharedRequestBudget,
     ) -> bool {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().automatic_response_owner_should_yield(
-            affinity_key,
-            model,
-            allowed_protocols,
-            &scope,
-            tried,
-            now_ms,
+        let mut request = AdmissionRequest::for_route(route, prompt, budget);
+        request.attempted_members = budget.attempted_members();
+        self.inspect_admission(
+            &request,
+            crate::unix_time_ms(),
+            |scheduler, query, operation| {
+                scheduler.response_owner_should_yield(affinity_key, query, operation)
+            },
         )
     }
 }

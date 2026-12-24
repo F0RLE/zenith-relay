@@ -13,6 +13,7 @@ use std::{
 /// Editable model policy shares an owner with the registry, not a lock.
 /// Keep the visibility handle stable for active candidate leases.
 pub(in crate::runtime) struct RuntimeModelState {
+    pub(in crate::runtime) profiles: RwLock<crate::model_metadata::rules::ModelRulesMap>,
     pub(in crate::runtime) registry: Mutex<ModelRegistry>,
     pub(in crate::runtime) hidden_models: Arc<RwLock<BTreeSet<String>>>,
     pub(in crate::runtime) reasoning_allowed_levels: Mutex<BTreeMap<String, Vec<String>>>,
@@ -35,6 +36,7 @@ impl RuntimeModelState {
                 .map_err(policy_error)?;
         let hidden_models = hidden_model_keys(take(&mut options.hidden_models));
         Ok(Self {
+            profiles: RwLock::default(),
             registry: Mutex::default(),
             hidden_models: Arc::new(RwLock::new(hidden_models)),
             reasoning_allowed_levels: Mutex::new(reasoning_allowed_levels),
@@ -46,6 +48,17 @@ impl RuntimeModelState {
 }
 
 impl GatewayRuntime {
+    pub fn set_model_profiles(
+        &self,
+        profiles: crate::model_metadata::rules::ModelRulesMap,
+    ) -> Result<()> {
+        for profile in profiles.values() {
+            profile.validate().map_err(policy_error)?;
+        }
+        *poison::write(&self.model_state.profiles) = profiles;
+        Ok(())
+    }
+
     /// Update visibility without replacing the handle used by pending dispatches.
     pub fn set_hidden_models(&self, models: Vec<String>) {
         let hidden = hidden_model_keys(models);

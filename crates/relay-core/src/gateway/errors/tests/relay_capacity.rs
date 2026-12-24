@@ -46,7 +46,7 @@ fn relay_capacity_code_survives_generic_text_and_another_relay_hop() {
         Some(error_codes::UPSTREAM_MODEL_CAPACITY)
     );
     assert_eq!(terminal.error_status, Some(StatusCode::SERVICE_UNAVAILABLE));
-    assert!(!terminal.semantic_output);
+    assert!(!terminal.semantic_output());
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn relay_capacity_code_cannot_override_auth_quota_or_policy() {
         (
             StatusCode::PAYMENT_REQUIRED,
             "insufficient_quota",
-            error_codes::UPSTREAM_QUOTA_EXHAUSTED,
+            error_codes::UPSTREAM_BILLING_ERROR,
         ),
         (
             StatusCode::BAD_REQUEST,

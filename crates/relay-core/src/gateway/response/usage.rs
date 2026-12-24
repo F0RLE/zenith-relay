@@ -39,6 +39,30 @@ pub(in crate::gateway) fn usage_event(
     } = attempt;
     let mut routing = route.attempt.routing.clone();
     if let Some(diagnostics) = routing.as_mut() {
+        if let Some(transport) = diagnostics.transport.as_mut()
+            && route.attempt.explicit_dialog
+            && let Some(logical) = crate::conversation::LogicalConversation::desktop(
+                local_key_id,
+                route.attempt.client_context_id.as_deref(),
+            )
+        {
+            static EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            transport.conversation_tag = Some(hex::encode(logical.observation_tag()));
+            transport.process_epoch = Some(
+                EPOCH
+                    .get_or_init(|| hex::encode(rand::random::<[u8; 16]>()))
+                    .clone(),
+            );
+        }
+        if route.account_id.is_some() {
+            use crate::scheduler::ConnectionMethod;
+            diagnostics.connection_method = Some(match route.account_transport {
+                AccountTransport::NativeResponses => ConnectionMethod::Codex,
+                AccountTransport::ExcelBasisPoints => ConnectionMethod::ExcelBps,
+                AccountTransport::Siwc => ConnectionMethod::Siwc,
+            });
+            diagnostics.connector = Some(crate::providers::keys::KeyConnector::Openai);
+        }
         diagnostics.endpoint_kind = Some(match route.account_transport {
             AccountTransport::NativeResponses => route
                 .adapter
@@ -172,9 +196,9 @@ pub(in crate::gateway) fn emit_usage(runtime: &GatewayRuntime, mut event: UsageE
     event.normalize_client_cancellation();
     if event.success
         && event.error_category.is_none()
-        && let Some(origin) = runtime.request_origin(&event.request_id)
+        && let Some(task) = runtime.request_origin(&event.request_id)
     {
-        event.error_category = Some(format!("codex_{origin}"));
+        event.error_category = Some(task.recorded.into());
     }
     if event
         .account_id

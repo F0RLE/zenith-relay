@@ -105,7 +105,7 @@ impl Fixture {
             "account",
             context,
             &self.url,
-            crate::protocol::UsageWorkload::Conversation,
+            SocketScope::Conversation,
         );
         let (mut lane, session_wait_ms) = store.acquire_or_isolate(key).await;
         let connection = lane.take_reusable(&prepared).await;
@@ -144,6 +144,7 @@ impl Fixture {
                 handshake_ms: (!reused).then_some(1),
                 session_wait_ms: Some(session_wait_ms),
                 reset_reason,
+                timing: None,
             },
             peer_close: Default::default(),
             payload_diagnostics,
@@ -171,6 +172,75 @@ fn only_lane_is_disconnected(store: &SocketStore) -> bool {
         .unwrap()
         .idle
         .is_none()
+}
+
+#[tokio::test]
+async fn discovery_to_text_only_never_releases_an_inherited_call_or_its_checkpoint() {
+    let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"info",
+        "arguments":"{}","status":"completed"});
+    let result = json!({"type":"function_call_output","call_id":"call","output":"ok"});
+    let answer = json!({"type":"message","id":"msg","role":"assistant",
+        "content":[{"type":"output_text","text":"answer"}]});
+    let mut initial = request(json!([
+        {"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"info"}]},
+        {"role":"developer","content":"index"},
+        {"role":"user","content":"inspect"}
+    ]));
+    initial["parallel_tool_calls"] = json!(true);
+    initial["tools"] = json!([{"type":"web_search","external_web_access":false}]);
+    let catalog = Catalog(CatalogReplay::new(&json!([{"name":"info"}])));
+    for invalid in [
+        json!({"type":"response.function_call_arguments.delta","delta":"{}"}),
+        json!({"type":"response.web_search_call.in_progress"}),
+        json!({"type":"response.output_item.added","item":call}),
+        completed("bad", json!([call])),
+    ] {
+        let fixture = Fixture::start(vec![
+            vec![completed("one", json!([call]))],
+            vec![completed("two", json!([answer]))],
+            vec![invalid],
+        ])
+        .await;
+        let store = SocketStore::default();
+        let mut pending = fixture.pending(&store, &initial).await;
+        pending.plan = planner::parse(&serde_json::to_vec(&initial).unwrap())
+            .unwrap()
+            .plan_catalog(None, Some(&catalog), None);
+        let approval = CatalogCheckpointApproval::default();
+        pending.catalog_approval = Some(approval.clone());
+        pending.send().await.unwrap().bytes().await.unwrap();
+        approval.approve();
+
+        let mut next = request(json!([initial["input"][2], call, result]));
+        next["parallel_tool_calls"] = json!(false);
+        let pending = fixture.pending(&store, &next).await;
+        assert!(pending.plan.state.catalog_disabled);
+        pending.send().await.unwrap().bytes().await.unwrap();
+        next["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend([answer.clone(), json!({"role":"user","content":"again"})]);
+        let mut restored = next.clone();
+        restored["tools"] = json!([{"type":"web_search"}]);
+        let pending = fixture.pending(&store, &next).await;
+        assert!(
+            plan(&restored, pending.connection.checkpoint.as_ref())
+                .full_request_reason
+                .is_some()
+        );
+        assert!(pending.send().await.unwrap().bytes().await.is_err());
+        let frames = fixture.requests();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["previous_response_id"], "one");
+        assert_eq!(frames[1]["input"], json!([result]));
+        assert_eq!(frames[2]["previous_response_id"], "two");
+        for frame in &frames[1..] {
+            assert_eq!(frame["tool_choice"], "none");
+            assert_eq!(frame["tools"], initial["tools"]);
+            assert_eq!(frame["parallel_tool_calls"], false);
+        }
+        assert!(only_lane_is_disconnected(&store));
+    }
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::gateway::continuation::ContinuationOwnership;
 use crate::gateway::errors::{
-    recoverable_response_affinity_miss, recoverable_response_model_switch,
+    RejectionBody, recoverable_response_affinity_miss, recoverable_response_model_switch,
 };
 
 #[derive(Default, PartialEq, Eq)]
@@ -83,8 +83,7 @@ impl<'a> ContinuationRejection<'a> {
     pub(super) fn new(
         status: StatusCode,
         category: &'static str,
-        body: &'a [u8],
-        response_missing: bool,
+        body: &RejectionBody<'a>,
         request: &ClientRequest,
     ) -> Self {
         Self {
@@ -93,9 +92,9 @@ impl<'a> ContinuationRejection<'a> {
             affinity_miss: recoverable_response_affinity_miss(
                 status,
                 request.has_previous_response_id(),
-                response_missing,
+                body.previous_response_not_found(),
             ),
-            body,
+            body: body.bytes(),
         }
     }
 

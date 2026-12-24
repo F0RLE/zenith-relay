@@ -1,12 +1,50 @@
 use crate::protocol::response_events::{ResponsesDeltaKind, has_nonempty_string_delta};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::gateway) struct FrameOutput {
+    pub(in crate::gateway) delta: bool,
+    pub(in crate::gateway) semantic: bool,
+    pub(in crate::gateway) compaction: bool,
+}
+
+impl FrameOutput {
+    /// Classify JSON once; an SSE event name can mark opaque transport data
+    /// but does not declare generated content.
+    pub(in crate::gateway) fn classify(payload: &Value, json_type: Option<&str>) -> Self {
+        let delta = has_output_delta(payload, json_type);
+        let compaction = is_compaction_payload(payload, json_type);
+        let semantic = !compaction
+            && (delta
+                || json_type == Some("response.output_item.done")
+                || has_output_items(payload));
+        Self {
+            delta,
+            semantic,
+            compaction,
+        }
+    }
+
+    /// Usage, handoffs and signatures can prove execution without a delta.
+    pub(in crate::gateway) fn proves_generation(
+        self,
+        payload: &Value,
+        json_type: Option<&str>,
+    ) -> bool {
+        self.semantic
+            || has_reported_generation(payload, json_type)
+            || interactions_snapshot_has_output(payload)
+    }
+}
+
+pub(in crate::gateway) fn has_response_generation_evidence(payload: &Value) -> bool {
+    let kind = payload.get("type").and_then(Value::as_str);
+    FrameOutput::classify(payload, kind).proves_generation(payload, kind)
+}
+
 /// Recognizes opaque Responses compaction checkpoints. Forward the item intact;
 /// route commitment begins with ordinary generation.
-pub(in crate::gateway) fn is_compaction_payload(
-    event_payload: &Value,
-    event_type: Option<&str>,
-) -> bool {
+fn is_compaction_payload(event_payload: &Value, event_type: Option<&str>) -> bool {
     event_type.is_some_and(crate::protocol::is_compaction_checkpoint_type)
         || event_type.is_some_and(is_opaque_compaction_event)
         || matches!(
@@ -19,43 +57,28 @@ pub(in crate::gateway) fn is_compaction_payload(
             .is_some_and(crate::protocol::is_compaction_checkpoint_type)
 }
 
-/// Classifies protocol output without guessing about future event names.
-/// Callers that have already forwarded a frame should treat an unknown event
-/// conservatively; this function is deliberately limited to confirmed output.
-pub(in crate::gateway) fn has_semantic_output(
-    event_payload: &Value,
-    event_type: Option<&str>,
-) -> bool {
-    !is_compaction_payload(event_payload, event_type)
-        && (has_output_delta(event_payload, event_type)
-            || event_type == Some("response.output_item.done")
-            || [
-                event_payload.get("output"),
-                event_payload.pointer("/response/output"),
-            ]
-            .into_iter()
-            .filter_map(|output_value| output_value.and_then(Value::as_array))
-            .flatten()
-            .any(|output_item| {
-                !output_item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(crate::protocol::is_compaction_checkpoint_type)
-            }))
+fn has_output_items(event_payload: &Value) -> bool {
+    [
+        event_payload.get("output"),
+        event_payload.pointer("/response/output"),
+    ]
+    .into_iter()
+    .filter_map(|output_value| output_value.and_then(Value::as_array))
+    .flatten()
+    .any(|output_item| {
+        !output_item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(crate::protocol::is_compaction_checkpoint_type)
+    })
 }
 
-/// Reported generation also forbids replay, but is not first-token timing evidence.
-pub(in crate::gateway) fn has_generation_evidence(
-    event_payload: &Value,
-    event_type: Option<&str>,
-) -> bool {
-    has_semantic_output(event_payload, event_type)
-        || crate::gateway::response::has_generated_tokens(event_payload)
+pub(super) fn has_reported_generation(event_payload: &Value, event_type: Option<&str>) -> bool {
+    crate::gateway::response::has_generated_tokens(event_payload)
         || crate::protocol::response_models::has_executed_fallback(event_payload)
         || event_type == Some("content_block_delta")
             && event_payload["delta"]["type"] == "signature_delta"
             && nonempty_string(&event_payload["delta"], "signature")
-        || interactions_snapshot_has_output(event_payload)
         || matches!(
             event_payload.get("event_type").and_then(Value::as_str),
             Some("step.delta" | "content.delta")
@@ -118,29 +141,7 @@ fn nonempty_string(value: &Value, key: &str) -> bool {
         .is_some_and(|text| !text.is_empty())
 }
 
-/// Known lifecycle and compaction frames are safe to buffer while selecting a
-/// route. Anything else is left to the caller's conservative fallback.
-pub(in crate::gateway) fn is_known_non_output_event(
-    event_payload: &Value,
-    event_type: Option<&str>,
-) -> bool {
-    is_compaction_payload(event_payload, event_type)
-        || matches!(
-            event_type,
-            Some(
-                "response.created"
-                    | "response.in_progress"
-                    | "response.queued"
-                    | "codex.rate_limits"
-                    | "codex.response.metadata"
-            )
-        )
-}
-
-pub(in crate::gateway) fn has_output_delta(
-    event_payload: &Value,
-    event_type: Option<&str>,
-) -> bool {
+fn has_output_delta(event_payload: &Value, event_type: Option<&str>) -> bool {
     if event_type
         .and_then(ResponsesDeltaKind::from_event_type)
         .is_some()

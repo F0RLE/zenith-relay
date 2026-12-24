@@ -218,7 +218,7 @@ async fn siwc_invalid_output_limit_never_sends_or_changes_health() {
             .executors
             .get_mut("synthetic-account-0")
             .unwrap()
-            .oauth_client_kind = OAuthClientKind::Siwc;
+            .transport = OAuthClientKind::Siwc.transport();
         runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
         let runtime = Arc::new(runtime);
         runtime.set_route_recovery_enabled(recovery_enabled);

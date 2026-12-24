@@ -2,6 +2,10 @@ use super::*;
 use axum::http::header::RETRY_AFTER;
 use serde_json::json;
 
+fn event_terminal(payload: &Value) -> super::super::EventTerminal {
+    super::super::events::inspect_event(payload).1
+}
+
 #[test]
 fn only_upstream_incomplete_failures_cool_the_candidate() {
     assert!(incomplete_requires_cooldown("upstream_websocket_closed"));
@@ -111,29 +115,29 @@ fn responses_terminal_classification_matches_sse_and_websocket() {
 
 #[test]
 fn websocket_setup_events_do_not_commit_route_ownership() {
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.created","response":{"id":"resp_1"}}"#
     ));
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.in_progress","response":{"id":"resp_1"}}"#
     ));
-    assert!(semantic_output_payload(
+    assert!(visible_output_payload(
         br#"{"type":"response.output_text.delta","delta":"hello"}"#
     ));
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.compaction.delta","opaque":true}"#
     ));
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"opaque"}}"#
     ));
 }
 
 #[test]
 fn websocket_unknown_or_malformed_frames_are_conservative() {
-    assert!(semantic_output_payload(
+    assert!(visible_output_payload(
         br#"{"type":"response.future_output_event"}"#
     ));
-    assert!(semantic_output_payload(b"not-json"));
+    assert!(visible_output_payload(b"not-json"));
 }
 
 #[test]
@@ -147,7 +151,7 @@ fn http_fallback_preserves_opaque_compaction_data() {
         .flatten()
         .expect("opaque compaction must produce a WebSocket message");
 
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
     match message.message {
         axum::extract::ws::Message::Text(text) => {
             assert_eq!(text.to_string(), "encrypted-compaction-fragment");
@@ -169,7 +173,7 @@ fn http_fallback_moves_non_utf8_compaction_data_into_a_binary_frame() {
         .ok()
         .flatten()
         .expect("opaque compaction must produce a WebSocket message");
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
     let axum::extract::ws::Message::Binary(bytes) = message.message else {
         panic!("non-UTF-8 compaction must remain binary");
     };
@@ -189,7 +193,7 @@ data: {"type":"response.compaction.delta","delta":"opaque","stream_id":"other"}
         .ok()
         .flatten()
         .expect("named compaction JSON must be forwarded");
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
     let text = match message.message {
         axum::extract::ws::Message::Text(text) => Some(text),
         _ => None,
@@ -214,6 +218,8 @@ fn http_fallback_classification_matches_the_forwarded_frame() {
         json!({"type":"response.output_text.delta","delta":"hello"}),
         json!({"type":"response.function_call_arguments.delta","delta":"{"}),
         json!({"type":"response.compaction.delta","delta":"opaque"}),
+        json!({"type":"error","message":"Synthetic refusal"}),
+        json!({"event_type":"step.delta","delta":{"type":"text","text":"synthetic"}}),
     ] {
         let wire = format!("data: {payload}\n\n");
         for stream_id in [None, Some("main")] {
@@ -226,8 +232,8 @@ fn http_fallback_classification_matches_the_forwarded_frame() {
                 unreachable!()
             };
             assert_eq!(
-                message.semantic_output,
-                semantic_output_payload(text.as_bytes())
+                message.visible_output,
+                visible_output_payload(text.as_bytes())
             );
         }
     }
@@ -245,7 +251,7 @@ fn http_fallback_does_not_commit_response_setup_events() {
         .flatten()
         .expect("setup event must still be forwarded");
 
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
 }
 
 #[test]
@@ -295,8 +301,37 @@ fn terminal_errors_never_keep_a_success_status() {
         (429, StatusCode::TOO_MANY_REQUESTS),
     ] {
         let terminal = event_terminal(&json!({"type": "error", "status": status}));
+        assert_eq!(terminal.status, StatusCode::from_u16(status).ok());
         assert_eq!(terminal.attempt_failure(false).status, expected);
     }
+}
+
+#[test]
+fn invalid_prompt_keeps_its_code_after_visible_websocket_output() {
+    let value = json!({"type":"response.failed","response":{"status":"failed","error":{
+        "type":"invalid_request_error", "code":"invalid_prompt",
+        "message":"Provider: Invalid prompt: private"
+    }}});
+    let terminal = event_terminal(&value);
+    let attempt = terminal.attempt_failure(true);
+    assert_eq!(attempt.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        attempt.execution,
+        crate::scheduler::rotation::ExecutionObservation::committed()
+    );
+    let failure =
+        GatewayFailure::classified(attempt.status, attempt.category, ErrorOrigin::Account)
+            .with_upstream_error(terminal.upstream_error);
+    let event = super::super::failure::gateway_error_event(&failure, None, None);
+    assert_eq!(event["error"]["code"], "invalid_prompt");
+    assert_eq!(
+        event["error"]["message"],
+        "Account: Invalid prompt (invalid_prompt)"
+    );
+    assert_eq!(
+        event["error"]["zenith_relay"]["category"],
+        "upstream_invalid_request"
+    );
 }
 
 #[test]
@@ -330,10 +365,12 @@ fn websocket_terminal_and_handshake_keep_original_failure_details() {
 
 #[test]
 fn upstream_status_accepts_string_status_codes() {
-    let value = serde_json::json!({"type": "error", "status": "429"});
+    let value = json!({"type": "error", "status": "429", "body": {"status": 503}});
+    let terminal = event_terminal(&value);
+    assert_eq!(terminal.status, Some(StatusCode::TOO_MANY_REQUESTS));
     assert_eq!(
-        crate::gateway::errors::upstream_status_from_value(&value),
-        Some(StatusCode::TOO_MANY_REQUESTS)
+        terminal.error_category,
+        Some(crate::error_codes::UPSTREAM_RATE_LIMITED)
     );
 }
 
@@ -475,6 +512,31 @@ fn websocket_missing_local_history_uses_the_client_full_request_recovery_code() 
     let event = super::super::failure::gateway_error_event(&mismatch, None, None);
     assert_eq!(event["error"]["code"], "adapter_continuation_mismatch");
     assert!(event["error"]["param"].is_null());
+}
+
+#[test]
+fn fallback_retains_local_category_parameter_and_retry_deadline() {
+    let mut headers = HeaderMap::new();
+    headers.insert(RETRY_AFTER, "30".parse().unwrap());
+    let failure = GatewayFailure::local_http_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        crate::error_codes::UPSTREAM_QUOTA_EXHAUSTED,
+        ErrorOrigin::Account,
+        Some(br#"{"error":{"message":"Account: Usage limit reached","param":"model"}}"#),
+        &headers,
+    );
+    let event = super::super::failure::gateway_error_event(&failure, Some("relay-1"), None);
+    assert_eq!(event["error"]["code"], "insufficient_quota");
+    assert_eq!(event["error"]["param"], "model");
+    assert_eq!(event["error"]["message"], "Account: Usage limit reached");
+    assert_eq!(
+        event["error"]["zenith_relay"]["category"],
+        "upstream_quota_exhausted"
+    );
+    assert!(
+        event["retry_at_ms"].as_u64().unwrap()
+            > crate::unix_time_ms_at(std::time::SystemTime::now())
+    );
 }
 
 #[test]

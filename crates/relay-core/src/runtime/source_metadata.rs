@@ -2,12 +2,43 @@ use super::{
     AccountTransport, AuthenticatedKey, ChatGptAccountExecutor, ExecutorRoute, GatewayRuntime,
 };
 use crate::catalog::reasoning_policy_levels;
+use crate::model_metadata::rules::RouteProfile;
 use crate::model_metadata::{ModelCapabilities, ModelMetadataCatalog, RouteCapabilityProjection};
 use crate::protocol::ModelSummary;
-use crate::providers::chatgpt::{BasisPointsModel, OAuthClientKind};
+use crate::providers::chatgpt::BasisPointsModel;
 use crate::{CandidateScope, PoolScheduler, ProtocolFeature, WireApi};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+
+impl ExecutorRoute {
+    pub(crate) fn projection(
+        &self,
+        catalog: Option<&ModelMetadataCatalog>,
+    ) -> RouteCapabilityProjection {
+        let original = catalog
+            .and_then(|c| c.resolve(&self.source_model))
+            .map(|m| &m.capabilities);
+        let Some(profile) = self.profile.as_deref() else {
+            return original
+                .unwrap_or(&ModelCapabilities::default())
+                .project_route(self.route_capability.as_ref());
+        };
+        let wire = self
+            .adapter
+            .upstream_protocol(self.client_wire_api)
+            .wire_api();
+        let caps = profile.for_wire(
+            catalog,
+            original
+                .cloned()
+                .unwrap_or_else(ModelCapabilities::unknown_model),
+            self.account_id.is_some(),
+            wire,
+            self.upstream_url.host_str() == Some("api.deepseek.com"),
+        );
+        caps.project_route(self.route_capability.as_ref())
+    }
+}
 
 pub(crate) struct ClientCatalogRoute {
     pub(crate) executor: ExecutorRoute,
@@ -62,6 +93,28 @@ impl ClientRouteReasoning<'_> {
 }
 
 impl GatewayRuntime {
+    pub(crate) fn route_profile(
+        &self,
+        model: &str,
+        source: &str,
+        transport: Option<AccountTransport>,
+    ) -> Option<Box<RouteProfile>> {
+        let profiles = crate::poison::read(&self.model_state.profiles);
+        if profiles.is_empty() {
+            return None;
+        }
+        let profile = profiles.get(&crate::model_id_key(model))?;
+        let settings = match transport {
+            None => profile.sources.get(source).unwrap_or(&profile.api),
+            Some(method) => profile.subscriptions.get(match method {
+                AccountTransport::NativeResponses => "codex",
+                AccountTransport::Siwc => "siwc",
+                AccountTransport::ExcelBasisPoints => "excel",
+            })?,
+        };
+        (settings != &RouteProfile::default()).then(|| Box::new(settings.clone()))
+    }
+
     /// Returns only account routes that speak the native Responses contract.
     /// Excel / Basis Points is an explicit Relay transport and must remain
     /// visible in Relay while avoiding native Codex picker metadata such as
@@ -77,7 +130,7 @@ impl GatewayRuntime {
         let scope = key.scope_snapshot();
         let scheduler = self.lock_scheduler();
         self.configured_model_accounts(&scheduler, &scope, &model)
-            .filter(|account| account.oauth_client_kind == OAuthClientKind::Codex)
+            .filter(|account| account.transport() == AccountTransport::NativeResponses)
             .map(|account| account.id.clone())
             .collect()
     }
@@ -144,11 +197,7 @@ impl GatewayRuntime {
         self.configured_executor_routes(key, model, &[client], stream)
             .into_iter()
             .filter_map(move |executor| {
-                let projection = catalog
-                    .and_then(|catalog| catalog.resolve(&executor.source_model))
-                    .map(|metadata| &metadata.capabilities)
-                    .unwrap_or(&ModelCapabilities::default())
-                    .project_route(executor.route_capability.as_ref());
+                let projection = executor.projection(catalog);
                 if stream && projection.is_unsupported(ProtocolFeature::Streaming) {
                     return None;
                 }
@@ -174,10 +223,6 @@ impl GatewayRuntime {
             models.clear();
             return false;
         };
-        let protocols = key.client_wire_apis.as_deref().map_or_else(
-            super::all_native_wire_apis,
-            super::client_wire_apis_to_native,
-        );
         let catalog = self.reference_catalog_snapshot();
         models.retain_mut(|model| {
             if !model.enabled {
@@ -189,7 +234,7 @@ impl GatewayRuntime {
             let mut upstreams_by_client = BTreeMap::<WireApi, Vec<WireApi>>::new();
             model.protocol_routes.retain(|route| {
                 let client = route.client_wire_api;
-                protocols.contains(&client)
+                key.allows_client_protocol(client)
                     && upstreams_by_client
                         .entry(client)
                         .or_insert_with(|| {

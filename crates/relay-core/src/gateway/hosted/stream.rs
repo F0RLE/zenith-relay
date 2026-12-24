@@ -13,8 +13,10 @@ use std::{
 };
 
 mod generation;
+mod message_probe;
 mod native;
 mod socket;
+mod text_modes;
 use generation::Generation;
 pub use generation::HostedGeneration;
 pub use socket::HostedResponsesConnection;
@@ -62,14 +64,30 @@ pub struct HostedStreamFrame {
     /// Validated Responses payload for WebSocket delivery. Comment-only frames
     /// and other protocols only carry their original wire bytes.
     pub responses_event: Option<Value>,
+    converted_issue: Option<super::HostedServiceIssue>,
 }
 
 impl HostedStreamFrame {
+    pub fn failure_issue(&self) -> Option<super::HostedServiceIssue> {
+        if !matches!(
+            self.observation,
+            HostedStreamObservation::Terminal {
+                kind: HostedTerminalKind::Failed,
+                ..
+            }
+        ) {
+            return None;
+        }
+        self.converted_issue
+            .or_else(|| super::HostedServiceIssue::from_event(self.responses_event.as_ref()?))
+    }
+
     fn wire_only(bytes: Bytes, observation: HostedStreamObservation) -> Self {
         Self {
             bytes,
             observation,
             responses_event: None,
+            converted_issue: None,
         }
     }
 }
@@ -80,6 +98,66 @@ pub struct HostedTextStream {
     framing: Frames,
     event: ProtocolEvents,
     previous_usage: HostedUsage,
+    conversion: Option<Conversion>,
+}
+
+struct Conversion {
+    codec: crate::protocol::AdapterStreamBridge,
+    preserve_native: bool,
+    binding: Option<super::bridge::Binding>,
+    remaining: usize,
+    next_sequence: u64,
+}
+
+impl Conversion {
+    /// Validate and meter the supplier frame first. The downstream codec can
+    /// emit zero or more events, but never manufactures a billable terminal.
+    fn render(&mut self, frame: &mut HostedStreamFrame) -> Result<(), HostedExecutionError> {
+        if matches!(
+            frame.observation,
+            HostedStreamObservation::Terminal {
+                kind: HostedTerminalKind::Failed,
+                ..
+            }
+        ) {
+            // Preserve the validated supplier's counters and typed issue.
+            // Hosted emits a client-wire error after applying the terminal;
+            // never translate or forward the provider's raw failure payload.
+            frame.converted_issue = frame.failure_issue();
+            frame.responses_event = None;
+            frame.bytes = Bytes::new();
+            return Ok(());
+        }
+        self.codec.push(&frame.bytes);
+        let terminal = matches!(frame.observation, HostedStreamObservation::Terminal { .. });
+        if terminal {
+            self.codec.finish();
+        }
+        if self.codec.is_terminal() != terminal || (terminal && self.codec.completed().is_none()) {
+            return Err(INVALID_RESPONSE);
+        }
+        let mut rendered = Vec::new();
+        let mut emitted = 0;
+        while let Some(chunk) = self.codec.pop_output() {
+            self.remaining = self.remaining.checked_sub(chunk.len()).ok_or(
+                HostedExecutionError::OutcomeUnknown(HostedUnknown::ResponseLimit),
+            )?;
+            rendered.extend(chunk);
+            emitted += 1;
+        }
+        // One supplier frame can yield several Responses events. A failed
+        // settlement replaces the entire withheld terminal batch with an error.
+        if !terminal {
+            self.next_sequence += emitted;
+        }
+        // Only native Responses delivery can expose a supplier event. The
+        // converted HTTP client must receive its own wire, including errors.
+        if !self.preserve_native {
+            frame.responses_event = None;
+            frame.bytes = rendered.into();
+        }
+        Ok(())
+    }
 }
 
 enum StreamReply {
@@ -89,7 +167,7 @@ enum StreamReply {
 
 impl HostedTextStream {
     pub(super) fn new(
-        reply: Reply,
+        mut reply: Reply,
         wire: WireApi,
         model: String,
     ) -> Result<Self, HostedExecutionError> {
@@ -101,16 +179,44 @@ impl HostedTextStream {
         }
         let thread_model = reply.message_thread.then(|| model.clone());
         let gemini_can_stop_empty = reply.gemini_can_stop_empty;
+        let chat_usage = reply.chat_usage;
+        let converted_tools = reply.conversion.as_ref().map(|p| p.function_tools);
+        let interaction = reply.interaction.take();
+        let conversion = match reply.conversion.take() {
+            None => None,
+            Some(prepared) => Some(Conversion {
+                preserve_native: prepared.preserve_native,
+                codec: prepared
+                    .request
+                    .into_stream_bridge()
+                    .ok_or(INVALID_RESPONSE)?,
+                binding: prepared.binding,
+                remaining: MAX_STREAM,
+                next_sequence: 0,
+            }),
+        };
         Ok(Self {
+            conversion,
             reply: Some(StreamReply::Http(Box::new(reply))),
             framing: Frames::default(),
             event: match wire {
                 WireApi::Responses => ProtocolEvents::Responses(Events::new(model)),
-                WireApi::Messages => ProtocolEvents::Messages(native::Messages::new(thread_model)),
-                WireApi::Gemini => {
-                    ProtocolEvents::Gemini(native::Gemini::new(gemini_can_stop_empty))
-                }
-                _ => return Err(INVALID_RESPONSE),
+                WireApi::Messages => ProtocolEvents::Messages(native::Messages::new(
+                    thread_model,
+                    converted_tools.map(|_| model),
+                )),
+                WireApi::Gemini => ProtocolEvents::Gemini(native::Gemini::new(
+                    gemini_can_stop_empty,
+                    converted_tools.map(|tools| (model, tools)),
+                )),
+                WireApi::ChatCompletions => ProtocolEvents::Chat(text_modes::Chat::new(
+                    chat_usage,
+                    converted_tools.map(|tools| (model, tools)),
+                )),
+                WireApi::GeminiInteractions => ProtocolEvents::Interactions(
+                    text_modes::Interactions::new(converted_tools.map(|tools| (model, tools)))
+                        .with_storage(interaction),
+                ),
             },
             previous_usage: HostedUsage::default(),
         })
@@ -118,6 +224,7 @@ impl HostedTextStream {
 
     fn socket(reply: socket::Reply, model: String) -> Self {
         Self {
+            conversion: None,
             reply: Some(StreamReply::Socket(Box::new(reply))),
             framing: Frames::default(),
             event: ProtocolEvents::Responses(Events::new(model)),
@@ -127,6 +234,100 @@ impl HostedTextStream {
 
     pub fn is_websocket(&self) -> bool {
         matches!(self.reply, Some(StreamReply::Socket(_)))
+    }
+
+    /// A diagnostic about the validated supplier prefix only. Even a stream
+    /// containing nothing but setup frames may already have executed.
+    pub fn responses_setup_only(&self) -> bool {
+        matches!(&self.event, ProtocolEvents::Responses(events) if events.setup_only())
+    }
+
+    /// Timestamp on the received supplier chunk, not the downstream write.
+    /// Inspect after each frame. Setup, keepalives and a final summary alone
+    /// cannot establish time to first streamed text.
+    pub fn text_chunk_at(&self) -> Option<Instant> {
+        self.reply.as_ref()?;
+        let text = match &self.event {
+            ProtocolEvents::Responses(events) => events.text_delta,
+            ProtocolEvents::Messages(events) => events.text,
+            ProtocolEvents::Gemini(events) => events.text,
+            ProtocolEvents::Chat(events) => events.text,
+            ProtocolEvents::Interactions(events) => events.text,
+        };
+        self.framing.chunk_at.filter(|_| text)
+    }
+
+    /// The translated terminal is available to the qualifier for checking
+    /// the client-visible tool result, never as supplier accounting evidence.
+    pub fn converted_response(&self) -> Option<&Value> {
+        Some(&self.conversion.as_ref()?.codec.completed()?.response_body)
+    }
+
+    /// Opt in before consuming a synthetic native Messages check. Customer
+    /// streams never need to accumulate a second copy of their content.
+    pub fn collect_message_probe(&mut self) -> Result<(), HostedExecutionError> {
+        let ProtocolEvents::Messages(events) = &mut self.event else {
+            return Err(INVALID_RESPONSE);
+        };
+        if self.conversion.is_some() || self.framing.used != 0 || events.probe.is_some() {
+            return Err(INVALID_RESPONSE);
+        }
+        events.probe = Some(Box::default());
+        Ok(())
+    }
+
+    pub fn message_probe_response(&self) -> Option<&Value> {
+        let ProtocolEvents::Messages(events) = &self.event else {
+            return None;
+        };
+        events.probe.as_ref()?.completed()
+    }
+
+    /// A native qualification must inspect the provider's own tool terminal.
+    pub fn stored_interaction_response(&self) -> Option<&Value> {
+        match &self.event {
+            ProtocolEvents::Interactions(events) => events.terminal.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn take_conversion_commit(&mut self) -> Option<Box<super::HostedConversionCommit>> {
+        let conversion = self.conversion.as_mut()?;
+        let reply = conversion.codec.take_completed()?;
+        let body = &reply.response_body;
+        if body["status"] != "completed"
+            && !(body["object"] == "interaction" && body["status"] == "requires_action")
+            && body["candidates"][0]["finishReason"] != "STOP"
+            && !(body["type"] == "message"
+                && matches!(body["stop_reason"].as_str(), Some("end_turn" | "tool_use")))
+            && !(body["object"] == "chat.completion"
+                && matches!(
+                    body["choices"][0]["finish_reason"].as_str(),
+                    Some("stop" | "tool_calls")
+                ))
+        {
+            return None;
+        }
+        super::HostedConversionCommit::new(
+            conversion.binding.take(),
+            reply.response_id,
+            reply.continuation,
+        )
+    }
+
+    /// Read once on HTTP stream admission. Socket frames are not headers.
+    pub fn reported_rate_zero(&self) -> Option<bool> {
+        match self.reply.as_ref()? {
+            StreamReply::Http(reply) => reply.reported_rate_zero,
+            StreamReply::Socket(_) => None,
+        }
+    }
+
+    pub fn reported_windows(&self) -> super::HostedUsageWindows {
+        match self.reply.as_ref() {
+            Some(StreamReply::Http(reply)) => reply.reported_windows,
+            _ => Default::default(),
+        }
     }
 
     pub fn message_thread_id(&self) -> Option<&str> {
@@ -139,11 +340,17 @@ impl HostedTextStream {
     pub fn gemini_continuation_token(&self) -> Option<HostedGeminiToken> {
         match &self.event {
             ProtocolEvents::Gemini(events) => events.continuation,
+            ProtocolEvents::Interactions(events) => {
+                HostedGeminiToken::interaction(events.terminal.as_ref()?)
+            }
             _ => None,
         }
     }
 
     pub fn next_sequence_number(&self) -> u64 {
+        if let Some(conversion) = &self.conversion {
+            return conversion.next_sequence;
+        }
         match &self.event {
             ProtocolEvents::Responses(events) => events.sequence,
             _ => 0,
@@ -180,6 +387,9 @@ impl HostedTextStream {
                     frame
                 }
             };
+            if let Some(conversion) = &mut self.conversion {
+                conversion.render(&mut frame)?;
+            }
             if let HostedStreamObservation::Usage(usage) = frame.observation {
                 if usage == self.previous_usage {
                     frame.observation = HostedStreamObservation::None;
@@ -217,6 +427,8 @@ enum ProtocolEvents {
     Responses(Events),
     Messages(native::Messages),
     Gemini(native::Gemini),
+    Chat(text_modes::Chat),
+    Interactions(text_modes::Interactions),
 }
 
 impl ProtocolEvents {
@@ -262,6 +474,15 @@ impl ProtocolEvents {
         bytes: Bytes,
         at: Instant,
     ) -> Result<HostedStreamFrame, HostedExecutionError> {
+        if let Self::Chat(events) = self
+            && sse::event_data(&bytes).as_ref() == b"[DONE]"
+        {
+            std::str::from_utf8(&bytes).map_err(|_| INVALID_RESPONSE)?;
+            if !label_matches(&bytes, "message") {
+                return Err(INVALID_RESPONSE);
+            }
+            return Ok(HostedStreamFrame::wire_only(bytes, events.done()?));
+        }
         let Some(value) = parse_sse_data(&bytes)? else {
             return Ok(HostedStreamFrame::wire_only(
                 bytes,
@@ -269,11 +490,29 @@ impl ProtocolEvents {
             ));
         };
         let kind = match self {
-            Self::Gemini(_) => "message",
+            Self::Gemini(_) | Self::Chat(_) => "message",
+            Self::Interactions(_) => value["event_type"].as_str().ok_or(INVALID_RESPONSE)?,
             _ => value["type"].as_str().ok_or(INVALID_RESPONSE)?,
         };
         if !label_matches(&bytes, kind) {
             return Err(INVALID_RESPONSE);
+        }
+        // The native Messages error has its own wire response and supplier feedback.
+        if matches!(self, Self::Messages(_))
+            && kind == "error"
+            && value["error"]["type"] == "overloaded_error"
+            && value["error"]["message"].is_string()
+        {
+            return Err(HostedExecutionError::OutcomeUnknown(
+                HostedUnknown::MessagesOverloaded,
+            ));
+        }
+        if (kind == "error" || kind == "message" && value["error"].is_object())
+            && let Some(issue) = super::HostedServiceIssue::from_event(&value)
+        {
+            return Err(HostedExecutionError::OutcomeUnknown(
+                HostedUnknown::ServiceIssue(issue),
+            ));
         }
         let observation = match self {
             Self::Responses(events) => {
@@ -281,10 +520,21 @@ impl ProtocolEvents {
                     observation: events.observe_event(kind, &value, at)?,
                     bytes,
                     responses_event: Some(value),
+                    converted_issue: None,
                 });
             }
             Self::Messages(events) => events.observe(kind, &value)?,
             Self::Gemini(events) => events.observe(&value)?,
+            Self::Chat(events) => {
+                let observation = events.observe(&value)?;
+                let bytes = if events.hide_usage_chunk(&value) {
+                    Bytes::new()
+                } else {
+                    bytes
+                };
+                return Ok(HostedStreamFrame::wire_only(bytes, observation));
+            }
+            Self::Interactions(events) => events.observe(kind, &value)?,
         };
         Ok(HostedStreamFrame::wire_only(bytes, observation))
     }
@@ -364,6 +614,7 @@ impl Frames {
 struct Events {
     model: String,
     id: Option<String>,
+    left_setup: bool,
     text_delta: bool,
     sequence: u64,
     generation: Generation,
@@ -374,10 +625,15 @@ impl Events {
         Self {
             model,
             id: None,
+            left_setup: false,
             text_delta: false,
             sequence: 0,
             generation: Generation::default(),
         }
+    }
+
+    fn setup_only(&self) -> bool {
+        self.id.is_some() && !self.left_setup
     }
 
     fn observe_event(
@@ -387,6 +643,17 @@ impl Events {
         at: Instant,
     ) -> Result<HostedStreamObservation, HostedExecutionError> {
         let observation = self.observe_value(kind, value, at)?;
+        // Retain one bit rather than a second queue of private event bodies.
+        // Never reopen the prefix on a later progress or heartbeat frame.
+        self.left_setup |= !matches!(
+            kind,
+            "response.created" | "response.queued" | "response.in_progress"
+        ) || value["response"]["output"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+            || value["response"]["usage"]["output_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0);
         self.sequence = self
             .sequence
             .max(value["sequence_number"].as_u64().unwrap_or(self.sequence))

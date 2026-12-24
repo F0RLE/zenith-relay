@@ -12,6 +12,15 @@ pub(super) async fn pool_runtime(
     bps_count: usize,
     native: bool,
 ) -> GatewayRuntime {
+    pool_runtime_with_sources(server, bps_count, native, Vec::new()).await
+}
+
+pub(super) async fn pool_runtime_with_sources(
+    server: &AccessServer,
+    bps_count: usize,
+    native: bool,
+    sources: Vec<RuntimeSource>,
+) -> GatewayRuntime {
     let authority = Arc::new(TokenAuthority::new(bps_count + usize::from(native)).unwrap());
     let mut accounts = Vec::new();
     for index in 0..bps_count + usize::from(native) {
@@ -21,7 +30,7 @@ pub(super) async fn pool_runtime(
         account.responses_url = server.responses_url.to_string();
         if index < bps_count {
             account.oauth_client_kind = OAuthClientKind::ExcelBps;
-            account.priority = 100;
+            account.policy.priority = 100;
         }
         authority
             .register(
@@ -34,7 +43,7 @@ pub(super) async fn pool_runtime(
         accounts.push(account);
     }
     let mut runtime = GatewayRuntime::from_mixed_pool(
-        Vec::new(),
+        sources,
         accounts,
         vec![RuntimeMixedLocalKey {
             key: key("key-1", "local-secret"),

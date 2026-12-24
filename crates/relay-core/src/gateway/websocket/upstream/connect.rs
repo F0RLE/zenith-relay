@@ -2,7 +2,6 @@ use super::super::*;
 use super::drive::{DriveCandidateInput, DrivenConnect, drive_selected_candidate};
 use super::selection_gap::{GapAction, SelectionGap, recover_without_candidate};
 use super::{ConnectPhase, ConnectRecovery, ConnectedTransport};
-use crate::runtime::AdmissionRoute;
 
 pub(super) async fn connect_upstream(
     runtime: &GatewayRuntime,
@@ -40,15 +39,9 @@ pub(super) async fn connect_upstream(
         let mut selection_exclusions = recovery.tried.clone();
         selection_exclusions.extend(incompatible.iter().cloned());
         let selected = runtime
-            .select_and_reserve_with_budget(
-                key,
-                &request.resolved_model,
-                WEBSOCKET_PROTOCOLS,
-                &selection_exclusions,
-                (
-                    request.ownership.affinity_key.as_deref(),
-                    request.prompt_affinity_key.as_deref(),
-                ),
+            .select_and_reserve_route(
+                request.admission_route(key, &selection_exclusions),
+                request.prompt_affinity_key.as_deref(),
                 now_ms(),
                 &request.budget,
             )
@@ -132,6 +125,12 @@ pub(super) async fn connect_upstream(
         return Err(GatewayFailure::admission(reason));
     }
     if retry_window_expired {
+        if let Some(failure) = recovery
+            .last_failure
+            .filter(|failure| error_codes::is_billing_or_provider_limit(failure.category))
+        {
+            return Err(failure);
+        }
         return Err(GatewayFailure::classified(
             StatusCode::SERVICE_UNAVAILABLE,
             error_codes::UPSTREAM_UNAVAILABLE,
@@ -148,17 +147,24 @@ pub(super) async fn connect_upstream(
         return Ok(ConnectedTransport::Http(Box::new(fallback)));
     }
     let incompatible = request.service_tier_exclusions(runtime, key)?;
-    if let Some(retry_at_ms) = runtime.earliest_retry_at(
-        AdmissionRoute {
-            key,
-            model: &request.resolved_model,
-            protocols: WEBSOCKET_PROTOCOLS,
-            tried: &incompatible,
-            response_affinity: request.ownership.affinity_key.as_deref(),
-            operation: crate::scheduler::rotation::RotationOperation::Text,
-        },
-        now_ms(),
-    ) {
+    if let Some(category) = runtime
+        .all_applicable_cooldown(request.admission_route(key, &incompatible), now_ms())
+        .and_then(|(_, reason)| reason.blocking_category())
+    {
+        return Err(recovery
+            .last_failure
+            .filter(|failure| failure.category == category)
+            .unwrap_or_else(|| {
+                GatewayFailure::classified(
+                    crate::gateway::errors::upstream_failure_status(category),
+                    category,
+                    ErrorOrigin::Relay,
+                )
+            }));
+    }
+    if let Some(retry_at_ms) =
+        runtime.earliest_retry_at(request.admission_route(key, &incompatible), now_ms())
+    {
         return Err(GatewayFailure::cooldown(retry_at_ms));
     }
     Err(recovery

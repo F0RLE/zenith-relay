@@ -130,7 +130,7 @@ impl<'a> CatalogVisibility<'a> {
             .into_iter()
             // API source rows can be saved order anchors for the account view.
             .filter(|model| self.view == CatalogView::Pool || account_models.contains(model))
-            .map(|model| match self.key.model_prefix.as_deref() {
+            .map(|model| match self.key.model_prefix() {
                 Some(prefix) => format!("{prefix}/{model}"),
                 None => model,
             })

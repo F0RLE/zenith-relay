@@ -1,6 +1,56 @@
 use crate::transport::{content_media_type, is_event_stream_media_type};
-use crate::{error_codes, runtime::siwc_socket::SiwcStreamError, usage::UpstreamErrorDetails};
+use crate::{
+    error_codes,
+    usage::{UpstreamErrorDetails, WebsocketStreamDetail, WebsocketStreamFailure},
+};
 use serde_json::json;
+
+/// Public text comes only from our typed observations, never from a diagnostic
+/// dump, a peer's close reason or an error chain containing request URLs.
+pub(super) fn socket_message(details: &UpstreamErrorDetails) -> Option<&'static str> {
+    use WebsocketStreamDetail as Detail;
+    use WebsocketStreamFailure as Failure;
+    let failure = details.websocket_stream_failure?;
+    let detail = details
+        .websocket_stream_detail
+        .filter(|v| v.failure() == failure);
+    Some(match (failure, detail) {
+        (_, Some(Detail::CloseRestart)) => {
+            "The upstream WebSocket closed with a service restart signal before the response finished."
+        }
+        (_, Some(Detail::CloseTryLater)) => {
+            "The upstream service asked clients to reconnect later and closed the unfinished response."
+        }
+        (_, Some(Detail::CloseTooLarge | Detail::ReadTooLarge)) => {
+            "The upstream WebSocket response exceeded a message size limit."
+        }
+        (_, Some(Detail::ReadTimeout)) => "Reading the upstream WebSocket response timed out.",
+        (_, Some(Detail::ReadReset)) => {
+            "The upstream WebSocket connection was reset during the response."
+        }
+        (Failure::CloseBeforeTerminal, _) => {
+            "The upstream WebSocket closed before the response finished."
+        }
+        (Failure::EofBeforeTerminal, _) | (_, Some(Detail::ReadEof)) => {
+            "The upstream WebSocket ended without a final response event."
+        }
+        (Failure::ReadFailed, _) => "Relay could not read the upstream WebSocket response.",
+        (Failure::HeartbeatTimeout, _) => {
+            "The upstream WebSocket did not answer a heartbeat in time."
+        }
+        (Failure::HeartbeatFailed, _) => "The upstream WebSocket heartbeat failed.",
+        (Failure::UnexpectedFrame, _) => "The upstream WebSocket sent an unexpected frame.",
+        (Failure::InvalidEventJson | Failure::InvalidEventType, _) => {
+            "The upstream WebSocket sent an invalid event."
+        }
+        (Failure::InvalidResponseId | Failure::ResponseIdChanged, _) => {
+            "Relay could not match the upstream WebSocket event to this response."
+        }
+        (Failure::UnexpectedTextOnlyOutput, _) => {
+            "The upstream response contained only unexpected text."
+        }
+    })
+}
 
 pub(super) fn incomplete_stream(
     http_status: u16,
@@ -43,7 +93,8 @@ pub(super) fn transport_error(error: &(dyn std::error::Error + 'static)) -> Upst
     let mut io = "unknown";
     let mut http2 = "none";
     let mut http2_reason = "none";
-    let mut siwc = None;
+    let mut websocket_failure = None;
+    let mut websocket_detail = None;
     // Error Display strings and URLs may contain credentials or provider data.
     // Inspect a bounded source chain for fixed transport categories only.
     for _ in 0..8 {
@@ -91,9 +142,14 @@ pub(super) fn transport_error(error: &(dyn std::error::Error + 'static)) -> Upst
                 _ => "other",
             };
         }
-        if let Some(error) = current.downcast_ref::<SiwcStreamError>() {
-            timeout |= *error == SiwcStreamError::HeartbeatTimeout;
-            siwc = Some(error.label());
+        if let Some(error) = current.downcast_ref::<WebsocketStreamFailure>() {
+            timeout |= *error == WebsocketStreamFailure::HeartbeatTimeout;
+            websocket_failure = Some(*error);
+        }
+        if let Some(detail) = current.downcast_ref::<WebsocketStreamDetail>() {
+            timeout |= *detail == WebsocketStreamDetail::ReadTimeout;
+            websocket_failure = Some(detail.failure());
+            websocket_detail = Some(*detail);
         }
         source = current
             .downcast_ref::<std::io::Error>()
@@ -101,15 +157,18 @@ pub(super) fn transport_error(error: &(dyn std::error::Error + 'static)) -> Upst
             .map(|inner| inner as &(dyn std::error::Error + 'static))
             .or_else(|| current.source());
     }
-    let siwc = siwc.map_or_else(String::new, |label| format!("; siwc={label}"));
-    UpstreamErrorDetails::from_value(
+    let siwc = websocket_failure.map_or_else(String::new, |cause| format!("; siwc={cause}"));
+    let mut details = UpstreamErrorDetails::from_value(
         None,
         &json!({
             "code": error_codes::UPSTREAM_STREAM,
             "type": "relay_stream_transport",
             "message": format!("Relay stream transport: timeout={timeout}; body={body}; decode={decode}; io={io}; http2={http2}; http2_reason={http2_reason}{siwc}"),
         }),
-    )
+    );
+    details.websocket_stream_failure = websocket_failure;
+    details.websocket_stream_detail = websocket_detail;
+    details
 }
 
 pub(super) fn invalid_event(
@@ -208,11 +267,13 @@ mod tests {
             );
         }
         let forged = std::io::Error::other(
-            "stream error: stream ID 1; CANCEL; received from peer; synthetic-private",
+            "stream error: stream ID 1; CANCEL; siwc=close_before_terminal; synthetic-private",
         );
         let details = transport_error(&forged);
+        assert_eq!(details.websocket_stream_failure, None);
         let message = details.message.unwrap();
         assert!(message.contains("http2=none; http2_reason=none"));
+        assert!(!message.contains("siwc="));
         assert!(!message.contains("synthetic-private"));
     }
 

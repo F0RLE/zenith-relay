@@ -12,16 +12,19 @@ use axum::routing::{get, post};
 use serde_json::json;
 use std::sync::Arc;
 
+pub use crate::diagnostics::CacheMemoryDiagnostics;
 pub(crate) use crate::unix_time_ms as now_ms;
-pub(crate) use errors::{basis_points_transport_rejected, failure_category_affects_account_state};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use request::siwc_probe_contexts;
+pub(crate) use response::proves_text_authorization_rejection;
 pub(crate) use streaming::NativeReplayCapture;
 
 mod auth;
+mod buffers;
 mod catalog;
 mod compaction;
 mod continuation;
+pub(crate) use continuation::gemini::request_reference as gemini_request_reference;
 mod errors;
 mod execution;
 pub mod hosted;
@@ -30,22 +33,12 @@ mod protocol_http;
 mod request;
 mod request_body;
 mod response;
+mod served_model;
 mod streaming;
 mod terminal;
 mod token_count;
 mod turn_state;
 pub(crate) mod websocket;
-
-/// Read-only cache accounting; report categories individually, separate from RSS.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheMemoryDiagnostics {
-    pub key: &'static str,
-    pub entries: Option<usize>,
-    pub bytes: Option<usize>,
-    pub limit_bytes: Option<usize>,
-    pub basis: &'static str,
-}
 
 pub fn cache_memory_diagnostics() -> Vec<CacheMemoryDiagnostics> {
     execution::basis_points::cache_memory_diagnostics()
@@ -67,6 +60,26 @@ pub struct AccountWakeRequest {
     pub account_id: String,
     pub model_id: String,
     pub output_token_cap: u16,
+}
+
+#[derive(Clone, Copy)]
+struct WakeNotDispatched;
+
+/// The automation may retry only a transient refusal before any generation
+/// dispatch. A response status or upstream header alone is not proof.
+pub fn account_wake_retry_delay_ms(response: &Response<Body>) -> Option<u64> {
+    if response.extensions().get::<WakeNotDispatched>().is_none()
+        || !(response.status().is_server_error()
+            || response.status() == StatusCode::TOO_MANY_REQUESTS)
+    {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .unwrap_or_default();
+    Some(seconds.saturating_mul(1_000))
 }
 
 /// Executes a scheduler-owned wake request against one account.  The returned
@@ -127,10 +140,9 @@ pub async fn execute_account_wake(
         responses_lite: None,
         rewrite_model: true,
         // A wake is a bounded background operation.  It must not hold a task
-        // open indefinitely when this one account is cooling down; the next
-        // scheduled permit will retry after the scheduler's cooldown.
+        // open indefinitely when this one account is cooling down.
         wait_for_candidate_availability: false,
-        request_origin: Some("wake"),
+        request_origin: Some(&crate::usage::workload::WAKE),
     })
     .await
 }
@@ -149,8 +161,11 @@ pub fn network_router(runtime: Arc<GatewayRuntime>, key_id: &'static str) -> Rou
                 );
                 let key = auth::authenticate_client(&runtime, request.headers(), protocol);
                 if !key.is_some_and(|key| key.id == key_id) {
-                    return protocol_http::native_error_response(protocol, auth::unauthorized())
-                        .await;
+                    return protocol_http::native_error_response(
+                        protocol,
+                        auth::ClientAuthError::InvalidCredential.response(),
+                    )
+                    .await;
                 }
                 request.headers_mut().insert(
                     axum::http::header::HOST,
@@ -270,6 +285,23 @@ mod network_access_tests {
     }
 }
 
+/// Auxiliary loopback routes must not accept a user, LAN or another application's key.
+pub fn allows_local_application(
+    runtime: &GatewayRuntime,
+    headers: &HeaderMap,
+    application_key: &str,
+) -> bool {
+    !runtime.is_retired()
+        && !headers.contains_key(axum::http::header::ORIGIN)
+        && headers
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter()
+            .count()
+            == 1
+        && auth::authorize_local_client(runtime, headers, crate::WireApi::Responses)
+            .is_ok_and(|key| key.id == application_key)
+}
+
 pub fn router(runtime: Arc<GatewayRuntime>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
@@ -326,6 +358,17 @@ pub(crate) mod test_support {
     }
     use crate::runtime::DefaultServiceTier;
     use crate::{ToolUseDiagnostics, UsageEvent};
+
+    /// A first delta is observable even when the millisecond clock cannot
+    /// resolve the interval between it and the terminal frame.
+    #[track_caller]
+    pub(crate) fn assert_output_timing(event: &UsageEvent) -> u64 {
+        let first = event.ttft_ms.expect("expected a measured first output");
+        assert!(first <= event.latency_ms);
+        let duration = event.latency_ms - first;
+        assert_eq!(event.generation_ms, (duration != 0).then_some(duration));
+        first
+    }
 
     pub(crate) fn test_usage_event() -> UsageEvent {
         UsageEvent {

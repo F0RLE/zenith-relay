@@ -3,7 +3,9 @@ use super::catalog::{ClientTool, client_tool_call_name, selected_tools};
 use super::prepare::describe_tools;
 use super::schema::{PROMPT_SCHEMA_NOTATION, parameter_schema};
 use crate::protocol::AdapterError;
-use crate::usage::{BasisPointsCatalogDiagnostics, BasisPointsCatalogSelectionReason};
+use crate::usage::{
+    BasisPointsCatalogDiagnostics, BasisPointsCatalogSelectionReason, ToolCatalogRepresentation,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -290,6 +292,7 @@ pub(super) fn diagnostics(tools: &[ClientTool], request: &Value) -> BasisPointsC
             "compact"
         }
         .to_string(),
+        representation: Some(ToolCatalogRepresentation::PromptTextNotNativeToolsArray),
         selection_reason: selection_reason(tools, request, discovery),
         full_schema_bytes: tools.iter().map(|tool| tool.schema_bytes(true)).sum(),
         rendered_schema_bytes: if discovery {

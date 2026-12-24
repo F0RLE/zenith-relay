@@ -12,9 +12,10 @@ mod state;
 mod transport_policy;
 
 pub(super) use account::{AccountExecution, execute_account_endpoint};
-pub(super) use client::execute_reserved_client_request;
 pub(super) use client::{RoutedCompactionRequest, RoutedRequestIdentity};
-pub(super) use client::{execute_client_request, execute_gemini_client_request};
+pub(super) use client::{
+    execute_client_request, execute_gemini_client_request, execute_routed_responses_request,
+};
 pub(super) use repair::{AttemptRepairs, HistoryStream, settle_repaired_candidate};
 pub(super) use request::ReservedCandidate;
 pub(super) use selection::{CandidateRecovery, RecoveryWait};
@@ -95,8 +96,9 @@ pub(super) fn finish_request_failure(
         let mut response = cooldown_error(
             retry_at,
             Some(&failure),
-            reason.is_rate_limit(),
+            reason,
             failure_origin,
+            Some(request_id),
         );
         apply_attempt_retry_headers(&mut response, &failure, failure_origin);
         return response;
@@ -115,13 +117,14 @@ pub(super) fn attempt_error_response(
     let mut response = if let Some(preserved) = preserved.filter(|preserved| {
         preserved.status == failure.status && preserved.category == failure.category
     }) {
-        api_error_with_origin_and_category(
+        super::errors::api_error_with_parameter(
             preserved.status,
             &preserved.message,
             &preserved.code,
             preserved.category,
             failure_origin,
             Some(request_id),
+            preserved.parameter.as_deref(),
         )
     } else {
         let code = match failure.category {
@@ -189,17 +192,21 @@ pub(super) fn bind_responses_turn(
     }
     let now = now_ms();
     if capture_replay {
-        runtime.capture_native_responses_replay(
+        let _ = runtime.capture_native_replay_for_route(
             local_key_id,
-            &route.candidate_id,
+            route,
             request,
             source_model,
             response,
             now,
         );
     }
-    for call_id in response_tool_call_ids(response) {
-        runtime.bind_tool_call_route_affinity(local_key_id, call_id, route, now);
-    }
-    runtime.bind_response_route_affinity(response_id(response), route, now);
+    runtime.bind_turn_affinity(
+        local_key_id,
+        response_tool_call_ids(response),
+        response_id(response),
+        route,
+        now,
+        None,
+    );
 }

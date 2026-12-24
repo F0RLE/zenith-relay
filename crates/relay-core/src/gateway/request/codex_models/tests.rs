@@ -151,34 +151,44 @@ fn native_catalog_test_runtime_with_accounts(
     account_ids: &[&str],
     models: &[&str],
 ) -> GatewayRuntime {
+    account_catalog_runtime(
+        model_prefix,
+        model_metadata_catalog,
+        account_ids,
+        models,
+        Default::default(),
+    )
+}
+
+fn account_catalog_runtime(
+    model_prefix: Option<&str>,
+    model_metadata_catalog: Option<crate::model_metadata::ModelMetadataCatalogHandle>,
+    account_ids: &[&str],
+    models: &[&str],
+    oauth_client_kind: crate::providers::chatgpt::OAuthClientKind,
+) -> GatewayRuntime {
     GatewayRuntime::from_mixed_pool_allow_unroutable(
         Vec::new(),
         account_ids
             .iter()
             .map(|account_id| RuntimeChatGptAccount {
-                oauth_client_kind: Default::default(),
+                oauth_client_kind,
                 id: (*account_id).into(),
                 source_id: "chatgpt".into(),
                 chatgpt_account_id: "chatgpt-account".into(),
                 chatgpt_user_id: None,
+                device_identity: crate::providers::chatgpt::AccountDeviceIdentity::new(
+                    "synthetic-test-account",
+                ),
                 responses_url: "https://example.test/v1/responses".into(),
                 basis_points_headers: None,
                 models: models.iter().map(|model| (*model).into()).collect(),
-                enabled: true,
-                draining: false,
-                priority: 0,
-                weight: 1,
-                allowed_models: Vec::new(),
-                excluded_models: Vec::new(),
+                policy: Default::default(),
                 health: CandidateHealth::Healthy,
                 quota: CandidateQuota::Unknown,
-                quota_updated_at_ms: None,
                 quota_snapshot: Default::default(),
                 subscription_plan_type: None,
-                subscription_expires_at_ms: None,
                 last_used_at_ms: None,
-                cooldowns: Default::default(),
-                consecutive_failures: 0,
                 proxy: None,
                 proxy_timezone: None,
             })

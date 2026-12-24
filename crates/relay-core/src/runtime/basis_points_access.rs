@@ -1,13 +1,13 @@
 //! Fresh BPS access is bound to the executor's proxy and exact credential incarnation.
 use super::{
-    AuthenticatedKey, CandidateScope, ExecutorPrepareError, GatewayRuntime, PoolScheduler,
-    PreparedAuthorization,
+    AccountTransport, AuthenticatedKey, CandidateScope, ExecutorPrepareError, GatewayRuntime,
+    PoolScheduler, PreparedAuthorization,
 };
 use crate::RuntimeCandidate;
 use crate::accounts::TokenDispatchRevision;
 use crate::providers::chatgpt::{
     BASIS_POINTS_RATE_LIMIT_COOLDOWN_MS, BasisPointsModelAccess, MAX_BASIS_POINTS_ACCESS_BYTES,
-    ModelDiscoveryFailure, ModelDiscoveryFailureCode, OAuthClientKind, basis_points_access_url,
+    ModelDiscoveryFailure, ModelDiscoveryFailureCode, basis_points_access_url,
     basis_points_headers, parse_basis_points_model_access,
 };
 use futures_util::{Stream, StreamExt, stream};
@@ -71,13 +71,13 @@ impl GatewayRuntime {
         self.account_state
             .executors
             .get(candidate_id)
-            .is_some_and(|account| account.oauth_client_kind == OAuthClientKind::Siwc)
+            .is_some_and(|account| account.transport() == AccountTransport::Siwc)
     }
     pub fn is_basis_points_account(&self, candidate_id: &str) -> bool {
         self.account_state
             .executors
             .get(candidate_id)
-            .is_some_and(|account| account.oauth_client_kind == OAuthClientKind::ExcelBps)
+            .is_some_and(|account| account.transport() == AccountTransport::ExcelBasisPoints)
     }
 
     pub(super) fn basis_points_model_snapshot(&self) -> BasisPointsModelSnapshot {
@@ -85,7 +85,7 @@ impl GatewayRuntime {
             .account_state
             .executors
             .values()
-            .filter(|account| account.oauth_client_kind == OAuthClientKind::ExcelBps)
+            .filter(|account| account.transport() == AccountTransport::ExcelBasisPoints)
             .map(|account| {
                 let id = &account.id;
                 (id.clone(), self.fresh_basis_points_access(id))
@@ -270,7 +270,7 @@ impl GatewayRuntime {
                 .account_state
                 .executors
                 .values()
-                .any(|account| account.oauth_client_kind == OAuthClientKind::ExcelBps)
+                .any(|account| account.transport() == AccountTransport::ExcelBasisPoints)
         {
             return;
         }
@@ -387,7 +387,7 @@ impl GatewayRuntime {
             .executors
             .values()
             .filter(|account| {
-                account.oauth_client_kind == OAuthClientKind::ExcelBps
+                account.transport() == AccountTransport::ExcelBasisPoints
                     && scheduler.candidate(&account.id).is_some_and(&include)
             })
             .map(|account| account.id.clone())
@@ -523,6 +523,7 @@ impl GatewayRuntime {
                 &account.chatgpt_account_id,
                 account.chatgpt_user_id.as_deref(),
                 account.basis_points_headers.as_ref(),
+                Some(&account.device_identity),
             ))
             .header(prepared.header_name.clone(), prepared.authorization.clone())
             .header(reqwest::header::ACCEPT, "application/json")

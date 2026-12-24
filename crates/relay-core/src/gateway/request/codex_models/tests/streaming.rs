@@ -9,6 +9,27 @@ fn catalog(runtime: &GatewayRuntime, key: usize) -> Option<Value> {
 }
 
 #[test]
+fn profile_efforts_and_images_are_scoped_by_source_and_endpoint() {
+    let runtime = runtime_with_features(
+        json!({"tool_call":true}),
+        [json!({"reasoning":"unsupported"}), json!({})],
+    );
+    let profiles = serde_json::from_value(json!({
+        "gpt-test":{"api":{"reasoning":"effort","levels":["low"]},
+            "sources":{"allowed":{"reasoning":"effort","levels":["high"],"images":true}}}
+    }))
+    .unwrap();
+    runtime.set_model_profiles(profiles).unwrap();
+    let denied = &catalog(&runtime, 1).unwrap()["models"][0];
+    let allowed = &catalog(&runtime, 2).unwrap()["models"][0];
+    assert_eq!(denied["supported_reasoning_levels"], json!([]));
+    assert_eq!(denied["input_modalities"], json!(["text"]));
+    assert_eq!(allowed["supported_reasoning_levels"][0]["effort"], "high");
+    assert_eq!(allowed["input_modalities"], json!(["text", "image"]));
+    assert_eq!(allowed["slug"], denied["slug"]);
+}
+
+#[test]
 fn streaming_exclusions_respect_key_scope_without_removing_generic_inventory() {
     let runtime = runtime_with_features(
         json!({"streaming":true}),

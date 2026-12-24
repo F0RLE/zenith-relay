@@ -356,6 +356,13 @@ fn forwarded_messages_headers_keep_protocol_metadata_and_drop_client_credentials
         HeaderValue::from_static("client-google-secret"),
     );
     client_headers.insert("cookie", HeaderValue::from_static("session=secret"));
+    for name in [
+        "anthropic-auth-token",
+        "x-claude-authorization",
+        "x-stainless-access-token",
+    ] {
+        client_headers.insert(name, HeaderValue::from_static("synthetic-secret"));
+    }
 
     let forwarded = forwarded_messages_headers(&client_headers);
 
@@ -367,6 +374,9 @@ fn forwarded_messages_headers_keep_protocol_metadata_and_drop_client_credentials
         "authorization",
         "x-api-key",
         "anthropic-api-key",
+        "anthropic-auth-token",
+        "x-claude-authorization",
+        "x-stainless-access-token",
         "openai-api-key",
         "x-goog-api-key",
         "cookie",

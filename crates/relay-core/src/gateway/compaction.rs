@@ -78,7 +78,7 @@ fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, Box<AttemptFailure>> {
                 return Err(invalid_stream());
             }
             if event.outcome.is_none() {
-                capture.observe(event_payload);
+                capture.observe_event(event_payload, event.json_output());
             }
         }
         if matches!(
@@ -203,7 +203,7 @@ pub(super) async fn execute(
     scope: Option<&CodexTurnStateScope<'_>>,
     budget: &SharedRequestBudget,
     lease: &crate::runtime::CandidateLease,
-) -> Result<(HeaderMap, Vec<u8>), Box<(AttemptFailure, HeaderMap)>> {
+) -> Result<(HeaderMap, Vec<u8>, super::buffers::Charge), Box<(AttemptFailure, HeaderMap)>> {
     let request_body =
         request_body(client_request).map_err(|failure| Box::new((*failure, HeaderMap::new())))?;
     let url = route
@@ -234,17 +234,31 @@ pub(super) async fn execute(
     route.account_token_revision = upstream.authorization_incarnation.token_revision().cloned();
     let upstream_response = upstream.response;
     let status = upstream_response.status();
+    let unproven_authorization =
+        crate::runtime::has_unproven_authorization_rejection(&upstream_response);
     let mut headers = upstream_response.headers().clone();
-    let response_bytes = crate::transport::collect(upstream_response)
+    let mut buffer = super::buffers::DESKTOP_BUFFERS.charge();
+    let response_bytes = buffer
+        .collect(
+            upstream_response,
+            None,
+            super::buffers::MAX_BUFFERED_REPLY,
+            |_| false,
+        )
         .await
         .map_err(|_| Box::new((*invalid_stream(), headers.clone())))?;
     if !status.is_success() {
         let body = RejectionBody::new(&response_bytes);
-        let failure = classify_route_rejection(runtime, status, &body, &headers);
+        let failure = classify_route_rejection(runtime, status, &body, &headers)
+            .with_rejection_veto(unproven_authorization);
         return Err(Box::new((failure, headers)));
     }
     let compacted_body =
         compact_output(&response_bytes).map_err(|failure| Box::new((*failure, headers.clone())))?;
+    drop(response_bytes);
+    buffer
+        .replace_reply(&compacted_body)
+        .map_err(|_| Box::new((*invalid_stream(), headers.clone())))?;
     for header_name in [
         "content-length",
         "content-encoding",
@@ -254,7 +268,7 @@ pub(super) async fn execute(
         headers.remove(header_name);
     }
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-    Ok((headers, compacted_body))
+    Ok((headers, compacted_body, buffer))
 }
 
 #[cfg(test)]

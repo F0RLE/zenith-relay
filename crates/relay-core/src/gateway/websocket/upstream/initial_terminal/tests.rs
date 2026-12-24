@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway::errors::{RateLimitBodyHint, rate_limit_body_hint_value};
 use crate::gateway::websocket::failure::gateway_error_event;
+use crate::scheduler::rotation::ExecutionCertainty;
 use axum::http::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use std::time::{Duration, UNIX_EPOCH};
@@ -12,6 +13,25 @@ fn terminal(payload: Value) -> EventTerminal {
             UNIX_EPOCH + Duration::from_millis(1_700_000_000_900),
         ),
         ..Default::default()
+    }
+}
+
+#[test]
+fn uncertain_turns_do_not_authorize_websocket_repair() {
+    for (status, code) in [
+        (503, "relay_outcome_pending"),
+        (503, "relay_upstream_failed"),
+        (504, "gateway_timeout"),
+    ] {
+        let payload = json!({
+            "type":"error","status":status,"headers":{"x-should-retry":"true"},
+            "error":{"code":code,"message":"overloaded: no tool output found for function call"}
+        });
+        let (_, event) = crate::gateway::websocket::events::inspect_event(&payload);
+        let failure = event.attempt_failure(false);
+        assert_eq!(failure.status.as_u16(), status);
+        assert_eq!(failure.execution.certainty, ExecutionCertainty::Unknown);
+        assert_eq!(failure.downstream_retry_advice(), Some(false));
     }
 }
 
@@ -35,6 +55,21 @@ fn initial_rejection_retains_the_normalized_retry_deadline_in_the_client_error()
         frame["error"]["zenith_relay"]["category"],
         "upstream_rate_limited"
     );
+}
+
+#[test]
+fn websocket_payment_error_keeps_402_without_a_rate_reset() {
+    let failure = classified_terminal_failure(
+        StatusCode::PAYMENT_REQUIRED,
+        error_codes::UPSTREAM_INSUFFICIENT_BALANCE,
+        ErrorOrigin::Provider,
+        &terminal(json!({"error":{"code":"insufficient_balance","retry_after":30}})),
+    );
+    let frame = gateway_error_event(&failure, Some("synthetic-request"), None);
+    assert_eq!(frame["status"], 402);
+    assert_eq!(frame["error"]["code"], "insufficient_balance");
+    assert_eq!(frame["error"]["type"], "billing_error");
+    assert!(frame["retry_at_ms"].is_null());
 }
 
 #[test]

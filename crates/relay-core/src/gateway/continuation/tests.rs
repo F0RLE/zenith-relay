@@ -162,11 +162,12 @@ fn message_thread_ownership_expires_and_rejects_changed_destinations_and_collisi
     let owner = runtime
         .message_thread_owner(&reference, 10 + TTL_MS - 1)
         .unwrap();
-    assert!(runtime.message_thread_route_matches(&first, &owner));
+    let matches = |route| runtime.message_thread_route_matches(route, &owner).unwrap();
+    assert!(matches(&first));
     let mut changed = first.clone();
     changed.upstream_url.set_path("/other/v1/messages");
-    assert!(!runtime.message_thread_route_matches(&changed, &owner));
-    assert!(!runtime.message_thread_route_matches(&other, &owner));
+    assert!(!matches(&changed));
+    assert!(!matches(&other));
     assert!(
         runtime
             .message_thread_owner(&reference, 10 + TTL_MS)
@@ -305,6 +306,30 @@ fn gemini_continuations_keep_the_original_owner_caller_model_and_contents() {
         .unwrap();
     let response = json!({"candidates":[{"index":0,"finishReason":"CONTINUATION","continuationToken":"c3ludGhldGlj"}]});
     gemini::bind_response(&runtime, "key", &route, &original, &response, 10);
+    for (source, valid) in [("source", true), ("other-source", false)] {
+        let target = runtime
+            .executor_route(
+                source,
+                "model",
+                &Default::default(),
+                &[WireApi::Gemini],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .validate_continuation_route(&target, "key", &original, 11)
+                .is_ok(),
+            valid
+        );
+    }
+    let mut changed_route = route.clone();
+    changed_route.source_model = "different-physical-model".into();
+    assert!(
+        runtime
+            .validate_continuation_route(&changed_route, "key", &original, 11)
+            .is_err()
+    );
     assert!(runtime.has_response_affinity_binding(
         &runtime.response_affinity_key(Some(&reference)).unwrap(),
         10
@@ -323,19 +348,32 @@ fn gemini_continuations_keep_the_original_owner_caller_model_and_contents() {
     assert_eq!(state, owner);
     assert_eq!(request, original);
     assert!(gemini::prepare(&runtime, "another-key", &request, 10).is_err());
+    let mut larger = original.clone();
+    larger["generationConfig"] = json!({"maxOutputTokens":512});
+    larger["stream"] = json!(true);
+    assert_eq!(
+        gemini::prepare(&runtime, "key", &larger, 10).unwrap(),
+        owner
+    );
     for (field, value) in [
         ("model", json!("other-model")),
+        ("tools", json!([{"googleSearch":{}}])),
+        ("systemInstruction", json!({"parts":[{"text":"changed"}]})),
+        ("generationConfig", json!({"temperature":0.1})),
         (
             "contents",
             json!([{"role":"user","parts":[{"text":"Changed prompt"}]}]),
         ),
         ("continuationToken", json!("b3RoZXI=")),
+        ("continuationToken", json!("   ")),
+        ("continuationToken", json!(42)),
     ] {
         let mut changed = original.clone();
         changed[field] = value;
         assert!(gemini::prepare(&runtime, "key", &changed, 10).is_err());
     }
     assert_eq!(request, original);
+    assert!(gemini::prepare(&runtime, "key", &request, u64::MAX).is_err());
 }
 
 #[test]
@@ -539,6 +577,24 @@ fn client_history_never_proves_an_opaque_predecessor_is_complete() {
 }
 
 #[test]
+fn retired_response_ids_reject_even_bound_or_compacted_requests() {
+    let runtime = runtime();
+    let id = "resp_relay_app_retired";
+    runtime.bind_response_affinity(Some(id), "source", 10);
+    let affinity_key = runtime.response_affinity_key(Some(id)).unwrap();
+    assert!(runtime.has_response_affinity_binding(&affinity_key, 11));
+    for input in [
+        json!("Continue"),
+        json!([{"type":"compaction","encrypted_content":"synthetic-checkpoint"}]),
+    ] {
+        let mut request = json!({"previous_response_id": id, "input": input});
+        let original = request.clone();
+        assert!(prepare_response_continuation(&runtime, "key", &mut request, 11, None).is_err());
+        assert_eq!(request, original);
+    }
+}
+
+#[test]
 fn a_paired_historic_call_cannot_own_an_unknown_tool_output() {
     let runtime = runtime();
     runtime.bind_tool_call_affinity("key", "paired", "source", 10);
@@ -636,7 +692,12 @@ fn owner_change_materializes_native_tool_history_without_resetting_cache_policy(
         let mut state =
             prepare_response_continuation(&runtime, "key", &mut request, 11, None).unwrap();
         assert!(state.requires_owner);
-        assert!(state.release_for_handoff(&runtime, "key", &mut request, "model", 11));
+        let origin = state
+            .release_with_origin(&runtime, "key", &mut request, "model", 11)
+            .unwrap();
+        let snapshot = origin.snapshot().unwrap();
+        assert!(snapshot.matches_public_prefix(request["input"].as_array().unwrap().iter()));
+        assert!(snapshot.public_outputs().is_empty());
         assert_eq!(state, ContinuationOwnership::default());
         let mut expected = original;
         expected

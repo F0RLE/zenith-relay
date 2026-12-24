@@ -25,6 +25,66 @@ fn baseline(store: &CacheContextStore, request: &Value) {
 }
 
 #[test]
+fn siwc_input_transformations_are_bounded_terminal_counts_not_cache_verdicts() {
+    let store = CacheContextStore::default();
+    let request = payload();
+    let observed = begin(&store, &request, "first", 10);
+    let diagnostics = store.prepare(&observed, &request, "candidate-a", 11);
+    let mut event = event("first", "candidate-a", diagnostics, true);
+    let counts = |event: &UsageEvent| {
+        let cache = event
+            .routing
+            .as_ref()
+            .unwrap()
+            .cache_context
+            .as_ref()
+            .unwrap();
+        assert!(cache.provider.is_none());
+        assert!(!serde_json::to_string(cache).unwrap().contains("PRIVATE"));
+        cache.reasoning_removals.clone()
+    };
+    let mut terminal = json!({"response":{"status":"completed","input_transformations":[]}});
+    event.observe_response_metadata(&terminal);
+    assert!(counts(&event).is_none());
+    event.routing.as_mut().unwrap().endpoint_kind = Some("chatgpt_siwc".into());
+    for response in [
+        json!({"status":"completed"}),
+        json!({"status":"completed","input_transformations":null}),
+        json!({"status":"in_progress","input_transformations":[]}),
+    ] {
+        event.observe_response_metadata(&response);
+        assert!(counts(&event).is_none());
+    }
+    event.observe_response_metadata(&terminal);
+    let empty = counts(&event).unwrap();
+    assert!(empty.complete && empty.unclassified == 0 && empty.prefix_mismatch == 0);
+    let removed = |reason: &str| json!({"type":"reasoning","action":"removed","reason":reason,"id":"PRIVATE_ID"});
+    terminal["response"]["input_transformations"] = json!([
+        removed("prefix_mismatch"), removed("turn_boundary"), removed("organization_mismatch"),
+        removed("model_mismatch"), removed("end_user_mismatch"), removed("PRIVATE_REASON"),
+        {"type":"reasoning","action":"removed","reason":"prefix_mismatch"},
+        {"type":"message","action":"removed","reason":"prefix_mismatch","id":"PRIVATE_MESSAGE"},
+        {"type":"reasoning","action":"PRIVATE","reason":"prefix_mismatch","id":"PRIVATE_ACTION"}
+    ]);
+    event.observe_response_metadata(&terminal);
+    event.observe_response_metadata(&terminal);
+    let counts_seen = counts(&event).unwrap();
+    assert_eq!(counts_seen.prefix_mismatch, 1);
+    assert_eq!(counts_seen.turn_boundary, 1);
+    assert_eq!(counts_seen.organization_mismatch, 1);
+    assert_eq!(counts_seen.end_user_mismatch, 1);
+    assert_eq!(counts_seen.model_mismatch, 1);
+    assert_eq!(counts_seen.unclassified, 4);
+    assert!(counts_seen.complete);
+    terminal["response"]["input_transformations"] =
+        Value::Array(vec![removed("turn_boundary"); 1025]);
+    event.observe_response_metadata(&terminal);
+    let limited = counts(&event).unwrap();
+    assert_eq!(limited.turn_boundary, 1024);
+    assert!(!limited.complete);
+}
+
+#[test]
 fn provider_comparison_preserves_cache_controls_and_never_loads_history() {
     for options in [
         None,

@@ -64,6 +64,9 @@ impl BodyRecovery<'_> {
         let failure = upstream
             .attempt_for_transport(route.account_transport)
             .with_retry_headers(response_headers);
+        if upstream.clock_refused && failure.execution.certainty == ExecutionCertainty::NotSent {
+            route.record_siwc_clock_refusal();
+        }
         retry.last_preserved_upstream_error = upstream.preserved;
 
         // Buffered collection closes the failed attempt before repair; SSE
@@ -97,7 +100,7 @@ impl BodyRecovery<'_> {
         });
 
         let streaming = matches!(delivery, BodyDelivery::Streaming { .. });
-        let safe_to_repair = failure.execution.certainty == ExecutionCertainty::NotSent
+        let safe_to_repair = failure.execution.is_pre_execution()
             && failure.category != error_codes::UPSTREAM_TURN_RATE_LIMITED;
         let responses = client_wire_api == WireApi::Responses;
         let can_replay_native = responses
@@ -113,7 +116,7 @@ impl BodyRecovery<'_> {
             && can_replay_native
             && continuation.repairs.repair_legacy_tool_links(
                 request,
-                || upstream.responses_tool_call_links_rejected,
+                || upstream.tool_rejection.links_rejected,
                 &mut continuation.ownership,
             )
         {
@@ -130,7 +133,7 @@ impl BodyRecovery<'_> {
             && !continuation.repairs.native_replay
             && ((response_affinity_hit && previous_response_missing)
                 || (streaming
-                    && upstream.invalid_function_call_output_call_id
+                    && upstream.tool_rejection.invalid_output_call_id
                     && contains_tool_call_output(request)))
         {
             match replay_native_on_selected_route(
@@ -139,7 +142,7 @@ impl BodyRecovery<'_> {
                 request,
                 route,
                 stream,
-                &mut continuation.repairs.native_replay,
+                &mut continuation.repairs,
             ) {
                 Ok(replayed) => replayed,
                 Err(error) => {
@@ -191,7 +194,7 @@ impl BodyRecovery<'_> {
         }
 
         apply_failure_state(&mut event, buffered_state.unwrap_or_else(settle));
-        if failure.execution.certainty == ExecutionCertainty::NotSent
+        if failure.execution.is_pre_execution()
             && !failure_category_is_request_terminal(failure.category)
             && (!transport_forbids_fallback(route.account_transport, failure.status, &failure)
                 || lease.has_transient_retry())
@@ -199,15 +202,7 @@ impl BodyRecovery<'_> {
             record_retry_selection(runtime, retry, event, failure, selected_error_origin);
             return None;
         }
-        if let Some(routing) = event.routing.as_mut() {
-            routing.attempt_outcome = Some(
-                if failure.execution.certainty == ExecutionCertainty::Unknown {
-                    crate::AttemptOutcome::ExecutionUncertain
-                } else {
-                    crate::AttemptOutcome::ReturnedFailure
-                },
-            );
-        }
+        event.record_returned_failure(failure.execution.certainty);
         emit_usage(runtime, event);
         Some(attempt_error_response(
             failure,
@@ -245,20 +240,36 @@ pub(super) fn replay_native_on_selected_route(
     request: &mut Value,
     route: &crate::runtime::ExecutorRoute,
     stream: bool,
-    attempted: &mut bool,
+    repairs: &mut super::super::repair::AttemptRepairs,
 ) -> Result<bool, AdapterError> {
-    let Some(materialized) = runtime.materialize_native_responses_request(
+    if previous_response_id(request).is_none() {
+        return Ok(false);
+    }
+    match require_replay_on_selected_route(runtime, local_key_id, request, route, stream, repairs) {
+        Ok(()) => Ok(true),
+        Err(error) if error.native_replay_miss().is_some() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn require_replay_on_selected_route(
+    runtime: &GatewayRuntime,
+    local_key_id: &str,
+    request: &mut Value,
+    route: &crate::runtime::ExecutorRoute,
+    stream: bool,
+    repairs: &mut super::super::repair::AttemptRepairs,
+) -> Result<(), AdapterError> {
+    let (materialized, origin) = runtime.require_native_replay(
         local_key_id,
         &route.candidate_id,
         request,
         &route.source_model,
         stream,
         now_ms(),
-    )?
-    else {
-        return Ok(false);
-    };
+    )?;
     *request = materialized;
-    *attempted = true;
-    Ok(true)
+    repairs.native_replay = true;
+    repairs.siwc_origin = origin;
+    Ok(())
 }

@@ -20,6 +20,10 @@ pub(in crate::gateway) fn history_affinity_fingerprint(
             Some(salt)
         })
         .as_ref()?;
+    prefix_fingerprint(salt, local_key, request)
+}
+
+pub(super) fn prefix_fingerprint(salt: &[u8], local_key: &str, request: &Value) -> Option<String> {
     let mut instructions = Vec::new();
     for name in [
         "instructions",

@@ -12,12 +12,14 @@ pub(super) struct PendingPreparation {
 pub(super) enum Preparation<T> {
     Ready(T),
     RetryFirst,
+    Rotating,
     Closed,
 }
 
 enum Progress<T> {
     Ready(T),
     RetryFirst,
+    Rotating,
     ClientClosed(Option<Message>),
     UpstreamEnded,
 }
@@ -40,6 +42,11 @@ impl LiveBridge<'_> {
             lease: reservation.take(),
         });
         match self.poll_preparation(work, can_yield_to_retry).await {
+            Ok(Progress::Rotating) => {
+                self.bridge_state.pending_preparation.take();
+                self.bridge_state.park_current_request();
+                Preparation::Rotating
+            }
             Ok(Progress::Ready(value)) => {
                 self.bridge_state.park_current_request();
                 let pending = self
@@ -99,13 +106,22 @@ impl LiveBridge<'_> {
         );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            if self.downstream.stop_admission() {
+                return Ok(Progress::Rotating);
+            }
             // A safe retry may need a socket replacement before this waiter
             // can run. Drop the capacity future rather than waiting on it.
             if can_yield_to_retry && !self.bridge_state.pending_retries.is_empty() {
                 return Ok(Progress::RetryFirst);
             }
             tokio::select! {
-                value = &mut work => return Ok(Progress::Ready(value)),
+                () = wait_for_rotation(self.downstream.rotate_at) => continue,
+                value = &mut work => {
+                    if self.downstream.stop_admission() {
+                        return Ok(Progress::Rotating);
+                    }
+                    return Ok(Progress::Ready(value));
+                }
                 message = self.upstream.next() => {
                     if !super::upstream_item::handle_upstream_item(
                         self.downstream, self.upstream, self.runtime, self.key,

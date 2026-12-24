@@ -53,15 +53,24 @@ pub(super) fn gateway_error_event(
     // never turn an ownership mismatch into permission to reset a conversation.
     let local_history_missing = failure.origin == ErrorOrigin::Relay
         && failure.category == error_codes::ADAPTER_CONTINUATION_MISSING;
-    let code = super::super::errors::api_error_code(if local_history_missing {
-        error_codes::UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND
+    let upstream_code = failure
+        .upstream_error
+        .as_ref()
+        .and_then(|details| details.code.as_deref());
+    let code = if local_history_missing {
+        super::super::errors::api_error_code(error_codes::UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND)
+    } else if failure.category == error_codes::UPSTREAM_INVALID_REQUEST
+        && upstream_code == Some("invalid_prompt")
+    {
+        "invalid_prompt"
     } else {
-        failure.category
-    });
+        super::super::errors::api_error_code(failure.category)
+    };
     let origin = failure.origin.for_category(failure.category);
     let message = failure
         .upstream_error
         .as_ref()
+        .filter(|_| error_codes::ProviderLimit::for_category(failure.category).is_none())
         .and_then(|details| details.message.as_deref())
         .unwrap_or(failure.message);
     let mut event = json!({
@@ -74,7 +83,8 @@ pub(super) fn gateway_error_event(
             ),
             "code": code,
             "message": origin.prefix_message(message),
-            "param": local_history_missing.then_some("previous_response_id"),
+            "param": local_history_missing.then_some("previous_response_id")
+                .or_else(|| failure.upstream_error.as_ref()?.parameter.as_deref()),
             "zenith_relay": {
                 "origin": origin.as_str(),
                 "category": failure.category,
@@ -131,7 +141,7 @@ impl GatewayFailure {
         self
     }
 
-    fn with_retry_headers(mut self, headers: &HeaderMap) -> Self {
+    pub(super) fn with_retry_headers(mut self, headers: &HeaderMap) -> Self {
         if self.status == StatusCode::TOO_MANY_REQUESTS {
             let now = std::time::SystemTime::now();
             let retry_at = crate::transport::retry_after_ms(headers, now)
@@ -307,6 +317,27 @@ impl GatewayFailure {
             upstream_error: None,
             origin,
         }
+    }
+
+    pub(super) fn local_http_error(
+        status: StatusCode,
+        category: &'static str,
+        origin: ErrorOrigin,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+    ) -> Self {
+        Self {
+            status,
+            category,
+            origin,
+            message: "Relay could not complete the request.",
+            upstream_error: None,
+            retry_at_ms: None,
+        }
+        .with_upstream_error(body.map(|bytes| {
+            crate::usage::UpstreamErrorDetails::from_response_body(Some(status.as_u16()), bytes)
+        }))
+        .with_retry_headers(headers)
     }
 
     pub(super) fn upstream_status(

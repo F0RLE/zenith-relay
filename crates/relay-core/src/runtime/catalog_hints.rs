@@ -76,7 +76,7 @@ impl GatewayRuntime {
         let Some(account) = self.account_state.executors.get(candidate_id) else {
             return;
         };
-        if account.oauth_client_kind != crate::providers::chatgpt::OAuthClientKind::Codex
+        if account.transport() != super::AccountTransport::NativeResponses
             || !native_codex_responses_url(url)
             || prepared.dispatch_guard(self, candidate_id).is_none()
         {

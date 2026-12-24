@@ -84,8 +84,10 @@ fn explicit_lite_validates_the_catalog_without_imposing_serial_calls_on_other_ro
 fn siwc_preparation_preserves_explicit_cache_keys_and_limits_derived_keys_to_a_client_context() {
     let request = json!({"input": "synthetic input", "max_output_tokens": 24});
     let mut derived = request.clone();
+    let mut route = source_route();
+    route.attempt.client_context_id = Some("client".into());
     assert_eq!(
-        prepare_siwc_body(&mut derived, "local", "model", Some("client")).unwrap(),
+        prepare_siwc_body(&mut derived, &mut route, "local", "model", None).unwrap(),
         Some(true)
     );
     assert!(derived.get("max_output_tokens").is_none());
@@ -96,16 +98,38 @@ fn siwc_preparation_preserves_explicit_cache_keys_and_limits_derived_keys_to_a_c
             .starts_with("relay_")
     );
     let mut repeated = request.clone();
-    prepare_siwc_body(&mut repeated, "local", "model", Some("client")).unwrap();
+    prepare_siwc_body(&mut repeated, &mut route, "local", "model", None).unwrap();
     assert_eq!(derived["prompt_cache_key"], repeated["prompt_cache_key"]);
 
-    let mut no_context = request;
-    prepare_siwc_body(&mut no_context, "local", "model", None).unwrap();
-    assert!(no_context.get("prompt_cache_key").is_none());
     let mut explicit = json!({"input": "synthetic input", "prompt_cache_key": "caller-key"});
     assert_eq!(
-        prepare_siwc_body(&mut explicit, "local", "model", Some("client")).unwrap(),
+        prepare_siwc_body(&mut explicit, &mut route, "local", "model", None).unwrap(),
         None
     );
     assert_eq!(explicit["prompt_cache_key"], "caller-key");
+
+    route.attempt.client_context_id = None;
+    let mut no_context = request;
+    prepare_siwc_body(&mut no_context, &mut route, "local", "model", None).unwrap();
+    assert!(no_context.get("prompt_cache_key").is_none());
+}
+
+#[test]
+fn siwc_compaction_preserves_documented_updates_and_rejects_unproven_tool_overrides() {
+    let mut body = json!({
+        "input":[
+            {"role":"user","content":"Synthetic task"},
+            {"type":"configuration_update","reasoning":{"effort":"high"},"text":{"format":{"type":"text"}}},
+            {"type":"compaction_trigger"}
+        ],
+        "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+    });
+    let prepared = prepare_siwc_compaction(&body).unwrap();
+    assert!(prepared.summarize());
+    assert_eq!(prepared.request(&body)["input"][1], body["input"][1]);
+    body["input"][1]["tool_choice"] = json!("required");
+    let error = prepare_siwc_compaction(&body).unwrap_err();
+    assert_eq!(error.parameter(), Some("input.configuration_update"));
+    body["input"].as_array_mut().unwrap().pop();
+    assert!(!prepare_siwc_compaction(&body).unwrap().summarize());
 }

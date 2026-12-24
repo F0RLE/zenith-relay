@@ -8,6 +8,7 @@ fn authorization(identity: Option<CodexIdentityEnvelope>) -> PreparedAuthorizati
         authorization: HeaderValue::from_static("Bearer synthetic-upstream"),
         identity,
         token_generation: None,
+        token_status: None,
         token_revision: None,
         agent_task_id: None,
         agent_credential_fingerprint: None,

@@ -2,9 +2,9 @@ use super::super::{AuthenticatedKey, ExecutorRoute, GatewayFailure, WEBSOCKET_PR
 use crate::GatewayRuntime;
 use crate::error_codes;
 use crate::gateway::continuation::drop_materialized_previous_response_id;
-use crate::gateway::errors::responses_tool_call_links_rejected;
+use crate::gateway::errors::RejectionBody;
 use crate::gateway::execution::{AttemptRepairs, HistoryStream};
-use crate::protocol::previous_response_id;
+use crate::protocol::{NativeReplayOrigin, previous_response_id};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -18,9 +18,15 @@ impl super::ClientRequest {
     ) {
         repairs.try_quota_handoff(
             runtime,
-            key,
-            (&self.resolved_model, WEBSOCKET_PROTOCOLS),
-            tried,
+            crate::runtime::AdmissionRoute::text(
+                key,
+                &self.resolved_model,
+                WEBSOCKET_PROTOCOLS,
+                tried,
+                None,
+            ),
+            self.prompt_affinity_key.as_deref(),
+            &self.budget,
             &mut self.ownership,
             &mut self.request_body,
         );
@@ -52,14 +58,14 @@ impl super::ClientRequest {
         local_key_id: &str,
         owner_candidate_id: &str,
         owner_model: &str,
-    ) -> Result<bool, GatewayFailure> {
+    ) -> Result<Option<NativeReplayOrigin>, GatewayFailure> {
         let restored = self.materialize_native_history(
             runtime,
             local_key_id,
             owner_candidate_id,
             owner_model,
         )?;
-        if restored {
+        if restored.is_some() {
             self.ownership.clear_materialized();
         }
         Ok(restored)
@@ -71,8 +77,8 @@ impl super::ClientRequest {
         local_key_id: &str,
         owner_candidate_id: &str,
         owner_model: &str,
-    ) -> Result<bool, GatewayFailure> {
-        self.request_body = match runtime.materialize_native_responses_request(
+    ) -> Result<Option<NativeReplayOrigin>, GatewayFailure> {
+        let (body, origin) = match runtime.materialize_native_with_origin(
             local_key_id,
             owner_candidate_id,
             &self.request_body,
@@ -81,9 +87,9 @@ impl super::ClientRequest {
             now_ms(),
         ) {
             Ok(Some(materialized)) => materialized,
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(None),
             Err(error) if error.code() == error_codes::ADAPTER_CONTINUATION_MISMATCH => {
-                return Ok(false);
+                return Ok(None);
             }
             Err(_) => {
                 return Err(GatewayFailure::invalid_request(
@@ -91,7 +97,8 @@ impl super::ClientRequest {
                 ));
             }
         };
-        Ok(true)
+        self.request_body = body;
+        Ok(Some(origin))
     }
 
     pub(in crate::gateway::websocket) fn replay_missing_response(
@@ -117,12 +124,15 @@ impl super::ClientRequest {
         local_key_id: &str,
         route: &ExecutorRoute,
     ) -> Result<bool, GatewayFailure> {
-        if !self.materialize_native_history(
-            runtime,
-            local_key_id,
-            &route.candidate_id,
-            &route.source_model,
-        )? {
+        if self
+            .materialize_native_history(
+                runtime,
+                local_key_id,
+                &route.candidate_id,
+                &route.source_model,
+            )?
+            .is_none()
+        {
             return Ok(false);
         }
         // Materialized history on a fresh socket retains the original owner,
@@ -190,11 +200,11 @@ impl super::ClientRequest {
     pub(in crate::gateway::websocket) fn repair_legacy_tool_links(
         &mut self,
         repairs: &mut AttemptRepairs,
-        upstream_error: &[u8],
+        upstream_error: &RejectionBody<'_>,
     ) -> bool {
         repairs.repair_legacy_tool_links(
             &mut self.request_body,
-            || responses_tool_call_links_rejected(upstream_error),
+            || upstream_error.tool_rejection().links_rejected,
             &mut self.ownership,
         )
     }

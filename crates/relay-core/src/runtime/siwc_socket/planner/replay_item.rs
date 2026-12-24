@@ -1,5 +1,6 @@
 use super::{Fingerprint, fingerprint};
-use crate::usage::SocketOutputReconciliation;
+use crate::json_fingerprint::JsonFingerprinter;
+use crate::usage::{SocketMarkerChange, SocketOutputReconciliation, SocketReplayItemKind};
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -12,12 +13,56 @@ pub(super) struct ItemFingerprint {
     turn_id: Option<Box<Fingerprint>>,
 }
 
+impl ItemFingerprint {
+    fn omitted_turn(&self, replay: &Self, raw: &Value) -> bool {
+        self.turn_id.is_some()
+            && replay.turn_id.is_none()
+            && raw.get("metadata").is_none()
+            && raw[METADATA]
+                .get("turn_id")
+                .is_none_or(|id| Some(&fingerprint(id)) == self.turn_id.as_deref())
+    }
+
+    /// For an already witnessed output in prior input, no other marker can change.
+    pub(super) fn differs_only_by_turn(&self, replay: &Self, raw: &Value) -> bool {
+        self.content == replay.content
+            && self.markers == replay.markers
+            && self.omitted_turn(replay, raw)
+    }
+
+    /// Direction of changes to recognized markers only. The hashes and values
+    /// themselves never enter usage diagnostics.
+    pub(super) fn marker_changes(&self, next: &Self) -> [Option<SocketMarkerChange>; 3] {
+        use SocketMarkerChange::*;
+        let presence = |before, after| match (before, after) {
+            (true, false) => Some(Removed),
+            (false, true) => Some(Added),
+            _ => None,
+        };
+        [
+            presence(self.markers.root_agent, next.markers.root_agent),
+            presence(
+                self.markers.completed_message,
+                next.markers.completed_message,
+            ),
+            match (&self.turn_id, &next.turn_id) {
+                (Some(a), Some(b)) if a != b => Some(Changed),
+                (a, b) => presence(a.is_some(), b.is_some()),
+            },
+        ]
+    }
+}
+
 pub(super) struct CompletedItem {
     pub(super) proof: ItemFingerprint,
     duplicate_turn: bool,
 }
 
 impl CompletedItem {
+    pub(super) fn witnesses_turn(&self, replay: &ItemFingerprint, raw: &Value) -> bool {
+        self.duplicate_turn && self.proof == *replay && consistent_turn(raw)
+    }
+
     /// Some(true) means the replay dropped the exact duplicate trace from this output.
     pub(super) fn match_metadata(&self, replay: &ItemFingerprint, raw: &Value) -> Option<bool> {
         if !self.proof.markers.permits(replay.markers, raw) {
@@ -26,13 +71,16 @@ impl CompletedItem {
         if self.proof.turn_id == replay.turn_id {
             return Some(false);
         }
-        (self.duplicate_turn
-            && raw.get("metadata").is_none()
-            && raw[METADATA]
-                .get("turn_id")
-                .is_none_or(|id| Some(&fingerprint(id)) == self.proof.turn_id.as_deref()))
-        .then_some(true)
+        (self.duplicate_turn && self.proof.omitted_turn(replay, raw)).then_some(true)
     }
+}
+
+/// Native telemetry is excluded from the content hash. A conflicting trace
+/// on any replay must still invalidate the output's duplicate-turn witness.
+pub(super) fn consistent_turn(raw: &Value) -> bool {
+    raw[METADATA]
+        .get("turn_id")
+        .is_none_or(|id| raw["metadata"].get("turn_id") == Some(id))
 }
 
 /// Part of exact prior-input equality. Only a completed output may lose a marker.
@@ -122,26 +170,68 @@ impl<'a> ReplayItem<'a> {
         }
     }
 
-    pub(super) fn proof(&self) -> ItemFingerprint {
+    pub(super) fn kind_label(&self) -> SocketReplayItemKind {
+        use SocketReplayItemKind::*;
+        match self.kind {
+            Some("message") => Message,
+            Some("reasoning") => Reasoning,
+            Some("function_call") => FunctionCall,
+            Some("function_call_output") => FunctionCallOutput,
+            Some("custom_tool_call") => CustomToolCall,
+            Some("custom_tool_call_output") => CustomToolCallOutput,
+            Some("additional_tools") => AdditionalTools,
+            Some("configuration_update") => ConfigurationUpdate,
+            Some("compaction") => Compaction,
+            Some("item_reference") => ItemReference,
+            Some("web_search_call") => WebSearchCall,
+            Some("tool_search_call") => ToolSearchCall,
+            Some("tool_search_output") => ToolSearchOutput,
+            _ => Other,
+        }
+    }
+
+    pub(super) fn input_kind(&self) -> SocketReplayItemKind {
+        use SocketReplayItemKind::*;
+        if self.kind == Some("message") || self.raw.get("type").is_none() {
+            match self.raw["role"].as_str() {
+                Some("user") => return UserMessage,
+                Some("assistant") => return AssistantMessage,
+                Some("developer") => return DeveloperMessage,
+                _ => {}
+            }
+        }
+        self.kind_label()
+    }
+
+    pub(super) fn proof(&self, batch: &mut JsonFingerprinter<'_>) -> ItemFingerprint {
         ItemFingerprint {
-            content: self.projected_hash(&[]),
+            content: self.hash_with(batch, &[]),
             markers: self.markers,
-            turn_id: self.turn_id.map(|id| Box::new(fingerprint(id))),
+            turn_id: self
+                .turn_id
+                .map(|id| Box::new(batch.canonical_value(id).expect("JSON serializes"))),
         }
     }
 
     pub(super) fn completed(&self) -> CompletedItem {
         CompletedItem {
-            proof: self.proof(),
-            duplicate_turn: self
-                .turn_id
-                .is_some_and(|id| self.raw[METADATA].get("turn_id") == Some(id)),
+            proof: self.proof(&mut JsonFingerprinter::new(&[], usize::MAX)),
+            duplicate_turn: self.duplicate_turn(),
         }
     }
 
+    pub(super) fn duplicate_turn(&self) -> bool {
+        self.turn_id
+            .is_some_and(|id| self.raw[METADATA].get("turn_id") == Some(id))
+    }
+
     pub(super) fn projected_hash(&self, omit: &[&str]) -> Fingerprint {
+        self.hash_with(&mut JsonFingerprinter::new(&[], usize::MAX), omit)
+    }
+
+    fn hash_with(&self, batch: &mut JsonFingerprinter<'_>, omit: &[&str]) -> Fingerprint {
         let Some(object) = self.raw.as_object() else {
-            return fingerprint(self.raw);
+            return batch.canonical_value(self.raw).expect("JSON serializes");
         };
         let fields = object.iter().filter_map(|(name, value)| {
             if (self.markers.root_agent && name == "agent")
@@ -153,7 +243,7 @@ impl<'a> ReplayItem<'a> {
             }
             self.project(name, value).map(|value| (name, value))
         });
-        crate::json_fingerprint::canonical_fields_sha256(fields).expect("JSON serializes")
+        batch.canonical_fields(fields).expect("JSON serializes")
     }
 
     pub(super) fn get(&self, field: &str) -> Option<&Value> {

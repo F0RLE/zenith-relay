@@ -15,6 +15,11 @@ pub(in crate::gateway::errors) fn provider_request_terminal_category(
         error.get("code")?.as_str()?
     };
     match (code, status) {
+        // An echoed prompt can contain quota, auth or continuation error text.
+        (
+            "invalid_prompt",
+            None | Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY),
+        ) => Some(error_codes::UPSTREAM_INVALID_REQUEST),
         (
             "context_length_exceeded" | "context_window_exceeded" | "context_too_large",
             None | Some(StatusCode::BAD_REQUEST),

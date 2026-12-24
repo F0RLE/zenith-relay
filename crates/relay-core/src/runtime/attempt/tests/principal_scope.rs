@@ -45,12 +45,15 @@ async fn principal_scope_revision_revokes_an_aba_edit_but_not_an_unchanged_save(
         let key = key.clone();
         async move {
             runtime
-                .select_and_reserve_with_budget(
-                    &key,
-                    "model-a",
-                    &[WireApi::Responses],
-                    &HashSet::new(),
-                    (None, None),
+                .select_and_reserve_route(
+                    AdmissionRoute::text(
+                        &key,
+                        "model-a",
+                        &[WireApi::Responses],
+                        &HashSet::new(),
+                        None,
+                    ),
+                    None,
                     crate::unix_time_ms(),
                     &budget,
                 )
@@ -98,6 +101,7 @@ async fn host_membership_and_key_scope_update_revoke_pending_dispatch_together()
             id: "source-b".into(),
             weight: 1,
             max_concurrency: 4,
+            requests_per_minute: 0,
         }],
         ..PoolRoutingPolicy::default()
     };
@@ -105,13 +109,26 @@ async fn host_membership_and_key_scope_update_revoke_pending_dispatch_together()
         source_ids: Some(["source-b".into()].into()),
         ..CandidateScope::default()
     };
-    // A missing internal key cannot leave the new policy partially applied.
+    let scope_update = ("key".into(), next_scope.clone());
+    let legacy_policy = PoolRoutingPolicy {
+        version: 2,
+        ..policy.clone()
+    };
+    assert!(matches!(
+        runtime.set_pool_routing_policy_with_key_scopes(
+            legacy_policy,
+            0,
+            std::slice::from_ref(&scope_update),
+        ),
+        Err(Error::Validation(message)) if message == "unsupported runtime rotation policy version"
+    ));
+    // Even a valid key earlier in the batch must not be updated.
     assert!(
         !runtime
             .set_pool_routing_policy_with_key_scopes(
                 policy.clone(),
                 2,
-                &[("missing".into(), next_scope.clone())],
+                &[scope_update.clone(), ("missing".into(), next_scope.clone())],
             )
             .unwrap()
     );
@@ -126,7 +143,7 @@ async fn host_membership_and_key_scope_update_revoke_pending_dispatch_together()
             .set_pool_routing_policy_with_key_scopes(
                 policy.clone(),
                 2,
-                &[("key".into(), next_scope.clone())],
+                std::slice::from_ref(&scope_update),
             )
             .unwrap()
     );
@@ -144,7 +161,7 @@ async fn host_membership_and_key_scope_update_revoke_pending_dispatch_together()
     policy.members[0].weight = 2;
     assert!(
         runtime
-            .set_pool_routing_policy_with_key_scopes(policy, 2, &[("key".into(), next_scope)])
+            .set_pool_routing_policy_with_key_scopes(policy, 2, &[scope_update])
             .unwrap()
     );
     next_lease.begin_rotation_http_dispatch().unwrap();
@@ -176,8 +193,13 @@ async fn candidate_permission_revision_revokes_an_aba_policy_edit_but_not_weight
     drop(pending);
 
     let next_lease = reserve(&runtime, &budget, WireApi::Responses).await;
-    assert_eq!(next_lease.candidate_id(), "source-b");
-    assert!(runtime.update_source_policy("source-b", policy(true, 2), 0));
+    assert_eq!(
+        next_lease.candidate_id(),
+        "source-a",
+        "the revoked lease spent no turn"
+    );
+    assert!(budget.attempted_members().is_empty());
+    assert!(runtime.update_source_policy("source-a", policy(true, 2), 0));
     next_lease.begin_rotation_http_dispatch().unwrap();
     next_lease.settle_rotation_success(crate::unix_time_ms());
     assert_eq!(budget.dispatches(), 1);

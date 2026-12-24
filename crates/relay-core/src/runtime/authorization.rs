@@ -17,7 +17,8 @@ pub(crate) struct AuthorizationDispatch<'a> {
 pub(crate) struct DispatchUsage<'a> {
     pub(crate) event: &'a crate::UsageEvent,
     pub(crate) siwc_socket_context: Option<&'a str>,
-    pub(crate) siwc_catalog: Option<&'a super::siwc_socket::CatalogReplay>,
+    pub(crate) siwc_catalog: Option<&'a dyn super::siwc_socket::NativeCatalog>,
+    pub(crate) siwc_attempt: Option<&'a super::RouteAttemptContext>,
     pending_since: Option<std::time::Instant>,
 }
 
@@ -27,6 +28,7 @@ impl<'a> DispatchUsage<'a> {
             event,
             siwc_socket_context: None,
             siwc_catalog: None,
+            siwc_attempt: None,
             pending_since: Some(started),
         }
     }
@@ -36,6 +38,7 @@ impl<'a> DispatchUsage<'a> {
             event,
             siwc_socket_context: None,
             siwc_catalog: None,
+            siwc_attempt: None,
             pending_since: None,
         }
     }
@@ -47,9 +50,14 @@ impl<'a> DispatchUsage<'a> {
 
     pub(crate) fn with_siwc_catalog(
         mut self,
-        catalog: Option<&'a super::siwc_socket::CatalogReplay>,
+        catalog: Option<&'a dyn super::siwc_socket::NativeCatalog>,
     ) -> Self {
         self.siwc_catalog = catalog;
+        self
+    }
+
+    pub(crate) fn with_siwc_attempt(mut self, attempt: &'a super::RouteAttemptContext) -> Self {
+        self.siwc_attempt = Some(attempt);
         self
     }
 }
@@ -71,9 +79,11 @@ impl AuthorizationDispatch<'_> {
 }
 
 mod dispatch;
-mod image_rejection;
 mod payload;
 mod prepare;
+mod rejection;
+
+pub(crate) use rejection::has_unproven_authorization_rejection;
 
 impl AuthorizedRequestError {
     /// A transport error after execute() starts does not prove that the
@@ -86,6 +96,8 @@ impl AuthorizedRequestError {
             | Self::SendStartTimeout
             | Self::WebsocketSend => ExecutionCertainty::Unknown,
             Self::Transport(error) if !error.is_connect() => ExecutionCertainty::Unknown,
+            #[cfg(all(feature = "desktop-transport", not(test)))]
+            Self::TransportBoring { connect: false } => ExecutionCertainty::Unknown,
             _ => ExecutionCertainty::NotSent,
         }
     }
@@ -155,6 +167,7 @@ mod tests {
             authorization: agent.authorization(timestamp).unwrap(),
             identity: None,
             token_generation: None,
+            token_status: None,
             token_revision: None,
             agent_task_id: agent.task_id().map(str::to_string),
             agent_credential_fingerprint: Some(agent_credential_fingerprint(agent)),

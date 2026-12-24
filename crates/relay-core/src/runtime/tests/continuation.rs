@@ -181,7 +181,9 @@ fn hot_runtime_replacement_preserves_continuations_and_late_completions() {
                 "other-source",
                 current_time_ms()
             ),
-            Err(crate::AdapterError::continuation_mismatch())
+            Err(crate::AdapterError::mismatch(
+                crate::usage::ContinuationMismatch::BridgeCandidate
+            ))
         );
 
         for (secret, endpoint) in [
@@ -194,7 +196,9 @@ fn hot_runtime_replacement_preserves_continuations_and_late_completions() {
                 .unwrap();
             assert_eq!(
                 changed.load_adapter_continuation(&route, "key-1", &request, current_time_ms()),
-                Err(crate::AdapterError::continuation_mismatch())
+                Err(crate::AdapterError::mismatch(
+                    crate::usage::ContinuationMismatch::PreviousResponseRoute
+                ))
             );
         }
         let restarted = bridge_runtime(
@@ -483,7 +487,9 @@ fn native_replay_materialization_checks_scope_and_keeps_current_options() {
             false,
             11,
         ),
-        Err(AdapterError::continuation_mismatch())
+        Err(AdapterError::mismatch(
+            crate::usage::ContinuationMismatch::ReplayModel
+        ))
     );
 
     for stream in [false, true] {

@@ -2,10 +2,11 @@
 //! No request bodies or upstream credentials are stored in this queue.
 
 use super::*;
-use crate::scheduler::PrincipalOrder;
 use crate::scheduler::rotation::{
-    AdmissionStopReason, RequestId, RequestWaitKind, RotationOperation, SharedRequestBudget,
+    AdmissionStopReason, RequestId, RequestWaitDeadlines, RequestWaitKind, RetryCandidate,
+    RotationOperation, SharedRequestBudget,
 };
+use crate::scheduler::{PrincipalOrder, SelectionQuery};
 use crate::{Selection, SelectionRequest};
 use std::collections::{HashMap, VecDeque};
 use tokio::{
@@ -59,6 +60,23 @@ pub(crate) struct AdmissionRoute<'a> {
 }
 
 impl<'a> AdmissionRoute<'a> {
+    pub(crate) fn text(
+        key: &'a AuthenticatedKey,
+        model: &'a str,
+        protocols: &'a [WireApi],
+        tried: &'a HashSet<String>,
+        response_affinity: Option<&'a str>,
+    ) -> Self {
+        Self {
+            key,
+            model,
+            protocols,
+            tried,
+            response_affinity,
+            operation: RotationOperation::Text,
+        }
+    }
+
     pub(super) fn selection(
         self,
         scope: &'a CandidateScope,
@@ -75,6 +93,36 @@ impl<'a> AdmissionRoute<'a> {
             now_ms,
         }
     }
+
+    fn wait_charge(self, budget: &'a SharedRequestBudget) -> WaitCharge<'a> {
+        WaitCharge {
+            principal: &self.key.id,
+            budget,
+            metadata_bytes: self
+                .tried
+                .iter()
+                .map(String::len)
+                .fold(4096usize, usize::saturating_add)
+                .saturating_add(self.model.len())
+                .saturating_add(self.response_affinity.map_or(0, str::len)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WaitCharge<'a> {
+    principal: &'a str,
+    budget: &'a SharedRequestBudget,
+    metadata_bytes: usize,
+}
+
+impl WaitCharge<'_> {
+    fn retained_bytes(&self) -> usize {
+        // Charge the retained envelope, including parsing/repair copies.
+        self.budget
+            .retained_input_bytes()
+            .saturating_add(self.metadata_bytes)
+    }
 }
 
 #[derive(Clone)]
@@ -83,10 +131,12 @@ pub(super) struct AdmissionRequest {
     pub model: String,
     pub protocols: Vec<WireApi>,
     pub tried: HashSet<String>,
+    pub attempted_members: BTreeSet<String>,
     pub response_affinity: Option<String>,
     pub prompt_affinity: Option<String>,
     pub operation: RotationOperation,
     pub budget: SharedRequestBudget,
+    pub retry: Option<RetryCandidate>,
 }
 
 impl AdmissionRequest {
@@ -100,10 +150,12 @@ impl AdmissionRequest {
             model: route.model.into(),
             protocols: route.protocols.into(),
             tried: route.tried.clone(),
+            attempted_members: BTreeSet::new(),
             response_affinity: route.response_affinity.map(str::to_owned),
             prompt_affinity: prompt_affinity.map(str::to_owned),
             operation: route.operation,
             budget: budget.clone(),
+            retry: None,
         }
     }
 
@@ -118,35 +170,59 @@ impl AdmissionRequest {
         }
     }
 
-    pub fn selection<'a>(&'a self, scope: &'a CandidateScope, now_ms: u64) -> SelectionRequest<'a> {
-        self.route()
-            .selection(scope, self.prompt_affinity.as_deref(), now_ms)
+    pub fn selection<'a>(
+        &'a self,
+        scope: &'a CandidateScope,
+        now_ms: u64,
+        budget: &'a mut crate::RotationRequestBudget,
+    ) -> SelectionQuery<'a> {
+        SelectionQuery {
+            reasoning: self.budget.reasoning,
+            work: self.budget.work,
+            account_only: Some(std::cell::Cell::from_mut(&mut budget.account_only)),
+            request: self
+                .route()
+                .selection(scope, self.prompt_affinity.as_deref(), now_ms),
+            retry: self.retry.as_ref(),
+            attempted_members: (!self.attempted_members.is_empty())
+                .then_some(&self.attempted_members),
+        }
     }
 
-    fn retained_bytes(&self) -> usize {
-        // Envelope estimates include parsing/repair copies. Add the bounded
-        // queue metadata separately; never use serialized/compressed length.
-        let metadata = self
-            .tried
+    pub(super) fn wait_charge(&self) -> WaitCharge<'_> {
+        let mut charge = self.route().wait_charge(&self.budget);
+        charge.metadata_bytes = self
+            .attempted_members
             .iter()
-            .map(String::capacity)
-            .fold(4096usize, usize::saturating_add)
-            .saturating_add(self.model.capacity())
-            .saturating_add(self.response_affinity.as_ref().map_or(0, String::capacity))
-            .saturating_add(self.prompt_affinity.as_ref().map_or(0, String::capacity));
-        self.budget.retained_input_bytes().saturating_add(metadata)
+            .map(String::len)
+            .fold(charge.metadata_bytes, usize::saturating_add)
+            .saturating_add(self.prompt_affinity.as_deref().map_or(0, str::len))
+            .saturating_add(self.retry.as_ref().map_or(0, |retry| {
+                retry.candidate_id.len().saturating_add(retry.model.len())
+            }));
+        charge
     }
 
-    fn can_take_turn(&self, persistent: bool, now: Instant) -> bool {
+    fn capacity_deadlines(
+        &self,
+        recovery_enabled: bool,
+        deadlines: RequestWaitDeadlines,
+    ) -> std::result::Result<RequestWaitDeadlines, ()> {
+        let retry_deadline = self.retry.as_ref().map(|retry| retry.deadline);
+        if retry_deadline.is_some() && !recovery_enabled {
+            return Err(());
+        }
+        Ok(deadlines.bound_recovery(retry_deadline))
+    }
+
+    fn can_take_turn(&self, recovery_enabled: bool, now: Instant) -> bool {
         self.budget.can_dispatch()
             && self
-                .budget
-                .queue_deadline(persistent)
-                .is_none_or(|at| now < at)
-            && self
-                .budget
-                .retry_candidate_deadline()
-                .is_none_or(|at| persistent && now < at)
+                .capacity_deadlines(
+                    recovery_enabled,
+                    self.budget.wait_deadlines(recovery_enabled),
+                )
+                .is_ok_and(|limits| limits.deadline().is_none_or(|at| now < at))
     }
 }
 
@@ -162,21 +238,51 @@ impl Default for AdmissionLimits {
         Self {
             requests: 1024,
             principal_requests: 256,
-            // Waiter counts stay bounded. Body size is not a reason to refuse
-            // the request; the provider makes that decision.
-            bytes: usize::MAX,
-            principal_bytes: usize::MAX,
+            // Queue retention only. Immediately executable requests incur no
+            // wait charge. Include retained parsing/repair copies, not wire size.
+            bytes: 512 * 1024 * 1024,
+            principal_bytes: 128 * 1024 * 1024,
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum WaitRegistration<'a> {
+    Capacity(&'a AdmissionRequest, AdmissionClock),
+    Parked(WaitCharge<'a>, RequestWaitKind),
+}
+
 struct Waiter {
-    request: AdmissionRequest,
     bytes: usize,
-    capacity: Option<CapacityWait>,
+    wait: QueuedWait,
+}
+
+enum QueuedWait {
+    Capacity(CapacityWait),
+    Parked {
+        principal: String,
+        budget: SharedRequestBudget,
+    },
+}
+
+impl Waiter {
+    fn capacity(&self) -> Option<&CapacityWait> {
+        match &self.wait {
+            QueuedWait::Capacity(capacity) => Some(capacity),
+            QueuedWait::Parked { .. } => None,
+        }
+    }
+
+    fn principal_and_budget(&self) -> (&String, &SharedRequestBudget) {
+        match &self.wait {
+            QueuedWait::Capacity(capacity) => (&capacity.request.key.id, &capacity.request.budget),
+            QueuedWait::Parked { principal, budget } => (principal, budget),
+        }
+    }
 }
 
 struct CapacityWait {
+    request: Box<AdmissionRequest>,
     wake: Arc<Notify>,
     clock: AdmissionClock,
 }
@@ -191,6 +297,11 @@ impl AdmissionClock {
     fn now_ms(self) -> u64 {
         self.now_ms
             .saturating_add(self.started.elapsed().as_millis() as u64)
+    }
+
+    fn instant_at(self, at_ms: u64) -> Option<Instant> {
+        self.started
+            .checked_add(Duration::from_millis(at_ms.saturating_sub(self.now_ms)))
     }
 }
 
@@ -212,16 +323,31 @@ pub(super) struct AdmissionQueue {
 }
 
 impl AdmissionQueue {
+    /// An old task still owns its memory charge until it exits. It must not
+    /// take a turn or receive release signals on behalf of the new router.
+    pub(super) fn detach_waiters(&mut self, events: &AvailabilityEvents) {
+        for state in self.by_principal.values_mut() {
+            state.selecting.clear();
+        }
+        self.set_coordinator(None, events);
+    }
+
     fn insert(
         &mut self,
-        request: AdmissionRequest,
-        kind: RequestWaitKind,
-        capacity: Option<CapacityWait>,
+        registration: WaitRegistration<'_>,
         events: &AvailabilityEvents,
-    ) -> bool {
-        let request_id = request.budget.request_id();
-        let bytes = request.retained_bytes();
-        let principal = &request.key.id;
+    ) -> Option<(RequestId, Option<Arc<Notify>>)> {
+        let (charge, kind) = match registration {
+            WaitRegistration::Capacity(request, _) => {
+                (request.wait_charge(), RequestWaitKind::Capacity)
+            }
+            WaitRegistration::Parked(charge, kind) => (charge, kind),
+        };
+        let bytes = charge.retained_bytes();
+        let WaitCharge {
+            principal, budget, ..
+        } = charge;
+        let request_id = budget.request_id();
         let state = self.by_principal.get(principal);
         if self.waiters.len() >= self.limits.requests
             || self.waiters.contains_key(&request_id)
@@ -232,35 +358,42 @@ impl AdmissionQueue {
                     .limits
                     .principal_bytes
                     .saturating_sub(state.map_or(0, |state| state.bytes))
-            || !request.budget.begin_queue_wait(kind)
+            || !budget.begin_queue_wait(kind)
         {
-            return false;
+            budget.stop_admission(AdmissionStopReason::QueueFull);
+            return None;
         }
-        let state = self.by_principal.entry(principal.clone()).or_default();
+        let wait = match registration {
+            WaitRegistration::Capacity(request, clock) => QueuedWait::Capacity(CapacityWait {
+                request: Box::new(request.clone()),
+                wake: Arc::new(Notify::new()),
+                clock,
+            }),
+            WaitRegistration::Parked(..) => QueuedWait::Parked {
+                principal: principal.to_owned(),
+                budget: budget.clone(),
+            },
+        };
+        let waiter = Waiter { bytes, wait };
+        let wake = waiter.capacity().map(|capacity| capacity.wake.clone());
+        let state = self.by_principal.entry(principal.to_owned()).or_default();
         if state.requests == 0 {
-            self.principals.register(principal.clone());
+            self.principals.register(principal.to_owned());
         }
         state.requests += 1;
         state.bytes += bytes;
-        if capacity.is_some() {
+        if wake.is_some() {
             state.selecting.push_back(request_id);
         }
         self.retained_bytes += bytes;
-        self.waiters.insert(
-            request_id,
-            Waiter {
-                request,
-                bytes,
-                capacity,
-            },
-        );
-        if self.coordinator.is_none() && self.waiters[&request_id].capacity.is_some() {
+        self.waiters.insert(request_id, waiter);
+        if self.coordinator.is_none() && wake.is_some() {
             self.set_coordinator(Some(request_id), events);
             // Capacity may have opened while there was no coordinator, after
             // this request checked the scheduler but before it parked.
             self.signal(request_id);
         }
-        true
+        Some((request_id, wake))
     }
 
     fn turn(&self, runtime: &GatewayRuntime) -> Option<RequestId> {
@@ -272,28 +405,23 @@ impl AdmissionQueue {
                 .iter()
                 .copied()
                 .find(|id| {
-                    let waiter = &self.waiters[id];
-                    let clock = waiter.capacity.as_ref().expect("capacity waiter").clock;
+                    let waiter = self.waiters[id].capacity().expect("capacity waiter");
                     waiter.request.can_take_turn(persistent, now)
-                        && runtime.admission_ready(&waiter.request, clock.now_ms())
+                        && runtime.admission_ready(&waiter.request, waiter.clock.now_ms())
                 })
         })
     }
 
     fn signal(&self, id: RequestId) {
-        if let Some(capacity) = self.waiters[&id].capacity.as_ref() {
+        if let Some(capacity) = self.waiters[&id].capacity() {
             capacity.wake.notify_one();
         }
     }
 
     fn set_coordinator(&mut self, id: Option<RequestId>, events: &AvailabilityEvents) {
         self.coordinator = id;
-        *crate::poison::mutex(&events.coordinator) = id.and_then(|id| {
-            self.waiters[&id]
-                .capacity
-                .as_ref()
-                .map(|wait| wait.wake.clone())
-        });
+        *crate::poison::mutex(&events.coordinator) =
+            id.and_then(|id| self.waiters[&id].capacity().map(|wait| wait.wake.clone()));
     }
 
     fn served(&mut self, principal: &str) {
@@ -305,15 +433,16 @@ impl AdmissionQueue {
             return false;
         };
         self.retained_bytes -= waiter.bytes;
-        waiter.request.budget.finish_queue_wait();
-        let principal = &waiter.request.key.id;
+        let (principal, budget) = waiter.principal_and_budget();
+        budget.finish_queue_wait();
+        let capacity = waiter.capacity().is_some();
         let state = self
             .by_principal
             .get_mut(principal)
             .expect("queued principal");
         state.requests -= 1;
         state.bytes -= waiter.bytes;
-        if waiter.capacity.is_some() {
+        if capacity {
             state.selecting.retain(|id| *id != request_id);
         }
         if state.requests == 0 {
@@ -326,7 +455,7 @@ impl AdmissionQueue {
                 .next(|principal| self.by_principal[principal].selecting.front().copied());
             self.set_coordinator(next, events);
         }
-        waiter.capacity.is_some()
+        capacity
     }
 }
 
@@ -359,63 +488,48 @@ impl Drop for AdmissionGuard<'_> {
 }
 
 impl GatewayRuntime {
+    /// Waiters have not necessarily selected a member yet. Sample the whole
+    /// queue without blocking admission or reporting a contested lock as zero.
+    pub fn queued_requests(&self) -> Option<usize> {
+        Some(self.admission.try_lock().ok()?.waiters.len())
+    }
+
     fn admission_ready(&self, request: &AdmissionRequest, now_ms: u64) -> bool {
         if !self.model_enabled(&request.model) {
             return false;
         }
-        let scope = request.key.scope_read();
-        self.lock_scheduler()
-            .admission_ready_for(request.selection(&scope, now_ms), request.operation)
+        self.inspect_admission(request, now_ms, PoolScheduler::admission_ready_for)
     }
 
-    pub(super) fn register_waiter<'a>(
-        &'a self,
-        queue: &mut AdmissionQueue,
+    pub(super) fn inspect_admission<T>(
+        &self,
         request: &AdmissionRequest,
-        kind: RequestWaitKind,
-    ) -> Option<AdmissionGuard<'a>> {
-        self.enqueue_waiter(queue, request, kind, None)
-    }
-
-    fn enqueue_waiter<'a>(
-        &'a self,
-        queue: &mut AdmissionQueue,
-        request: &AdmissionRequest,
-        kind: RequestWaitKind,
-        clock: Option<AdmissionClock>,
-    ) -> Option<AdmissionGuard<'a>> {
-        let wake = clock.map(|_| Arc::new(Notify::new()));
-        let capacity = clock.zip(wake.as_ref()).map(|(clock, wake)| CapacityWait {
-            wake: wake.clone(),
-            clock,
-        });
-        if !queue.insert(
-            request.clone(),
-            kind,
-            capacity,
-            &self.candidate_availability,
-        ) {
-            request
-                .budget
-                .stop_admission(AdmissionStopReason::QueueFull);
-            return None;
-        }
-        Some(AdmissionGuard {
-            runtime: self,
-            id: Some(request.budget.request_id()),
-            wake,
+        now_ms: u64,
+        check: impl FnOnce(&mut PoolScheduler, SelectionQuery<'_>, RotationOperation) -> T,
+    ) -> T {
+        request.budget.with_budget(|budget| {
+            let scope = request.key.scope_read();
+            check(
+                &mut self.lock_scheduler(),
+                request.selection(scope.candidates(), now_ms, budget),
+                request.operation,
+            )
         })
     }
 
-    pub(super) fn admission_deadline(
+    fn enqueue_waiter(
         &self,
-        budget: &SharedRequestBudget,
-    ) -> Result<Option<tokio::time::Instant>> {
-        let deadline = budget.queue_deadline(self.route_recovery_enabled());
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            budget.stop_admission(AdmissionStopReason::WaitExpired);
-            return Err(Error::Validation("request admission wait expired".into()));
+        queue: &mut AdmissionQueue,
+        registration: WaitRegistration<'_>,
+    ) -> Option<AdmissionGuard<'_>> {
+        if self.detached.get().is_some() {
+            return None;
         }
-        Ok(deadline)
+        let (id, wake) = queue.insert(registration, &self.candidate_availability)?;
+        Some(AdmissionGuard {
+            runtime: self,
+            id: Some(id),
+            wake,
+        })
     }
 }

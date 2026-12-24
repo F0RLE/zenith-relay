@@ -5,7 +5,7 @@ use super::telemetry::{
     record_identifier_repair,
 };
 use super::{ConnectProgress, ConnectScope};
-use crate::gateway::errors::{prompt_cache_write_rejected, retryable_failure};
+use crate::gateway::errors::{RejectionBody, prompt_cache_write_rejected, retryable_failure};
 use crate::gateway::execution::settle_repaired_candidate;
 
 #[cfg(test)]
@@ -20,45 +20,43 @@ pub(in crate::gateway::websocket) enum TerminalAction {
 
 pub(in crate::gateway::websocket) fn handle_initial_terminal(
     terminal: &EventTerminal,
-    terminal_body: Option<&[u8]>,
+    body: &RejectionBody<'_>,
     scope: &mut ConnectScope<'_>,
     progress: &mut ConnectProgress<'_>,
 ) -> Result<TerminalAction, GatewayFailure> {
-    // Failure with generated output stays on the selected route.
-    if terminal.outcome != Some(TerminalOutcome::Failure) || terminal.generation_evidence {
+    // Repairing IDs, history or cache settings also sends a second turn.
+    // Require the same proof of non-execution as for HTTP fallback.
+    if terminal.outcome != Some(TerminalOutcome::Failure)
+        || !terminal.attempt_failure(false).execution.is_pre_execution()
+    {
         return Ok(TerminalAction::Proceed(None));
     }
     let (status, category) = resolved_terminal_failure(terminal);
     if matches!(
         category,
-        error_codes::UPSTREAM_TURN_RATE_LIMITED | error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED
+        error_codes::STREAM_INVALID
+            | error_codes::UPSTREAM_TURN_RATE_LIMITED
+            | error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED
     ) {
-        // Forward the original terminal frame and let the bridge settle it.
-        // Request-scoped limits must not enter history repair or candidate retry.
+        // A terminal limit is not permission to repair or replay a turn.
         return Ok(TerminalAction::Proceed(None));
     }
-    if let Some(body) = terminal_body {
-        let repaired_prefix = scope.request.repair_item_ids(progress.repairs, body);
-        if repaired_prefix
-            || scope
-                .request
-                .repair_legacy_tool_links(progress.repairs, body)
-        {
-            settle_repaired_candidate(progress.tried, scope.lease);
-            record_identifier_repair(&scope.trace());
-            if repaired_prefix {
-                *progress.last_failure = None;
-            }
-            return Ok(TerminalAction::Continue);
+    let repaired_prefix = scope
+        .request
+        .repair_item_ids(progress.repairs, body.bytes());
+    if repaired_prefix
+        || scope
+            .request
+            .repair_legacy_tool_links(progress.repairs, body)
+    {
+        settle_repaired_candidate(progress.tried, scope.lease);
+        record_identifier_repair(&scope.trace());
+        if repaired_prefix {
+            *progress.last_failure = None;
         }
+        return Ok(TerminalAction::Continue);
     }
-    let rejection = ContinuationRejection::new(
-        status,
-        category,
-        terminal_body.unwrap_or_default(),
-        terminal.previous_response_not_found,
-        scope.request,
-    );
+    let rejection = ContinuationRejection::new(status, category, body, scope.request);
     if let Some(repair) = rejection.try_repair(scope, progress.repairs)? {
         let failure =
             classified_terminal_failure(status, category, scope.source_error_origin, terminal);
@@ -77,7 +75,7 @@ pub(in crate::gateway::websocket) fn handle_initial_terminal(
     }
     Ok(settle_initial_rejection(
         &rejection,
-        terminal_body.is_some_and(prompt_cache_write_rejected),
+        prompt_cache_write_rejected(body.bytes()),
         terminal,
         scope,
         progress,

@@ -36,7 +36,7 @@ async fn fixture() -> (
         .executors
         .get_mut("account-1")
         .unwrap();
-    account.oauth_client_kind = OAuthClientKind::ExcelBps;
+    account.transport = OAuthClientKind::ExcelBps.transport();
     account.basis_points_url = endpoint.clone();
     account.responses_url = endpoint;
     account

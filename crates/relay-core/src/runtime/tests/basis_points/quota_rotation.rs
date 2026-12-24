@@ -95,6 +95,7 @@ async fn bps_quota_rejection_waits_for_a_newly_available_route() {
         let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
         let captured = events.clone();
         let mut runtime = super::retry_admission::pool_runtime(&server, 2, false).await;
+        runtime.preserve_oauth_request_ownership = true;
         runtime.usage = Arc::new(move |event| {
             let quota = event.error_category.as_deref() == Some("upstream_quota_exhausted");
             crate::poison::mutex(&captured).push(event);

@@ -130,25 +130,65 @@ async fn memory_and_background_work_keep_their_own_reusable_lanes() {
             .session_key("key", "account", "context", &url, workload)
             .unwrap()
     };
-    let mut memory = store.acquire(key(UsageWorkload::Memory)).unwrap();
+    let mut memory = store.acquire(key(SocketScope::Memory)).unwrap();
     memory.bind(authority(10));
     let (chat, waited_ms) = store
-        .acquire_or_isolate(Some(key(UsageWorkload::Conversation)))
+        .acquire_or_isolate(Some(key(SocketScope::Conversation)))
         .await;
     assert_eq!(waited_ms, 0);
     let (background, waited_ms) = store
-        .acquire_or_isolate(Some(key(UsageWorkload::Background)))
+        .acquire_or_isolate(Some(key(SocketScope::Background)))
         .await;
     assert_eq!(waited_ms, 0);
     drop(memory);
     let (next_memory, waited_ms) = store
-        .acquire_or_isolate(Some(key(UsageWorkload::Memory)))
+        .acquire_or_isolate(Some(key(SocketScope::Memory)))
         .await;
     assert_eq!(waited_ms, 0);
     assert!(next_memory.authority.as_ref() == Some(&authority(10)));
     assert!(chat.authority.is_none());
     assert!(background.authority.is_none());
     assert_eq!(crate::poison::read(&store.lanes).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_extractions_do_not_wait_or_displace_consolidation_or_each_other() {
+    use crate::usage::workload::{MEMORY_CONSOLIDATION, MEMORY_EXTRACTION};
+
+    let store = SocketStore::default();
+    let job = SocketScope::for_task(Some(&MEMORY_EXTRACTION));
+    let merge = SocketScope::for_task(Some(&MEMORY_CONSOLIDATION));
+    assert_eq!(SocketScope::for_task(None), SocketScope::Conversation);
+    let url = "https://api.openai.com/v1/responses".parse().unwrap();
+    let prepared = planner::parse(&serde_json::to_vec(&request(json!([]))).unwrap()).unwrap();
+    let key = |scope| prepared.session_key("key", "account", "context", &url, scope);
+    assert_ne!(key(job), key(merge));
+    let plain = job.on_busy(false, false);
+    assert_eq!(job.on_busy(true, false), BusyLane::Wait);
+    assert_eq!(job.on_busy(false, true), BusyLane::Wait);
+    let (mut first, _) = store.acquire_for(key(job), plain).await;
+    first.bind(authority(4));
+    let (mut other, wait) = store.acquire_for(key(job), plain).now_or_never().unwrap();
+    assert_eq!(wait, 0);
+    assert_eq!(
+        other.reset_reason,
+        Some(ConnectionResetReason::ParallelExtraction)
+    );
+    assert!(other.authority.is_none());
+    other.bind(authority(6));
+    drop(first);
+    let (next, _) = store.acquire_for(key(job), plain).await;
+    assert!(next.authority.as_ref() == Some(&authority(4)));
+    let consolidate = merge.on_busy(false, false);
+    let (owner, _) = store.acquire_for(key(merge), consolidate).await;
+    assert_eq!(owner.reset_reason, Some(ConnectionResetReason::NewSession));
+    assert!(
+        store
+            .acquire_for(key(merge), consolidate)
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(crate::poison::read(&store.lanes).len(), 2);
 }
 
 #[test]

@@ -1,20 +1,29 @@
 use super::{HOSTED_TEXT_BODY_BYTES, HostedGeminiContinuation};
 use crate::{WireApi, is_hosted_bare_model_id, is_hosted_model_id, protocol::message_threads};
-use axum::http::Uri;
+use axum::http::{HeaderMap, Uri};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 mod cache;
+mod default_limit;
+mod gemini_tools;
 mod history;
+mod http_features;
+mod messages;
 mod replay;
 mod socket;
+mod text_modes;
 mod token_count;
 use cache::{ClaudeCache, ResponsesCache, scope_key};
 pub use history::HostedResponsesHistory;
 pub use replay::{HostedResponsesPrefix, HostedResponsesReplay};
-pub use token_count::{hosted_token_count_model, hosted_token_count_reply};
+pub use token_count::{
+    HostedTokenCount, hosted_token_count_model, hosted_token_count_reply, hosted_token_count_url,
+};
 
+pub const MESSAGES_DEFAULT_VERSION: &str = crate::providers::claude::DEFAULT_VERSION;
 pub const MESSAGES_VERSION: &str = message_threads::VERSION;
 pub const MESSAGES_THREAD_BETA: &str = message_threads::BETA;
 
@@ -64,8 +73,12 @@ fn check_normalized(body: &[u8]) -> Result<(), HostedRequestError> {
 /// full request surface. The same parser guards admission and the send fence.
 pub struct HostedTextRequest {
     pub wire: WireApi,
+    pub reasoning: Option<crate::usage::ReasoningLevel>,
     pub model: String,
     pub input_bytes: usize,
+    http_features: BTreeSet<crate::ProtocolFeature>,
+    http_conversion: bool,
+    pub(super) tool_history: bool,
     /// The billable output bound. Zero for a qualified generation-free turn.
     pub max_output_tokens: u32,
     pub stream: bool,
@@ -74,10 +87,13 @@ pub struct HostedTextRequest {
     pub cache_policy: i16,
     pub(super) cache_prewarm: bool,
     pub(super) gemini_can_stop_empty: bool,
-    responses_cache_routing_key: Option<[u8; 32]>,
+    cache_routing_key: Option<[u8; 32]>,
+    pub(super) dialog: Option<[u8; 32]>,
     gemini_cache: Option<String>,
     gemini_continuation: Option<HostedGeminiContinuation>,
+    stored_interaction: bool,
     message_thread: Option<HostedMessageThread>,
+    pub(super) claude: crate::providers::claude::Generation,
     body: Vec<u8>,
 }
 
@@ -112,13 +128,36 @@ struct Responses {
     prompt_cache_options: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum ResponsesInput {
-    Text(String),
+    Text(#[serde(serialize_with = "serialize_input_text")] String),
     History(Vec<Value>),
+}
+
+fn serialize_input_text<S: serde::Serializer>(text: &str, out: S) -> Result<S::Ok, S::Error> {
+    // Large plain inputs need not go through the serializer's per-byte escape
+    // loop. Reject escapes up front and let serde_json validate the entire
+    // literal, including control characters. Never forward a client fragment.
+    if text.len() >= 64 * 1024 && memchr::memchr3(b'\\', b'"', b'\n', text.as_bytes()).is_none() {
+        let quoted = format!("\"{text}\"");
+        if let Ok(literal) = serde_json::from_str::<&serde_json::value::RawValue>(&quoted) {
+            return literal.serialize(out);
+        }
+    }
+    out.serialize_str(text)
 }
 
 /// Transport fields are consumed here and never forwarded to the HTTP source.
@@ -253,16 +292,17 @@ impl HostedSocketTurn {
         let text = if native {
             socket::body(value, key, generate, previous_response_id.as_deref())
         } else {
-            // Native clients can explicitly declare that this text turn has no tools.
-            if fields
-                .get("tools")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+            // The HTTP bridge only supports text and an empty tool declaration.
+            if ["tool_choice", "parallel_tool_calls", "reasoning", "include"]
+                .iter()
+                .any(|field| fields.contains_key(*field))
+                || fields.get("tools").is_some_and(Value::is_null)
             {
-                fields.shift_remove("tools");
+                return Err(reject("relay_invalid_request", None));
             }
             fields.insert("stream".into(), Value::Bool(true));
             HostedTextRequest::responses_for_key(value, key)
+                .filter(|request| request.http_features.is_empty())
         }
         .ok_or_else(|| reject("relay_invalid_request", None))?;
         check_normalized(text.body())
@@ -282,8 +322,32 @@ pub fn hosted_operation_key(value: &str) -> bool {
 }
 
 impl HostedTextRequest {
+    /// Extensions that require a matching HTTP supplier, never a socket profile.
+    pub fn http_features(&self) -> &BTreeSet<crate::ProtocolFeature> {
+        &self.http_features
+    }
+
+    /// Request-side eligibility only. No source, credential or capability
+    /// is inferred from the client payload.
+    pub fn supports_http_conversion(&self) -> bool {
+        self.http_conversion
+    }
+
+    /// Beta headers are assertions about the bound body, not additional
+    /// authority. The worker derives the upstream flags from that same body.
+    pub fn accepts_messages_beta(&self, beta: Option<&str>) -> bool {
+        if self.message_thread.is_some() {
+            return beta == Some(MESSAGES_THREAD_BETA);
+        }
+        beta.is_none_or(|value| {
+            value
+                .split(',')
+                .all(|flag| self.claude.accepts(flag.trim()))
+        })
+    }
+
     pub fn parse(uri: &Uri, raw: &[u8]) -> Option<Self> {
-        Self::parse_with_namespace(uri, raw, None).ok()
+        Self::parse_with_namespace(uri, raw, None, &HeaderMap::new()).ok()
     }
 
     /// Scope a caller's cache label to its authenticated API key before binding
@@ -293,40 +357,220 @@ impl HostedTextRequest {
         raw: &[u8],
         key: &hmac::Key,
     ) -> Result<Self, HostedRequestError> {
-        Self::parse_with_namespace(uri, raw, Some(key))
+        Self::parse_http(uri, raw, key, &HeaderMap::new())
+    }
+
+    pub fn parse_http(
+        uri: &Uri,
+        raw: &[u8],
+        key: &hmac::Key,
+        headers: &HeaderMap,
+    ) -> Result<Self, HostedRequestError> {
+        let text = Self::parse_with_namespace(uri, raw, Some(key), headers)?;
+        Self::bind_http(text, key, headers)
+    }
+
+    /// For installations that explicitly publish a default. The chosen cap
+    /// enters the native body *before* validation, sizing and the send seal.
+    pub fn parse_http_with_default(
+        uri: &Uri,
+        raw: &[u8],
+        key: &hmac::Key,
+        headers: &HeaderMap,
+        choose: impl FnOnce(WireApi, &str, bool, Option<crate::usage::ReasoningLevel>) -> u32,
+    ) -> Result<(Self, bool), HostedRequestError> {
+        let mut value = request_json(raw)?;
+        let applied = default_limit::fill(uri, &mut value, choose);
+        let text = Self::validate_body(uri, value, Some(key), headers)?;
+        Ok((Self::bind_http(text, key, headers)?, applied))
+    }
+
+    fn bind_http(
+        mut text: Self,
+        key: &hmac::Key,
+        headers: &HeaderMap,
+    ) -> Result<Self, HostedRequestError> {
+        if matches!(text.wire, WireApi::Gemini | WireApi::GeminiInteractions)
+            || text.supports_http_conversion()
+        {
+            let identity = crate::gateway::request::client_request_identity(headers, &Value::Null);
+            if let Some(context) = identity.context_id.filter(|_| identity.explicit_dialog) {
+                let mut mac = hmac::Context::with_key(key);
+                if text.wire == WireApi::Gemini {
+                    mac.update(b"hosted-gemini-dialog-v1\0");
+                } else {
+                    mac.update(b"hosted-converted-dialog-v1\0");
+                    mac.update(text.wire.as_str().as_bytes());
+                    mac.update(b"\0");
+                }
+                mac.update(context.as_bytes());
+                text.dialog = Some(
+                    mac.sign()
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| HostedRequestError::Invalid)?,
+                );
+            }
+        }
+        if text.stored_interaction {
+            let dialog = text.dialog.ok_or(HostedRequestError::Invalid)?;
+            let body = request_json(text.body())?;
+            text.gemini_continuation = Some(
+                HostedGeminiContinuation::interaction(&body, dialog, key)
+                    .ok_or(HostedRequestError::Invalid)?,
+            );
+        }
+        Ok(text)
     }
 
     fn parse_with_namespace(
         uri: &Uri,
         raw: &[u8],
         key: Option<&hmac::Key>,
+        headers: &HeaderMap,
     ) -> Result<Self, HostedRequestError> {
-        let value = request_json(raw)?;
-        let text = Self::normalize(uri, value, key).ok_or(HostedRequestError::Invalid)?;
+        Self::validate_body(uri, request_json(raw)?, key, headers)
+    }
+
+    fn validate_body(
+        uri: &Uri,
+        value: Value,
+        key: Option<&hmac::Key>,
+        headers: &HeaderMap,
+    ) -> Result<Self, HostedRequestError> {
+        let text = Self::normalize(uri, value, key, headers).ok_or(HostedRequestError::Invalid)?;
         check_normalized(text.body())?;
         Ok(text)
     }
 
-    fn normalize(uri: &Uri, mut value: Value, key: Option<&hmac::Key>) -> Option<Self> {
+    fn normalize(
+        uri: &Uri,
+        mut value: Value,
+        key: Option<&hmac::Key>,
+        headers: &HeaderMap,
+    ) -> Option<Self> {
         let mut gemini_cache = None;
         let mut gemini_continuation = None;
+        let mut stored_interaction = false;
         let mut gemini_can_stop_empty = false;
         let mut message_thread = None;
+        let mut claude = Default::default();
+        let mut extensions = http_features::Extensions::default();
+        let mut routing_key = None;
+        let http_conversion;
+        let mut tool_history = false;
+        let reasoning;
         let (wire, model, input_bytes, max_output_tokens, stream, cache_policy, body) =
             match (uri.path(), uri.query()) {
                 ("/v1/responses", None) => return Self::responses_for_key(value, key),
+                ("/v1/chat/completions", None) => {
+                    let chat = text_modes::chat(&value, &mut extensions)?;
+                    let stream = chat.stream;
+                    http_conversion = chat.convertible;
+                    tool_history = chat.tool_history;
+                    reasoning = crate::gateway::request::latency_reasoning(
+                        &value,
+                        WireApi::ChatCompletions,
+                    );
+                    let input_bytes = if stream {
+                        // Reserve for the metered upstream request even when the
+                        // caller doesn't want the extra usage event.
+                        text_modes::metered_chat(value.clone())?.len()
+                    } else {
+                        0
+                    };
+                    let body = text_modes::chat_body(value)?;
+                    (
+                        WireApi::ChatCompletions,
+                        chat.model,
+                        input_bytes.max(body.len()),
+                        chat.cap,
+                        stream,
+                        0,
+                        body,
+                    )
+                }
+                ("/v1/interactions" | "/v1beta/interactions", None) => {
+                    let mode = text_modes::interactions(&mut value, &mut extensions)?;
+                    stored_interaction = value["store"] == true;
+                    http_conversion = mode.convertible;
+                    tool_history = mode.tool_history;
+                    reasoning = crate::gateway::request::latency_reasoning(
+                        &value,
+                        WireApi::GeminiInteractions,
+                    );
+                    let body = if extensions.required.is_empty() {
+                        canonical(value)?
+                    } else {
+                        serde_json::to_vec(&value).ok()?
+                    };
+                    (
+                        WireApi::GeminiInteractions,
+                        mode.model,
+                        body.len(),
+                        mode.cap,
+                        mode.stream,
+                        0,
+                        body,
+                    )
+                }
                 ("/v1/messages", query @ (None | Some("beta=true"))) => {
                     if let Some(fields) = value.get("thread") {
                         message_thread = Some(parse_message_thread(fields)?);
-                    } else if query.is_some() {
+                    }
+                    let (model, cap, stream, policy) = messages(&mut value, &mut extensions)?;
+                    http_conversion = cap > 0
+                        && message_thread.is_none()
+                        && policy == 0
+                        && value.get("stop_sequences").is_none()
+                        && value["tool_choice"]
+                            .get("disable_parallel_tool_use")
+                            .is_none()
+                        && extensions.required.iter().all(|feature| {
+                            matches!(
+                                feature,
+                                crate::ProtocolFeature::FunctionTools
+                                    | crate::ProtocolFeature::ToolChoice
+                            )
+                        });
+                    // history() already paired every result with its unique
+                    // preceding call. A converted turn also needs its issuer.
+                    tool_history = value["messages"].as_array()?.iter().any(|message| {
+                        message["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| part["type"] == "tool_result")
+                        })
+                    });
+                    if let Some(key) = key
+                        && message_thread.is_none()
+                        && cap > 0
+                    {
+                        routing_key = cache::messages_routing_key(key, headers, &value);
+                    }
+                    // A session hint is local to this key, not provider identity.
+                    value.as_object_mut()?.shift_remove("metadata");
+                    if query.is_some()
+                        && message_thread.is_none()
+                        && extensions.required.is_empty()
+                        && policy & cache::LONG == 0
+                    {
                         return None;
                     }
-                    let (model, cap, stream, policy) = messages(&mut value)?;
-                    let body = canonical(value)?;
+                    claude = crate::providers::claude::Generation::with_cache_policy(
+                        &value,
+                        policy & cache::LONG != 0,
+                    );
+                    reasoning =
+                        crate::gateway::request::latency_reasoning(&value, WireApi::Messages);
+                    // A tool schema and signed assistant prefix are order-sensitive.
+                    let body = if extensions.required.is_empty() {
+                        canonical(value)?
+                    } else {
+                        serde_json::to_vec(&value).ok()?
+                    };
                     (
                         WireApi::Messages,
                         model,
-                        body.len(),
+                        body.len().checked_add(extensions.reserve_padding)?,
                         cap,
                         stream,
                         policy,
@@ -343,14 +587,26 @@ impl HostedTextRequest {
                     if !is_hosted_bare_model_id(model) {
                         return None;
                     }
-                    let (cap, can_stop_empty) = gemini(&mut value)?;
+                    let (cap, can_stop_empty) = gemini(&mut value, &mut extensions)?;
+                    http_conversion = gemini_tools::portable(&value);
+                    if !extensions.required.is_empty() {
+                        if !http_conversion {
+                            return None;
+                        }
+                        tool_history = gemini_tools::history(&value)?;
+                    }
+                    reasoning = crate::gateway::request::latency_reasoning(&value, WireApi::Gemini);
                     gemini_can_stop_empty = can_stop_empty;
                     gemini_cache = value["cachedContent"].as_str().map(str::to_owned);
                     if let Some(key) = key {
                         gemini_continuation =
                             Some(HostedGeminiContinuation::new(model, &value, key)?);
                     }
-                    let body = canonical(value)?;
+                    let body = if extensions.required.is_empty() {
+                        canonical(value)?
+                    } else {
+                        serde_json::to_vec(&value).ok()?
+                    };
                     (
                         WireApi::Gemini,
                         model.to_owned(),
@@ -372,9 +628,16 @@ impl HostedTextRequest {
             body,
         )?;
         request.gemini_cache = gemini_cache;
+        request.reasoning = reasoning;
         request.gemini_continuation = gemini_continuation;
+        request.stored_interaction = stored_interaction;
         request.gemini_can_stop_empty = gemini_can_stop_empty;
         request.message_thread = message_thread;
+        request.claude = claude;
+        request.http_features = extensions.required;
+        request.http_conversion = http_conversion;
+        request.tool_history = tool_history;
+        request.cache_routing_key = routing_key;
         Some(request)
     }
 
@@ -406,16 +669,11 @@ impl HostedTextRequest {
             *label = scoped;
         }
         let mut cache = ResponsesCache::new(v.prompt_cache_options.as_ref())?;
-        if let ResponsesInput::History(items) = &mut v.input {
-            if items.is_empty() {
-                return None;
-            }
-            for item in items {
-                responses_message(item, &mut cache)?;
-                item.sort_all_objects();
-            }
-        }
+        let extensions = http_features::validate(&mut v, &mut cache)?;
         let cache_policy = cache.policy();
+        if !extensions.required.is_empty() && (cache_policy != 0 || cache.prewarm) {
+            return None;
+        }
         let max_output_tokens = match (cache.prewarm, v.max_output_tokens) {
             (true, None) => 0,
             (false, Some(n @ 1..=1_000_000)) => n,
@@ -427,10 +685,14 @@ impl HostedTextRequest {
         let body = serde_json::to_vec(&v).ok()?;
         let input_bytes = match &v.input {
             ResponsesInput::Text(text) if text.is_empty() => return None,
-            ResponsesInput::Text(text) if v.instructions.is_none() && cache_policy == 0 => {
+            ResponsesInput::Text(text)
+                if v.instructions.is_none()
+                    && cache_policy == 0
+                    && extensions.required.is_empty() =>
+            {
                 text.len()
             }
-            _ => body.len(),
+            _ => body.len().checked_add(extensions.reserve_padding)?,
         };
         let routing_key = key
             .zip(v.prompt_cache_key.as_deref())
@@ -444,7 +706,32 @@ impl HostedTextRequest {
             cache_policy,
             body,
         )?;
-        request.responses_cache_routing_key = routing_key;
+        request.cache_routing_key = routing_key;
+        request.http_features = extensions.required;
+        request.tool_history = matches!(&v.input, ResponsesInput::History(items)
+            if items.iter().any(|item| item["type"] == "function_call_output"));
+        request.http_conversion = max_output_tokens > 0
+            && cache_policy == 0
+            && v.prompt_cache_key.is_none()
+            && v.prompt_cache_options.is_none()
+            && v.parallel_tool_calls.is_none()
+            && !v
+                .tools
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(|tool| tool["strict"] == true))
+            && request.http_features.iter().all(|feature| {
+                matches!(
+                    feature,
+                    crate::ProtocolFeature::FunctionTools | crate::ProtocolFeature::ToolChoice
+                )
+            });
+        if v.reasoning.is_some() {
+            request.reasoning = crate::gateway::request::latency_reasoning(
+                &json!({"reasoning":v.reasoning}),
+                WireApi::Responses,
+            );
+        }
         Some(request)
     }
 
@@ -464,6 +751,10 @@ impl HostedTextRequest {
         (input_bytes > 0 && (prewarm || (1..=1_000_000).contains(&max_output_tokens))).then_some(
             Self {
                 wire,
+                reasoning: None,
+                http_features: BTreeSet::new(),
+                http_conversion: false,
+                tool_history: false,
                 model,
                 input_bytes,
                 max_output_tokens,
@@ -471,10 +762,13 @@ impl HostedTextRequest {
                 cache_policy,
                 cache_prewarm: false,
                 gemini_can_stop_empty: false,
-                responses_cache_routing_key: None,
+                cache_routing_key: None,
+                dialog: None,
                 gemini_cache: None,
                 gemini_continuation: None,
+                stored_interaction: false,
                 message_thread: None,
+                claude: Default::default(),
                 body,
             },
         )
@@ -484,9 +778,18 @@ impl HostedTextRequest {
         &self.body
     }
 
-    /// An authenticated HTTP cache label scoped to this model, not a continuation.
-    pub fn responses_cache_routing_key(&self) -> Option<[u8; 32]> {
-        self.responses_cache_routing_key
+    /// Bind once at admission. Re-parsing the normalized payload on a worker
+    /// cannot recover the original headers, nor should it trust new ones.
+    pub fn body_binding(&self) -> super::HostedBodyBinding {
+        super::HostedBodyBinding {
+            dialog: self.dialog,
+            ..super::HostedBodyBinding::from_bytes(self.body())
+        }
+    }
+
+    /// An authenticated HTTP hint scoped to this model, not a continuation.
+    pub fn cache_routing_key(&self) -> Option<[u8; 32]> {
+        self.cache_routing_key
     }
 
     pub fn gemini_cache(&self) -> Option<&str> {
@@ -497,8 +800,23 @@ impl HostedTextRequest {
         self.gemini_continuation
     }
 
+    pub fn stored_interaction(&self) -> bool {
+        self.stored_interaction
+    }
+
     pub fn message_thread(&self) -> Option<&HostedMessageThread> {
         self.message_thread.as_ref()
+    }
+
+    pub(super) fn chat_include_usage(&self) -> bool {
+        self.wire == WireApi::ChatCompletions
+            && self.stream
+            && serde_json::from_slice::<Value>(&self.body).is_ok_and(|value| {
+                value
+                    .pointer("/stream_options/include_usage")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            })
     }
 
     pub(super) fn into_supplier_body(
@@ -507,6 +825,10 @@ impl HostedTextRequest {
         cap: usize,
     ) -> Option<Vec<u8>> {
         match (self.gemini_cache(), supplier_cache) {
+            (None, None) if self.wire == WireApi::ChatCompletions && self.stream => {
+                let body = text_modes::metered_chat(serde_json::from_slice(&self.body).ok()?)?;
+                (body.len() <= cap && body.len() <= HOSTED_TEXT_BODY_BYTES).then_some(body)
+            }
             (None, None) => Some(self.body),
             (Some(_), Some(name)) if hosted_gemini_cache_name(name) => {
                 let mut value: Value = serde_json::from_slice(&self.body).ok()?;
@@ -522,7 +844,11 @@ impl HostedTextRequest {
 pub fn hosted_text_path(wire: WireApi, model: &str, stream: bool) -> Option<String> {
     match wire {
         WireApi::Responses => Some("/v1/responses".into()),
+        WireApi::ChatCompletions => Some("/v1/chat/completions".into()),
         WireApi::Messages => Some("/v1/messages".into()),
+        WireApi::GeminiInteractions if is_hosted_bare_model_id(model) => {
+            Some("/v1/interactions".into())
+        }
         WireApi::Gemini if is_hosted_bare_model_id(model) => Some(format!(
             "/v1beta/models/{model}:{}",
             if stream {
@@ -536,18 +862,13 @@ pub fn hosted_text_path(wire: WireApi, model: &str, stream: bool) -> Option<Stri
 }
 
 pub fn hosted_probe_body(wire: WireApi, model: &str, input: &str, cap: i32, stream: bool) -> Value {
-    match wire {
-        WireApi::Responses => json!({
-            "model":model,"input":input,"max_output_tokens":cap,"stream":stream,"store":false
-        }),
-        WireApi::Messages => json!({
-            "model":model,"messages":[{"role":"user","content":input}],"max_tokens":cap,"stream":stream
-        }),
-        WireApi::Gemini => json!({
-            "contents":[{"role":"user","parts":[{"text":input}]}],"generationConfig":{"maxOutputTokens":cap}
-        }),
-        _ => Value::Null,
+    let mut body = crate::sources::text_probe_body(wire, model, input, cap, stream);
+    if wire == WireApi::ChatCompletions {
+        // The current field includes reasoning tokens in its ceiling.
+        body.as_object_mut().unwrap().shift_remove("max_tokens");
+        body["max_completion_tokens"] = json!(cap);
     }
+    body
 }
 
 fn canonical(mut value: Value) -> Option<Vec<u8>> {
@@ -567,7 +888,7 @@ fn nonempty_text(value: &Value) -> Option<()> {
     (!value.as_str()?.is_empty()).then_some(())
 }
 
-fn each(items: &Value, mut valid: impl FnMut(&Value) -> Option<()>) -> Option<()> {
+fn each<'a>(items: &'a Value, mut valid: impl FnMut(&'a Value) -> Option<()>) -> Option<()> {
     let items = items.as_array()?;
     (!items.is_empty() && items.iter().all(|item| valid(item).is_some())).then_some(())
 }
@@ -613,37 +934,6 @@ fn responses_text_part(part: &Value, cache: &mut ResponsesCache) -> Option<()> {
     nonempty_text(&part["text"])
 }
 
-fn message_content(value: &Value, cache: &mut ClaudeCache) -> Option<()> {
-    if value.is_string() {
-        cache.block(None)?;
-        return nonempty_text(value);
-    }
-    each(value, |block| {
-        only(block, &["type", "text", "cache_control", "citations"])?;
-        (block["type"] == "text").then_some(())?;
-        // Text history can replay a provider block without any citations.
-        if block
-            .get("citations")
-            .is_some_and(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
-        {
-            return None;
-        }
-        cache.block(block.get("cache_control"))?;
-        nonempty_text(&block["text"])
-    })
-}
-
-fn message_history(v: &Value, cache: &mut ClaudeCache) -> Option<()> {
-    if let Some(system) = v.get("system") {
-        message_content(system, cache)?;
-    }
-    each(&v["messages"], |message| {
-        only(message, &["role", "content"])?;
-        matches!(message["role"].as_str()?, "user" | "assistant").then_some(())?;
-        message_content(&message["content"], cache)
-    })
-}
-
 fn parse_message_thread(v: &Value) -> Option<HostedMessageThread> {
     match v["type"].as_str()? {
         "create" if only(v, &["type"]).is_some() => Some(HostedMessageThread::Create),
@@ -657,22 +947,34 @@ fn parse_message_thread(v: &Value) -> Option<HostedMessageThread> {
     }
 }
 
-fn messages(v: &mut Value) -> Option<(String, u32, bool, i16)> {
-    only(
+fn messages(
+    v: &mut Value,
+    extensions: &mut http_features::Extensions,
+) -> Option<(String, u32, bool, i16)> {
+    messages::fields(
         v,
         &[
-            "model",
-            "messages",
-            "system",
             "max_tokens",
             "stop_sequences",
             "stream",
-            "cache_control",
             "thread",
+            "metadata",
         ],
     )?;
+    if let Some(metadata) = v.get("metadata") {
+        only(metadata, &["user_id"])?;
+        let id = metadata["user_id"].as_str()?;
+        if id.is_empty()
+            || id.len() > crate::protocol::client_metadata::MAX_METADATA_BYTES
+            || id.chars().any(char::is_control)
+        {
+            return None;
+        }
+    }
     let model = v["model"].as_str()?.to_owned();
-    if !is_hosted_bare_model_id(&model) {
+    // The ID stays in the body. The selected destination is checked again
+    // in HostedTextRuntime before a namespaced ID can reach a router.
+    if !is_hosted_model_id(&model) {
         return None;
     }
     let cap = u32::try_from(v["max_tokens"].as_u64()?).ok()?;
@@ -680,10 +982,13 @@ fn messages(v: &mut Value) -> Option<(String, u32, bool, i16)> {
     stop_sequences(v.get("stop_sequences"), MAX_JSON_VALUES)?;
     let mut cache = ClaudeCache::default();
     let threaded = v.get("thread").is_some();
-    if threaded && (cap == 0 || (v["thread"]["type"] == "continue" && v.get("system").is_some())) {
+    if threaded && cap == 0 {
         return None;
     }
-    message_history(v, &mut cache)?;
+    *extensions = messages::history(v, &mut cache)?;
+    if cap == 0 && !extensions.required.is_empty() {
+        return None;
+    }
     if threaded && cache.has_breakpoints() {
         return None;
     }
@@ -727,20 +1032,26 @@ fn gemini_content(content: &Value, kind: GeminiText) -> Option<()> {
     })
 }
 
-fn gemini(v: &mut Value) -> Option<(u32, bool)> {
+fn gemini(v: &mut Value, extensions: &mut http_features::Extensions) -> Option<(u32, bool)> {
     only(
         v,
         &[
             "contents",
             "systemInstruction",
             "generationConfig",
+            "tools",
+            "toolConfig",
             "cachedContent",
             "continuationToken",
         ],
     )?;
-    each(&v["contents"], |content| {
-        gemini_content(content, GeminiText::Conversation)
-    })?;
+    if v.get("tools").is_some() || v.get("toolConfig").is_some() {
+        gemini_tools::declarations(v, extensions)?;
+    } else {
+        each(&v["contents"], |content| {
+            gemini_content(content, GeminiText::Conversation)
+        })?;
+    }
     if let Some(token) = v.get("continuationToken") {
         (!token.as_str()?.is_empty()).then_some(())?;
     }
@@ -867,710 +1178,4 @@ pub fn hosted_gemini_cache_input(raw: &[u8], create: bool) -> Option<Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn claude_can_replay_native_text_with_empty_metadata() {
-        let uri = "/v1/messages".parse().unwrap();
-        let parse = |body: &Value| HostedTextRequest::parse(&uri, body.to_string().as_bytes());
-        let mut body = json!({
-            "model":"fixture","max_tokens":64,"cache_control":null,
-            "thread":{"type":"create"},
-            "messages":[
-                {"role":"user","content":"Start"},
-                {"role":"assistant","content":[{"type":"text","text":"OK","cache_control":null,"citations":null}]},
-                {"role":"user","content":"Continue"}
-            ]
-        });
-        for citations in [Value::Null, json!([])] {
-            body["messages"][1]["content"][0]["citations"] = citations;
-            let prepared = parse(&body).unwrap();
-            let wire: Value = serde_json::from_slice(prepared.body()).unwrap();
-            assert_eq!(wire["messages"], body["messages"]);
-            assert_eq!(prepared.cache_policy, 0);
-        }
-        body["messages"][1]["content"][0]["citations"] =
-            json!([{"type":"char_location","cited_text":"fixture"}]);
-        assert!(parse(&body).is_none());
-    }
-
-    #[test]
-    fn native_stop_sequences_validate_without_rewriting() {
-        let stops = json!(["<END>", "  Стоп\n", "a", "b", "c"]);
-        for (path, pointer, mut body) in [
-            (
-                "/v1/messages",
-                "/stop_sequences",
-                json!({"model":"fixture","messages":[{"role":"user","content":"Start"}],
-                    "max_tokens":64,"stream":true,"stop_sequences":stops}),
-            ),
-            (
-                "/v1beta/models/fixture:streamGenerateContent?alt=sse",
-                "/generationConfig/stopSequences",
-                json!({"contents":[{"parts":[{"text":"Start"}]}],
-                    "generationConfig":{"maxOutputTokens":64,"stopSequences":stops}}),
-            ),
-        ] {
-            let uri = path.parse().unwrap();
-            let parse = |body: &Value| HostedTextRequest::parse(&uri, body.to_string().as_bytes());
-            let prepared = parse(&body).unwrap();
-            let wire: Value = serde_json::from_slice(prepared.body()).unwrap();
-            assert_eq!(wire.pointer(pointer), Some(&stops));
-            assert_eq!(prepared.max_output_tokens, 64);
-            let gemini = prepared.wire == WireApi::Gemini;
-            assert_eq!(prepared.gemini_can_stop_empty, gemini);
-            for invalid in [Value::Null, json!("END"), json!([""]), json!(["END", 1])] {
-                *body.pointer_mut(pointer).unwrap() = invalid;
-                assert!(parse(&body).is_none());
-            }
-            *body.pointer_mut(pointer).unwrap() = json!(["a", "b", "c", "d", "e", "f"]);
-            assert_eq!(parse(&body).is_some(), !gemini);
-            *body.pointer_mut(pointer).unwrap() = json!([]);
-            assert!(!parse(&body).unwrap().gemini_can_stop_empty);
-        }
-    }
-
-    #[test]
-    fn long_multiturn_history_fits_all_three_http_protocols() {
-        let text = "Тестовая история. ".repeat(3000);
-        for (path, value) in [
-            (
-                "/v1/responses",
-                json!({"model":"fixture","input":[{"role":"user","content":text},
-                {"role":"assistant","content":"Записано."},{"role":"user","content":"Что дальше?"}],
-                "max_output_tokens":1024}),
-            ),
-            (
-                "/v1/messages",
-                json!({"model":"fixture","messages":[{"role":"user","content":text},
-                {"role":"assistant","content":"Записано."},{"role":"user","content":"Что дальше?"}],
-                "max_tokens":1024}),
-            ),
-            (
-                "/v1beta/models/fixture:generateContent",
-                json!({"contents":[{"role":"user","parts":[{"text":text}]},
-                {"role":"model","parts":[{"text":"Записано."}]},{"role":"user","parts":[{"text":"Что дальше?"}]}],
-                "generationConfig":{"maxOutputTokens":1024}}),
-            ),
-        ] {
-            let bytes = serde_json::to_vec(&value).unwrap();
-            assert!(bytes.len() > 64 * 1024);
-            let text = HostedTextRequest::parse(&path.parse().unwrap(), &bytes).unwrap();
-            assert!(text.input_bytes > 64 * 1024);
-            assert_eq!(text.max_output_tokens, 1024);
-        }
-    }
-
-    #[test]
-    fn raw_and_normalized_limits_are_inclusive() {
-        let uri = "/v1/responses".parse().unwrap();
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let request = |suffix: &str| {
-            let prefix = r#"{"model":"fixture","input":""#;
-            format!(
-                "{prefix}{}{suffix}",
-                "x".repeat(HOSTED_TEXT_BODY_BYTES - prefix.len() - suffix.len())
-            )
-        };
-        let mut at_cap = request(r#"","max_output_tokens":1024,"stream":false,"store":false}"#);
-        let parse = |raw: &str| HostedTextRequest::parse_for_key(&uri, raw.as_bytes(), &key);
-        assert_eq!(parse(&at_cap).unwrap().body().len(), HOSTED_TEXT_BODY_BYTES);
-        at_cap.push(' ');
-        assert_eq!(parse(&at_cap).err(), Some(HostedRequestError::TooLarge));
-        let grows_with_defaults = request(r#"","max_output_tokens":1024}"#);
-        assert_eq!(
-            parse(&grows_with_defaults).err(),
-            Some(HostedRequestError::TooLarge)
-        );
-    }
-
-    #[test]
-    fn websocket_reports_normalized_overflow_in_both_modes() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let prefix = r#"{"type":"response.create","model":"fixture","input":""#;
-        let suffix = r#"","max_output_tokens":1024,"stream_id":"a","prompt_cache_key":"a"}"#;
-        let raw = format!(
-            "{prefix}{}{suffix}",
-            "x".repeat(HOSTED_TEXT_BODY_BYTES - prefix.len() - suffix.len())
-        );
-        // Defaults and cache-key namespacing can expand an in-limit event.
-        for parse in [HostedSocketTurn::parse, HostedSocketTurn::parse_native] {
-            let error = parse(raw.as_bytes(), &key).err().unwrap();
-            assert_eq!((error.status, error.code), (413, "relay_request_too_large"));
-            assert_eq!(error.stream_id.as_deref(), Some("a"));
-        }
-    }
-
-    #[test]
-    fn native_tool_schema_obeys_json_value_budget_even_under_the_byte_limit() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let zeros = "0,".repeat(MAX_JSON_VALUES);
-        let raw = format!(
-            r#"{{"type":"response.create","model":"fixture","input":"Hi",
-            "max_output_tokens":8,"tools":[{{"type":"function","name":"fixture",
-            "parameters":{{"enum":[{zeros}0]}}}}]}}"#
-        );
-        assert!(raw.len() < HOSTED_TEXT_BODY_BYTES);
-        assert!(HostedSocketTurn::parse_native(raw.as_bytes(), &key).is_err());
-    }
-
-    #[test]
-    fn hosted_socket_transport_fields_never_reach_the_supplier() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let parse = |raw: &[u8]| HostedSocketTurn::parse(raw, &key);
-        let raw = br#"{"type":"response.create","stream_id":"a.b","relay_idempotency_key":"once",
-            "model":"fixture","max_output_tokens":8,"input":"continue","previous_response_id":null,
-            "generate":true,"tools":[]}"#;
-        let turn = parse(raw).ok().unwrap();
-        assert_eq!(turn.stream_id.as_deref(), Some("a.b"));
-        assert_eq!(turn.operation.as_deref(), Some("once"));
-        assert!(turn.previous_response_id.is_none());
-        let http = br#"{"model":"fixture","input":"continue","max_output_tokens":8,"stream":true,"store":false}"#;
-        assert_eq!(turn.text.body(), http);
-        let parent = parse(
-            br#"{"type":"response.create","model":"fixture",
-            "max_output_tokens":8,"input":"continue","previous_response_id":"resp_fixture"}"#,
-        )
-        .ok()
-        .unwrap();
-        assert_eq!(parent.previous_response_id.as_deref(), Some("resp_fixture"));
-        assert_eq!(parent.text.body(), http);
-        assert_eq!(
-            parse(br#"{"type":"response.create","stream_id":"a","stream_id":"b"}"#)
-                .err()
-                .unwrap()
-                .stream_id,
-            None
-        );
-        for (extra, param) in [
-            (r#""generate":false"#, Some("generate")),
-            (
-                r#""previous_response_id":123"#,
-                Some("previous_response_id"),
-            ),
-            (
-                r#""relay_idempotency_key":"with space""#,
-                Some("relay_idempotency_key"),
-            ),
-            (r#""stream":true"#, None),
-            (r#""store":true"#, None),
-        ] {
-            let raw = format!(
-                r#"{{"type":"response.create","model":"fixture","input":"hi",
-                "max_output_tokens":8,"stream_id":"lane",{extra}}}"#
-            );
-            let rejected = parse(raw.as_bytes()).err().unwrap();
-            assert_eq!(rejected.stream_id.as_deref(), Some("lane"));
-            assert_eq!(rejected.param, param);
-        }
-    }
-
-    #[test]
-    fn hosted_native_socket_warmup_rejects_a_generation_budget() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        for field in [
-            r#""generate":false"#,
-            r#""prompt_cache_options":{"prewarm":true}"#,
-            r#""prompt_cache_options":{"prewarm":true},"generate":false"#,
-        ] {
-            let fields =
-                format!(r#""type":"response.create","model":"fixture","input":"prefix",{field}"#);
-            let warmup = format!("{{{fields}}}");
-            let with_budget = format!(r#"{{{fields},"max_output_tokens":8}}"#);
-            assert!(HostedSocketTurn::parse_native(with_budget.as_bytes(), &key).is_err());
-            assert_eq!(
-                HostedSocketTurn::parse_native(warmup.as_bytes(), &key)
-                    .ok()
-                    .unwrap()
-                    .text
-                    .max_output_tokens,
-                0
-            );
-        }
-        let contradictory = br#"{"type":"response.create","model":"fixture","input":"prefix",
-            "prompt_cache_options":{"prewarm":true},"generate":true}"#;
-        assert!(HostedSocketTurn::parse_native(contradictory, &key).is_err());
-    }
-
-    #[test]
-    fn hosted_native_socket_accepts_null_cache_fields_as_omitted() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let parse = |raw: &[u8]| HostedSocketTurn::parse_native(raw, &key).ok().unwrap();
-        let omitted = parse(
-            br#"{"type":"response.create","model":"fixture",
-            "input":"Hi","max_output_tokens":8}"#,
-        );
-        let explicit = parse(
-            br#"{"type":"response.create","model":"fixture",
-            "input":"Hi","max_output_tokens":8,"generate":true,
-            "prompt_cache_options":null,"prompt_cache_key":null}"#,
-        );
-        assert_eq!(explicit.text.body(), omitted.text.body());
-        assert_eq!(explicit.text.cache_policy, 0);
-        assert_eq!(explicit.text.max_output_tokens, 8);
-    }
-
-    #[test]
-    fn hosted_native_socket_can_generate_from_a_parent_without_new_items() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let mut body = json!({"type":"response.create","model":"fixture","max_output_tokens":8});
-        for input in [false, true] {
-            if input {
-                body["input"] = json!([]);
-            }
-            body["previous_response_id"] = Value::Null;
-            let payload = serde_json::to_vec(&body).unwrap();
-            assert!(HostedSocketTurn::parse_native(&payload, &key).is_err());
-            body["previous_response_id"] = json!("resp_fixture");
-            let payload = serde_json::to_vec(&body).unwrap();
-            let turn = HostedSocketTurn::parse_native(&payload, &key).ok().unwrap();
-            assert_eq!(turn.previous_response_id.as_deref(), Some("resp_fixture"));
-            assert_eq!(turn.text.max_output_tokens, 8);
-        }
-    }
-
-    #[test]
-    fn hosted_native_socket_replays_direct_call_ids_and_ordered_text_results() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let parse =
-            |body: &Value| HostedSocketTurn::parse_native(&serde_json::to_vec(body).unwrap(), &key);
-        let body = json!({
-            "type":"response.create","model":"fixture","max_output_tokens":16,
-            "input":[
-                {"role":"user","content":"Look up."},
-                {"type":"function_call","id":"fc_fixture","call_id":"call_fixture","name":"lookup",
-                    "arguments":"{}","status":"completed","caller":{"type":"direct"},"async":false},
-                {"type":"function_call_output","id":null,"call_id":"call_fixture","status":"completed",
-                    "caller":null,"name":"lookup","output":[
-                        {"type":"input_text","text":"First.","prompt_cache_breakpoint":null},
-                        {"type":"input_text","text":"Second.",
-                            "prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}}]}
-            ]
-        });
-        let turn = parse(&body).ok().unwrap();
-        let sent: Value = serde_json::from_slice(turn.text.body()).unwrap();
-        assert_eq!(sent["input"], body["input"]);
-        assert_eq!(turn.text.websocket_terms(&key).unwrap().0, 2);
-        assert_eq!(turn.text.cache_policy, 3);
-        for (field, invalid) in [
-            ("output", json!([])),
-            (
-                "output",
-                json!([{"type":"input_image","image_url":"https://example.invalid"}]),
-            ),
-            ("call_id", Value::Null),
-            (
-                "caller",
-                json!({"type":"program","caller_id":"prog_fixture"}),
-            ),
-            ("status", json!("in_progress")),
-        ] {
-            let mut bad = body.clone();
-            bad["input"][2][field] = invalid;
-            assert!(parse(&bad).is_err(), "{field}");
-        }
-        for (field, invalid) in [
-            (
-                "caller",
-                json!({"type":"program","caller_id":"prog_fixture"}),
-            ),
-            ("async", json!(true)),
-        ] {
-            let mut bad = body.clone();
-            bad["input"][1][field] = invalid;
-            assert!(parse(&bad).is_err(), "{field}");
-        }
-    }
-
-    #[test]
-    fn hosted_cache_labels_are_key_scoped_identically_for_http_and_socket() {
-        let first = hmac::Key::new(hmac::HMAC_SHA256, &[0x11; 32]);
-        let other = hmac::Key::new(hmac::HMAC_SHA256, &[0x22; 32]);
-        let uri = "/v1/responses".parse().unwrap();
-        let mut value = json!({
-            "model":"fixture","input":"Stable prefix.","max_output_tokens":8,
-            "prompt_cache_key":"integration/alpha","stream":true
-        });
-        let http = |key, v: &Value| {
-            HostedTextRequest::parse_for_key(&uri, &serde_json::to_vec(v).unwrap(), key)
-        };
-        let a = http(&first, &value).unwrap();
-        let b = http(&other, &value).unwrap();
-        assert_ne!(a.body(), b.body());
-        let scoped: Value = serde_json::from_slice(a.body()).unwrap();
-        assert!(crate::is_ascii_token(
-            scoped["prompt_cache_key"].as_str().unwrap(),
-            64
-        ));
-        assert_ne!(scoped["prompt_cache_key"], value["prompt_cache_key"]);
-        assert_eq!(
-            HostedTextRequest::parse(&uri, a.body()).unwrap().body(),
-            a.body()
-        );
-        value.as_object_mut().unwrap().shift_remove("stream");
-        value["type"] = json!("response.create");
-        let turn = HostedSocketTurn::parse(&serde_json::to_vec(&value).unwrap(), &first)
-            .ok()
-            .unwrap();
-        assert_eq!(turn.text.body(), a.body());
-        value.as_object_mut().unwrap().shift_remove("type");
-        for invalid in [
-            json!(""),
-            json!("\n"),
-            json!("\u{0085}"),
-            json!("é".repeat(33)),
-            json!({}),
-        ] {
-            value["prompt_cache_key"] = invalid;
-            assert_eq!(
-                http(&first, &value).err(),
-                Some(HostedRequestError::Invalid)
-            );
-        }
-    }
-
-    #[test]
-    fn hosted_responses_routing_key_is_scoped_and_only_for_generation() {
-        let first = hmac::Key::new(hmac::HMAC_SHA256, &[0x11; 32]);
-        let other = hmac::Key::new(hmac::HMAC_SHA256, &[0x22; 32]);
-        let uri = Uri::from_static("/v1/responses");
-        let mut body = json!({
-            "model":"fixture","input":"Stable prefix.","max_output_tokens":8,
-            "prompt_cache_key":"integration/alpha"
-        });
-        let routing_key = |key, body: &Value| {
-            HostedTextRequest::parse_for_key(&uri, &serde_json::to_vec(body).unwrap(), key)
-                .unwrap()
-                .responses_cache_routing_key()
-        };
-        let matched = routing_key(&first, &body);
-        assert!(matched.is_some());
-        assert_ne!(matched, routing_key(&other, &body));
-        let mut stream = body.clone();
-        stream["stream"] = json!(true);
-        assert_eq!(matched, routing_key(&first, &stream));
-        stream["model"] = json!("other-model");
-        assert_ne!(matched, routing_key(&first, &stream));
-        stream["model"] = body["model"].clone();
-        stream["prompt_cache_key"] = json!("different-label");
-        assert_ne!(matched, routing_key(&first, &stream));
-        stream["prompt_cache_key"] = Value::Null;
-        assert_eq!(routing_key(&first, &stream), None);
-
-        body["prompt_cache_options"] = json!({"mode":"explicit"});
-        assert_eq!(routing_key(&first, &body), None);
-        body.as_object_mut()
-            .unwrap()
-            .shift_remove("max_output_tokens");
-        body["prompt_cache_options"] = json!({"prewarm":true});
-        assert_eq!(routing_key(&first, &body), None);
-    }
-
-    #[test]
-    fn hosted_responses_uses_published_model_ids_in_all_transports() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        let uri = Uri::from_static("/v1/responses");
-        let count_uri = Uri::from_static("/v1/responses/input_tokens");
-        for (model, valid) in [
-            ("fixture/model:variant", true),
-            ("", false),
-            ("/fixture", false),
-            ("fixture with spaces", false),
-            ("fixture\n", false),
-        ] {
-            let mut body = json!({"model":model,"input":"Hi","max_output_tokens":8});
-            let payload = serde_json::to_vec(&body).unwrap();
-            assert_eq!(HostedTextRequest::parse(&uri, &payload).is_some(), valid);
-            let count = serde_json::to_vec(&json!({"model":model,"input":"Hi"})).unwrap();
-            assert_eq!(
-                hosted_token_count_model(WireApi::Responses, &count_uri, &count).is_ok(),
-                valid
-            );
-            body["type"] = json!("response.create");
-            let payload = serde_json::to_vec(&body).unwrap();
-            assert_eq!(HostedSocketTurn::parse(&payload, &key).is_ok(), valid);
-            assert_eq!(
-                HostedSocketTurn::parse_native(&payload, &key).is_ok(),
-                valid
-            );
-        }
-    }
-
-    #[test]
-    fn hosted_responses_sizes_full_history_and_preserves_the_legacy_body() {
-        let uri = "/v1/responses".parse().unwrap();
-        let raw = br#"{"model":"fixture","input":"hi","max_output_tokens":16,"stream":false,"store":false}"#;
-        let prior = HostedTextRequest::parse(&uri, raw).unwrap();
-        assert_eq!(prior.body(), raw);
-        assert_eq!(prior.input_bytes, 2);
-        let reset = br#"{"model":"fixture","input":"hi","max_output_tokens":16,"previous_response_id":null}"#;
-        assert_eq!(HostedTextRequest::parse(&uri, reset).unwrap().body(), raw);
-
-        let history = json!({
-            "model":"fixture","stream":true,"max_output_tokens":16,"instructions":"Be brief. ✓",
-            "input":[
-                {"role":"user","content":[{"type":"input_text","text":"Hi"}]},
-                {"type":"message","role":"assistant","content":"Ready ✓","phase":"final_answer"},
-                {"role":"user","content":"Continue."}
-            ]
-        });
-        let request =
-            HostedTextRequest::parse(&uri, &serde_json::to_vec(&history).unwrap()).unwrap();
-        assert_eq!(request.input_bytes, request.body().len());
-        assert!(request.stream);
-        let body: Value = serde_json::from_slice(request.body()).unwrap();
-        assert_eq!(body["input"], history["input"]);
-        assert_eq!(body["instructions"], history["instructions"]);
-        assert_eq!(body["store"], false);
-
-        let with_instruction = br#"{"model":"fixture","input":"hi","max_output_tokens":16,"instructions":"qualify all instructions"}"#;
-        let request = HostedTextRequest::parse(&uri, with_instruction).unwrap();
-        assert_eq!(request.input_bytes, request.body().len());
-    }
-
-    #[test]
-    fn hosted_responses_replays_native_refusal_parts_in_order() {
-        let uri = "/v1/responses".parse().unwrap();
-        let count = "/v1/responses/input_tokens".parse().unwrap();
-        let input = json!([
-            {"role":"user","content":"Hello."},
-            {"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
-                "phase":"final_answer","content":[
-                    {"type":"output_text","text":"I can explain.","annotations":[]},
-                    {"type":"refusal","refusal":"Не могу выполнить эту просьбу."}]},
-            {"role":"user","content":"Continue."}
-        ]);
-        let assert_input = |request: HostedTextRequest| {
-            let sent: Value = serde_json::from_slice(request.body()).unwrap();
-            assert_eq!(sent["input"], input);
-        };
-        let mut body = json!({"model":"fixture","input":input});
-        let raw = serde_json::to_vec(&body).unwrap();
-        assert_eq!(
-            hosted_token_count_model(WireApi::Responses, &count, &raw).as_deref(),
-            Ok("fixture")
-        );
-        body["max_output_tokens"] = json!(16);
-        for stream in [false, true] {
-            body["stream"] = json!(stream);
-            assert_input(
-                HostedTextRequest::parse(&uri, &serde_json::to_vec(&body).unwrap()).unwrap(),
-            );
-        }
-        body.as_object_mut().unwrap().shift_remove("stream");
-        body["type"] = json!("response.create");
-        let frame = serde_json::to_vec(&body).unwrap();
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
-        assert_input(HostedSocketTurn::parse(&frame, &key).ok().unwrap().text);
-        let native = HostedSocketTurn::parse_native(&frame, &key).ok().unwrap();
-        assert_input(native.text);
-    }
-
-    #[test]
-    fn hosted_responses_does_not_accept_provider_state_or_media() {
-        let uri = "/v1/responses".parse().unwrap();
-        for extra in [
-            json!({"previous_response_id":"resp_foreign"}),
-            json!({"store":true}),
-            json!({"input":[{"type":"item_reference","id":"msg_foreign"}]}),
-            json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test"}]}]}),
-            json!({"input":[{"role":"user","content":[{"type":"output_text","text":"wrong role","annotations":[]}]}]}),
-            json!({"input":[{"role":"user","content":"Hi","phase":null}]}),
-            json!({"input":[]}),
-        ] {
-            let mut body = hosted_probe_body(WireApi::Responses, "fixture", "hi", 8, false);
-            body.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert!(
-                HostedTextRequest::parse(&uri, &serde_json::to_vec(&body).unwrap()).is_none(),
-                "{extra}"
-            );
-        }
-        assert!(HostedTextRequest::parse(&uri,
-            br#"{"model":"fixture","max_output_tokens":8,"input":[{"role":"user","content":"first","content":"second"}]}"#
-        ).is_none());
-    }
-
-    #[test]
-    fn hosted_prewarm_is_json_only_and_requires_writable_cache() {
-        let parse = |path: &str, body: &Value| {
-            HostedTextRequest::parse(&path.parse().unwrap(), &serde_json::to_vec(body).unwrap())
-        };
-        let mut responses = json!({
-            "model":"fixture","input":"Stable prefix.","prompt_cache_options":{"prewarm":true,"ttl":"12h"}
-        });
-        let request = parse("/v1/responses", &responses).unwrap();
-        assert_eq!((request.max_output_tokens, request.cache_policy), (0, 2));
-        let body: Value = serde_json::from_slice(request.body()).unwrap();
-        assert_eq!(
-            body["prompt_cache_options"],
-            responses["prompt_cache_options"]
-        );
-        assert!(body.get("max_output_tokens").is_none());
-
-        for budget in [json!(8), Value::Null] {
-            responses["max_output_tokens"] = budget;
-            assert!(parse("/v1/responses", &responses).is_none());
-        }
-        responses
-            .as_object_mut()
-            .unwrap()
-            .remove("max_output_tokens");
-        responses["stream"] = json!(true);
-        assert!(parse("/v1/responses", &responses).is_none());
-        responses["stream"] = json!(false);
-        responses["prompt_cache_options"]["mode"] = json!("explicit");
-        assert!(parse("/v1/responses", &responses).is_none());
-        responses["prompt_cache_options"] = json!({"prewarm":false});
-        assert!(parse("/v1/responses", &responses).is_none());
-
-        let mut messages = json!({
-            "model":"fixture","messages":[{"role":"user","content":"Warm up."}],"max_tokens":0
-        });
-        assert!(parse("/v1/messages", &messages).is_none());
-        messages["cache_control"] = json!({"type":"ephemeral"});
-        let request = parse("/v1/messages", &messages).unwrap();
-        assert_eq!((request.max_output_tokens, request.cache_policy), (0, 1));
-        messages["stream"] = json!(true);
-        assert!(parse("/v1/messages", &messages).is_none());
-        assert!(parse("/v1beta/models/fixture:generateContent", &json!({
-            "contents":[{"parts":[{"text":"Warm up."}]}],"generationConfig":{"maxOutputTokens":0}
-        })).is_none());
-    }
-
-    #[test]
-    fn hosted_native_limits_include_history_and_system_text() {
-        let messages = HostedTextRequest::parse(&"/v1/messages".parse().unwrap(),
-            r#"{"model":"fixture","system":"✓","messages":[{"role":"user","content":"hey"},{"role":"assistant","content":[{"type":"text","text":"OK"}]}],"max_tokens":8}"#.as_bytes()).unwrap();
-        assert_eq!(
-            (messages.wire, messages.input_bytes, messages.stream),
-            (WireApi::Messages, messages.body().len(), false)
-        );
-        let gemini = HostedTextRequest::parse(&"/v1beta/models/fixture:streamGenerateContent?alt=sse".parse().unwrap(),
-            r#"{"generationConfig":{"maxOutputTokens":8},"systemInstruction":{"parts":[{"text":"✓"}]},"contents":[{"parts":[{"text":"hey"}]},{"role":"model","parts":[{"text":"OK"}]}]}"#.as_bytes()).unwrap();
-        assert_eq!(
-            (gemini.wire, gemini.input_bytes, gemini.stream),
-            (WireApi::Gemini, gemini.body().len(), true)
-        );
-    }
-
-    #[test]
-    fn unsupported_native_options_and_unsafe_gemini_actions_are_not_admitted() {
-        for body in [
-            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"cache_control":{"type":"ephemeral","ttl":"12h"}}"#,
-            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}],"max_tokens":1}"#,
-            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{}}]}],"max_tokens":1}"#,
-            r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"system","content":"plain text"}],"max_tokens":1}"#,
-        ] {
-            assert!(
-                HostedTextRequest::parse(&"/v1/messages".parse().unwrap(), body.as_bytes())
-                    .is_none()
-            );
-        }
-        let body = br#"{"contents":[{"parts":[{"text":"hey"}]}],"generationConfig":{"maxOutputTokens":8}}"#;
-        for uri in [
-            "/v1beta/models/m:generateContent?key=test",
-            "/v1beta/models/m:streamGenerateContent",
-            "/v1beta/models/m:streamGenerateContent?alt=sse&alt=sse",
-            "/v1beta/models/m%2fn:generateContent",
-            "/v1beta/models/m:countTokens",
-        ] {
-            assert!(
-                HostedTextRequest::parse(&uri.parse().unwrap(), body).is_none(),
-                "{uri}"
-            );
-        }
-    }
-
-    #[test]
-    fn hosted_gemini_qualifies_only_the_text_output_mode() {
-        let uri = "/v1beta/models/fixture:generateContent".parse().unwrap();
-        let parse = |config| {
-            HostedTextRequest::parse(
-                &uri,
-                &serde_json::to_vec(&json!({
-                    "contents":[{"parts":[{"text":"hi"}]}],
-                    "generationConfig": config,
-                }))
-                .unwrap(),
-            )
-        };
-        let default = parse(json!({"maxOutputTokens":16})).unwrap();
-        let body: Value = serde_json::from_slice(default.body()).unwrap();
-        assert_eq!(
-            body["generationConfig"]["responseModalities"],
-            json!(["TEXT"])
-        );
-        for modalities in [json!([]), json!(["TEXT"])] {
-            let parsed =
-                parse(json!({"maxOutputTokens":16,"responseModalities":modalities})).unwrap();
-            assert_eq!(parsed.body(), default.body());
-        }
-        for modalities in [json!(["TEXT", "IMAGE"]), json!(["AUDIO"]), Value::Null] {
-            assert!(parse(json!({"maxOutputTokens":16,"responseModalities":modalities})).is_none());
-        }
-    }
-
-    #[test]
-    fn hosted_gemini_replays_signed_model_text_for_generation_and_counting_only() {
-        let uri = "/v1beta/models/fixture:generateContent".parse().unwrap();
-        let stream_uri = "/v1beta/models/fixture:streamGenerateContent?alt=sse"
-            .parse()
-            .unwrap();
-        let count_uri = "/v1beta/models/fixture:countTokens".parse().unwrap();
-        let contents = json!([
-            {"role":"user","parts":[{"text":"Hi"}]},
-            {"role":"model","parts":[{"text":"Thought","thought":true},
-                {"text":"Hello","thoughtSignature":"c2lnMQ=="},
-                {"text":"","thoughtSignature":"c2lnMg=="},
-                {"thoughtSignature":"c2lnMw=="}]},
-            {"role":"user","parts":[{"text":"Continue."}]}
-        ]);
-        let generate = |contents: &Value| {
-            serde_json::to_vec(&json!({
-                "contents":contents,"generationConfig":{"maxOutputTokens":16}
-            }))
-            .unwrap()
-        };
-        let count = |contents: &Value| {
-            hosted_token_count_model(
-                WireApi::Gemini,
-                &count_uri,
-                &serde_json::to_vec(&json!({"contents":contents})).unwrap(),
-            )
-        };
-        for uri in [&uri, &stream_uri] {
-            let request = HostedTextRequest::parse(uri, &generate(&contents)).unwrap();
-            let sent: Value = serde_json::from_slice(request.body()).unwrap();
-            assert_eq!(sent["contents"], contents);
-        }
-        assert_eq!(count(&contents), Ok("fixture".into()));
-        assert!(
-            hosted_gemini_cache_input(
-                &serde_json::to_vec(&json!({"model":"models/fixture","contents":contents}))
-                    .unwrap(),
-                true,
-            )
-            .is_none()
-        );
-        let mut wrong_role = contents.clone();
-        wrong_role[1]["role"] = json!("user");
-        assert!(HostedTextRequest::parse(&uri, &generate(&wrong_role)).is_none());
-        assert!(count(&wrong_role).is_err());
-        for bad_part in [
-            json!({"thought":true}),
-            json!({"text":"","thoughtSignature":""}),
-            json!({"text":"hi","thoughtSignature":null}),
-            json!({"thoughtSignature":"c2lnMQ==","thought":"true"}),
-            json!({"thoughtSignature":"c2lnMQ==","functionCall":{"name":"lookup"}}),
-            json!({"thoughtSignature":"c2lnMQ==","inlineData":{"mimeType":"image/png"}}),
-        ] {
-            let mut bad = contents.clone();
-            bad[1]["parts"][0] = bad_part;
-            assert!(HostedTextRequest::parse(&uri, &generate(&bad)).is_none());
-            assert!(count(&bad).is_err());
-        }
-    }
-}
+mod tests;

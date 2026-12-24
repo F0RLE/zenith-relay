@@ -71,7 +71,7 @@ impl ImageServer {
             .executors
             .get_mut("account-1")
             .unwrap();
-        account.oauth_client_kind = OAuthClientKind::ExcelBps;
+        account.transport = OAuthClientKind::ExcelBps.transport();
         account.basis_points_url = self.url.clone();
         account.responses_url = self.url.join("wrong-codex-responses").unwrap();
         account

@@ -2,10 +2,7 @@ use super::*;
 
 /// SIWC error messages are diagnostics, not stable policy discriminators.
 pub(in crate::gateway::errors) fn error_code(payload: &Value) -> Option<&str> {
-    let error = ["/error", "/response/error", "/body/error"]
-        .into_iter()
-        .find_map(|path| payload.pointer(path))
-        .unwrap_or(payload);
+    let error = primary_error_envelope(payload);
     // Presence establishes precedence. An unknown or malformed discriminator
     // must not borrow a retry permission from another field or error envelope.
     let code = match error.get("code").or_else(|| error.get("type")) {

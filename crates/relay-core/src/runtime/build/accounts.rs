@@ -1,13 +1,9 @@
 use super::super::{
     AccountModelInventory, AccountPoolCatalog, ChatGptAccountExecutor, PassiveQuotaState,
-    RuntimeHttpClients, RuntimeSourceState, model_rules, normalized_responses_url,
-    require_runtime_value,
+    RuntimeHttpClients, RuntimeSourceState, normalized_responses_url, require_runtime_value,
 };
 use super::AccountRuntimeParts;
-use crate::providers::chatgpt::{
-    BASIS_POINTS_RESPONSES_URL, CodexIdentityEnvelope, OAuthClientKind, RuntimeChatGptAccount,
-    RuntimeChatGptAuth,
-};
+use crate::providers::chatgpt::{BASIS_POINTS_RESPONSES_URL, CodexIdentityEnvelope};
 use crate::{
     CandidateKind, CandidateQuotaState, Error, ModelRegistry, PoolScheduler, Result,
     RuntimeCandidate, WireApi,
@@ -17,50 +13,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 
 pub(super) fn build_accounts(
-    accounts: Vec<RuntimeChatGptAccount>,
-    account_auth: Option<&RuntimeChatGptAuth>,
-    native_codex_images_only: bool,
+    accounts: super::AccountBuild<'_>,
+    options: &super::GatewayRuntimeOptions,
     source_state: &RuntimeSourceState,
     registry: &mut ModelRegistry,
     scheduler: &mut PoolScheduler,
 ) -> Result<AccountRuntimeParts> {
-    if accounts.is_empty() {
+    if accounts.rows.is_empty() {
         return Ok(AccountRuntimeParts::default());
     }
-    let auth = account_auth.ok_or_else(|| {
+    let auth = accounts.auth.as_ref().ok_or_else(|| {
         Error::Validation("OAuth accounts require token authority adapters".to_string())
     })?;
     let mut executors = BTreeMap::new();
     let mut passive_quotas = BTreeMap::new();
     let mut team_members = BTreeMap::<String, BTreeSet<String>>::new();
-    for account in accounts {
+    let now_ms = super::runtime_now_ms();
+    for account in accounts.rows {
         require_runtime_value("account candidate id", &account.id)?;
         require_runtime_value("account source id", &account.source_id)?;
         require_runtime_value("ChatGPT account id", &account.chatgpt_account_id)?;
-        let excel = account.oauth_client_kind == OAuthClientKind::ExcelBps;
-        let siwc = account.oauth_client_kind == OAuthClientKind::Siwc;
-        if (excel || siwc)
-            && account_auth.is_some_and(|auth| auth.agent_identities.contains_key(&account.id))
-        {
-            return Err(Error::Validation(
-                "Excel OAuth cannot use ChatGPT Agent Identity".into(),
-            ));
-        }
-        if account.weight == 0 {
-            return Err(Error::Validation(
-                "account weight must be at least one".to_string(),
-            ));
-        }
+        let endpoint =
+            account.execution_endpoint(auth.agent_identities.contains_key(&account.id))?;
+        let responses_url = normalized_responses_url(endpoint)?;
+        let policy = account.policy.prepare(CandidateKind::OAuthAccount)?;
         if source_state.sources.contains_key(&account.id) || executors.contains_key(&account.id) {
             return Err(Error::Validation(
                 "runtime candidate ids must be unique".to_string(),
             ));
         }
-        let responses_url = normalized_responses_url(if siwc {
-            "https://api.openai.com/v1/responses"
-        } else {
-            &account.responses_url
-        })?;
         let basis_points_url = normalized_responses_url(BASIS_POINTS_RESPONSES_URL)?;
         passive_quotas.insert(
             account.id.clone(),
@@ -73,25 +54,54 @@ pub(super) fn build_accounts(
         );
         // OAuth identities must not share an HTTP/2 connection pool. A connection-level
         // failure for one account would otherwise abort concurrent streams on other accounts.
-        let clients = RuntimeHttpClients::new(account.proxy.as_ref())?;
-        let identity = CodexIdentityEnvelope::standard(&account.chatgpt_account_id)
-            .map_err(|message| Error::Validation(message.to_string()))?;
+        let previous = accounts
+            .reuse
+            .filter(|(_, ids)| ids.contains(&account.id))
+            .and_then(|(prior, _)| prior.account_state.executors.get(&account.id));
+        let clients = if let Some(old) = previous {
+            if !Arc::ptr_eq(&auth.token_authority, &old.token_authority)
+                || old.chatgpt_account_id != account.chatgpt_account_id
+                || old.chatgpt_user_id != account.chatgpt_user_id
+                || old.source_id != account.source_id
+                || old.transport != account.oauth_client_kind.transport()
+                || old.responses_url != responses_url
+                || old
+                    .clients
+                    .proxy
+                    .as_ref()
+                    .map(crate::ProxyConfig::transport_url)
+                    != account
+                        .proxy
+                        .as_ref()
+                        .map(crate::ProxyConfig::transport_url)
+            {
+                return Err(Error::Validation(
+                    "account binding changed during reuse".into(),
+                ));
+            }
+            old.clients.clone()
+        } else {
+            RuntimeHttpClients::new(account.proxy.as_ref())?
+        };
+        let identity = CodexIdentityEnvelope::for_account_device(
+            &account.chatgpt_account_id,
+            &crate::providers::chatgpt::configured_codex_client_version(),
+            account.device_identity.clone(),
+        )
+        .map_err(|message| Error::Validation(message.to_string()))?;
         let inventory = AccountModelInventory::new(&account.models);
-        let catalog = AccountPoolCatalog::new(
+        let transport = account.oauth_client_kind.transport();
+        let catalog = AccountPoolCatalog::for_transport(
             &inventory.configured_models,
-            account.oauth_client_kind,
+            transport,
             account.subscription_plan_type.as_deref(),
-            !native_codex_images_only,
+            !options.native_codex_images_only,
         );
         let images_only = catalog.images_only;
         let mut candidate = RuntimeCandidate {
-            enabled: account.enabled,
-            draining: account.draining,
-            priority: account.priority,
-            weight: account.weight,
-            model_rules: model_rules(&account.allowed_models, &account.excluded_models),
             health: account.health,
             last_used_at: account.last_used_at_ms,
+            behavior: Some(Default::default()),
             ..RuntimeCandidate::configured(
                 CandidateKind::OAuthAccount,
                 account.id.clone(),
@@ -99,16 +109,21 @@ pub(super) fn build_accounts(
                 WireApi::Responses,
             )
         };
+        candidate.cohort = RuntimeCandidate::account_cohort(
+            &candidate.source_id,
+            transport.cohort_key(),
+            responses_url.as_str(),
+        );
+        policy.apply(&mut candidate);
         candidate.set_quota_state(CandidateQuotaState::from_classified_snapshot(
             &account.quota_snapshot,
             account.quota,
+            now_ms,
+            options.quota_stale_after_ms,
         ));
         catalog.publish(&mut candidate, registry);
         let candidate_id = candidate.id.clone();
         scheduler.upsert(candidate);
-        if siwc {
-            scheduler.keep_unknown_quota_affinity(&candidate_id);
-        }
         team_members
             .entry(account.chatgpt_account_id.trim().to_ascii_lowercase())
             .or_default()
@@ -117,7 +132,7 @@ pub(super) fn build_accounts(
             account.id.clone(),
             ChatGptAccountExecutor {
                 images_only,
-                oauth_client_kind: account.oauth_client_kind,
+                transport,
                 subscription_plan_type: RwLock::new(account.subscription_plan_type),
                 id: account.id,
                 source_id: account.source_id,
@@ -126,10 +141,13 @@ pub(super) fn build_accounts(
                 basis_points_headers: account.basis_points_headers,
                 proxy_timezone: RwLock::new(account.proxy_timezone),
                 identity,
+                device_identity: account.device_identity,
                 responses_url,
                 basis_points_url,
                 model_inventory: RwLock::new(inventory),
-                image_bridge_revision: Arc::new(AtomicU64::new(0)),
+                image_bridge_revision: previous
+                    .map(|old| old.image_bridge_revision.clone())
+                    .unwrap_or_else(|| Arc::new(AtomicU64::new(0))),
                 token_authority: auth.token_authority.clone(),
                 refresh_adapter: auth.refresh_adapter.clone(),
                 persistence_adapter: auth.persistence_adapter.clone(),

@@ -1,7 +1,6 @@
 use super::*;
-use crate::runtime::CodexBackgroundTask::{
-    ActivitySummary, MemoryConsolidation, MemoryExtraction, TaskTitle,
-};
+use crate::runtime::CodexBackgroundTask::{ActivitySummary, Memory, TaskTitle};
+use crate::runtime::CodexMemoryStage::{Consolidation, Extraction};
 use serde_json::json;
 
 #[test]
@@ -11,11 +10,11 @@ fn memory_classifier_distinguishes_official_extraction_from_consolidation() {
     for (metadata, expected) in [
         (
             json!({"request_kind":"memory", "thread_source":"memory_consolidation", "turn_trigger":"memory_consolidation"}),
-            MemoryExtraction,
+            Memory(Extraction),
         ),
         (
             json!({"request_kind":"turn", "thread_source":"memory_consolidation", "turn_trigger":"memory_consolidation"}),
-            MemoryConsolidation,
+            Memory(Consolidation),
         ),
     ] {
         headers.insert(

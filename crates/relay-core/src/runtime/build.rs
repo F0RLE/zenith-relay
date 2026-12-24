@@ -1,20 +1,16 @@
 use super::{
     ChatGptAccountExecutor, GatewayRuntimeOptions, PassiveQuotaState, RuntimeHttpClients,
-    RuntimeKey, RuntimeSource, RuntimeSourceState, all_native_wire_apis,
-    client_wire_apis_to_native, normalize_client_wire_api, normalize_prefix, normalized_set,
+    RuntimeKey, RuntimeSource, RuntimeSourceState,
 };
 use super::{
     GatewayRuntime, LocalGatewayKey, NEXT_ACTIVITY_RUNTIME_ID, ProviderSource, RuntimeControl,
     RuntimeLocalKey, RuntimeModelState, RuntimeSessionState, UsageCallback, runtime_now_ms,
 };
-use crate::protocol::ClientWireApi;
 use crate::providers::chatgpt::{RuntimeChatGptAccount, RuntimeChatGptAuth};
-use crate::{
-    CandidateScope, Error, ModelRegistry, ModelRules, PoolScheduler, Result, RuntimeMixedLocalKey,
-    SourceConnector,
-};
+use crate::scheduler::ValidatedPoolRoutingPolicy;
+use crate::{Error, PoolScheduler, Result, RuntimeMixedLocalKey};
 use ring::{hmac, rand::SystemRandom};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -22,9 +18,14 @@ use std::sync::{Arc, RwLock};
 
 mod accounts;
 mod keys;
+mod revision;
 mod sources;
 use keys::build_keys;
+pub(super) use revision::DetachedGraph;
+pub use revision::PreparedAccountRevision;
 use sources::build_sources;
+pub use sources::{PreparedRuntimeSource, RuntimeSourcePrepareError};
+
 #[derive(Clone, Copy)]
 pub(super) enum ReachabilityRequirement {
     RequireReachable,
@@ -38,45 +39,18 @@ pub(super) struct AccountRuntimeParts {
     pub(super) team_members: BTreeMap<String, BTreeSet<String>>,
 }
 
-struct ConfiguredKeyRule {
-    enabled: bool,
-    scope: CandidateScope,
-    model_rules: ModelRules,
-    client_wire_apis: Option<Vec<ClientWireApi>>,
+#[derive(Default)]
+struct AccountBuild<'a> {
+    rows: Vec<RuntimeChatGptAccount>,
+    auth: Option<RuntimeChatGptAuth>,
+    reuse: Option<(&'a GatewayRuntime, &'a BTreeSet<String>)>,
 }
 
-pub(super) struct KeyRuntimeParts {
-    pub(super) runtime_keys: Vec<RuntimeKey>,
-    configured_rules: Vec<ConfiguredKeyRule>,
-}
-
-pub(super) fn validate_runtime_options(options: &GatewayRuntimeOptions) -> Result<()> {
-    if let Some(policy) = &options.pool_routing {
-        policy
-            .validate_activation()
-            .map_err(|message| Error::Validation(message.into()))?;
-    }
-    if !u8::try_from(options.max_retry_candidates)
-        .is_ok_and(crate::protocol::max_retry_candidates_in_range)
-    {
-        return Err(Error::Validation(
-            "max retry candidates must be between 1 and 8".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn configure_scheduler(options: &GatewayRuntimeOptions) -> Result<PoolScheduler> {
-    let mut scheduler = PoolScheduler::new();
-    scheduler.set_quota_stale_after_ms(options.quota_stale_after_ms);
-    Ok(scheduler)
-}
-
-pub(super) fn validate_reachability(
+fn validate_reachability(
     requirement: ReachabilityRequirement,
     sources: &RuntimeSourceState,
     accounts: &AccountRuntimeParts,
-    keys: &KeyRuntimeParts,
+    keys: &[RuntimeKey],
     scheduler: &PoolScheduler,
 ) -> Result<()> {
     if !matches!(requirement, ReachabilityRequirement::RequireReachable) {
@@ -87,27 +61,21 @@ pub(super) fn validate_reachability(
             "at least one provider source or OAuth account is required".to_string(),
         ));
     }
-    if !keys.runtime_keys.iter().any(|key| key.enabled) {
+    if !keys.iter().any(|key| key.enabled) {
         return Err(Error::Validation(
             "at least one enabled gateway credential is required".to_string(),
         ));
     }
-    let has_usable_key = keys
-        .configured_rules
-        .iter()
-        .filter(|rule| rule.enabled)
-        .any(|rule| {
-            let allowed_protocols = rule
-                .client_wire_apis
-                .as_deref()
-                .map_or_else(all_native_wire_apis, client_wire_apis_to_native);
-            scheduler.candidates().any(|candidate| {
-                candidate.models.iter().any(|model| {
-                    rule.model_rules.allows(model)
-                        && candidate.is_configured(model, &allowed_protocols, &rule.scope)
-                })
+    let has_usable_key = keys.iter().filter(|key| key.enabled).any(|key| {
+        let access = &key.access;
+        let scope = access.scope_read();
+        scheduler.candidates().any(|candidate| {
+            candidate.models.iter().any(|model| {
+                access.model_rules.allows(model)
+                    && candidate.is_configured(model, access.client_protocols(), scope.candidates())
             })
-        });
+        })
+    });
     if !has_usable_key {
         return Err(Error::Validation(
             "no enabled gateway credential can reach a configured source candidate".to_string(),
@@ -123,15 +91,12 @@ impl GatewayRuntime {
             id: source.id.clone(),
             weight: 1,
             max_concurrency: 1,
+            requests_per_minute: 0,
         };
-        let wire = source.wire_api;
-        let mut source = RuntimeSource::unrestricted(source);
-        source.protocol_config.endpoint_hint = Some(wire);
-        Self::build(
-            vec![source],
+        Self::build_from_sources(
+            [PreparedRuntimeSource::hosted_text(source)],
+            AccountBuild::default(),
             Vec::new(),
-            Vec::new(),
-            None,
             ReachabilityRequirement::AllowUnroutable,
             GatewayRuntimeOptions {
                 max_retry_candidates: 1,
@@ -195,7 +160,8 @@ impl GatewayRuntime {
     }
 
     /// Builds a locally managed gateway while its persisted configuration is
-    /// temporarily unroutable.
+    /// temporarily unroutable. The host can inspect each prepared source
+    /// before assigning key scopes without resolving its routes again.
     ///
     /// Desktop source and pool mutations can validly remove the final
     /// candidate. In that state the gateway must keep authenticating its
@@ -204,18 +170,21 @@ impl GatewayRuntime {
     /// per-request candidate selection remain unchanged; callers validating a
     /// new configuration must use [`Self::from_mixed_pool`] instead.
     pub fn from_mixed_pool_allow_unroutable(
-        sources: Vec<RuntimeSource>,
+        sources: Vec<PreparedRuntimeSource>,
         accounts: Vec<RuntimeChatGptAccount>,
         keys: Vec<RuntimeMixedLocalKey>,
         account_auth: RuntimeChatGptAuth,
         options: GatewayRuntimeOptions,
         usage: UsageCallback,
     ) -> Result<Self> {
-        Self::build(
-            sources,
-            accounts,
+        Self::build_from_sources(
+            sources.into_iter().map(Ok),
+            AccountBuild {
+                rows: accounts,
+                auth: Some(account_auth),
+                reuse: None,
+            },
             keys,
-            Some(account_auth),
             ReachabilityRequirement::AllowUnroutable,
             options,
             usage,
@@ -228,52 +197,74 @@ impl GatewayRuntime {
         keys: Vec<RuntimeMixedLocalKey>,
         account_auth: Option<RuntimeChatGptAuth>,
         reachability_requirement: ReachabilityRequirement,
-        mut options: GatewayRuntimeOptions,
+        options: GatewayRuntimeOptions,
         usage: UsageCallback,
     ) -> Result<Self> {
-        validate_runtime_options(&options)?;
-        let mut model_state = RuntimeModelState::from_options(&mut options)?;
-
-        let clients = RuntimeHttpClients::new(None)?;
-        let mut scheduler = configure_scheduler(&options)?;
-        let registry = model_state
-            .registry
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let reference_catalog = options
             .model_metadata_catalog
             .as_ref()
             .map(|handle| handle.snapshot());
-        let source_state = build_sources(
-            sources,
-            registry,
-            &mut scheduler,
-            reference_catalog.as_deref(),
-        )?;
-        let account_parts = accounts::build_accounts(
-            accounts,
-            account_auth.as_ref(),
-            options.native_codex_images_only,
-            &source_state,
-            registry,
-            &mut scheduler,
-        )?;
+        Self::build_from_sources(
+            sources.into_iter().map(|source| {
+                source
+                    .prepare(reference_catalog.as_deref())
+                    .map_err(Error::from)
+            }),
+            AccountBuild {
+                rows: accounts,
+                auth: account_auth,
+                reuse: None,
+            },
+            keys,
+            reachability_requirement,
+            options,
+            usage,
+        )
+    }
+
+    fn build_from_sources(
+        sources: impl IntoIterator<Item = Result<PreparedRuntimeSource>>,
+        accounts: AccountBuild<'_>,
+        keys: Vec<RuntimeMixedLocalKey>,
+        reachability_requirement: ReachabilityRequirement,
+        mut options: GatewayRuntimeOptions,
+        usage: UsageCallback,
+    ) -> Result<Self> {
+        let pool_routing = options
+            .pool_routing
+            .take()
+            .map(ValidatedPoolRoutingPolicy::try_from)
+            .transpose()?;
+        super::settings::validate_max_retry_candidates(options.max_retry_candidates)?;
+        let mut model_state = RuntimeModelState::from_options(&mut options)?;
+
+        let clients = RuntimeHttpClients::new(None)?;
+        let mut scheduler = PoolScheduler::new();
+        scheduler.rotate_mixed_supply = options.rotate_mixed_supply;
+        scheduler.set_quota_stale_after_ms(options.quota_stale_after_ms);
+        let registry = model_state
+            .registry
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source_state = build_sources(sources, registry, &mut scheduler)?;
+        let account_parts =
+            accounts::build_accounts(accounts, &options, &source_state, registry, &mut scheduler)?;
         // All callers use pool rotation. Older settings migrate once to the
         // same explicit policy used by desktop and server.
-        let policy = options
-            .pool_routing
-            .clone()
-            .unwrap_or_else(|| scheduler.migrated_pool_routing());
-        scheduler.set_pool_routing(policy)?;
+        if let Some(policy) = pool_routing {
+            scheduler.apply_pool_routing(policy);
+        } else {
+            scheduler.set_pool_routing(scheduler.migrated_pool_routing())?;
+        }
         // The verifier and its key never leave this runtime; clients keep the same tokens.
         let key_mac = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
             .map_err(|_| Error::Validation("could not initialize gateway authentication".into()))?;
-        let key_parts = build_keys(keys, &key_mac)?;
+        let keys = build_keys(keys, &key_mac)?;
         validate_reachability(
             reachability_requirement,
             &source_state,
             &account_parts,
-            &key_parts,
+            &keys,
             &scheduler,
         )?;
 
@@ -283,6 +274,11 @@ impl GatewayRuntime {
             let now_ms = runtime_now_ms();
             if let Ok(bindings) = store.load(now_ms) {
                 for binding in bindings {
+                    if binding.key.starts_with("messages-thread:") {
+                        // A route/settings commitment, never a scheduler candidate.
+                        // Look it up at admission and again at dispatch.
+                        continue;
+                    }
                     if binding.key.starts_with("route:") {
                         if binding.candidate_id.len() == 64
                             && binding
@@ -345,6 +341,7 @@ impl GatewayRuntime {
             http3: super::http3::Http3Transport::new(),
             http_recovery: super::http_recovery::HttpRecovery::default(),
             source_state,
+            muse_rejected: Default::default(),
             account_state: super::provider_state::RuntimeAccountState {
                 executors: account_parts.executors,
                 access_prefetch: Arc::new(tokio::sync::Mutex::new(())),
@@ -354,22 +351,25 @@ impl GatewayRuntime {
                 passive_quotas: Mutex::new(account_parts.passive_quotas),
             },
             key_mac,
-            keys: key_parts.runtime_keys,
+            keys,
             model_state,
             scheduler: Arc::new(Mutex::new(scheduler)),
+            detached: Default::default(),
             candidate_availability: Arc::default(),
-            admission: Mutex::default(),
+            admission: Arc::default(),
             provider_metadata: super::provider_state::RuntimeProviderMetadata::new(
                 options.model_metadata_catalog.clone(),
             ),
             continuation_state,
             session_state: RuntimeSessionState::default(),
-            control: RuntimeControl::default(),
+            control: RuntimeControl::new(options.request_policy, options.route_recovery_enabled),
+            preserve_oauth_request_ownership: options.preserve_oauth_request_ownership,
             max_retry_candidates: std::sync::atomic::AtomicUsize::new(options.max_retry_candidates),
             quota_stale_after_ms: options.quota_stale_after_ms,
             default_service_tier_value: AtomicU8::new(options.default_service_tier.atomic_value()),
             response_affinity_store: affinity_store,
             activity_callback: Arc::new(Mutex::new(Arc::new(|_| {}))),
+            siwc_quota_callback: Arc::new(Mutex::new(Arc::new(|_, _| {}))),
             activity_runtime_id: NEXT_ACTIVITY_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             activity_revision: Arc::new(AtomicU64::new(0)),
             usage,

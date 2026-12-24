@@ -76,6 +76,7 @@ fn bridge_failure_rewrite_uses_responses_error_fields_without_changing_the_event
         code: "service_unavailable".into(),
         message: "safe upstream message".into(),
         error_type: None,
+        parameter: None,
     };
     let rewritten = String::from_utf8(rewrite_bridge_failure(
         WireApi::Responses,
@@ -403,6 +404,11 @@ async fn native_gemini_foreign_terminal_markers_do_not_complete_generation() {
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"
         ));
         assert!(!stream.ingest_native_gemini(marker));
+        let frame = stream.next().await.unwrap().unwrap();
+        let error = parse_sse_event(&frame).event_payload.unwrap();
+        assert_eq!(error["error"]["code"], 502);
+        assert_eq!(error["error"]["status"], "UNAVAILABLE");
+        assert!(error.get("candidates").is_none());
         assert!(stream.next().await.is_none());
         let events = recorded.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -436,7 +442,7 @@ fn ttft_requires_real_output_for_supported_stream_protocols() {
         "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\n",
     ] {
-        assert!(!parse_sse_event(event.as_bytes()).has_output_delta);
+        assert!(!parse_sse_event(event.as_bytes()).has_output_delta());
     }
     for event in [
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
@@ -448,7 +454,7 @@ fn ttft_requires_real_output_for_supported_stream_protocols() {
         "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
         "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
     ] {
-        assert!(parse_sse_event(event.as_bytes()).has_output_delta);
+        assert!(parse_sse_event(event.as_bytes()).has_output_delta());
     }
 }
 
@@ -460,5 +466,5 @@ fn streamed_custom_tool_input_commits_the_response() {
 "#,
     );
 
-    assert!(event.has_output_delta);
+    assert!(event.has_output_delta());
 }

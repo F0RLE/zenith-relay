@@ -9,15 +9,18 @@ pub(super) use replay::{drop_materialized_previous_response_id, recover_stale_to
 
 use super::request::{ResponsesToolHistory, has_unpaired_responses_output};
 use crate::GatewayRuntime;
-use crate::WireApi;
-use crate::protocol::previous_response_id;
-use crate::runtime::{AuthenticatedKey, CandidateLease};
+use crate::protocol::{NativeReplayOrigin, previous_response_id};
+use crate::runtime::{AdmissionRoute, CandidateLease};
 use serde_json::Value;
-use std::collections::HashSet;
 
 pub(super) const RESPONSE_CONTINUATION_UNAVAILABLE_CODE: &str =
     error_codes::RESPONSE_CONTINUATION_UNAVAILABLE;
 pub(super) const RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE: &str = "response continuation is unavailable; resume with its original owner and context or start a new conversation";
+
+/// Retired worker IDs cannot continue upstream, even with a saved owner binding.
+pub(super) fn is_retired_response_id(id: &str) -> bool {
+    id.trim().starts_with("resp_relay_app_")
+}
 
 /// A continuation's routing requirements, independent of transport and retries.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -31,20 +34,12 @@ impl ContinuationOwnership {
     pub(super) fn quota_prefers_another_owner(
         &self,
         runtime: &GatewayRuntime,
-        key: &AuthenticatedKey,
-        model: &str,
-        protocols: &[WireApi],
-        tried: &HashSet<String>,
+        route: AdmissionRoute<'_>,
+        prompt: Option<&str>,
+        budget: &crate::scheduler::rotation::SharedRequestBudget,
     ) -> bool {
         self.affinity_key.as_deref().is_some_and(|affinity_key| {
-            runtime.automatic_response_owner_should_yield(
-                key,
-                affinity_key,
-                model,
-                protocols,
-                tried,
-                super::now_ms(),
-            )
+            runtime.automatic_response_owner_should_yield(route, affinity_key, prompt, budget)
         })
     }
 
@@ -58,6 +53,18 @@ impl ContinuationOwnership {
         model: &str,
         now_ms: u64,
     ) -> bool {
+        self.release_with_origin(runtime, local_key_id, request, model, now_ms)
+            .is_some()
+    }
+
+    pub(super) fn release_with_origin(
+        &mut self,
+        runtime: &GatewayRuntime,
+        local_key_id: &str,
+        request: &mut Value,
+        model: &str,
+        now_ms: u64,
+    ) -> Option<NativeReplayOrigin> {
         let has_predecessor = previous_response_id(request).is_some();
         if ["previous_interaction_id", "continuation_token"]
             .into_iter()
@@ -68,23 +75,23 @@ impl ContinuationOwnership {
                     .get("continuationToken")
                     .is_some_and(|value| !value.is_null()))
         {
-            return false;
+            return None;
         }
         let portable =
             !self.requires_owner && !has_predecessor && !has_unpaired_responses_output(request);
-        if !portable
-            && !replay::materialize_response_owner_change(
+        let origin = if portable {
+            NativeReplayOrigin::default()
+        } else {
+            replay::materialize_response_owner_change(
                 runtime,
                 local_key_id,
                 request,
                 model,
                 now_ms,
-            )
-        {
-            return false;
-        }
+            )?
+        };
         self.clear_materialized();
-        true
+        Some(origin)
     }
 
     pub(super) fn clear_materialized(&mut self) {
@@ -146,6 +153,9 @@ pub(super) fn prepare_response_continuation(
     now_ms: u64,
     connection_affinity_key: Option<&str>,
 ) -> Result<ContinuationOwnership, ()> {
+    if previous_response_id(request).is_some_and(is_retired_response_id) {
+        return Err(());
+    }
     if compacted::reset_compacted_history(request) {
         return Ok(ContinuationOwnership::default());
     }

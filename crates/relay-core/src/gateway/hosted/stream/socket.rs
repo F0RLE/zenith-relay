@@ -163,7 +163,9 @@ impl HostedTextRuntime {
         let confirmed = AtomicBool::new(false);
         SendFence {
             attempt,
+            transport: None,
             authority,
+            replayed: false,
             confirmed: &confirmed,
         }
         .claim()
@@ -176,6 +178,16 @@ impl HostedTextRuntime {
         lease
             .begin_rotation_dispatch_for(&prepared, &self.core)
             .map_err(|_| uncertain())?;
+        authority.observe_send(crate::gateway::hosted::HostedSendObservation {
+            uncompressed_bytes: payload.len(),
+            body_bytes: payload.len(),
+            encoding: "websocket_json",
+            delivery: if turn.previous_response_id.is_some() {
+                "delta"
+            } else {
+                "full"
+            },
+        });
         timeout(WRITE, bound.socket.send_request(payload))
             .await
             .map_err(|_| uncertain())?
@@ -247,6 +259,11 @@ impl Reply {
         {
             return Err(OutcomeUnknown(reason));
         }
+        if kind == "error"
+            && let Some(issue) = super::super::HostedServiceIssue::from_event(&value)
+        {
+            return Err(OutcomeUnknown(HostedUnknown::ServiceIssue(issue)));
+        }
         let observation = events.observe_event(kind, &value, at)?;
         if kind == "response.created"
             && !self
@@ -263,6 +280,7 @@ impl Reply {
             bytes: Bytes::from(raw),
             observation,
             responses_event: Some(value),
+            converted_issue: None,
         })
     }
 

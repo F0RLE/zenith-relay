@@ -58,19 +58,37 @@ fn rotation_debug_toggle_captures_exact_reservations_and_empty_selection_without
         model: "gpt-test".into(),
         protocols: vec![WireApi::Responses],
         tried: HashSet::new(),
+        attempted_members: BTreeSet::new(),
         response_affinity: None,
-        prompt_affinity: None,
+        prompt_affinity: Some("synthetic-prompt-affinity".into()),
         operation: RotationOperation::Text,
         budget: SharedRequestBudget::for_incoming_request(runtime.request_dispatch_budget()),
+        retry: None,
     };
-    drop(runtime.try_reserve_admission(&request, 100).0.unwrap());
+    assert!(runtime.lock_scheduler().bind_prompt_affinity(
+        request.prompt_affinity.as_deref().unwrap(),
+        "source-a",
+        100,
+    ));
+    drop(runtime.try_reserve_admission(&request, 100).unwrap());
     assert!(sink.captures.lock().unwrap().is_empty());
 
     sink.enabled.store(true, Ordering::Release);
-    let (selected, lease) = runtime.try_reserve_admission(&request, 100).0.unwrap();
+    let (selected, lease) = runtime.try_reserve_admission(&request, 100).unwrap();
     let snapshot = sink.captures.lock().unwrap().pop().unwrap();
     assert!(snapshot.reserved);
     assert_eq!(snapshot.request_id(), request.budget.request_id().0);
+    assert_eq!(selected.diagnostics.in_flight_before, 0);
+    assert_eq!(
+        selected
+            .diagnostics
+            .cache_affinity
+            .unwrap()
+            .selected
+            .in_flight,
+        0,
+        "affinity evidence also precedes reservation"
+    );
     let trace = snapshot.into_trace();
     assert_eq!(
         trace.selected_candidate_id.as_deref(),
@@ -84,14 +102,27 @@ fn rotation_debug_toggle_captures_exact_reservations_and_empty_selection_without
 
     let mut excluded = request.clone();
     excluded.tried.insert("source-a".into());
-    assert!(runtime.try_reserve_admission(&excluded, 101).0.is_none());
+    assert!(runtime.try_reserve_admission(&excluded, 101).is_err());
     let snapshot = sink.captures.lock().unwrap().pop().unwrap();
     assert!(!snapshot.reserved);
     let trace = snapshot.into_trace();
     assert!(trace.selected_candidate_id.is_none());
     assert_eq!(trace.candidates.len(), 1);
 
+    let metadata = super::super::admission::AdmissionRequest {
+        operation: RotationOperation::Metadata,
+        ..request.clone()
+    };
+    drop(runtime.try_reserve_admission(&metadata, 102).unwrap());
+    let snapshot = sink.captures.lock().unwrap().pop().unwrap();
+    assert!(snapshot.reserved);
+    assert_eq!(snapshot.operation(), RotationOperation::Metadata);
+    assert_eq!(
+        snapshot.into_trace().selected_candidate_id.as_deref(),
+        Some("source-a")
+    );
+
     sink.enabled.store(false, Ordering::Release);
-    drop(runtime.try_reserve_admission(&request, 102).0.unwrap());
+    drop(runtime.try_reserve_admission(&metadata, 103).unwrap());
     assert!(sink.captures.lock().unwrap().is_empty());
 }

@@ -1,66 +1,156 @@
-use super::{AuthorizationIncarnation, CachedModelManifest, GatewayRuntime};
+use super::{
+    AccountTransport, AuthorizationIncarnation, CachedModelManifest, ExecutorRoute, GatewayRuntime,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Negative evidence belongs to one account incarnation, not to the global
+/// model catalog. A late reply can update only the map captured before send.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ClockRefusals(Arc<Mutex<BTreeMap<String, Instant>>>);
+
+impl ClockRefusals {
+    const TTL: Duration = Duration::from_secs(600);
+
+    fn record(&self, model: &str, now: Instant) {
+        let mut entries = crate::poison::mutex(&self.0);
+        entries.retain(|_, until| *until > now);
+        entries.insert(crate::model_id_key(model), now + Self::TTL);
+    }
+
+    fn blocks(&self, model: &str, now: Instant) -> bool {
+        crate::poison::mutex(&self.0)
+            .get(&crate::model_id_key(model))
+            .is_some_and(|until| *until > now)
+    }
+}
+
+impl ExecutorRoute {
+    pub(crate) fn record_siwc_clock_refusal(&self) {
+        if let Some(refusals) = &self.attempt.siwc_persistent {
+            refusals.record(&self.source_model, Instant::now());
+        }
+    }
+}
 
 impl GatewayRuntime {
+    fn siwc_clock_refusals(&self, route: &ExecutorRoute) -> Option<ClockRefusals> {
+        if route.account_transport != AccountTransport::Siwc {
+            return None;
+        }
+        let id = route.account_id.as_deref()?;
+        crate::poison::mutex(&self.provider_metadata.codex_manifests)
+            .get(id)
+            .map(|manifest| manifest.clock_refusals.clone())
+    }
+
+    pub(crate) fn bind_siwc_persistent(&self, route: &mut ExecutorRoute) {
+        route.attempt.siwc_persistent = self.siwc_clock_refusals(route);
+    }
+
+    pub(crate) fn siwc_clock_refused(&self, route: &ExecutorRoute) -> bool {
+        self.siwc_clock_refusals(route)
+            .is_some_and(|refusals| refusals.blocks(&route.source_model, Instant::now()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn model_context_windows<'a>(
         &self,
         model: &str,
         native_candidate_ids: impl IntoIterator<Item = &'a str>,
     ) -> crate::catalog::context_policy::ModelContextWindows {
-        use crate::catalog::context_policy::ModelContextWindows;
+        self.context_evidence(model, native_candidate_ids, None).0
+    }
+
+    pub(crate) fn context_evidence<'a>(
+        &self,
+        model: &str,
+        native_candidate_ids: impl IntoIterator<Item = &'a str>,
+        api_max: Option<u64>,
+    ) -> (
+        crate::catalog::context_policy::ModelContextWindows,
+        crate::catalog::context_policy::WindowOrigin,
+    ) {
+        use crate::catalog::context_policy::{AccountWindows, ModelContextWindows, WindowOrigin};
 
         let candidate_ids = native_candidate_ids.into_iter().collect::<Vec<_>>();
         if candidate_ids.is_empty() {
-            return ModelContextWindows {
-                default_tokens: None,
-                maximum_tokens: self
-                    .model_capabilities(model)
-                    .context_limit
-                    .filter(|tokens| *tokens > 0),
+            let maximum_tokens = api_max
+                .or_else(|| self.model_capabilities(model).context_limit)
+                .filter(|tokens| *tokens > 0);
+            let origin = if maximum_tokens.is_some() {
+                WindowOrigin::Api
+            } else {
+                WindowOrigin::Unknown
             };
+            return (
+                ModelContextWindows {
+                    default_tokens: None,
+                    maximum_tokens,
+                },
+                origin,
+            );
         }
         let model_id = crate::model_id_key(model);
-        let mut windows = ModelContextWindows::default();
-        for (_, manifest) in self.stale_codex_model_manifests(candidate_ids) {
-            for entry in manifest
-                .get("models")
+        let bundled = self.official_codex_modes(model);
+        let mut evidence = AccountWindows::default();
+        for id in candidate_ids {
+            let Some(account) = self.account_state.executors.get(id) else {
+                continue;
+            };
+            let manifest = self.current_codex_model_manifest(id);
+            let own = manifest
+                .as_deref()
+                .and_then(|m| m.get("models"))
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-            {
-                if !entry
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .is_some_and(|slug| crate::model_id_key(slug) == model_id)
-                {
-                    continue;
+                .find(|entry| {
+                    entry["slug"]
+                        .as_str()
+                        .is_some_and(|slug| crate::model_id_key(slug) == model_id)
+                });
+            match account.transport() {
+                AccountTransport::NativeResponses => {
+                    if let Some(card) = own.filter(|c| c["visibility"] != "hide") {
+                        evidence.include(card, false);
+                    }
                 }
-                let own = ModelContextWindows::from_entry(entry);
-                // Show the conservative confirmed windows across owning
-                // accounts. Missing evidence never becomes an API limit.
-                windows.default_tokens = windows
-                    .default_tokens
-                    .into_iter()
-                    .chain(own.default_tokens)
-                    .min();
-                windows.maximum_tokens = windows
-                    .maximum_tokens
-                    .into_iter()
-                    .chain(own.maximum_tokens)
-                    .min();
+                AccountTransport::Siwc => evidence.subscription(own, bundled.as_ref()),
+                AccountTransport::ExcelBasisPoints => evidence.subscription(None, bundled.as_ref()),
             }
         }
-        windows
+        let origin = if evidence.estimated {
+            WindowOrigin::ClientEstimate
+        } else if evidence.windows == ModelContextWindows::default() {
+            WindowOrigin::Unknown
+        } else {
+            WindowOrigin::Account
+        };
+        if origin != WindowOrigin::Unknown {
+            evidence.windows.maximum_tokens = evidence
+                .windows
+                .maximum_tokens
+                .into_iter()
+                .chain(api_max)
+                .min();
+        }
+        (evidence.windows, origin)
     }
 
     pub fn set_official_codex_ultra_models(&self, models: BTreeMap<String, Value>) {
-        *crate::poison::mutex(&self.provider_metadata.official_codex_ultra) = models;
+        self.set_official_codex_modes(models);
     }
 
-    pub(crate) fn official_codex_ultra_model(&self, model: &str) -> Option<Value> {
-        crate::poison::mutex(&self.provider_metadata.official_codex_ultra)
+    pub fn set_official_codex_modes(&self, models: BTreeMap<String, Value>) {
+        *crate::poison::mutex(&self.provider_metadata.official_codex_modes) = models;
+    }
+
+    pub(crate) fn official_codex_modes(&self, model: &str) -> Option<Value> {
+        crate::poison::mutex(&self.provider_metadata.official_codex_modes)
             .get(&crate::model_id_key(model))
             .cloned()
     }
@@ -117,15 +207,51 @@ impl GatewayRuntime {
         {
             return false;
         }
-        crate::poison::mutex(&self.provider_metadata.codex_manifests).insert(
+        let mut manifests = crate::poison::mutex(&self.provider_metadata.codex_manifests);
+        let clock_refusals = manifests
+            .get(candidate_id)
+            .filter(|old| {
+                old.authorization == authorization && old.account_context == account_context
+            })
+            .map(|old| old.clock_refusals.clone())
+            .unwrap_or_default();
+        manifests.insert(
             candidate_id.to_string(),
             CachedModelManifest {
-                manifest_payload,
+                manifest_payload: Arc::new(manifest_payload),
                 authorization: authorization.clone(),
                 account_context,
+                clock_refusals,
             },
         );
         true
+    }
+
+    /// Revalidate the owning account before using cached picker evidence.
+    /// A turn can inspect one card without copying the entire catalog or
+    /// holding the scheduler lock while scanning it.
+    pub(crate) fn current_codex_model_manifest(&self, candidate_id: &str) -> Option<Arc<Value>> {
+        let account = self.account_state.executors.get(candidate_id)?;
+        let plan = crate::poison::read(&account.subscription_plan_type);
+        let scheduler = self.lock_scheduler();
+        if !account.active.load(Ordering::Acquire) || scheduler.candidate(candidate_id).is_none() {
+            return None;
+        }
+        let mut manifests = crate::poison::mutex(&self.provider_metadata.codex_manifests);
+        let manifest = manifests.get(candidate_id)?;
+        let revision = manifest.authorization.token_revision();
+        let credential = revision.and_then(|revision| revision.guard());
+        let current = *plan == manifest.account_context.0
+            && account.image_bridge_revision.load(Ordering::Acquire) == manifest.account_context.1
+            && (revision.is_none() || credential.is_some())
+            && !matches!(manifest.authorization, AuthorizationIncarnation::Agent(expected)
+                if account.agent_identity_revision.load(Ordering::Acquire) != expected);
+        let result = current.then(|| Arc::clone(&manifest.manifest_payload));
+        drop(credential);
+        if !current {
+            manifests.remove(candidate_id);
+        }
+        result
     }
 
     pub(crate) fn stale_codex_model_manifests<'a>(
@@ -135,32 +261,21 @@ impl GatewayRuntime {
         candidate_ids
             .into_iter()
             .filter_map(|candidate_id| {
-                let account = self.account_state.executors.get(candidate_id)?;
-                let plan = crate::poison::read(&account.subscription_plan_type);
-                let scheduler = self.lock_scheduler();
-                if !account.active.load(Ordering::Acquire)
-                    || scheduler.candidate(candidate_id).is_none()
-                {
-                    return None;
-                }
-                let mut manifests = crate::poison::mutex(&self.provider_metadata.codex_manifests);
-                let manifest = manifests.get(candidate_id)?;
-                let revision = manifest.authorization.token_revision();
-                let credential = revision.and_then(|revision| revision.guard());
-                let current = *plan == manifest.account_context.0
-                    && account.image_bridge_revision.load(Ordering::Acquire)
-                        == manifest.account_context.1
-                    && (revision.is_none() || credential.is_some())
-                    && !matches!(manifest.authorization, AuthorizationIncarnation::Agent(expected)
-                        if account.agent_identity_revision.load(Ordering::Acquire) != expected);
-                let result =
-                    current.then(|| (candidate_id.to_string(), manifest.manifest_payload.clone()));
-                drop(credential);
-                if !current {
-                    manifests.remove(candidate_id);
-                }
-                result
+                let manifest = self.current_codex_model_manifest(candidate_id)?;
+                Some((candidate_id.to_string(), (*manifest).clone()))
             })
             .collect()
     }
+}
+
+#[test]
+fn siwc_clock_refusal_is_scoped_and_expires_without_a_probe() {
+    let account = ClockRefusals::default();
+    let pending = account.clone();
+    let now = Instant::now();
+    pending.record("gpt-test", now);
+    assert!(account.blocks("GPT-test", now));
+    assert!(!account.blocks("gpt-other", now));
+    assert!(!ClockRefusals::default().blocks("gpt-test", now));
+    assert!(!account.blocks("gpt-test", now + ClockRefusals::TTL));
 }

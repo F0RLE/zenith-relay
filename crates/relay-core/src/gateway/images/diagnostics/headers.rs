@@ -80,7 +80,7 @@ fn encoded_prefix(raw: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
-fn probe(bytes: &[u8]) -> (Option<&'static str>, Option<ImageDimensions>) {
+pub(in crate::gateway) fn probe(bytes: &[u8]) -> (Option<&'static str>, Option<ImageDimensions>) {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let size = (|| {
             if bytes.get(8..16)? != b"\0\0\0\rIHDR" {

@@ -16,10 +16,11 @@ pub(crate) struct CandidateLease {
     pub(super) hidden_models: Arc<RwLock<BTreeSet<String>>>,
     pub(super) availability: Arc<admission::AvailabilityEvents>,
     pub(super) candidate_id: String,
+    pub(super) siwc_text: bool,
     pub(super) candidate_permission_revision: u64,
     pub(super) member_key: String,
-    pub(super) principal_scope: Arc<RwLock<CandidateScope>>,
-    pub(super) principal_scope_revision: (Arc<AtomicU64>, u64),
+    pub(super) principal_access: Arc<KeyAccess>,
+    pub(super) principal_scope_revision: u64,
     pub(super) model: String,
     pub(super) allowed_protocols: Vec<WireApi>,
     /// A bound opaque continuation must still belong to this candidate when
@@ -49,21 +50,11 @@ pub(crate) struct CandidateLease {
 pub(super) struct DispatchedAttempt {
     token_revision: Option<TokenDispatchRevision>,
     siwc_peer_close: Option<SiwcPeerClose>,
+    pub(super) cache_read: Option<(u64, u32)>,
 }
 
-/// A close frame before the terminal event of this physical generation.
-#[derive(Clone, Default)]
-pub(super) struct SiwcPeerClose(Arc<AtomicBool>);
-
-impl SiwcPeerClose {
-    pub(super) fn observe(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn observed(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
+/// Only the classified pre-terminal close of this physical generation.
+pub(super) type SiwcPeerClose = Arc<std::sync::OnceLock<crate::usage::WebsocketStreamDetail>>;
 
 /// Blocks new reservations and pending final dispatches until dropped. An
 /// already started attempt is allowed to settle; no provider work is canceled.
@@ -73,12 +64,6 @@ pub struct ExecutionFence {
     pub(super) candidate_id: String,
     pub(super) epoch: u64,
     pub(super) released: AtomicBool,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum CandidateLeaseLane {
-    Text,
-    Image,
 }
 
 impl GatewayRuntime {
@@ -159,32 +144,23 @@ impl GatewayRuntime {
         Option<(String, u64)>,
         Option<crate::scheduler::ProviderBackoff>,
     ) {
-        let scheduler = self.lock_scheduler();
-        let (streak, circuit_deadline) = scheduler.circuit_state_for(candidate_id, model);
-        let cooldown = scheduler
-            .candidate(candidate_id)
-            .into_iter()
-            .flat_map(|candidate| &candidate.cooldowns)
-            .filter(|(scope, deadline)| {
-                (scope.as_str() == "*" || scope.eq_ignore_ascii_case(model)) && **deadline > now_ms
-            })
-            .map(|(scope, deadline)| (scope.clone(), *deadline))
-            .chain(
-                circuit_deadline
-                    .filter(|at| *at > now_ms)
-                    .map(|at| (model.to_owned(), at)),
-            )
-            // Equal circuit and mandatory deadlines still describe a global
-            // block when the provider scoped it to the whole member.
-            .max_by_key(|(scope, at)| (*at, scope == "*"));
-        let provider_backoff = scheduler.provider_backoff_for(candidate_id, model, now_ms);
-        (streak, cooldown, provider_backoff)
+        self.lock_scheduler()
+            .failure_state_for(candidate_id, model, now_ms)
     }
 }
 
 impl Drop for CandidateLease {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+impl ExecutionFence {
+    /// A host committed a grant-specific permission change outside the
+    /// scheduler (for example a catalog edit). Keep started attempts alive.
+    pub fn revoke_pending(&self) {
+        crate::poison::mutex(&self.scheduler)
+            .revoke_fenced_dispatch(&self.candidate_id, self.epoch);
     }
 }
 

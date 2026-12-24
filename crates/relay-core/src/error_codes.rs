@@ -1,5 +1,6 @@
 //! Stable Relay error identifiers. Domain modules own classification and recovery.
-//! Add a code here and document it in both localized Help references.
+//! Document codes in localized Help. Request failures also have a recovery
+//! group in usage/request-recovery.json, independent of automatic retry.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ErrorDefinition {
@@ -79,13 +80,11 @@ error_codes! {
     CLEANUP_INCOMPLETE => ("cleanup_incomplete", "cleanup_incomplete", None),
     CLIENT_API_NOT_ALLOWED => ("client_api_not_allowed", "client_api_not_allowed", None),
     CLIENT_CANCELLED => ("client_cancelled", "client_cancelled", None),
+    CLIENT_WEBSOCKET => ("client_websocket", "client_websocket", None),
     CODEX_BACKGROUND_BLOCKED_ACTIVITY_SUMMARY => ("codex_background_blocked_activity_summary", "codex_background_blocked_activity_summary", None),
     CODEX_BACKGROUND_BLOCKED_TASK_TITLE => ("codex_background_blocked_task_title", "codex_background_blocked_task_title", None),
     CODEX_BACKGROUND_BLOCKED_MEMORY_EXTRACTION => ("codex_background_blocked_memory_extraction", "codex_background_blocked_memory_extraction", Some((403, "memory extraction is disabled in Relay"))),
     CODEX_BACKGROUND_BLOCKED_MEMORY_CONSOLIDATION => ("codex_background_blocked_memory_consolidation", "codex_background_blocked_memory_consolidation", Some((403, "memory consolidation is disabled in Relay"))),
-    CONFIGURATION_PRESET_INVALID => ("configuration_preset_invalid", "configuration_preset_invalid", None),
-    CONFIGURATION_REFERENCE_MISSING => ("configuration_reference_missing", "configuration_reference_missing", None),
-    CONFIGURATION_REVISION_STALE => ("configuration_revision_stale", "configuration_revision_stale", None),
     CONFIGURATION_RUNTIME_FAILED => ("configuration_runtime_failed", "configuration_runtime_failed", None),
     CONFIGURATION_STORE_FAILED => ("configuration_store_failed", "configuration_store_failed", None),
     CONFLICT => ("conflict", "conflict", None),
@@ -250,6 +249,8 @@ error_codes! {
     REFRESH_TOKEN_INVALIDATED => ("refresh_token_invalidated", "refresh_token_invalidated", None),
     REFRESH_TOKEN_MISSING => ("refresh_token_missing", "refresh_token_missing", None),
     REFRESH_TOKEN_REUSED => ("refresh_token_reused", "refresh_token_reused", None),
+    RELAY_OUTCOME_PENDING => ("relay_outcome_pending", "relay_outcome_pending", Some((503, "The request may have run. Check its status and usage before resending."))),
+    RELAY_UPSTREAM_FAILED => ("relay_upstream_failed", "relay_upstream_failed", Some((503, "The response failed. Output may be partial. Check the result and usage before resending."))),
     REQUEST_TIMEOUT => ("request_timeout", "request_timeout", None),
     REQUEST_TOO_LARGE => ("request_too_large", "request_too_large", None),
     ROUTE_NOT_FOUND => ("route_not_found", "route_not_found", None),
@@ -315,6 +316,11 @@ error_codes! {
     SUBSCRIPTION_UNAUTHORIZED => ("subscription_unauthorized", "subscription_unauthorized", None),
     SUBSCRIPTION_UPSTREAM => ("subscription_upstream", "subscription_upstream", None),
     SYSTEM_KEY_MISSING => ("system_key_missing", "system_key_missing", None),
+    THREAD_ALREADY_CONTINUED => ("thread_already_continued", "thread_already_continued", None),
+    THREAD_CONTINUE_IN_FLIGHT => ("thread_continue_in_flight", "thread_continue_in_flight", None),
+    THREAD_FINGERPRINT_MISMATCH => ("thread_fingerprint_mismatch", "thread_fingerprint_mismatch", None),
+    THREAD_NOT_FOUND => ("thread_not_found", "thread_not_found", None),
+    THREAD_UNSUPPORTED_REQUEST => ("thread_unsupported_request", "thread_unsupported_request", None),
     TOKEN_AUTHORITY_FAILED => ("token_authority_failed", "token_authority_failed", None),
     TOKEN_COUNT_RESPONSE_INVALID => ("token_count_response_invalid", "token_count_response_invalid", None),
     TOKEN_COUNT_UNSUPPORTED => ("token_count_unsupported", "token_count_unsupported", None),
@@ -330,38 +336,48 @@ error_codes! {
     UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED => ("upstream_access_program_not_enabled", "access_program_not_enabled", Some((403, "requested access program is not enabled"))),
     UPSTREAM_ACCOUNT_DISABLED => ("upstream_account_disabled", "account_deactivated", Some((403, "upstream account is disabled"))),
     UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED => ("upstream_account_verification_required", "account_verification_required", Some((403, "upstream account verification is required"))),
-    UPSTREAM_BAD_GATEWAY => ("upstream_bad_gateway", "bad_gateway", Some((502, "upstream gateway failed"))),
+    UPSTREAM_BAD_GATEWAY => ("upstream_bad_gateway", "bad_gateway", Some((502, "The upstream gateway failed. Check the result and usage before resending."))),
+    UPSTREAM_BILLING_ERROR => ("upstream_billing_error", "billing_error", Some((402, "The provider reported a billing issue. Check billing and request status before resending."))),
     UPSTREAM_BODY => ("upstream_body", "upstream_body", None),
     UPSTREAM_CANCELLED => ("upstream_cancelled", "upstream_cancelled", None),
     UPSTREAM_CANDIDATE_REJECTED => ("upstream_candidate_rejected", "source_rejected", Some((503, "upstream source rejected this model request"))),
-    UPSTREAM_CONFLICT => ("upstream_conflict", "conflict", Some((409, "upstream request conflicted with current state"))),
+    UPSTREAM_CONFLICT => ("upstream_conflict", "conflict", Some((409, "The request conflicts with the current state. Check the original operation before resending."))),
     UPSTREAM_CONTENT_POLICY => ("upstream_content_policy", "content_policy_violation", Some((400, "upstream content policy rejected the request"))),
-    UPSTREAM_CONTEXT_TOO_LARGE => ("upstream_context_too_large", "context_too_large", Some((400, "request context exceeds the model limit"))),
+    UPSTREAM_CONTEXT_TOO_LARGE => ("upstream_context_too_large", "context_too_large", Some((400, "The request exceeds the model context limit. Shorten the history or reduce the output limit."))),
     UPSTREAM_EDGE_CHALLENGE => ("upstream_edge_challenge", "edge_security_challenge", Some((503, "upstream edge security challenged the request"))),
     UPSTREAM_ENCRYPTED_CONTENT_INVALID => ("upstream_encrypted_content_invalid", "invalid_encrypted_content", Some((400, "encrypted reasoning context is invalid"))),
     UPSTREAM_ERROR => ("upstream_error", "upstream_error", None),
     UPSTREAM_FAILURE => ("upstream_failure", "upstream_failure", None),
     UPSTREAM_FORBIDDEN => ("upstream_forbidden", "permission_denied", Some((403, "upstream access was forbidden"))),
-    UPSTREAM_GATEWAY_TIMEOUT => ("upstream_gateway_timeout", "gateway_timeout", Some((504, "upstream gateway timed out"))),
+    UPSTREAM_GATEWAY_TIMEOUT => ("upstream_gateway_timeout", "gateway_timeout", Some((504, "The upstream gateway timed out. Execution may continue. Check the result and usage before resending."))),
     UPSTREAM_INSTRUCTIONS_REQUIRED => ("upstream_instructions_required", "missing_required_parameter", Some((400, "upstream requires request instructions"))),
     UPSTREAM_INVALID_REQUEST => ("upstream_invalid_request", "invalid_request", Some((400, "upstream rejected the request"))),
     UPSTREAM_INVALID_WORKSPACE => ("upstream_invalid_workspace", "invalid_workspace_selected", Some((403, "selected upstream workspace is invalid; select a valid workspace or sign in again"))),
-    UPSTREAM_MODEL_CAPACITY => ("upstream_model_capacity", "model_at_capacity", Some((503, "upstream model is at capacity"))),
-    UPSTREAM_MODEL_NOT_FOUND => ("upstream_model_not_found", "model_not_found", Some((404, "upstream model is unavailable"))),
+    UPSTREAM_MODEL_CAPACITY => ("upstream_model_capacity", "model_at_capacity", Some((503, "The model is at capacity. Wait for capacity or choose another model."))),
+    UPSTREAM_MODEL_NOT_FOUND => ("upstream_model_not_found", "model_not_found", Some((404, "The model is unavailable. Check its ID and access in the source catalog."))),
     UPSTREAM_PROTOCOL_UNAVAILABLE => ("upstream_protocol_unavailable", "upstream_protocol_unavailable", None),
     UPSTREAM_MODEL_UNAVAILABLE => ("upstream_model_unavailable", "model_not_available", Some((503, "upstream model is temporarily unavailable"))),
     UPSTREAM_MODEL_UNSUPPORTED => ("upstream_model_unsupported", "model_not_supported", Some((406, "upstream does not support this model"))),
     UPSTREAM_NOT_FOUND => ("upstream_not_found", "not_found", Some((404, "upstream resource was not found"))),
-    UPSTREAM_OVERLOADED => ("upstream_overloaded", "server_is_overloaded", Some((503, "upstream service is overloaded"))),
+    UPSTREAM_OVERLOADED => ("upstream_overloaded", "server_is_overloaded", Some((503, "The upstream service is overloaded. Wait before making another request."))),
     UPSTREAM_PAYLOAD_TOO_LARGE => ("upstream_payload_too_large", "request_too_large", Some((413, "upstream rejected the request size"))),
-    UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND => ("upstream_previous_response_not_found", "previous_response_not_found", Some((400, "previous response is unavailable"))),
-    UPSTREAM_QUOTA_EXHAUSTED => ("upstream_quota_exhausted", "insufficient_quota", Some((429, "upstream usage quota is exhausted"))),
-    UPSTREAM_RATE_LIMITED => ("upstream_rate_limited", "rate_limit_exceeded", Some((429, "upstream rate limit was reached"))),
+    UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND => ("upstream_previous_response_not_found", "previous_response_not_found", Some((400, "The previous response is unavailable. Check the response ID or supply the full history."))),
+    UPSTREAM_INSUFFICIENT_BALANCE => ("upstream_insufficient_balance", "insufficient_balance", Some((402, "upstream payment is required; check the source balance and billing"))),
+    UPSTREAM_QUOTA_EXHAUSTED => ("upstream_quota_exhausted", "insufficient_quota", Some((429, "The source quota is exhausted. Check the plan and quota reset time."))),
+    UPSTREAM_KEY_SPEND_LIMIT => ("upstream_key_spend_limit", "api_key_spend_limit_exceeded", Some((429, "The source API key reached its spending limit. Check the key budget."))),
+    UPSTREAM_PROJECT_SPEND_LIMIT => ("upstream_project_spend_limit", "project_spend_limit_exceeded", Some((429, "The source project reached its spending limit. Check the project budget."))),
+    UPSTREAM_ORGANIZATION_SPEND_LIMIT => ("upstream_organization_spend_limit", "organization_spend_limit_exceeded", Some((429, "The source organization reached its spending limit. Check its budget."))),
+    UPSTREAM_ORGANIZATION_USAGE_LIMIT => ("upstream_organization_usage_limit", "organization_usage_limit_exceeded", Some((429, "The source organization reached its usage limit. Check the plan."))),
+    UPSTREAM_ENFORCED_SPEND_LIMIT => ("upstream_enforced_spend_limit", "enforced_spend_limit_reached", Some((429, "The source reached its monthly spending limit. Check the usage tier or wait for reset."))),
+    UPSTREAM_CONTRACT_SPEND_LIMIT => ("upstream_contract_spend_limit", "contract_spend_limit_reached", Some((429, "The source reached its contract spending limit. Check the contract budget."))),
+    UPSTREAM_DAILY_QUOTA => ("upstream_daily_quota", "daily_quota_exceeded", Some((429, "The daily quota is exhausted. Check the quota or wait for the daily reset."))),
+    UPSTREAM_PROVIDER_QUOTA => ("upstream_provider_quota", "quota_exceeded", Some((429, "A provider quota was reached. Check the quota and its reset time."))),
+    UPSTREAM_RATE_LIMITED => ("upstream_rate_limited", "rate_limit_exceeded", Some((429, "A request or rate limit was reached. Respect Retry-After if present."))),
     UPSTREAM_REFRESH_TOKEN_REUSED => ("upstream_refresh_token_reused", "upstream_refresh_token_reused", None),
     UPSTREAM_REGION_UNSUPPORTED => ("upstream_region_unsupported", "unsupported_country_region_territory", Some((403, "upstream rejected the request region"))),
-    UPSTREAM_REQUEST_TIMEOUT => ("upstream_request_timeout", "request_timeout", Some((408, "upstream request timed out"))),
+    UPSTREAM_REQUEST_TIMEOUT => ("upstream_request_timeout", "request_timeout", Some((408, "The provider reported a request timeout. Check the result and usage before resending."))),
     UPSTREAM_ROUTE_DEGRADED => ("upstream_route_degraded", "route_degraded", Some((404, "upstream served a different or internally degraded model"))),
-    UPSTREAM_SERVER_ERROR => ("upstream_server_error", "internal_server_error", Some((500, "upstream service failed"))),
+    UPSTREAM_SERVER_ERROR => ("upstream_server_error", "internal_server_error", Some((500, "The upstream service failed. Check the result and usage before resending."))),
     UPSTREAM_SIWC_NOT_ELIGIBLE => ("upstream_siwc_not_eligible", "subscription_sharing_user_not_eligible", Some((403, "ChatGPT subscription sharing is unavailable for this user, workspace, or policy"))),
     UPSTREAM_STATUS => ("upstream_status", "upstream_status", None),
     UPSTREAM_STREAM => ("upstream_stream", "upstream_stream", None),
@@ -375,8 +391,8 @@ error_codes! {
     UPSTREAM_TRANSPORT_REQUEST => ("upstream_transport_request", "upstream_transport_request", None),
     UPSTREAM_TRANSPORT_TIMEOUT => ("upstream_transport_timeout", "upstream_transport_timeout", None),
     UPSTREAM_TURN_RATE_LIMITED => ("upstream_turn_rate_limited", "turn_rate_limit_exceeded", Some((429, "upstream turn limit was reached; wait before continuing this conversation"))),
-    UPSTREAM_UNAUTHORIZED => ("upstream_unauthorized", "invalid_api_key", Some((401, "upstream authentication failed"))),
-    UPSTREAM_UNAVAILABLE => ("upstream_unavailable", "service_unavailable", Some((503, "upstream service is unavailable"))),
+    UPSTREAM_UNAUTHORIZED => ("upstream_unauthorized", "invalid_api_key", Some((401, "The provider rejected the source credentials. Check the source key or sign in again."))),
+    UPSTREAM_UNAVAILABLE => ("upstream_unavailable", "service_unavailable", Some((503, "The upstream service is unavailable. Check the original request before resending."))),
     UPSTREAM_UNSUPPORTED_REQUEST => ("upstream_unsupported_request", "unsupported_request", Some((400, "upstream does not support this request"))),
     UPSTREAM_USAGE_NOT_INCLUDED => ("upstream_usage_not_included", "usage_not_included", Some((403, "upstream account plan does not include this capability"))),
     UPSTREAM_WEBSOCKET => ("upstream_websocket", "upstream_websocket", None),
@@ -412,10 +428,64 @@ error_codes! {
     WAKE_UPSTREAM => ("wake_upstream", "wake_upstream", None),
     WEBSOCKET_CONNECTION_LIMIT => ("websocket_connection_limit_reached", "websocket_connection_limit_reached", None),
     WEBSOCKET_IDLE_TIMEOUT => ("websocket_idle_timeout", "websocket_idle_timeout", None),
+    WEBSOCKET_STREAM_LIMIT_REACHED => ("websocket_stream_limit_reached", "websocket_stream_limit_reached", None),
 }
 
 pub fn public_code(code: &str) -> &str {
     definition(code).map_or(code, |error| error.public_code)
+}
+
+pub(crate) fn is_billing_or_provider_limit(category: &str) -> bool {
+    matches!(
+        category,
+        UPSTREAM_BILLING_ERROR | UPSTREAM_INSUFFICIENT_BALANCE
+    ) || ProviderLimit::for_category(category).is_some()
+}
+
+/// A scoped limit is not evidence that a linked subscription is exhausted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProviderLimit {
+    Key,
+    Project,
+    Organization,
+    Usage,
+    Tier,
+    Contract,
+    Daily,
+    Quota,
+}
+
+impl ProviderLimit {
+    pub(crate) fn category(self) -> &'static str {
+        match self {
+            Self::Key => UPSTREAM_KEY_SPEND_LIMIT,
+            Self::Project => UPSTREAM_PROJECT_SPEND_LIMIT,
+            Self::Organization => UPSTREAM_ORGANIZATION_SPEND_LIMIT,
+            Self::Usage => UPSTREAM_ORGANIZATION_USAGE_LIMIT,
+            Self::Tier => UPSTREAM_ENFORCED_SPEND_LIMIT,
+            Self::Contract => UPSTREAM_CONTRACT_SPEND_LIMIT,
+            Self::Daily => UPSTREAM_DAILY_QUOTA,
+            Self::Quota => UPSTREAM_PROVIDER_QUOTA,
+        }
+    }
+
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "api_key_spend_limit_exceeded" => Self::Key,
+            "project_spend_limit_exceeded" => Self::Project,
+            "organization_spend_limit_exceeded" => Self::Organization,
+            "organization_usage_limit_exceeded" => Self::Usage,
+            "enforced_spend_limit_reached" => Self::Tier,
+            "contract_spend_limit_reached" => Self::Contract,
+            "daily_quota_exceeded" => Self::Daily,
+            "quota_exceeded" => Self::Quota,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn for_category(category: &str) -> Option<Self> {
+        Self::from_code(public_code(category))
+    }
 }
 
 pub fn public_type(status: u16, code: &str) -> &'static str {
@@ -424,6 +494,7 @@ pub fn public_type(status: u16, code: &str) -> &'static str {
     }
     match status {
         401 => "authentication_error",
+        402 => "billing_error",
         403 => "permission_error",
         429 => "rate_limit_error",
         500..=599 => "server_error",
@@ -432,11 +503,18 @@ pub fn public_type(status: u16, code: &str) -> &'static str {
 }
 
 pub fn upstream_message(code: &str) -> &'static str {
-    definition(code)
-        .and_then(|error| error.upstream)
-        .map_or("all eligible upstream sources failed", |(_, message)| {
-            message
-        })
+    match code {
+        UPSTREAM_BODY | UPSTREAM_ERROR => {
+            "Relay could not read a complete response. Check the result and usage before resending."
+        }
+        UPSTREAM_STREAM | UPSTREAM_WEBSOCKET_CLOSED => {
+            "The response was interrupted. Output may be partial. Check the result and usage before resending."
+        }
+        _ => definition(code).and_then(|error| error.upstream).map_or(
+            "Relay could not confirm the result. Check the request status and usage before resending.",
+            |(_, message)| message,
+        ),
+    }
 }
 
 pub fn upstream_status(code: &str) -> u16 {
@@ -456,6 +534,7 @@ mod tests {
         let guides = [
             include_str!("../../../docs/help/en/README.md"),
             include_str!("../../../docs/help/ru/README.md"),
+            include_str!("../../../docs/help/zh-CN/README.md"),
         ];
         for error in ALL {
             assert!(seen.insert(error.code), "duplicate code: {}", error.code);
@@ -489,6 +568,54 @@ mod tests {
     }
 
     #[test]
+    fn request_failures_have_one_recovery_group() {
+        use crate::usage::RequestRecovery;
+
+        assert_eq!(RequestRecovery::for_category("future_failure"), None);
+        let groups: std::collections::BTreeMap<&str, Vec<&str>> =
+            serde_json::from_str(include_str!("usage/request-recovery.json")).unwrap();
+        let mut covered = HashSet::new();
+        for (group, codes) in groups {
+            assert!(!codes.is_empty(), "empty recovery group: {group}");
+            for code in codes {
+                assert!(definition(code).is_some(), "unknown request code: {code}");
+                assert!(covered.insert(code), "ambiguous recovery: {code}");
+                let recovery = RequestRecovery::for_category(code).unwrap();
+                assert_eq!(serde_json::to_value(recovery).unwrap(), group, "{code}");
+            }
+        }
+        for error in ALL {
+            // Background task blocks have their own status, not a failed send.
+            if error.code.starts_with("codex_background_blocked_") {
+                continue;
+            }
+            if error.upstream.is_some()
+                || [
+                    "upstream_",
+                    "models_",
+                    "adapter_",
+                    "admission_",
+                    "stream_",
+                    "thread_",
+                    "websocket_",
+                    "image_",
+                    "token_count_",
+                    "request_",
+                    "http_",
+                ]
+                .iter()
+                .any(|prefix| error.code.starts_with(prefix))
+            {
+                assert!(
+                    covered.contains(error.code),
+                    "missing recovery: {}",
+                    error.code
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unknown_provider_errors_remain_unknown() {
         assert_eq!(definition("future_provider_failure"), None);
         assert_eq!(
@@ -496,6 +623,15 @@ mod tests {
             "future_provider_failure"
         );
         assert_eq!(upstream_status("future_provider_failure"), 502);
+        assert!(upstream_message("future_provider_failure").contains("could not confirm"));
+        assert!(upstream_message(UPSTREAM_STREAM).contains("partial"));
+        for code in [
+            UPSTREAM_BODY,
+            UPSTREAM_GATEWAY_TIMEOUT,
+            UPSTREAM_REQUEST_TIMEOUT,
+        ] {
+            assert!(upstream_message(code).contains("before resending"));
+        }
     }
 
     #[test]

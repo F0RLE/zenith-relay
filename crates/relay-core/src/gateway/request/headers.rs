@@ -1,3 +1,4 @@
+use crate::protocol::client_metadata::TURN_METADATA_HEADER;
 use crate::providers::chatgpt::valid_codex_client_version;
 use crate::runtime::DefaultServiceTier;
 use crate::transport::{is_connection_header, is_credential_header};
@@ -34,7 +35,7 @@ const FORWARDED_RESPONSES_HEADERS: &[&str] = &[
     "x-codex-installation-id",
     "x-codex-parent-thread-id",
     "x-codex-session-id",
-    "x-codex-turn-metadata",
+    TURN_METADATA_HEADER,
     "x-codex-turn-state",
     "x-codex-window-id",
     "x-oai-attestation",
@@ -63,9 +64,8 @@ const CODEX_VERSION_USER_AGENT_PREFIXES: &[&str] =
     &["codex desktop/", "codex-tui/", "codex_cli_rs/"];
 
 /// Identifies Relay-managed Codex or ChatGPT traffic without treating an
-/// ordinary OpenAI-compatible API call as a managed client request. The result
-/// controls only the local pool's speed policy; it is never forwarded
-/// upstream.
+/// ordinary OpenAI-compatible API call as a managed client request. This
+/// selects client conventions, not authentication or continuation ownership.
 pub(in crate::gateway) fn is_managed_codex_client(headers: &HeaderMap) -> bool {
     if headers
         .keys()
@@ -115,7 +115,7 @@ pub(in crate::gateway) fn forwarded_responses_headers(client_headers: &HeaderMap
                 | "thread-id"
                 | "x-codex-session-id"
                 | "x-codex-parent-thread-id"
-                | "x-codex-turn-metadata"
+                | TURN_METADATA_HEADER
                 | "x-codex-turn-state"
                 | "x-session-id"
         ) && client_headers.get_all(header_name).iter().count() != 1

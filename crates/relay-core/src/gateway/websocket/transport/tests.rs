@@ -3,6 +3,33 @@ use deflate::Offer::{Hosted, Siwc};
 use futures_util::SinkExt;
 
 #[test]
+fn observed_read_errors_use_the_same_bounded_categories_with_or_without_deflate() {
+    use WebsocketStreamDetail::*;
+    use std::io::{Error, ErrorKind};
+    for (kind, expected) in [
+        (ErrorKind::ConnectionReset, ReadReset),
+        (ErrorKind::ConnectionAborted, ReadAborted),
+        (ErrorKind::TimedOut, ReadTimeout),
+        (ErrorKind::UnexpectedEof, ReadEof),
+        (ErrorKind::Other, ReadIo),
+    ] {
+        let error = || Error::new(kind, "PRIVATE_TRANSPORT_TEXT");
+        assert_eq!(identity_error(error().into()), expected);
+        assert_eq!(deflate::read_error(error().into()), expected);
+    }
+    assert_eq!(
+        deflate::read_error(yawc::WebSocketError::FrameTooLarge),
+        ReadTooLarge
+    );
+    assert_eq!(
+        identity_error(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake.into()),
+        ReadEof
+    );
+    assert_eq!(WebsocketStreamDetail::close(1012), CloseRestart);
+    assert_eq!(WebsocketStreamDetail::close(4001), CloseOther);
+}
+
+#[test]
 fn frame_conversion_preserves_payloads_and_private_close_codes() {
     use tungstenite::Message as Frame;
     for message in [
@@ -275,6 +302,52 @@ async fn siwc_negotiates_deflate_for_large_frames_but_not_small_deltas() {
         assert_eq!(sent.content_encoding, Identity);
         assert_eq!(sent.body_bytes, small.len() as u64);
         assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Text(text) if text == "synthetic 😀 reply"));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn siwc_deflate_threshold_roundtrips_medium_tool_results_and_small_deltas() {
+    use crate::usage::RequestContentEncoding::{Identity, PerMessageDeflate};
+    let messages = [8191, 8192, 16_384, 32_768, 4096].map(|size| {
+        let prefix = r#"{"input":[{"type":"function_call_output","call_id":"synthetic","output":""#;
+        let suffix = r#""}]}"#;
+        let text = "synthetic tool result ".repeat(size / 20);
+        format!(
+            "{prefix}{}{suffix}",
+            &text[..size - prefix.len() - suffix.len()]
+        )
+    });
+    let expected = messages.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut socket = accept_deflate_peer(listener, Siwc, "permessage-deflate").await;
+        for message in expected {
+            assert_eq!(socket.next_frame().await.unwrap().as_str(), message);
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut socket = upgrade_siwc(reqwest::Client::new().get(format!("ws://{address}/ws")))
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        for message in messages {
+            let len = message.len() as u64;
+            let sent = socket.send_request(message).await.unwrap();
+            if len >= 8192 {
+                assert_eq!(sent.content_encoding, PerMessageDeflate);
+                assert!((1..len / 4).contains(&sent.body_bytes));
+            } else {
+                assert_eq!(sent.content_encoding, Identity);
+                assert_eq!(sent.body_bytes, len);
+            }
+            eprintln!("SIWC synthetic: {len} JSON bytes, {} sent", sent.body_bytes);
+        }
         peer.await.unwrap();
     })
     .await

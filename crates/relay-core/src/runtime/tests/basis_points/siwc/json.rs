@@ -84,14 +84,7 @@ async fn siwc_websocket_preserves_native_and_converted_client_modes() {
             assert!(usage[0].success);
             assert_eq!(usage[0].input_tokens, Some(41));
             assert_eq!(usage[0].output_tokens, Some(7));
-            let first_output = usage[0]
-                .ttft_ms
-                .expect("incremental WebSocket output arrival");
-            assert!(first_output <= usage[0].latency_ms);
-            assert_eq!(
-                usage[0].generation_ms,
-                Some(usage[0].latency_ms - first_output)
-            );
+            crate::gateway::test_support::assert_output_timing(&usage[0]);
             let transport = usage[0].routing.as_ref().unwrap().transport.as_ref();
             assert_eq!(transport.is_some(), debug);
             assert_eq!(

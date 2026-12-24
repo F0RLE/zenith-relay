@@ -1,6 +1,88 @@
 use super::*;
 
 #[test]
+fn payment_refusals_keep_their_cause_in_http_and_stream_errors() {
+    let category = error_codes::UPSTREAM_INSUFFICIENT_BALANCE;
+    for (status, body) in [
+        (
+            StatusCode::PAYMENT_REQUIRED,
+            serde_json::json!({"error":{"code":"admission_insufficient_balance"}}),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error":{"message":"Your credit balance is too low"}}),
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({"error":{"code":"insufficient_balance"}}),
+        ),
+    ] {
+        let failure =
+            AttemptFailure::status_with_body(status, Some(&serde_json::to_vec(&body).unwrap()));
+        assert_eq!(failure.category, category, "{body}");
+        assert_eq!(failure.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(failure.downstream_retry_advice(), Some(false));
+        assert!(retryable_failure(failure.status, category, false));
+        assert!(retryable_failure(status, category, false));
+        assert!(!retryable_recovery_wait(failure.status, category, false));
+        assert_eq!(
+            AttemptFailure::after_exhausted_attempts(true, Some(failure)).category,
+            category
+        );
+    }
+    let payload = serde_json::json!({"type":"response.failed","response":{"status":"failed","error":{"code":"insufficient_balance"}}});
+    let frame = format!("data: {payload}\n\n");
+    let terminal = crate::gateway::streaming::parse_sse_event(frame.as_bytes());
+    assert_eq!(terminal.error_category, Some(category));
+    assert_eq!(terminal.error_status, Some(StatusCode::PAYMENT_REQUIRED));
+    assert!(!terminal.semantic_output());
+    let failure = AttemptFailure::status_with_body(
+        StatusCode::TOO_MANY_REQUESTS,
+        Some(br#"{"error":{"code":"rate_limit_exceeded"}}"#),
+    );
+    assert_eq!(failure.category, error_codes::UPSTREAM_RATE_LIMITED);
+    assert_eq!(failure.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[test]
+fn a_billing_refusal_does_not_prove_the_balance_is_empty() {
+    let category = error_codes::UPSTREAM_BILLING_ERROR;
+    for body in [
+        None,
+        Some(br#"{"error":{"message":"Synthetic payment refusal"}}"#.as_slice()),
+        Some(br#"{"type":"error","error":{"type":"billing_error","message":"Check payment details"}}"#.as_slice()),
+        Some(br#"{"type":"error","error":{"type":"billing_error","details":{"error_code":"linked_organization_billing_unavailable"}}}"#.as_slice()),
+        Some(br#"{"error":{"type":"invalid_request_error","code":"billing_error","message":"account_disabled"}}"#.as_slice()),
+        Some(b"gateway: insufficient_balance"),
+        Some(br#"{"error":{"code":"billing_error","message":"not insufficient_balance"}}"#.as_slice()),
+    ] {
+        let failure = AttemptFailure::status_with_body(StatusCode::PAYMENT_REQUIRED, body);
+        assert_eq!(failure.category, category);
+        assert_eq!(failure.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(failure.downstream_retry_advice(), Some(false));
+        assert!(!failure.execution.is_pre_execution());
+        assert!(!retryable_failure(failure.status, category, false));
+        assert!(!retryable_recovery_wait(failure.status, category, false));
+    }
+    let frame = br#"data: {"type":"error","error":{"type":"billing_error","message":"Check payment details"}}
+
+"#;
+    let terminal = crate::gateway::streaming::parse_sse_event(frame);
+    assert_eq!(terminal.error_category, Some(category));
+    assert_eq!(terminal.error_status, Some(StatusCode::PAYMENT_REQUIRED));
+    let ambiguous = AttemptFailure::status_with_body(
+        StatusCode::BAD_GATEWAY,
+        Some(br#"{"error":{"type":"billing_error"}}"#),
+    );
+    assert_eq!(ambiguous.category, error_codes::UPSTREAM_BAD_GATEWAY);
+    assert!(!ambiguous.execution.is_pre_execution());
+}
+
+#[test]
 fn session_budget_is_structured_request_terminal_without_account_penalty() {
     let category = error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED;
     for body in [
@@ -128,7 +210,7 @@ fn capacity_exhaustion_is_model_scoped_in_json_and_stream_terminals() {
         Some(error_codes::UPSTREAM_MODEL_CAPACITY)
     );
     assert_eq!(terminal.error_status, Some(StatusCode::SERVICE_UNAVAILABLE));
-    assert!(!terminal.semantic_output);
+    assert!(!terminal.semantic_output());
     let quota = AttemptFailure::status_with_body(
         StatusCode::TOO_MANY_REQUESTS,
         Some(br#"{"error":{"code":"insufficient_quota","message":"model_capacity_exhausted"}}"#),

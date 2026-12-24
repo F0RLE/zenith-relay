@@ -1,7 +1,5 @@
 use super::super::continuation::{ContinuationOwnership, drop_materialized_previous_response_id};
-use super::super::errors::{
-    AttemptFailure, PreservedUpstreamError, responses_tool_call_links_rejected,
-};
+use super::super::errors::{AttemptFailure, PreservedUpstreamError, RejectionBody};
 use super::super::now_ms;
 use super::AttemptRepairs;
 use crate::error_codes;
@@ -117,14 +115,16 @@ impl ContinuationState {
     pub(super) fn repair_http_identifiers(
         &mut self,
         request: &mut Value,
-        upstream_error: &[u8],
+        upstream_error: &RejectionBody<'_>,
         allow_legacy_links: bool,
     ) -> bool {
         self.repairs.repair_legacy_tool_links(
             request,
-            || allow_legacy_links && responses_tool_call_links_rejected(upstream_error),
+            || allow_legacy_links && upstream_error.tool_rejection().links_rejected,
             &mut self.ownership,
-        ) || self.repairs.repair_item_ids(request, upstream_error)
+        ) || self
+            .repairs
+            .repair_item_ids(request, upstream_error.bytes())
     }
 
     pub(super) fn repair_encrypted_history(
@@ -221,6 +221,7 @@ mod tests {
     fn transport_handoff_retains_consumed_repairs_and_continuation_owner() {
         let repairs = AttemptRepairs {
             native_replay: true,
+            siwc_origin: Default::default(),
             function_item_id: true,
             custom_tool_item_id: true,
             tool_search_item_id: true,

@@ -48,6 +48,9 @@ struct AccessState {
     websocket_upgrade_reply: Mutex<Option<AccessReply>>,
     websocket_upgrade_delay: Mutex<Duration>,
     websocket_bodies: Mutex<Vec<Value>>,
+    websocket_close_after: Mutex<Option<String>>,
+    websocket_incomplete_close_code: Mutex<Option<u16>>,
+    websocket_closed: Notify,
     attachment_requests: AtomicUsize,
     attachment_file_id: Mutex<Option<String>>,
     attachment_failure: Mutex<Option<(StatusCode, HeaderMap)>>,
@@ -100,6 +103,9 @@ impl AccessServer {
             websocket_upgrade_reply: Mutex::new(None),
             websocket_upgrade_delay: Mutex::new(Duration::ZERO),
             websocket_bodies: Mutex::new(Vec::new()),
+            websocket_close_after: Mutex::new(None),
+            websocket_incomplete_close_code: Mutex::new(None),
+            websocket_closed: Notify::new(),
             attachment_requests: AtomicUsize::new(0),
             attachment_file_id: Mutex::new(None),
             attachment_failure: Mutex::new(None),
@@ -121,6 +127,7 @@ impl AccessServer {
         });
         let app = Router::new()
             .route("/responses/access", get(access))
+            .route("/models", get(codex_models))
             .route(
                 "/responses",
                 post(
@@ -155,6 +162,14 @@ impl AccessServer {
     fn reply_with(&self, status: StatusCode, body: Value) {
         *crate::poison::mutex(&self.state.reply) = AccessReply { status, body };
     }
+}
+
+async fn codex_models(State(state): State<Arc<AccessState>>) -> Response {
+    let reply = crate::poison::mutex(&state.reply);
+    if reply.body.get("models").is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (reply.status, Json(reply.body.clone())).into_response()
 }
 
 async fn attachment(State(state): State<Arc<AccessState>>) -> Response {
@@ -418,7 +433,7 @@ async fn runtime(server: &AccessServer) -> GatewayRuntime {
         .executors
         .get_mut("account-1")
         .unwrap();
-    account.oauth_client_kind = OAuthClientKind::ExcelBps;
+    account.transport = OAuthClientKind::ExcelBps.transport();
     account.basis_points_url = server.responses_url.clone();
     account
         .token_authority
@@ -634,12 +649,15 @@ async fn bps_plan_change_refreshes_access_without_disabling_the_account() {
     let key = runtime.authenticate_secret("local-secret").unwrap();
     let budget = SharedRequestBudget::for_incoming_request(3);
     let lease = runtime
-        .select_and_reserve_with_budget(
-            &key,
-            "gpt-test",
-            &[WireApi::Responses],
-            &HashSet::new(),
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key,
+                "gpt-test",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                None,
+            ),
+            None,
             crate::unix_time_ms(),
             &budget,
         )
@@ -759,7 +777,7 @@ async fn native_free_account_keeps_its_route_and_never_uses_bps_access() {
         .executors
         .get_mut("account-1")
         .unwrap()
-        .oauth_client_kind = OAuthClientKind::Codex;
+        .transport = OAuthClientKind::Codex.transport();
     runtime.update_account_subscription_plan("account-1", Some("free"));
     assert!(
         runtime

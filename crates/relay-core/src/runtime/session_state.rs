@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 /// policy-only updates keep this owner, while graph replacement creates a new one.
 #[derive(Default)]
 pub(super) struct RuntimeSessionState {
+    pub(super) retired: tokio::sync::Notify,
     pub(super) siwc_sockets: siwc_socket::SocketStore,
     pub(super) cache_context: cache_context::CacheContextStore,
     codex_turns: CodexTurnStateStore,
@@ -20,6 +21,7 @@ pub struct RuntimeContinuationStores {
     pub(in crate::runtime) adapters: Arc<Mutex<crate::AdapterContinuationStore>>,
     pub(in crate::runtime) native_responses: Arc<Mutex<NativeResponsesReplayStore>>,
     pub(in crate::runtime) routes: Arc<Mutex<crate::scheduler::AffinityCache>>,
+    pub(in crate::runtime) socket_observations: Arc<Mutex<siwc_socket::SessionObservations>>,
 }
 
 impl Default for RuntimeContinuationStores {
@@ -28,6 +30,7 @@ impl Default for RuntimeContinuationStores {
             agent_messages: Arc::default(),
             adapters: Arc::new(Mutex::new(crate::AdapterContinuationStore::default())),
             native_responses: Arc::new(Mutex::new(crate::NativeResponsesReplayStore::default())),
+            socket_observations: Arc::default(),
             routes: Arc::new(Mutex::new(crate::scheduler::AffinityCache::new(
                 4_096,
                 crate::RESPONSE_AFFINITY_TTL_MS,
@@ -74,7 +77,7 @@ impl RuntimeContinuationStores {
 
     /// Read already-accounted byte counts without cloning or serializing history.
     /// A busy store stays unavailable and is never pruned by a measurement.
-    pub fn memory_diagnostics(&self) -> Vec<crate::gateway::CacheMemoryDiagnostics> {
+    pub fn memory_diagnostics(&self) -> Vec<crate::diagnostics::CacheMemoryDiagnostics> {
         [
             (
                 "adapter_continuations",
@@ -92,7 +95,7 @@ impl RuntimeContinuationStores {
             ),
         ]
         .into_iter()
-        .map(|(key, usage)| crate::gateway::CacheMemoryDiagnostics {
+        .map(|(key, usage)| crate::diagnostics::CacheMemoryDiagnostics {
             key,
             entries: usage.map(|value| value.0),
             bytes: usage.map(|value| value.1),

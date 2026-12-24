@@ -1,7 +1,8 @@
 use super::SentPayload;
-use crate::usage::RequestContentEncoding;
+use crate::transport::websocket::{DeflateMessage, read_deflate_extension};
+use crate::usage::{RequestContentEncoding, WebsocketStreamDetail};
 use futures_util::{Sink, SinkExt, Stream};
-use reqwest::header::{HeaderMap, HeaderValue, SEC_WEBSOCKET_EXTENSIONS};
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest_websocket::Message;
 use std::{
     pin::Pin,
@@ -15,9 +16,6 @@ use yawc::{
 
 mod meter;
 
-const EXTENSION: &str = "permessage-deflate";
-const CLIENT_NO_TAKEOVER: &str = "client_no_context_takeover";
-const SERVER_NO_TAKEOVER: &str = "server_no_context_takeover";
 // Let the server keep its dictionary. Requesting server_no_context_takeover
 // would require the peer to echo it to accept this offer (RFC 7692 §7.1.1.1).
 const CLIENT_NO_TAKEOVER_OFFER: &str = "permessage-deflate; client_no_context_takeover";
@@ -43,7 +41,7 @@ impl Offer {
 
     fn threshold(self) -> usize {
         match self {
-            Self::Siwc => 64 * 1024,
+            Self::Siwc => 8 * 1024,
             Self::Hosted => HOSTED_COMPRESSION_THRESHOLD,
         }
     }
@@ -53,50 +51,11 @@ pub(super) fn accepted(
     headers: &HeaderMap,
     offer: Option<Offer>,
 ) -> Result<Option<(Offer, &'static str)>, ()> {
-    fn trim(value: &str) -> &str {
-        value.trim_matches([' ', '\t'])
-    }
-    fn valid_window(value: &str) -> bool {
-        let value = trim(value);
-        let value = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .unwrap_or(value);
-        matches!(value, "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15")
-    }
-    let all = headers.get_all(SEC_WEBSOCKET_EXTENSIONS);
-    let mut headers = all.iter();
-    let Some(extension) = headers.next() else {
+    let Some(extension) = read_deflate_extension(headers, DeflateMessage::ServerReply)? else {
         return Ok(None);
     };
     let offer = offer.ok_or(())?;
-    if headers.next().is_some() {
-        return Err(());
-    }
-    let extension = extension.to_str().map_err(|_| ())?;
-    let mut params = extension.split(';');
-    if params.next().map(trim) != Some(EXTENSION) {
-        return Err(());
-    }
-    let mut client = false;
-    let mut server = false;
-    let mut server_window = false;
-    for param in params {
-        // A smaller server window requires no change to our 32 KiB decoder.
-        // The peer cannot select a client window we did not offer.
-        let param = trim(param);
-        let seen = match param.split_once('=') {
-            None if param == CLIENT_NO_TAKEOVER => &mut client,
-            None if param == SERVER_NO_TAKEOVER => &mut server,
-            Some((key, value)) if trim(key) == "server_max_window_bits" && valid_window(value) => {
-                &mut server_window
-            }
-            _ => return Err(()),
-        };
-        if std::mem::replace(seen, true) {
-            return Err(());
-        }
-    }
+    let server = extension.server_no_context_takeover;
     if matches!(offer, Offer::Hosted) && !server {
         return Err(());
     }
@@ -168,13 +127,13 @@ impl Socket {
 }
 
 impl Stream for Socket {
-    type Item = Result<Message, ()>;
+    type Item = Result<Message, WebsocketStreamDetail>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Poll::Ready(match ready!(self.inner.poll_next_frame(cx)) {
             Ok(frame) => Some(receive(frame)),
             Err(WebSocketError::ConnectionClosed) => None,
-            Err(_) => Some(Err(())),
+            Err(error) => Some(Err(read_error(error))),
         })
     }
 }
@@ -208,9 +167,24 @@ impl Sink<Message> for Socket {
     }
 }
 
-fn receive(frame: Frame) -> Result<Message, ()> {
+pub(super) fn read_error(error: WebSocketError) -> WebsocketStreamDetail {
+    match error {
+        WebSocketError::IoError(error) => super::read_io(error.kind()),
+        WebSocketError::InvalidUTF8 => WebsocketStreamDetail::ReadEncoding,
+        WebSocketError::FragmentTimeout => WebsocketStreamDetail::ReadTimeout,
+        WebSocketError::FrameTooLarge => WebsocketStreamDetail::ReadTooLarge,
+        error if error.is_protocol_error() => WebsocketStreamDetail::ReadProtocol,
+        _ => WebsocketStreamDetail::ReadOther,
+    }
+}
+
+fn receive(frame: Frame) -> Result<Message, WebsocketStreamDetail> {
     Ok(match frame.opcode() {
-        OpCode::Text => Message::Text(std::str::from_utf8(frame.payload()).map_err(|_| ())?.into()),
+        OpCode::Text => Message::Text(
+            std::str::from_utf8(frame.payload())
+                .map_err(|_| WebsocketStreamDetail::ReadEncoding)?
+                .into(),
+        ),
         OpCode::Binary => Message::Binary(frame.into_payload()),
         OpCode::Ping => Message::Ping(frame.into_payload()),
         OpCode::Pong => Message::Pong(frame.into_payload()),
@@ -220,10 +194,10 @@ fn receive(frame: Frame) -> Result<Message, ()> {
                 .map_or_else(Default::default, |code| u16::from(code).into()),
             reason: frame
                 .close_reason()
-                .map_err(|_| ())?
+                .map_err(|_| WebsocketStreamDetail::ReadEncoding)?
                 .unwrap_or_default()
                 .into(),
         },
-        OpCode::Continuation => return Err(()),
+        OpCode::Continuation => return Err(WebsocketStreamDetail::ReadProtocol),
     })
 }

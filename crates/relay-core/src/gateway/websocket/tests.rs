@@ -1,8 +1,8 @@
 use super::events::websocket_retry_headers;
 use super::{
     ClientRequest, GatewayFailure, RELAY_ERROR_ORIGIN_HEADER, RELAY_UPSTREAM_ORIGIN_HEADER,
-    TerminalOutcome, WEBSOCKET_PROTOCOLS, event_terminal, fallback_event_message,
-    fallback_response_origin, incomplete_requires_cooldown, semantic_output_payload,
+    TerminalOutcome, WEBSOCKET_PROTOCOLS, fallback_event_message, fallback_response_origin,
+    incomplete_requires_cooldown, visible_output_payload,
 };
 use crate::{
     ErrorOrigin, GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, ProviderSource,
@@ -59,7 +59,7 @@ fn degraded_route_policy_projects_the_same_error_for_http_and_websocket() {
                 (
                     StatusCode::NOT_FOUND,
                     UPSTREAM_MODEL_NOT_FOUND,
-                    "upstream model is unavailable",
+                    "The model is unavailable. Check its ID and access in the source catalog.",
                 )
             }
         );

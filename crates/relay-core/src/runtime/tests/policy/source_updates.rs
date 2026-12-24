@@ -2,13 +2,92 @@ use super::*;
 
 fn policy(priority: i32) -> RuntimeCandidatePolicy {
     RuntimeCandidatePolicy {
-        enabled: true,
-        draining: false,
         priority,
-        weight: 1,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
+        ..Default::default()
     }
+}
+
+#[test]
+fn startup_and_live_source_policies_produce_the_same_candidate() {
+    let policy = RuntimeCandidatePolicy {
+        enabled: false,
+        draining: true,
+        weight: 3,
+        allowed_models: vec![" MODEL-A ".into(), "model-a".into()],
+        excluded_models: vec![" model-b ".into()],
+        ..policy(7)
+    };
+    let delay = crate::MAX_SOURCE_RECOVERY_DELAY_SECONDS;
+    let original = RuntimeSource::unrestricted(source(
+        "source-1",
+        "synthetic-upstream",
+        &["model-a", "model-b"],
+    ));
+    let build = |candidate| {
+        GatewayRuntime::from_pool(
+            vec![
+                candidate,
+                RuntimeSource::unrestricted(source("fallback", "synthetic-fallback", &["model-a"])),
+            ],
+            vec![RuntimeLocalKey::unrestricted(key(
+                "key-1",
+                "synthetic-local",
+            ))],
+            GatewayRuntimeOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap()
+    };
+    let startup = build(RuntimeSource {
+        policy: policy.clone(),
+        recovery_delay_seconds: delay,
+        ..original.clone()
+    });
+    let live = build(original);
+    assert!(live.update_source_policy("source-1", policy.clone(), delay));
+
+    let snapshot = |runtime: &GatewayRuntime| {
+        runtime
+            .lock_scheduler()
+            .candidate("source-1")
+            .unwrap()
+            .clone()
+    };
+    let candidate = snapshot(&startup);
+    assert_eq!(snapshot(&live), candidate);
+    assert!(!candidate.enabled && candidate.draining);
+    assert_eq!((candidate.priority, candidate.weight), (7, 3));
+    assert!(candidate.model_rules.allows("model-a"));
+    assert!(!candidate.model_rules.allows("MODEL-B"));
+    for runtime in [&startup, &live] {
+        assert_eq!(
+            runtime.source_recovery_delay_ms("source-1"),
+            Some(86_400_000)
+        );
+    }
+    assert!(live.update_source_policy("source-1", policy, 0));
+    assert_eq!(live.source_recovery_delay_ms("source-1"), None);
+}
+
+#[test]
+fn source_configuration_checks_provider_fields_before_member_weight_and_delay() {
+    let mut invalid =
+        RuntimeSource::unrestricted(source("source-1", "synthetic-key", &["model-a"]));
+    invalid.source.name.clear();
+    invalid.policy.weight = 0;
+    invalid.recovery_delay_seconds = u64::MAX;
+    let error_is = |source: RuntimeSource, expected| {
+        assert!(matches!(
+            source.prepare(None),
+            Err(RuntimeSourcePrepareError::Configuration(Error::Validation(message)))
+                if message == expected
+        ));
+    };
+    error_is(invalid.clone(), "source name must not be empty");
+    invalid.source.name = "source-1".into();
+    error_is(invalid.clone(), "source weight must be at least one");
+    invalid.policy.weight = 1;
+    error_is(invalid, "source recovery delay must not exceed 24 hours");
 }
 
 #[test]
@@ -90,26 +169,40 @@ fn rejected_source_batch_preserves_routing_and_recovery_configuration() {
     )
     .unwrap();
     assert!(runtime.update_source_policy("source-1", policy(1), 1));
+    let first = RuntimeSourcePolicyUpdate {
+        source_id: "source-1".into(),
+        policy: policy(2),
+        recovery_delay_seconds: 2,
+    };
+    let second = RuntimeSourcePolicyUpdate {
+        source_id: "removed-source".into(),
+        policy: policy(3),
+        recovery_delay_seconds: 3,
+    };
+    let assert_batch_rejected = |invalid| {
+        assert!(!runtime.update_source_policies(&[first.clone(), invalid]));
+        assert_eq!(
+            runtime
+                .lock_scheduler()
+                .candidate("source-1")
+                .unwrap()
+                .priority,
+            1
+        );
+        assert_eq!(runtime.source_recovery_delay_ms("source-1"), Some(1_000));
+    };
+    assert_batch_rejected(RuntimeSourcePolicyUpdate {
+        policy: RuntimeCandidatePolicy {
+            weight: 0,
+            ..policy(3)
+        },
+        ..second.clone()
+    });
+    assert_batch_rejected(RuntimeSourcePolicyUpdate {
+        recovery_delay_seconds: crate::MAX_SOURCE_RECOVERY_DELAY_SECONDS + 1,
+        ..second.clone()
+    });
+    assert_batch_rejected(first.clone());
     assert!(runtime.remove_candidate("removed-source"));
-    assert!(!runtime.update_source_policies(&[
-        RuntimeSourcePolicyUpdate {
-            source_id: "source-1".into(),
-            policy: policy(2),
-            recovery_delay_seconds: 2
-        },
-        RuntimeSourcePolicyUpdate {
-            source_id: "removed-source".into(),
-            policy: policy(3),
-            recovery_delay_seconds: 3
-        },
-    ]));
-    assert_eq!(
-        runtime
-            .lock_scheduler()
-            .candidate("source-1")
-            .unwrap()
-            .priority,
-        1
-    );
-    assert_eq!(runtime.source_recovery_delay_ms("source-1"), Some(1_000));
+    assert_batch_rejected(second);
 }

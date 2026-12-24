@@ -11,6 +11,7 @@ use serde::{
 use serde_json::{Value, value::RawValue};
 
 mod headers;
+pub(in crate::gateway) use headers::probe as image_header;
 #[cfg(test)]
 mod tests;
 

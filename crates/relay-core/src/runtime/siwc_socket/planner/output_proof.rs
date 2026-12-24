@@ -118,16 +118,7 @@ impl OutputProof {
         let omittable_created_by =
             value.get("created_by").is_some() && replay.get("created_by").is_none();
         let omittable_metadata = value.get(METADATA).is_some() && replay.get(METADATA).is_none();
-        let kind = match value.get("type").and_then(Value::as_str) {
-            Some("message") => SocketReplayItemKind::Message,
-            Some("reasoning") => SocketReplayItemKind::Reasoning,
-            Some("function_call") => SocketReplayItemKind::FunctionCall,
-            Some("custom_tool_call") => SocketReplayItemKind::CustomToolCall,
-            Some("web_search_call") => SocketReplayItemKind::WebSearchCall,
-            Some("tool_search_call") => SocketReplayItemKind::ToolSearchCall,
-            Some("tool_search_output") => SocketReplayItemKind::ToolSearchOutput,
-            _ => SocketReplayItemKind::Other,
-        };
+        let kind = replay.kind_label();
         let fields = std::array::from_fn(|index| replay.get(FIELDS[index].0).map(fingerprint));
         let mut unknown = BTreeMap::new();
         let mut unknown_count = 0;

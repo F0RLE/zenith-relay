@@ -21,10 +21,28 @@ pub fn is_link_or_reparse_point(metadata: &Metadata) -> bool {
 
 /// Open without following the final path component. Validate the opened handle.
 pub fn open(path: &Path, max_bytes: u64) -> io::Result<(File, Metadata)> {
+    open_with(path, max_bytes, OpenOptions::new())
+}
+
+/// Keep the returned handle alive through process creation. This does not
+/// protect parent directories; the caller must authorize the installation.
+#[cfg(windows)]
+pub fn open_pinned(path: &Path, max_bytes: u64) -> io::Result<(File, Metadata)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut options = OpenOptions::new();
+    options.share_mode(FILE_SHARE_READ);
+    open_with(path, max_bytes, options)
+}
+
+fn open_with(
+    path: &Path,
+    max_bytes: u64,
+    mut options: OpenOptions,
+) -> io::Result<(File, Metadata)> {
     // Reject special nodes before opening, without trusting preflight metadata
     // for the handle's type, size, or permissions.
     validate(&fs::symlink_metadata(path)?, max_bytes)?;
-    let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
@@ -53,6 +71,15 @@ pub fn read_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         bounded_read::Error::Io(error) => error,
     })?;
     Ok(bytes)
+}
+
+/// A missing file is absent; an unreadable, oversized, or nonregular file is an error.
+pub fn read_optional_bytes(path: &Path, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+    match read_bytes(path, max_bytes) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn validate(metadata: &Metadata, max_bytes: u64) -> io::Result<()> {
@@ -84,14 +111,17 @@ mod tests {
             read_bytes(&path, 4).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        assert_eq!(read_optional_bytes(&path, 4).unwrap(), None);
+        fs::write(&path, []).unwrap();
+        assert_eq!(read_optional_bytes(&path, 0).unwrap(), Some(Vec::new()));
         fs::write(&path, b"null").unwrap();
         assert_eq!(read_bytes(&path, 4).unwrap(), b"null");
         assert_eq!(
-            read_bytes(&path, 3).unwrap_err().kind(),
+            read_optional_bytes(&path, 3).unwrap_err().kind(),
             io::ErrorKind::FileTooLarge
         );
         assert_eq!(
-            open(&root, 4).unwrap_err().kind(),
+            read_optional_bytes(&root, 4).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         fs::remove_file(path).unwrap();

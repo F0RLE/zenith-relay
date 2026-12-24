@@ -1,8 +1,10 @@
 use super::super::super::request::GROK_CACHE_HEADER;
 use super::super::basis_points::discovery::execution::DiscoveryRun;
+use super::super::basis_points::discovery::native::{CatalogRequest, PreparedDiscovery};
 use super::super::basis_points::dispatch::{
     InitialDispatchContext, PreparedDispatch, prepare_initial_dispatch,
 };
+use super::super::basis_points::structured_output::requires_buffering;
 use super::super::dispatch::{TextDispatch, TextPreparation};
 use super::super::rejection::adapter_error_response_for_origin;
 use super::super::state::RetryState;
@@ -43,9 +45,10 @@ pub(super) struct RequestDispatchInput<'a> {
     pub(super) adapter_request: &'a mut PreparedAdapterRequest,
     pub(super) request_body: Option<Vec<u8>>,
     pub(super) reasoning_effort: &'a ReasoningEffortDiagnostics,
+    pub(super) tool_policy: &'a RequestToolPolicy,
     pub(super) tool_use: &'a mut ToolUseDiagnostics,
     pub(super) basis_points_request: Option<&'a super::super::basis_points::PreparedClientRequest>,
-    pub(super) siwc_catalog_request: Option<&'a Value>,
+    pub(super) siwc_catalog_request: Option<CatalogRequest>,
     pub(super) request_id: &'a str,
     pub(super) requested_model: &'a str,
     pub(super) forwarded_headers: &'a HeaderMap,
@@ -74,6 +77,7 @@ pub(super) async fn dispatch_request_attempt(
         adapter_request,
         request_body,
         reasoning_effort,
+        tool_policy,
         tool_use,
         basis_points_request,
         siwc_catalog_request,
@@ -87,6 +91,7 @@ pub(super) async fn dispatch_request_attempt(
         budget.mark_image_generation();
     }
     let mut body_preparation = TextPreparation::new(preparation_started, &mut preparation);
+    let mut siwc_catalog_stream = false;
     let (request_body, discovery_body, discovery_session, attachment_owner) =
         if let Some(original) = basis_points_request {
             match prepare_initial_dispatch(
@@ -121,16 +126,14 @@ pub(super) async fn dispatch_request_attempt(
                 }
             }
         } else if let Some(original) = siwc_catalog_request {
-            let super::super::basis_points::discovery::native::PreparedDiscovery {
-                mut body,
-                session,
-                relay_prefix_items,
-            } = match super::super::basis_points::discovery::native::prepare_dispatch(
-                original,
-                adapter_request.upstream_body(),
-                budget,
-                tool_use,
-            ) {
+            let (
+                client_stream,
+                PreparedDiscovery {
+                    mut body,
+                    session,
+                    relay_prefix_items,
+                },
+            ) = match original.prepare_dispatch(adapter_request.upstream_body(), budget, tool_use) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     return RequestDispatch::Respond(adapter_error_response_for_origin(
@@ -140,13 +143,15 @@ pub(super) async fn dispatch_request_attempt(
                     ));
                 }
             };
+            siwc_catalog_stream = client_stream;
             route.cache_context_relay_prefix = 0..relay_prefix_items;
-            if let Some(observation) = route.cache_context_observation.clone() {
-                runtime.observe_cache_context(&observation, &mut route, &mut body);
-            }
             body_preparation.finish_catalog();
+            let cache_context_started = body_preparation.start_phase();
+            tool_policy.observe_cache_context(runtime, &mut route, &mut body);
+            body_preparation.diagnostics.cache_context_ms =
+                cache_context_started.map(|start| start.elapsed().as_millis() as u64);
             let encoded = body_preparation.encode_body(&body, |body| {
-                tool_use.capture_upstream_context(body);
+                tool_use.capture_forwarded_catalog(body);
             });
             (encoded, Some(body), session, None)
         } else {
@@ -168,13 +173,11 @@ pub(super) async fn dispatch_request_attempt(
     let request_client = runtime.request_client(&route.candidate_id);
     let mut upstream_url = route.upstream_url.clone();
     if let Some(thread) = &route.message_thread {
-        if thread.previous().is_some_and(|reference| {
-            runtime
-                .message_thread_owner(reference, now_ms())
-                .is_none_or(|owner| !runtime.message_thread_route_matches(&route, &owner))
-        }) {
+        if let Some(reference) = thread.previous()
+            && let Err(error) = runtime.recheck_message_thread(&route, reference, now_ms())
+        {
             return RequestDispatch::Respond(adapter_error_response_for_origin(
-                AdapterError::message_thread_unavailable(true),
+                error,
                 selected_error_origin,
                 Some(request_id),
             ));
@@ -194,6 +197,10 @@ pub(super) async fn dispatch_request_attempt(
             continue;
         }
         upstream_headers.insert(name.clone(), header_value.clone());
+    }
+    if crate::providers::claude::is_messages_endpoint(&route.upstream_url) {
+        crate::providers::claude::Generation::from_body(adapter_request.upstream_body())
+            .apply(&mut upstream_headers);
     }
     apply_provider_cache_header(
         &mut upstream_headers,
@@ -286,17 +293,20 @@ pub(super) async fn dispatch_request_attempt(
                 )
                 .await;
             }
-            if let (Some(original), Some(body)) = (
-                basis_points_request
-                    .map(|request| &**request)
-                    .or(siwc_catalog_request),
-                discovery_body,
-            ) {
+            if let Some(body) = discovery_body {
+                let allow_streaming = stream
+                    && basis_points_request.map_or(siwc_catalog_stream, |request| {
+                        request["stream"] == true && !requires_buffering(request)
+                    });
                 match super::super::basis_points::discovery::resolve(
                     upstream,
-                    original,
                     Cow::Owned(body),
-                    dispatch.discovery_execution(discovery_session, stream, &mut route, tool_use),
+                    dispatch.discovery_execution(
+                        discovery_session,
+                        allow_streaming,
+                        &mut route,
+                        tool_use,
+                    ),
                 )
                 .await
                 {

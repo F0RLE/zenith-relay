@@ -28,9 +28,9 @@ impl GatewayRuntime {
         };
         let mut inventory = crate::poison::write(&account.model_inventory);
         let changed = models.is_some_and(|models| inventory.replace(models));
-        let catalog = AccountPoolCatalog::new(
+        let catalog = AccountPoolCatalog::for_transport(
             &inventory.configured_models,
-            account.oauth_client_kind,
+            account.transport(),
             plan.as_deref(),
             !account.images_only,
         );

@@ -1,9 +1,8 @@
 use crate::catalog::context_policy::ModelContextPolicy;
+use crate::catalog::normalize_model_policy_map;
 use crate::model_metadata::ModelMetadataCatalogHandle;
 use crate::protocol::ClientWireApi;
-use crate::{
-    LocalGatewayKey, ProviderSource, SourceProtocolBinding, is_valid_model_id, model_id_key,
-};
+use crate::{LocalGatewayKey, ProviderSource, SourceProtocolBinding};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,8 +18,8 @@ pub struct RuntimeActivitySnapshot {
     pub runtime_id: u64,
     pub revision: u64,
     pub candidate_id: String,
-    /// Physical refresh member; a source may have several protocol candidates.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// Physical owner captured with the reservation, including its member kind.
+    #[serde(default)]
     pub member_key: String,
     pub in_flight: u32,
     pub active_request_count: u32,
@@ -35,13 +34,8 @@ pub struct RuntimeSource {
     /// fall back to the source-wide `wire_api` when evidence is absent.
     pub protocol_bindings: Vec<SourceProtocolBinding>,
     pub protocol_config: crate::SourceProtocolConfig,
-    pub enabled: bool,
-    pub draining: bool,
-    pub priority: i32,
-    pub weight: u32,
+    pub policy: RuntimeCandidatePolicy,
     pub recovery_delay_seconds: u64,
-    pub allowed_models: Vec<String>,
-    pub excluded_models: Vec<String>,
     pub last_used_at_ms: Option<u64>,
 }
 
@@ -54,19 +48,14 @@ impl RuntimeSource {
                 &source.models,
             )],
             source,
-            enabled: true,
-            draining: false,
-            priority: 0,
-            weight: 1,
+            policy: RuntimeCandidatePolicy::default(),
             recovery_delay_seconds: 0,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
             last_used_at_ms: None,
         }
     }
 }
 
-/// Mutable routing policy for an already configured candidate.
+/// Routing policy shared by initial configuration and live candidate edits.
 ///
 /// It deliberately excludes connection details and the configured model
 /// routes. Source routes and connection changes require a new runtime;
@@ -79,6 +68,19 @@ pub struct RuntimeCandidatePolicy {
     pub weight: u32,
     pub allowed_models: Vec<String>,
     pub excluded_models: Vec<String>,
+}
+
+impl Default for RuntimeCandidatePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            draining: false,
+            priority: 0,
+            weight: 1,
+            allowed_models: Vec::new(),
+            excluded_models: Vec::new(),
+        }
+    }
 }
 
 /// Account or API-source fields that control dispatch and catalog visibility.
@@ -222,15 +224,11 @@ pub enum DefaultServiceTier {
 pub fn normalize_model_service_tier_overrides(
     overrides: BTreeMap<String, DefaultServiceTier>,
 ) -> std::result::Result<BTreeMap<String, DefaultServiceTier>, &'static str> {
-    let mut normalized = BTreeMap::new();
-    for (model_id, tier) in overrides {
-        let model_id = model_id.trim();
-        if !is_valid_model_id(model_id) {
-            return Err("model service tier override has an invalid model id");
-        }
-        normalized.insert(model_id_key(model_id), tier);
-    }
-    Ok(normalized)
+    normalize_model_policy_map(
+        overrides,
+        "model service tier override has an invalid model id",
+        Ok,
+    )
 }
 
 impl DefaultServiceTier {
@@ -328,8 +326,108 @@ pub trait ResponseAffinityStore: Send + Sync {
         now_ms: u64,
     ) -> std::result::Result<Option<ResponseAffinityBinding>, String>;
     fn upsert(&self, binding: &ResponseAffinityBinding) -> std::result::Result<(), String>;
+    fn upsert_timed(
+        &self,
+        binding: &ResponseAffinityBinding,
+    ) -> std::result::Result<Option<std::time::Duration>, String> {
+        self.upsert(binding).map(|()| None)
+    }
+    fn upsert_observed(
+        &self,
+        binding: &ResponseAffinityBinding,
+        _phases: &mut Option<crate::usage::AffinityBatchTiming>,
+    ) -> std::result::Result<Option<std::time::Duration>, String> {
+        self.upsert_timed(binding)
+    }
+    /// Opt in only when a failed batch leaves no partially applied writes.
+    fn atomic_batches(&self) -> bool {
+        false
+    }
+    /// Return the connection wait when the store can measure it separately.
+    fn upsert_batch(
+        &self,
+        bindings: &[ResponseAffinityBinding],
+    ) -> std::result::Result<Option<std::time::Duration>, String> {
+        let mut result = Ok(None);
+        for binding in bindings {
+            if let Err(error) = self.upsert(binding) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+    /// Stores without phase measurements keep their normal atomicity and wait semantics.
+    fn upsert_batch_observed(
+        &self,
+        bindings: &[ResponseAffinityBinding],
+        _phases: &mut Option<crate::usage::AffinityBatchTiming>,
+    ) -> std::result::Result<Option<std::time::Duration>, String> {
+        self.upsert_batch(bindings)
+    }
+
     fn delete(&self, key: &str) -> std::result::Result<(), String>;
     fn delete_candidate(&self, candidate_id: &str) -> std::result::Result<(), String>;
+}
+
+impl dyn ResponseAffinityStore + '_ {
+    pub(super) fn write_observed(
+        &self,
+        binding: &ResponseAffinityBinding,
+        timing: Option<&mut Option<crate::usage::AffinityWriteTiming>>,
+    ) {
+        let Some(timing) = timing else {
+            let _ = self.upsert(binding);
+            return;
+        };
+        let start = std::time::Instant::now();
+        let mut phases = None;
+        let result = self.upsert_observed(binding, &mut phases);
+        *timing = Some(crate::usage::AffinityWriteTiming {
+            duration_ms: start.elapsed().as_millis() as u64,
+            failed: result.is_err(),
+            connection_wait_ms: result.ok().flatten().map(|wait| wait.as_millis() as u64),
+            phases,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexMemoryStage {
+    Extraction,
+    Consolidation,
+}
+
+/// Request controls shared by runtime startup, host settings and snapshots.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GatewayRequestPolicy {
+    pub codex_background_tasks_enabled: bool,
+    pub codex_memory_extraction_enabled: bool,
+    pub codex_memory_consolidation_enabled: bool,
+    pub codex_websockets_enabled: bool,
+    pub block_degraded_routes_enabled: bool,
+}
+
+impl GatewayRequestPolicy {
+    pub fn codex_memory_flag_mut(&mut self, stage: CodexMemoryStage) -> &mut bool {
+        match stage {
+            CodexMemoryStage::Extraction => &mut self.codex_memory_extraction_enabled,
+            CodexMemoryStage::Consolidation => &mut self.codex_memory_consolidation_enabled,
+        }
+    }
+}
+
+impl Default for GatewayRequestPolicy {
+    fn default() -> Self {
+        Self {
+            codex_background_tasks_enabled: true,
+            codex_memory_extraction_enabled: true,
+            codex_memory_consolidation_enabled: true,
+            codex_websockets_enabled: true,
+            block_degraded_routes_enabled: true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -338,6 +436,14 @@ pub struct GatewayRuntimeOptions {
     pub diagnostics_enabled: fn() -> bool,
     pub rotation_debug: Option<Arc<dyn crate::RotationDebugSink>>,
     pub tool_policy: crate::ToolPolicy,
+    pub request_policy: GatewayRequestPolicy,
+    pub route_recovery_enabled: bool,
+    /// Start with one dispatch. Only proven pre-execution subscription
+    /// refusals can unlock another account attempt. Hard ownership still wins.
+    pub preserve_oauth_request_ownership: bool,
+    /// Host opt-in: Automatic may choose a metered route alongside matching
+    /// accounts in a mixed pool. Does not expand an account's retry budget.
+    pub rotate_mixed_supply: bool,
     pub max_retry_candidates: usize,
     pub pool_routing: Option<crate::PoolRoutingPolicy>,
     pub hidden_models: Vec<String>,
@@ -366,6 +472,8 @@ impl fmt::Debug for GatewayRuntimeOptions {
         formatter
             .debug_struct("GatewayRuntimeOptions")
             .field("tool_policy_mode", &self.tool_policy.mode)
+            .field("request_policy", &self.request_policy)
+            .field("route_recovery_enabled", &self.route_recovery_enabled)
             .field("max_retry_candidates", &self.max_retry_candidates)
             .field("hidden_models", &self.hidden_models)
             .field("default_service_tier", &self.default_service_tier)
@@ -393,6 +501,10 @@ impl Default for GatewayRuntimeOptions {
             diagnostics_enabled: || false,
             rotation_debug: None,
             tool_policy: crate::ToolPolicy::default(),
+            request_policy: GatewayRequestPolicy::default(),
+            route_recovery_enabled: false,
+            preserve_oauth_request_ownership: false,
+            rotate_mixed_supply: false,
             max_retry_candidates: 3,
             pool_routing: None,
             hidden_models: Vec::new(),

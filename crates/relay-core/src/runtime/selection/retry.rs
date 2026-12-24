@@ -1,6 +1,5 @@
 use super::*;
-use crate::scheduler::rotation::RequestWaitKind;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 
 impl GatewayRuntime {
     pub(super) async fn wait_for_repeated_tpm(&self, request: &AdmissionRequest) -> bool {
@@ -22,28 +21,24 @@ impl GatewayRuntime {
             // not a queue timeout or a send on another credential.
             if request
                 .budget
-                .rate_limit_deadline()
-                .into_iter()
-                .chain(request.budget.queue_deadline(persistent))
-                .any(|deadline| due >= deadline)
+                .wait_deadlines(persistent)
+                .deadline()
+                .is_some_and(|deadline| due >= deadline)
             {
                 request.budget.abandon_candidate_retry(false);
                 return false;
             }
-            let waiter = {
-                let mut queue = crate::poison::mutex(&self.admission);
-                self.register_waiter(
-                    &mut queue,
-                    request,
-                    RequestWaitKind::Recovery {
-                        delay_ms: due.saturating_duration_since(Instant::now()).as_millis() as u64,
-                    },
+            if !self
+                .park_for_recovery(
+                    request.wait_charge(),
+                    notified,
+                    Instant::now(),
+                    Some(due),
+                    None,
                 )
-            };
-            let Some(_waiter) = waiter else { return false };
-            tokio::select! {
-                _ = notified => {},
-                _ = sleep_until(due) => {},
+                .await
+            {
+                return false;
             }
         }
         true
@@ -53,9 +48,10 @@ impl GatewayRuntime {
     /// provider's cooldown and the request's own pacing must both have elapsed.
     pub(super) async fn retry_preferred_candidate(
         &self,
-        mut request: AdmissionRequest,
+        request: &AdmissionRequest,
+        mut timing: Option<&mut crate::usage::RouteReservationDiagnostics>,
     ) -> std::result::Result<Option<(Selection, CandidateLease)>, ()> {
-        let Some(preferred) = request.budget.retry_candidate() else {
+        let Some(preferred) = &request.retry else {
             return Ok(None);
         };
         loop {
@@ -79,32 +75,26 @@ impl GatewayRuntime {
                     .as_ref()
                     .map(crate::accounts::TokenDispatchRevision::guard);
                 let scheduler = self.lock_scheduler();
-                let valid = request.model == preferred.model
-                    && authorization.as_ref().is_none_or(Option::is_some)
-                    && scheduler.candidate_permission_revision(&preferred.candidate_id)
-                        == preferred.permission_revision
+                authorization.as_ref().is_none_or(Option::is_some)
                     && scheduler
-                        .candidate(&preferred.candidate_id)
+                        .matching_retry_id(preferred, &request.model)
+                        .and_then(|id| scheduler.candidate(id))
                         .is_some_and(|candidate| {
-                            candidate.is_visible(&request.model, &request.protocols, &scope)
-                        });
-                if valid {
-                    request.tried.extend(
-                        scheduler
-                            .candidates()
-                            .filter(|candidate| candidate.id != preferred.candidate_id)
-                            .map(|candidate| candidate.id.clone()),
-                    );
-                    request.tried.remove(&preferred.candidate_id);
-                }
-                valid
+                            candidate.is_visible(
+                                &request.model,
+                                &request.protocols,
+                                scope.candidates(),
+                            )
+                        })
             };
             if !valid {
                 break;
             }
             let now_ms = crate::unix_time_ms();
             if preferred.not_before <= now {
-                let selected = self.admit(request.clone(), now_ms).await;
+                let selected = self
+                    .admit_observed(request, now_ms, timing.as_deref_mut())
+                    .await;
                 if selected.is_some() {
                     request.budget.finish_candidate_retry();
                     return Ok(selected);
@@ -115,7 +105,8 @@ impl GatewayRuntime {
             }
             let now = Instant::now();
             let now_ms = crate::unix_time_ms();
-            let retry_at = self.recovery_retry_at(request.route(), now_ms);
+            let retry_at =
+                self.inspect_admission(request, now_ms, PoolScheduler::recovery_retry_at_for);
             if retry_at.is_none() && preferred.not_before <= now {
                 break;
             }
@@ -127,30 +118,21 @@ impl GatewayRuntime {
             if due <= now {
                 break;
             }
-            let queue_deadline = self.admission_deadline(&request.budget).map_err(|_| ())?;
-            let deadline = queue_deadline
-                .into_iter()
-                .chain(request.budget.rate_limit_deadline())
-                .fold(preferred.deadline, Instant::min);
-            if now >= deadline {
+            let deadline = request
+                .budget
+                .check_admission_wait(self.route_recovery_enabled())
+                .ok_or(())?
+                .bound_recovery(Some(preferred.deadline))
+                .deadline();
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 break;
             }
-            let waiter = {
-                let mut queue = crate::poison::mutex(&self.admission);
-                self.register_waiter(
-                    &mut queue,
-                    &request,
-                    RequestWaitKind::Recovery {
-                        delay_ms: due.saturating_duration_since(now).as_millis() as u64,
-                    },
-                )
-                .ok_or(())?
-            };
-            tokio::select! {
-                _ = notified.as_mut() => {},
-                _ = sleep_until(due.min(deadline)) => {},
+            if !self
+                .park_for_recovery(request.wait_charge(), notified, now, Some(due), deadline)
+                .await
+            {
+                return Err(());
             }
-            drop(waiter);
         }
         request
             .budget

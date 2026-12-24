@@ -41,6 +41,7 @@ impl Dispatcher {
     }
 
     fn admit(&mut self, message: Message) -> Result<(), (GatewayFailure, Lane)> {
+        let received = TokioInstant::now();
         let envelope = Envelope::parse(&message)
             .map_err(|failure| (failure, ClientRequest::error_stream_id(payload(&message))))?;
         let lane = envelope.lane;
@@ -69,7 +70,7 @@ impl Dispatcher {
             return Err((super::connection_responses::stream_limit_failure(), lane));
         }
         self.pending
-            .push(lane.clone(), message)
+            .push(lane.clone(), message, received)
             .map_err(|failure| (failure, lane.clone()))?;
         self.lanes.entry(lane).or_default();
         Ok(())
@@ -136,14 +137,19 @@ impl Dispatcher {
             let Some(worker) = self.lanes.get_mut(&queued.lane).and_then(Option::as_mut) else {
                 return false;
             };
-            match worker.inputs.requests.try_send(queued.message) {
+            match worker
+                .inputs
+                .requests
+                .try_send((queued.message, queued.received))
+            {
                 Ok(()) => worker.active = true,
-                Err(mpsc::error::TrySendError::Closed(message)) => {
+                Err(mpsc::error::TrySendError::Closed((message, received))) => {
                     // A retired worker may finish between its ready notification
                     // and the dispatcher observing completion. Keep this request.
                     self.pending.restore_front(queue::Queued {
                         lane: queued.lane.clone(),
                         message,
+                        received,
                     });
                     self.lanes.insert(queued.lane, None);
                 }
@@ -202,6 +208,16 @@ pub(super) async fn serve_http(
                 close_at_connection_limit(&mut WebSocket::new(downstream)).await;
             }
         }
+        Exit::Rotation { unserved } => {
+            if let Ok(downstream) = writer.reunite(reader) {
+                close_for_rotation(&mut WebSocket::new(downstream), unserved).await;
+            }
+        }
+        Exit::Retired => {
+            if let Ok(downstream) = writer.reunite(reader) {
+                close_retired_connection(&mut WebSocket::new(downstream)).await;
+            }
+        }
         Exit::Stopped => {}
     }
 }
@@ -209,9 +225,11 @@ pub(super) async fn serve_http(
 #[derive(Debug, PartialEq, Eq)]
 enum Exit {
     Stopped,
+    Retired,
     PeerClose,
     InitialTimeout,
     ConnectionLimit,
+    Rotation { unserved: bool },
 }
 
 async fn serve_http_io(
@@ -238,6 +256,8 @@ async fn serve_http_io(
     let opened = TokioInstant::now();
     let initial_deadline = opened + INITIAL_MESSAGE_TIMEOUT;
     let expires_at = opened + RESPONSES_WEBSOCKET_LIFETIME;
+    let rotate_at = expires_at - ROTATION_RESERVE;
+    let mut unserved = false;
     let mut prepared = false;
     let mut last_activity = TokioInstant::now();
     let mut heartbeat = interval_at(
@@ -255,12 +275,25 @@ async fn serve_http_io(
             if TokioInstant::now() >= expires_at {
                 break Exit::ConnectionLimit;
             }
-            if !dispatcher.schedule(&runtime, &key, &headers) {
+            let rotating = TokioInstant::now() >= rotate_at;
+            if rotating {
+                // Ready is sent after the terminal write is acknowledged.
+                // Never wake an idle worker to take another queued turn.
+                if dispatcher.active() == 0 {
+                    break Exit::Rotation {
+                        unserved: unserved || !dispatcher.pending.is_empty(),
+                    };
+                }
+            } else if !dispatcher.schedule(&runtime, &key, &headers) {
                 break Exit::Stopped;
             }
             tokio::select! {
                 () = &mut writes => break Exit::Stopped,
+                // schedule has assigned every ready turn. Only the physical
+                // socket, never a single idle lane, may close after retirement.
+                () = runtime.wait_for_retirement(), if dispatcher.active() == 0 => break Exit::Retired,
                 _ = sleep_until(expires_at) => break Exit::ConnectionLimit,
+                _ = sleep_until(rotate_at), if !rotating => continue,
                 _ = sleep_until(initial_deadline), if !prepared => break Exit::InitialTimeout,
                 _ = sleep_until(last_activity + WEBSOCKET_IDLE_TIMEOUT), if dispatcher.active() == 0 => break Exit::Stopped,
                 _ = heartbeat.tick() => {
@@ -272,6 +305,10 @@ async fn serve_http_io(
                     last_activity = TokioInstant::now();
                     match incoming {
                         Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                            if TokioInstant::now() >= rotate_at && is_generation(&message) {
+                                unserved = true;
+                                continue;
+                            }
                             if let Err((failure, lane)) = dispatcher.admit(message) {
                                 let error = failure::gateway_error_event(&failure, None, lane.as_deref());
                                 if local.try_send(Message::Text(error.to_string().into())).is_err() {
@@ -299,6 +336,9 @@ async fn serve_http_io(
             }
         }
     };
+    if exit == Exit::ConnectionLimit {
+        crate::usage::mark_client_socket_limit();
+    }
     // Dropping the writer wakes every pending acknowledgement. Let each
     // owner record cancellation and release its lease before closing.
     let _ = cancel.send(true);

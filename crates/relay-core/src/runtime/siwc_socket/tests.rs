@@ -2,11 +2,49 @@ use super::*;
 use serde_json::{Value, json};
 
 mod diagnostics;
+mod history;
 mod idle_lifecycle;
 mod replay;
 mod settings;
 mod store_lifecycle;
 mod wire;
+
+struct Catalog(CatalogReplay);
+
+impl NativeCatalog for Catalog {
+    fn replay(&self) -> &CatalogReplay {
+        &self.0
+    }
+
+    fn restore_tools(
+        &self,
+        _: &SocketCatalogTools,
+        _: &[Value],
+    ) -> Option<(Value, SocketCatalogTools)> {
+        panic!("a removed catalog must not restore tools")
+    }
+}
+
+#[test]
+fn new_session_observations_distinguish_reopens_without_reusing_authority() {
+    let mut observed = SessionObservations::default();
+    let prior = |generation| {
+        Some(store::PriorSession {
+            generation,
+            turn_parked: None,
+        })
+    };
+    assert_eq!(observed.observe([1; 32], 2), None);
+    assert_eq!(observed.observe([1; 32], 2), prior(2));
+    assert_eq!(observed.observe([2; 32], 3), None);
+    assert_eq!(observed.observe([1; 32], 3), prior(2));
+    assert_eq!(observed.observe([1; 32], 2), None);
+    assert_eq!(observed.observe([1; 32], 4), prior(3));
+    for i in 0..MAX_SESSIONS * 4 {
+        observed.observe([i as u8 + 3; 32], 4);
+    }
+    assert_eq!(observed.observe([1; 32], 5), None);
+}
 
 fn request(input: Value) -> Value {
     json!({"model":"synthetic-model","store":false,"stream":true,
@@ -347,7 +385,7 @@ fn external_continuations_and_unsupported_wire_fields_are_rejected() {
 
 #[test]
 fn session_keys_separate_local_keys_accounts_contexts_and_endpoints() {
-    use crate::protocol::UsageWorkload::{Background, Conversation, Memory};
+    use SocketScope::{Background, Conversation, Extraction, Memory};
     let url = "https://api.openai.com/v1/responses".parse().unwrap();
     let prepared = planner::parse(&serde_json::to_vec(&request(json!([]))).unwrap()).unwrap();
     let key = prepared
@@ -358,6 +396,7 @@ fn session_keys_separate_local_keys_accounts_contexts_and_endpoints() {
         prepared.session_key("key", "other", "context", &url, Conversation),
         prepared.session_key("key", "account", "other", &url, Conversation),
         prepared.session_key("key", "account", "context", &url, Memory),
+        prepared.session_key("key", "account", "context", &url, Extraction),
         prepared.session_key("key", "account", "context", &url, Background),
         prepared.session_key(
             "key",

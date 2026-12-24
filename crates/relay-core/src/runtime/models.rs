@@ -29,7 +29,7 @@ impl GatewayRuntime {
             .candidates()
             .flat_map(|candidate| &candidate.models)
         {
-            let displayed = match key.model_prefix.as_deref() {
+            let displayed = match key.model_prefix() {
                 Some(prefix) => format!("{prefix}/{model}"),
                 None => model.clone(),
             };
@@ -115,7 +115,7 @@ impl GatewayRuntime {
         if requested_model_id.is_empty() {
             return None;
         }
-        let scoped_model_id = match key.model_prefix.as_deref() {
+        let scoped_model_id = match key.model_prefix() {
             Some(prefix) => {
                 strip_prefix_ignore_ascii_case(requested_model_id, &format!("{prefix}/"))?
             }
@@ -126,9 +126,7 @@ impl GatewayRuntime {
     }
 
     fn catalog_model_allowed(&self, key: &AuthenticatedKey, model: &str) -> bool {
-        !self.degraded_route_blocked(model)
-            && key.model_rules.allows(model)
-            && self.model_enabled(model)
+        !self.degraded_route_blocked(model) && key.allows_model(model) && self.model_enabled(model)
     }
 
     pub(super) fn model_enabled(&self, model: &str) -> bool {
@@ -227,7 +225,7 @@ impl GatewayRuntime {
                         .configured_models
                         .iter()
                         .filter(|model| {
-                            key.model_rules.allows(model)
+                            key.allows_model(model)
                                 && self.model_enabled(model)
                                 && candidate.is_catalog_visible(
                                     model,
@@ -299,6 +297,38 @@ impl GatewayRuntime {
             return Vec::new();
         };
         self.visible_models(&key, allowed_protocols, now_ms)
+    }
+
+    /// Structural preflight for an internal, single-account Responses key.
+    /// A cold BPS access cache is not a denial: the HTTP handler acquires
+    /// current credential-bound permissions before reserving the actual send.
+    pub fn account_text_ready_for_secret(
+        &self,
+        secret: &str,
+        account_id: &str,
+        model: &str,
+        now_ms: u64,
+    ) -> bool {
+        let Some(key) = self.authenticate_secret(secret) else {
+            return false;
+        };
+        let scope = key.scope_snapshot();
+        !crate::is_image_model_id(model)
+            && key.allows_client_protocol(WireApi::Responses)
+            && scope
+                .account_ids
+                .as_ref()
+                .is_some_and(|ids| ids.len() == 1 && ids.contains(account_id))
+            && self
+                .resolve_configured_model(&key, model, &[WireApi::Responses])
+                .as_deref()
+                == Some(model)
+            && self
+                .fresh_basis_points_access(account_id)
+                .is_none_or(|access| access.model(model).is_some())
+            && self
+                .lock_scheduler()
+                .account_text_ready(account_id, model, &scope, now_ms)
     }
 }
 

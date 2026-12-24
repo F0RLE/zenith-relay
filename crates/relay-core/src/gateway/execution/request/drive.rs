@@ -8,7 +8,7 @@ use super::dispatch::{
 use super::failure::{FailureStep, RejectionCarry, UpstreamFailureInput, handle_upstream_failure};
 use super::prelude::*;
 use super::prepare::{PreparedRequestAttempt, RequestPrepareInput, prepare_request_attempt};
-use super::recovery::replay_native_on_selected_route;
+use super::recovery::require_replay_on_selected_route;
 use super::stream::{OpenStreamInput, OpenedStream, open_response_stream};
 use super::{HttpRequestContext, RequestTurn};
 use crate::runtime::RouteAttemptContext;
@@ -72,33 +72,32 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
         transport,
         service_tier_policy,
         client_context_id,
+        explicit_dialog,
     } = client;
     let request_id = turn.request_id.as_str();
     let requested_model = turn.requested_model.as_str();
-    if matches!(
+    let grok_cli_proxy = route.upstream_url.host_str() == Some("cli-chat-proxy.grok.com");
+    if (matches!(
         route.account_transport,
         AccountTransport::ExcelBasisPoints | AccountTransport::Siwc
-    ) && route.adapter.is_passthrough()
+    ) || grok_cli_proxy)
+        && route.adapter.is_passthrough()
         && client_wire_api == WireApi::Responses
         && has_previous_response_id
     {
-        // BPS and SIWC HTTP have no provider-side response store. Admission
-        // has already checked this predecessor's exact owner; materialize
-        // its bounded history before preparation, including WS-to-HTTP turns.
+        // BPS, SIWC and the Grok CLI chat proxy have no provider-side response
+        // store. Admission has already checked this predecessor's exact owner;
+        // materialize its bounded history before preparation, including
+        // WS-to-HTTP turns.
         let started = Instant::now();
-        let replay = replay_native_on_selected_route(
+        let replay = require_replay_on_selected_route(
             runtime,
             &key.id,
             &mut turn.request,
             &route,
             stream,
-            &mut state.continuation.repairs.native_replay,
-        )
-        .and_then(|restored| {
-            restored
-                .then_some(())
-                .ok_or_else(AdapterError::continuation_missing)
-        });
+            &mut state.continuation.repairs,
+        );
         if let Err(error) = replay {
             return DrivenAttempt::Respond(
                 client
@@ -113,6 +112,16 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
     let response_affinity_hit = selected.response_affinity_hit;
     let preparation_clock = Instant::now();
     let preparation_started = route.diagnostics_enabled.then_some(preparation_clock);
+    let mut attempt = RouteAttemptContext::selected(
+        selected.half_open_probe,
+        selected.diagnostics,
+        transport,
+        client_context_id.as_deref(),
+    );
+    attempt.explicit_dialog = explicit_dialog;
+    if route.account_transport == AccountTransport::Siwc && route.adapter.is_passthrough() {
+        attempt.siwc_origin = state.continuation.repairs.siwc_origin.clone();
+    }
     let prepared = match prepare_request_attempt(RequestPrepareInput {
         route,
         runtime,
@@ -126,12 +135,8 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
         service_tier_policy,
         tool_policy,
         candidate_id: &selected.candidate_id,
-        attempt: RouteAttemptContext::selected(
-            selected.half_open_probe,
-            selected.diagnostics,
-            transport,
-            client_context_id.as_deref(),
-        ),
+        attempt,
+        budget,
         retry: &mut state.retry,
     }) {
         Ok(prepared) => *prepared,
@@ -154,7 +159,7 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
         }
     };
     let PreparedRequestAttempt {
-        preparation,
+        mut preparation,
         mut route,
         source_model,
         selected_error_origin,
@@ -172,6 +177,9 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
         request_body,
         mut tool_use,
     } = prepared;
+    if state.continuation.repairs.native_replay {
+        preparation.native_replay = Some(true);
+    }
     route.observe_http_dispatch(transport_fallback);
     let dispatches_before = budget.dispatches();
     let dispatched = match dispatch_request_attempt(RequestDispatchInput {
@@ -190,9 +198,10 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
         adapter_request: &mut adapter_request,
         request_body,
         reasoning_effort: &reasoning_effort,
+        tool_policy,
         tool_use: &mut tool_use,
         basis_points_request: basis_points_request.as_ref(),
-        siwc_catalog_request: siwc_catalog_request.as_ref(),
+        siwc_catalog_request,
         request_id,
         requested_model,
         forwarded_headers,

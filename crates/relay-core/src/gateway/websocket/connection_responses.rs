@@ -94,7 +94,7 @@ pub(super) fn stream_limit_failure() -> GatewayFailure {
     let mut failure = GatewayFailure::invalid_request(
         "maximum number of distinct WebSocket stream IDs reached; reuse a stream_id or reconnect",
     );
-    failure.category = "websocket_stream_limit_reached";
+    failure.category = crate::error_codes::WEBSOCKET_STREAM_LIMIT_REACHED;
     failure
 }
 

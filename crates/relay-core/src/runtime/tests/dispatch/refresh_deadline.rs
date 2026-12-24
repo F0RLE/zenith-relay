@@ -97,12 +97,15 @@ async fn refresh_at_retry_deadline_preserves_credentials_without_dispatch() {
         let budget = SharedRequestBudget::for_incoming_request(3);
         budget.configure_retry_window(10, false);
         let lease = runtime
-            .select_and_reserve_with_budget(
-                &key,
-                "gpt-test",
-                &[WireApi::Responses],
-                &HashSet::new(),
-                (None, None),
+            .select_and_reserve_route(
+                AdmissionRoute::text(
+                    &key,
+                    "gpt-test",
+                    &[WireApi::Responses],
+                    &HashSet::new(),
+                    None,
+                ),
+                None,
                 now,
                 &budget,
             )

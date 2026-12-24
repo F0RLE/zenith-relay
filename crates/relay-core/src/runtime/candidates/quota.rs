@@ -1,5 +1,5 @@
 use super::super::{GatewayRuntime, PassiveQuotaState};
-use crate::accounts::AccountAuthState;
+use crate::accounts::{AccountAuthState, AccountHealthRecovery};
 use crate::error_codes;
 use crate::quota::QuotaSnapshot;
 use crate::{CandidateHealth, CandidateQuota, CandidateQuotaState, UsageEvent};
@@ -75,7 +75,12 @@ impl AccountQuotaObservation<'_> {
 struct AvailabilityRefresh {
     enabled: bool,
     health: CandidateHealth,
-    preserve_live_block: bool,
+    health_update: HealthUpdate,
+}
+
+enum HealthUpdate {
+    Authoritative,
+    Refresh(Option<AccountHealthRecovery>),
 }
 
 impl GatewayRuntime {
@@ -145,12 +150,11 @@ impl GatewayRuntime {
             health,
             snapshot,
             observed_at_ms,
-            false,
+            HealthUpdate::Authoritative,
         )
     }
 
-    /// Preserve newer auth/entitlement blocks during a metadata-only refresh.
-    /// Use ordinary sync for explicit health transitions.
+    /// Preserve live auth/entitlement blocks unless this refresh recovered them.
     pub fn sync_account_refresh_availability_with_quota(
         &self,
         candidate_id: &str,
@@ -158,6 +162,7 @@ impl GatewayRuntime {
         health: CandidateHealth,
         snapshot: &QuotaSnapshot,
         observed_at_ms: u64,
+        recovery: Option<AccountHealthRecovery>,
     ) -> bool {
         self.sync_account_availability_with_quota_inner(
             candidate_id,
@@ -165,7 +170,7 @@ impl GatewayRuntime {
             health,
             snapshot,
             observed_at_ms,
-            true,
+            HealthUpdate::Refresh(recovery),
         )
     }
 
@@ -176,7 +181,7 @@ impl GatewayRuntime {
         health: CandidateHealth,
         snapshot: &QuotaSnapshot,
         observed_at_ms: u64,
-        preserve_live_block: bool,
+        health_update: HealthUpdate,
     ) -> bool {
         self.publish_account_quota(
             candidate_id,
@@ -185,7 +190,7 @@ impl GatewayRuntime {
             Some(AvailabilityRefresh {
                 enabled,
                 health,
-                preserve_live_block,
+                health_update,
             }),
         )
     }
@@ -215,13 +220,14 @@ impl GatewayRuntime {
             if let Some(AvailabilityRefresh {
                 enabled,
                 mut health,
-                preserve_live_block,
+                health_update,
             }) = availability
             {
-                if preserve_live_block
+                if let HealthUpdate::Refresh(recovery) = health_update
                     && health.is_eligible()
                     && let Some(candidate) = scheduler.candidate(candidate_id)
                     && !candidate.health.is_eligible()
+                    && !recovery.is_some_and(|state| state.clears(candidate.health))
                 {
                     health = candidate.health;
                 }

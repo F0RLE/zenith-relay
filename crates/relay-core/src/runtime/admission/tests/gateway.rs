@@ -10,7 +10,7 @@ async fn http_sse_websocket_and_images_report_local_overload_without_upstream_ac
     let runtime = Arc::new(runtime());
     runtime.admission.lock().unwrap().limits.requests = 0;
     let (_, held) = runtime
-        .admit(request(&runtime, 0, "model-a"), crate::unix_time_ms())
+        .admit(&request(&runtime, 0, "model-a"), crate::unix_time_ms())
         .await
         .unwrap();
     let before = runtime.candidate_runtime_order();

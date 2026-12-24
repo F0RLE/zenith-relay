@@ -71,6 +71,7 @@ async fn serve(state: Arc<AccessState>, mut socket: WebSocket) {
                 json!({"type":format!("response.{}", body["status"].as_str().unwrap_or("failed")),"response":body})
             };
             if !send_event(
+                &state,
                 &mut socket,
                 event.to_string(),
                 &input,
@@ -105,6 +106,7 @@ async fn serve(state: Arc<AccessState>, mut socket: WebSocket) {
                     )
                 );
                 if !send_event(
+                    &state,
                     &mut socket,
                     text,
                     &input,
@@ -124,7 +126,13 @@ async fn serve(state: Arc<AccessState>, mut socket: WebSocket) {
             }
         }
         if !terminal {
-            if socket.send(Message::Close(None)).await.is_ok() {
+            let frame = crate::poison::mutex(&state.websocket_incomplete_close_code).map(|code| {
+                axum::extract::ws::CloseFrame {
+                    code,
+                    reason: "synthetic private reason".into(),
+                }
+            });
+            if socket.send(Message::Close(frame)).await.is_ok() {
                 let _ = tokio::time::timeout(Duration::from_secs(1), socket.recv()).await;
             }
             return;
@@ -133,12 +141,14 @@ async fn serve(state: Arc<AccessState>, mut socket: WebSocket) {
 }
 
 async fn send_event(
+    state: &AccessState,
     socket: &mut WebSocket,
     text: String,
     input: &[Value],
     previous: &mut Option<(String, Vec<Value>)>,
     completed_output: &mut crate::gateway::NativeReplayCapture,
 ) -> bool {
+    let mut close = false;
     if let Ok(event) = serde_json::from_str::<Value>(&text) {
         completed_output.observe(&event);
         if event["type"] == "response.completed"
@@ -151,6 +161,28 @@ async fn send_event(
             history.extend(output.iter().cloned());
             *previous = Some((id.to_owned(), history));
         }
+        if matches!(
+            event["type"].as_str(),
+            Some("response.completed" | "response.incomplete" | "response.failed")
+        ) {
+            let mut after = crate::poison::mutex(&state.websocket_close_after);
+            close = after
+                .as_deref()
+                .is_some_and(|id| event["response"]["id"] == id);
+            if close {
+                *after = None;
+            }
+        }
     }
-    socket.send(Message::Text(text.into())).await.is_ok()
+    let message = Message::Text(text.into());
+    if close {
+        // Queue both frames before flushing so the next request can see the
+        // peer close even when discovery continues immediately at the terminal.
+        if socket.feed(message).await.is_ok() && socket.send(Message::Close(None)).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.recv()).await;
+        }
+        state.websocket_closed.notify_one();
+        return false;
+    }
+    socket.send(message).await.is_ok()
 }

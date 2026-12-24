@@ -44,14 +44,21 @@ impl<S> UsageStream<S> {
             Some(thread) => thread.response_id(),
             None => self.response_id.as_deref(),
         };
+        let settlement_started = event.tool_use.client_context.is_some().then(Instant::now);
         (self.completion)(&mut event, response_id, self.cooldown_hint);
-        if event.success
+        if (event.success || settlement_started.is_some())
             && let Some(transport) = event
                 .routing
                 .as_mut()
                 .and_then(|routing| routing.transport.as_mut())
         {
-            transport.client_response_ready_ms = Some(self.started.elapsed().as_millis() as u64);
+            let settled = Instant::now();
+            transport.stream_settlement_ms =
+                settlement_started.map(|start| settled.duration_since(start).as_millis() as u64);
+            if event.success {
+                transport.client_response_ready_ms =
+                    Some(settled.duration_since(self.started).as_millis() as u64);
+            }
         }
         if let Some(runtime) = self.runtime.as_deref() {
             emit_usage(runtime, event);
@@ -60,13 +67,64 @@ impl<S> UsageStream<S> {
         }
     }
 
-    fn queue_responses_failure(&mut self, category: &str) -> bool {
+    fn queue_failure(&mut self, category: &str) -> bool {
+        use crate::protocol::error_payload::{
+            gemini_error, interactions_stream_error, messages_http_error,
+        };
         let Some(event) = self.event.as_ref() else {
             return false;
         };
-        if event.wire_api != WireApi::Responses || self.client_frame_open {
+        // Never splice a synthetic error into a partially delivered SSE frame.
+        if self.client_frame_open {
             return false;
         }
+        let message = match category {
+            error_codes::UPSTREAM_STREAM => event
+                .upstream_error
+                .as_ref()
+                .and_then(super::super::diagnostics::socket_message)
+                .unwrap_or("The upstream connection broke before the response finished."),
+            error_codes::STREAM_INVALID => "Upstream returned an invalid streaming event",
+            error_codes::STREAM_EVENT_TOO_LARGE => {
+                "Upstream streaming event exceeded Relay's size limit"
+            }
+            error_codes::STREAM_INCOMPLETE if event.wire_api == WireApi::Responses => {
+                "Upstream stream ended before response.completed"
+            }
+            error_codes::UPSTREAM_ROUTE_DEGRADED => error_codes::upstream_message(category),
+            _ => "The upstream stream ended without a valid final event.",
+        };
+        let origin = Self::stream_error_origin(event).for_category(category);
+        let message = origin.prefix_message(message);
+        let status = upstream_failure_status(category);
+        let (prefix, payload) = match event.wire_api {
+            WireApi::Messages => (
+                "event: error\n",
+                messages_http_error(status.as_u16(), &message, Some(category), &event.request_id),
+            ),
+            WireApi::Gemini => ("", gemini_error(status.as_u16(), &message)),
+            WireApi::GeminiInteractions => (
+                "event: error\n",
+                interactions_stream_error(status, None, &message),
+            ),
+            WireApi::ChatCompletions => (
+                "",
+                json!({"error":{
+                    "type":api_error_type(status, category), "code":category,
+                    "message":message, "param":null
+                }}),
+            ),
+            WireApi::Responses => (
+                "event: response.failed\n",
+                self.responses_failure(event, category, &message),
+            ),
+        };
+        self.output_pending
+            .push_back(Bytes::from(format!("{prefix}data: {payload}\n\n")));
+        true
+    }
+
+    fn responses_failure(&self, event: &UsageEvent, category: &str, message: &str) -> Value {
         let response_id = self.response_id.clone().unwrap_or_else(|| {
             let suffix = event
                 .request_id
@@ -75,17 +133,7 @@ impl<S> UsageStream<S> {
                 .collect::<String>();
             format!("resp_{suffix}")
         });
-        let message = match category {
-            error_codes::STREAM_INVALID => "Upstream returned an invalid streaming event",
-            error_codes::STREAM_EVENT_TOO_LARGE => {
-                "Upstream streaming event exceeded Relay's size limit"
-            }
-            error_codes::STREAM_INCOMPLETE => "Upstream stream ended before response.completed",
-            _ => "Upstream stream disconnected before completion",
-        };
-        let origin = Self::stream_error_origin(event).for_category(category);
-        let message = origin.prefix_message(message);
-        let failure_event = json!({
+        json!({
             "type": "response.failed",
             "sequence_number": self.next_sequence,
             "response": {
@@ -99,16 +147,7 @@ impl<S> UsageStream<S> {
                     "message": message,
                 }
             }
-        });
-        let Ok(failure_event_bytes) = serde_json::to_vec(&failure_event) else {
-            return false;
-        };
-        let mut frame = Vec::with_capacity(failure_event_bytes.len() + 44);
-        frame.extend_from_slice(b"event: response.failed\ndata: ");
-        frame.extend_from_slice(&failure_event_bytes);
-        frame.extend_from_slice(b"\n\n");
-        self.output_pending.push_back(Bytes::from(frame));
-        true
+        })
     }
 
     pub(super) fn stream_error_origin(event: &UsageEvent) -> crate::ErrorOrigin {
@@ -119,33 +158,8 @@ impl<S> UsageStream<S> {
         }
     }
 
-    fn queue_interactions_failure(&mut self, category: &str) -> bool {
-        let Some(event) = self
-            .event
-            .as_ref()
-            .filter(|event| event.wire_api == WireApi::GeminiInteractions)
-        else {
-            return false;
-        };
-        if self.client_frame_open {
-            return false;
-        }
-        let origin = Self::stream_error_origin(event).for_category(category);
-        let message = origin
-            .prefix_message("Upstream interaction stream ended without a valid terminal event");
-        let payload = crate::protocol::error_payload::interactions_stream_error(
-            upstream_failure_status(category),
-            None,
-            &message,
-        );
-        self.output_pending
-            .push_back(Bytes::from(format!("event: error\ndata: {payload}\n\n")));
-        true
-    }
-
     pub(super) fn fail_stream(&mut self, category: &str) -> bool {
-        let framed =
-            self.queue_responses_failure(category) || self.queue_interactions_failure(category);
+        let framed = self.queue_failure(category);
         self.finish(Some(false), Some(category));
         self.terminated = true;
         framed
@@ -321,16 +335,11 @@ impl<S> UsageStream<S> {
         {
             usage_event.applied_service_tier = Some(service_tier);
         }
-        if self.expected_model.as_deref().is_some_and(|expected| {
-            terminal
-                .event_payload
-                .as_ref()
-                .is_some_and(|served_model| served_model_is_rejected(served_model, expected))
-        }) {
+        if terminal.rejects_served_model(self.expected_model.as_deref()) {
             self.fail_stream(error_codes::UPSTREAM_ROUTE_DEGRADED);
             return false;
         }
-        if terminal.has_data && !terminal.valid {
+        if terminal.has_data && (!terminal.valid || terminal.ambiguous_error()) {
             self.set_upstream_error(terminal.upstream_error);
             self.fail_stream(error_codes::STREAM_INVALID);
             return false;
@@ -457,12 +466,12 @@ impl<S> UsageStream<S> {
                     affinity.observe_interaction(terminal_event_payload);
                 }
             } else {
-                self.capture_native_event(terminal_event_payload);
+                self.capture_native_event(&terminal);
             }
         } else if terminal.is_compaction {
             self.native_replay_capture.mark_unmaterialized();
         }
-        self.observe_first_output(terminal.has_output_delta);
+        self.observe_first_output(terminal.has_output_delta());
         if let Some(response_id) = terminal.response_id.take() {
             self.response_id = Some(response_id);
         }
@@ -509,7 +518,7 @@ impl<S> UsageStream<S> {
     fn ingest_native_gemini_frame(&mut self, event: &[u8]) -> bool {
         let terminal = parse_sse_event(event);
         self.observe_usage(&terminal);
-        if terminal.has_data && !terminal.valid {
+        if terminal.has_data && (!terminal.valid || terminal.ambiguous_error()) {
             self.set_upstream_error(terminal.upstream_error);
             self.fail_stream(error_codes::STREAM_INVALID);
             self.terminated = true;
@@ -558,11 +567,9 @@ impl<S> UsageStream<S> {
                 self.terminated = true;
                 return true;
             }
-            if let Some(payload) = terminal.event_payload.as_ref() {
-                self.capture_native_event(payload);
-            }
+            self.capture_native_event(&terminal);
         }
-        self.observe_first_output(terminal.has_output_delta);
+        self.observe_first_output(terminal.has_output_delta());
         true
     }
 
@@ -585,8 +592,8 @@ impl<S> UsageStream<S> {
         }
     }
 
-    fn capture_native_event(&mut self, payload: &Value) {
-        let Some(shared) = &self.native_response else {
+    fn capture_native_event(&mut self, terminal: &TerminalEvent) {
+        let (Some(shared), Some(payload)) = (&self.native_response, &terminal.event_payload) else {
             return;
         };
         if self
@@ -610,7 +617,8 @@ impl<S> UsageStream<S> {
                 }));
             }
         } else {
-            self.native_replay_capture.observe(payload);
+            self.native_replay_capture
+                .observe_event(payload, terminal.json_output());
         }
     }
 

@@ -19,6 +19,7 @@ use axum::http::Response;
 use serde_json::Value;
 
 pub(super) struct AccountSuccessInput<'a> {
+    pub(super) buffer: crate::gateway::buffers::Charge,
     pub(super) response: ReturnedAccountAttempt<'a>,
     pub(super) bps_catalog: Option<super::super::basis_points::RequestCatalog>,
     pub(super) request: &'a Value,
@@ -29,13 +30,14 @@ pub(super) struct AccountSuccessInput<'a> {
 /// settle the attempt without repeating accepted execution.
 pub(super) fn complete_account_response(
     account_success_input: AccountSuccessInput<'_>,
+    bytes: Vec<u8>,
 ) -> Response<Body> {
     let AccountSuccessInput {
+        buffer,
         response:
             ReturnedAccountAttempt {
                 endpoint,
                 status,
-                bytes,
                 response_headers,
                 runtime,
                 lease,
@@ -139,10 +141,13 @@ pub(super) fn complete_account_response(
         lease.settle_rotation_terminal(now_ms());
     }
     emit_usage(runtime, event);
+    let Ok(body) = buffer.into_body(wire) else {
+        return super::super::super::buffers::undeliverable();
+    };
     let mut response = if as_stream {
-        proxy_sse_response(status, response_headers, Body::from(wire))
+        proxy_sse_response(status, response_headers, body)
     } else {
-        proxy_response(status, response_headers, Body::from(wire))
+        proxy_response(status, response_headers, body)
     };
     if as_stream || route.account_id.is_some() {
         relay_account_response_header(client_headers, response_headers, &mut response);

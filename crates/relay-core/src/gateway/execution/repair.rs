@@ -4,12 +4,11 @@ use super::super::{
     now_ms,
     request::{has_unpaired_responses_output, repair_legacy_responses_call_ids},
 };
-use crate::WireApi;
 use crate::protocol::{
     previous_response_id, remove_item_prefixed_message_ids, repair_call_prefixed_function_item_ids,
     repair_custom_tool_item_ids, repair_tool_search_item_ids,
 };
-use crate::runtime::{AuthenticatedKey, CandidateLease, GatewayRuntime};
+use crate::runtime::{AdmissionRoute, CandidateLease, GatewayRuntime};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -17,6 +16,7 @@ use std::collections::HashSet;
 #[derive(Clone, Default)]
 pub(in crate::gateway) struct AttemptRepairs {
     pub(in crate::gateway) native_replay: bool,
+    pub(in crate::gateway) siwc_origin: crate::protocol::NativeReplayOrigin,
     pub(super) function_item_id: bool,
     pub(super) custom_tool_item_id: bool,
     pub(super) tool_search_item_id: bool,
@@ -39,18 +39,20 @@ impl AttemptRepairs {
     pub(in crate::gateway) fn try_quota_handoff(
         &mut self,
         runtime: &GatewayRuntime,
-        key: &AuthenticatedKey,
-        (model, protocols): (&str, &[WireApi]),
-        tried: &HashSet<String>,
+        route: AdmissionRoute<'_>,
+        prompt: Option<&str>,
+        budget: &crate::scheduler::rotation::SharedRequestBudget,
         owner: &mut ContinuationOwnership,
         request: &mut Value,
     ) {
         // Do not reevaluate after retry or transport fallback, even if the
         // first quota check did not move this request.
         if !std::mem::replace(&mut self.quota_yield_checked, true)
-            && owner.quota_prefers_another_owner(runtime, key, model, protocols, tried)
+            && owner.quota_prefers_another_owner(runtime, route, prompt, budget)
+            && let Some(origin) =
+                owner.release_with_origin(runtime, &route.key.id, request, route.model, now_ms())
         {
-            owner.release_for_handoff(runtime, &key.id, request, model, now_ms());
+            self.siwc_origin = origin;
         }
     }
 

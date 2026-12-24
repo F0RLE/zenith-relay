@@ -32,6 +32,9 @@ impl GatewayRuntime {
             .source_state
             .candidate(candidate_id)
             .ok_or(ExecutorPrepareError::Authentication)?;
+        if source.rejected_child.get().is_some() {
+            return Err(ExecutorPrepareError::Authentication);
+        }
         let binding = source
             .connector
             .binding_for(binding_key)
@@ -78,6 +81,7 @@ impl GatewayRuntime {
                                 .map_err(|_| ExecutorPrepareError::InvalidCredential)?,
                         ),
                         token_generation: None,
+                        token_status: None,
                         token_revision: None,
                         agent_task_id: agent.task_id().map(str::to_string),
                         agent_credential_fingerprint: Some(agent_credential_fingerprint(&agent)),
@@ -116,9 +120,7 @@ impl GatewayRuntime {
         Ok(PreparedAuthorization {
             header_name: AUTHORIZATION,
             authorization,
-            identity: if account.oauth_client_kind
-                == crate::providers::chatgpt::OAuthClientKind::Siwc
-            {
+            identity: if account.transport() == crate::runtime::AccountTransport::Siwc {
                 None
             } else {
                 Some(
@@ -129,6 +131,7 @@ impl GatewayRuntime {
                 )
             },
             token_generation: Some(prepared.tokens.generation()),
+            token_status: Some(prepared.status),
             token_revision: Some(prepared.dispatch_revision),
             agent_task_id: None,
             agent_credential_fingerprint: None,
@@ -152,12 +155,13 @@ impl GatewayRuntime {
             }
             match account
                 .token_authority
-                .prepare_and_persist_with_revision(
+                .prepare_for_host(
                     &account.id,
                     now_ms.saturating_add(started.elapsed().as_millis() as u64),
                     account.refresh_skew_ms,
-                    account.refresh_adapter.as_ref(),
-                    account.persistence_adapter.as_ref(),
+                    account.refresh_adapter.clone(),
+                    account.persistence_adapter.clone(),
+                    crate::accounts::RenewalOrigin::Gateway,
                 )
                 .await
             {
@@ -254,6 +258,7 @@ fn source_authorization(
         authorization,
         identity: None,
         token_generation: None,
+        token_status: None,
         token_revision: None,
         agent_task_id: None,
         agent_credential_fingerprint: None,

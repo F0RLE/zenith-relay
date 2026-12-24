@@ -37,15 +37,17 @@ pub(super) fn settle_collected_rejection(
                 ..
             },
         mut event,
-        bytes,
         failure,
+        response_missing,
     }: CollectedRejection<'_>,
+    bytes: Vec<u8>,
     immediate: bool,
 ) -> FailureStep {
     let retry = &mut state.retry;
     let continuation = &mut state.continuation;
     let rejection_state = settle_route_failure(runtime, lease, route, &failure, response_headers);
-    if lease.has_transient_retry() {
+    let pre_execution = failure.execution.is_pre_execution();
+    if pre_execution && lease.has_transient_retry() {
         apply_failure_state(&mut event, rejection_state);
         record_retry_selection(runtime, retry, event, failure, selected_error_origin);
         return FailureStep::Continue;
@@ -74,9 +76,17 @@ pub(super) fn settle_collected_rejection(
         ));
     }
     let cache_write_rejected = prompt_cache_write_rejected(&bytes);
-    let response_missing = previous_response_not_found(&bytes);
     let affinity_miss =
         recoverable_response_affinity_miss(status, has_previous_response_id, response_missing);
+    let can_retry = |feature_rejected| {
+        can_retry_http_rejection(
+            route.account_transport,
+            status,
+            &failure,
+            has_previous_response_id,
+            feature_rejected,
+        )
+    };
     // A Responses continuation normally has to stay on the creator
     // of `previous_response_id`.  When that owner is temporarily
     // unavailable, use the volatile native replay captured from the
@@ -84,14 +94,13 @@ pub(super) fn settle_collected_rejection(
     // the safe hand-off path: the new candidate receives the
     // materialized conversation, never a foreign opaque response id.
     if client_wire_api == WireApi::Responses
-        && failure.execution.certainty == ExecutionCertainty::NotSent
+        && pre_execution
         && adapter_is_passthrough
         && has_previous_response_id
         && response_affinity_hit
         && continuation.ownership.requires_owner
         && !continuation.repairs.native_replay
-        && (retryable_route_failure(route, status, &failure, has_previous_response_id)
-            || affinity_miss)
+        && (can_retry(false) || affinity_miss)
     {
         match replay_native_on_selected_route(
             runtime,
@@ -99,7 +108,7 @@ pub(super) fn settle_collected_rejection(
             request,
             route,
             stream,
-            &mut continuation.repairs.native_replay,
+            &mut continuation.repairs,
         ) {
             Ok(true) => {
                 continuation.ownership.retain_materialized_owner();
@@ -130,15 +139,7 @@ pub(super) fn settle_collected_rejection(
     if cache_write_rejected {
         runtime.reject_prompt_affinity(lease);
     }
-    if (affinity_miss && failure.execution.certainty == ExecutionCertainty::NotSent)
-        || can_retry_http_rejection(
-            route.account_transport,
-            status,
-            &failure,
-            has_previous_response_id,
-            cache_write_rejected,
-        )
-    {
+    if (affinity_miss && pre_execution) || can_retry(cache_write_rejected) {
         if affinity_miss {
             continuation.confirmed_response_missing = true;
             runtime.invalidate_response_affinity(continuation.ownership.affinity_key.as_deref());

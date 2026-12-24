@@ -3,6 +3,46 @@ use axum::http::HeaderValue;
 use serde_json::json;
 
 #[test]
+fn replay_identity_never_uses_a_shared_prompt_key_or_affinity_fallback() {
+    let body = json!({"prompt_cache_key":"shared","input":"same"});
+    let mut headers = HeaderMap::new();
+    let scope = |headers: &HeaderMap| {
+        let id = client_request_identity(headers, &body).with_history_fallback("key", &body);
+        let explicit = id.context_id.as_deref().filter(|_| id.explicit_dialog);
+        crate::conversation::LogicalConversation::desktop("key", explicit)?
+            .bind(
+                "s",
+                Some(crate::providers::partner::AuthorizationRevision([1; 16])),
+                "m",
+                "endpoint",
+            )?
+            .digest_for("endpoint")
+    };
+    assert!(scope(&headers).is_none());
+    for hint in [
+        "x-codex-installation-id",
+        "x-codex-window-id",
+        "x-codex-parent-thread-id",
+    ] {
+        headers.insert(hint, HeaderValue::from_static("shared"));
+        assert!(scope(&headers).is_none());
+    }
+    headers.insert("x-session-id", HeaderValue::from_static("one"));
+    let parent = scope(&headers).unwrap();
+    headers.insert("thread-id", HeaderValue::from_static("child-1"));
+    let child = scope(&headers).unwrap();
+    headers.insert("thread-id", HeaderValue::from_static("child-2"));
+    let sibling = scope(&headers).unwrap();
+    headers.remove("thread-id");
+    headers.insert("x-session-id", HeaderValue::from_static("two"));
+    let other = scope(&headers).unwrap();
+    assert_eq!(
+        std::collections::HashSet::from([parent, child, sibling, other]).len(),
+        4
+    );
+}
+
+#[test]
 fn siwc_probe_selects_the_chat_not_its_shared_cache_key_or_child_threads() {
     let session = "synthetic-siwc-probe-session";
     let targets = siwc_probe_contexts(session);
@@ -215,6 +255,10 @@ fn claude_child_sessions_share_only_parent_affinity_and_keep_their_own_context()
         HeaderValue::from_static("parent"),
     );
     let parent = client_request_identity(&headers, &Value::Null);
+    let metadata = json!({"metadata":{"user_id":r#"{"session_id":"parent"}"#}});
+    let compacted = client_request_identity(&HeaderMap::new(), &metadata);
+    assert_eq!(compacted.affinity_id, parent.affinity_id);
+    assert_eq!(compacted.context_id, parent.context_id);
     headers.insert(
         "x-claude-code-session-id",
         HeaderValue::from_static("child"),
@@ -222,6 +266,10 @@ fn claude_child_sessions_share_only_parent_affinity_and_keep_their_own_context()
     let request =
         json!({"metadata":{"user_id":r#"{"session_id":"child","parent_session_id":"parent"}"#}});
     let child = client_request_identity(&headers, &request);
+    assert_ne!(
+        client_request_identity(&headers, &metadata).affinity_id,
+        parent.affinity_id
+    );
     assert_eq!(child.affinity_id, parent.affinity_id);
     assert_ne!(child.context_id, parent.context_id);
     headers.insert(

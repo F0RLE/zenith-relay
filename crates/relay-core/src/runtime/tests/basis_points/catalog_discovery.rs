@@ -190,11 +190,7 @@ async fn catalog_discovery_uses_one_budget_and_preserves_client_tool_roundtrip()
                 }
             }
             for event in events.iter() {
-                let first = event.ttft_ms.unwrap_or_else(|| {
-                    panic!("missing upstream timing: stream={stream}, batched={batched}, debug={debug}, attempt={}", event.attempt)
-                });
-                assert!(first <= event.latency_ms);
-                assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+                crate::gateway::test_support::assert_output_timing(event);
             }
             let catalog = events[1].tool_use.basis_points_catalog.as_ref();
             assert_eq!(catalog.is_some(), debug);

@@ -16,6 +16,7 @@ pub struct HostedResponsesHistory {
 impl HostedResponsesHistory {
     pub fn checkpoint(request: &HostedTextRequest, response: &Value) -> Option<Self> {
         if request.wire != WireApi::Responses
+            || !request.http_features().is_empty()
             || response["model"].as_str() != Some(request.model.as_str())
             || response["status"] != "completed"
             // Do not emulate a stateful turn if hidden reasoning may be missing.
@@ -51,7 +52,10 @@ impl HostedResponsesHistory {
         request: HostedTextRequest,
     ) -> Result<HostedTextRequest, HostedRequestError> {
         use HostedRequestError::Invalid;
-        if request.wire != WireApi::Responses || request.model != self.model {
+        if request.wire != WireApi::Responses
+            || !request.http_features().is_empty()
+            || request.model != self.model
+        {
             return Err(Invalid);
         }
         let mut request: Responses = serde_json::from_slice(request.body()).map_err(|_| Invalid)?;

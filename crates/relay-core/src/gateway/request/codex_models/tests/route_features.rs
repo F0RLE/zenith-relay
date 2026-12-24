@@ -88,6 +88,51 @@ fn entry(runtime: &GatewayRuntime, key: usize) -> Value {
 }
 
 #[test]
+fn codex_ultra_needs_max_and_tools_together_on_an_authorized_route() {
+    for feature in ["function_tools", "tool_choice"] {
+        let runtime = runtime_with_endpoints(
+            json!({"tool_call":true,"reasoning_effort_levels":["low","max"]}),
+            [
+                json!({"features":{(feature):"unsupported"},"reasoningEfforts":["max"]}),
+                json!({"reasoningEfforts":["low"]}),
+            ],
+        );
+        runtime.set_official_codex_ultra_models(BTreeMap::from([(
+            "gpt-test".into(),
+            json!({"slug":"gpt-test","supported_reasoning_levels":[{"effort":"ultra"}]}),
+        )]));
+        for key in [0, 1, 2] {
+            let row = entry(&runtime, key);
+            assert!(!crate::catalog::declares_ultra(&row), "{feature} {key}");
+        }
+    }
+}
+
+#[test]
+fn codex_ultra_cannot_borrow_its_override_from_a_route_without_tools() {
+    for (efforts, available) in [(json!(["max"]), false), (json!(["xhigh", "max"]), true)] {
+        let runtime = runtime_with_endpoints(
+            json!({"tool_call":true,"reasoning_effort_levels":["xhigh","max"]}),
+            [
+                json!({"features":{"function_tools":"unsupported"},"reasoningEfforts":["xhigh"]}),
+                json!({"reasoningEfforts":efforts}),
+            ],
+        );
+        runtime.set_official_codex_ultra_models(BTreeMap::from([(
+            "gpt-test".into(),
+            json!({"slug":"gpt-test","supported_reasoning_levels":[{"effort":"ultra"}],
+                "multi_agent_version":"v2","multi_agent_reasoning_effort":"xhigh"}),
+        )]));
+        for key in [0, 2] {
+            assert_eq!(
+                crate::catalog::declares_ultra(&entry(&runtime, key)),
+                available
+            );
+        }
+    }
+}
+
+#[test]
 fn codex_media_and_parallel_flags_respect_key_scoped_alternatives() {
     let runtime = runtime(json!({
         "tool_call":true,"parallel_tool_call":true,"attachment":true,
@@ -109,6 +154,31 @@ fn codex_media_and_parallel_flags_respect_key_scoped_alternatives() {
         runtime.model_capabilities("gpt-test").parallel_tool_call,
         Some(true)
     );
+}
+
+#[test]
+fn hosted_restrictions_do_not_hide_audio_on_a_separate_eligible_route() {
+    let runtime = runtime_with_features(
+        json!({"modalities":{"input":["text","image","audio"],"output":["text","audio"]}}),
+        [
+            json!({"images":"declared","other_modalities":"unsupported"}),
+            json!({}),
+        ],
+    );
+    for (key, audio) in [(0, true), (1, false), (2, true)] {
+        let row = entry(&runtime, key);
+        for field in ["input_modalities", "output_modalities"] {
+            let modes = row[field].as_array().unwrap();
+            assert_eq!(modes.contains(&json!("audio")), audio);
+            assert!(modes.contains(&json!("text")));
+        }
+        assert!(
+            row["input_modalities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("image"))
+        );
+    }
 }
 
 #[test]

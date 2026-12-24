@@ -42,6 +42,7 @@ fn runtime() -> Arc<GatewayRuntime> {
                             id: id.into(),
                             weight: 1,
                             max_concurrency: 4,
+                            requests_per_minute: 0,
                         })
                         .collect(),
                     ..PoolRoutingPolicy::default()
@@ -68,12 +69,9 @@ async fn reserve(
     protocol: WireApi,
 ) -> CandidateLease {
     runtime
-        .select_and_reserve_with_budget(
-            &key(runtime),
-            "model-a",
-            &[protocol],
-            &HashSet::new(),
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(&key(runtime), "model-a", &[protocol], &HashSet::new(), None),
+            None,
             crate::unix_time_ms(),
             budget,
         )
@@ -95,12 +93,9 @@ async fn reserve_from(
         .map(|candidate| candidate.id.clone())
         .collect::<HashSet<_>>();
     runtime
-        .select_and_reserve_with_budget(
-            &key(runtime),
-            "model-a",
-            &[protocol],
-            &tried,
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute::text(&key(runtime), "model-a", &[protocol], &tried, None),
+            None,
             crate::unix_time_ms(),
             budget,
         )

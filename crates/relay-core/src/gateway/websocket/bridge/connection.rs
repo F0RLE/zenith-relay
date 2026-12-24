@@ -58,7 +58,8 @@ pub(super) async fn retry_upstream_connection(
     request_id: Option<&str>,
     recovery: super::super::upstream::ConnectRecovery,
 ) -> bool {
-    if !bridge.bridge_state.other_requests.is_empty()
+    if bridge.downstream.rotating()
+        || !bridge.bridge_state.other_requests.is_empty()
         || bridge.bridge_state.pending_preparation.is_some()
     {
         bridge.bridge_state.pending_retries.push_back((

@@ -1,4 +1,6 @@
-use super::super::errors::{AttemptFailure, upstream_failure_status};
+use super::super::errors::{
+    AttemptFailure, UpstreamEvent, rate_limit_body_hint_value, upstream_failure_status,
+};
 use super::events::{is_empty_responses_terminal, parse_sse_event};
 use super::{TerminalOutcome, UpstreamStream};
 use crate::error_codes;
@@ -7,9 +9,11 @@ use crate::gateway::response::{
 };
 use crate::protocol::completion::{GeminiStreamCompletion, ResponseCompletion};
 use crate::protocol::sse::EventCursor;
+use crate::usage::UpstreamErrorDetails;
 use axum::body::Bytes;
 use futures_util::StreamExt;
-use std::time::Instant;
+use serde_json::Value;
+use std::time::{Instant, SystemTime};
 
 pub(in crate::gateway) struct BootstrappedStream {
     headers: reqwest::header::HeaderMap,
@@ -37,6 +41,7 @@ pub(in crate::gateway) enum StreamBootstrapObservation<'a> {
         started: Instant,
         timing: &'a mut crate::gateway::response::BufferedResponseTiming,
         completion: &'a mut AccountSseCompletion,
+        buffer: &'a mut crate::gateway::buffers::Charge,
     },
 }
 
@@ -160,7 +165,23 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
                 }
                 let available = max_buffered_bytes.saturating_sub(buffered.len());
                 let prefix_len = available.min(chunk.len());
-                buffered.extend_from_slice(&chunk[..prefix_len]);
+                if let Some(StreamBootstrapObservation::Buffered { buffer, .. }) =
+                    observation.as_mut()
+                {
+                    if buffer
+                        .append_reply(&mut buffered, &chunk[..prefix_len], max_buffered_bytes)
+                        .is_err()
+                    {
+                        return Err(Box::new(UpstreamBodyFailure {
+                            partial_body: buffered,
+                            ..UpstreamBodyFailure::unconfirmed(AttemptFailure::stream(
+                                error_codes::UPSTREAM_BODY,
+                            ))
+                        }));
+                    }
+                } else {
+                    buffered.extend_from_slice(&chunk[..prefix_len]);
+                }
                 let mut ready_to_forward = false;
                 while let Some(frame) = frames.next(&buffered) {
                     let mut event = parse_sse_event(frame);
@@ -170,7 +191,7 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
                     if let Some(observation) = observation.as_mut() {
                         observation.event(&event);
                     }
-                    saw_generation |= event.has_generation_evidence();
+                    saw_generation = saw_generation || event.has_generation_evidence();
                     if event.rejects_served_model(expected_model) {
                         // The served model is known, and this buffer has not
                         // reached the client. Drop the attempt, including a
@@ -220,7 +241,7 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
                     if !event.is_compaction && event.completed_output_item().is_some() {
                         completed_output_items = completed_output_items.saturating_add(1);
                     }
-                    saw_output |= event.semantic_output;
+                    saw_output |= event.semantic_output();
                     // An empty terminal leaves execution uncertain: fail without retry.
                     // A non-empty incomplete response belongs to the client.
                     if !(prewarm && event.outcome == Some(TerminalOutcome::Success))
@@ -255,7 +276,7 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
                     // transport. Retain the rest of this chunk and late usage.
                     let terminal = event.outcome.is_some() && !native_gemini;
                     ready_to_forward |= terminal
-                        || event.semantic_output
+                        || event.semantic_output()
                         || native_gemini
                             && gemini_completion.outcome() != ResponseCompletion::Invalid;
                     // The buffered Responses boundary must not stop bootstrap inspection.
@@ -298,10 +319,15 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
                 }
             }
             Some(Err(error)) => {
+                let details = super::diagnostics::transport_error(&error);
+                let mut failure = AttemptFailure::transport(&error);
+                if let Some(message) = super::diagnostics::socket_message(&details) {
+                    failure.message = message;
+                }
                 return Err(Box::new(UpstreamBodyFailure {
-                    upstream_error: Some(super::diagnostics::transport_error(&error)),
+                    upstream_error: Some(details),
                     partial_body: buffered,
-                    ..UpstreamBodyFailure::unconfirmed(AttemptFailure::transport(&error))
+                    ..UpstreamBodyFailure::unconfirmed(failure)
                 }));
             }
             None => {
@@ -310,35 +336,10 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
                 // structured refusal instead of reporting only a missing SSE terminal.
                 if inspected == 0
                     && buffered.len() <= 64 * 1024
-                    && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&buffered)
-                    && let Some(category) = super::super::errors::upstream_event_failure_category(
-                        payload.get("type").and_then(serde_json::Value::as_str),
-                        &payload,
-                    )
+                    && let Some(mut failure) = json_stream_refusal(http_status, &headers, &buffered)
                 {
-                    let preserved = super::events::preserved_stream_error(&payload);
-                    let failure = AttemptFailure::classified_with_hint(
-                        preserved.as_ref().map_or_else(
-                            || upstream_failure_status(category),
-                            |error| error.status,
-                        ),
-                        category,
-                        super::super::errors::rate_limit_body_hint_value(
-                            &payload,
-                            std::time::SystemTime::now(),
-                        ),
-                    );
-                    return Err(Box::new(UpstreamBodyFailure {
-                        upstream_error: Some(crate::usage::UpstreamErrorDetails::from_response(
-                            Some(http_status),
-                            &buffered,
-                            &headers,
-                        )),
-                        preserved,
-                        partial_body: buffered,
-                        ..UpstreamBodyFailure::unconfirmed(failure)
-                            .with_tool_rejection(Some(&payload))
-                    }));
+                    failure.partial_body = buffered;
+                    return Err(Box::new(failure));
                 }
                 return Err(Box::new(UpstreamBodyFailure {
                     upstream_error: Some(super::diagnostics::incomplete_stream(
@@ -353,4 +354,31 @@ pub(in crate::gateway) async fn bootstrap_observed_stream(
             }
         }
     }
+}
+
+fn json_stream_refusal(
+    http_status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Option<UpstreamBodyFailure> {
+    let payload = crate::strict_json::parse_slice(body).ok()?;
+    let event = UpstreamEvent::new(&payload);
+    let event_type = payload.get("type").and_then(Value::as_str);
+    let category = event.failure_category(event_type)?;
+    let details = UpstreamErrorDetails::from_decoded_body(Some(http_status), body, Some(&payload));
+    let preserved = event
+        .preservation_category(event_type, Some(category))
+        .and_then(|category| event.preserve_error(category, &details));
+    let failure = AttemptFailure::classified_with_hint(
+        preserved
+            .as_ref()
+            .map_or_else(|| upstream_failure_status(category), |error| error.status),
+        category,
+        rate_limit_body_hint_value(&payload, SystemTime::now()),
+    );
+    Some(UpstreamBodyFailure {
+        upstream_error: Some(details.with_response_headers(headers)),
+        preserved,
+        ..UpstreamBodyFailure::unconfirmed(failure).with_tool_rejection(Some(&payload))
+    })
 }

@@ -58,6 +58,8 @@ async fn streaming_bootstrap_retains_usage_when_cancelled_before_handoff() {
                         &body,
                     ),
                     recovery: None,
+                    background_kind: None,
+                    client_identity: Default::default(),
                 });
             let captured_runtime = runtime.clone();
             let task = tokio::spawn(async move {

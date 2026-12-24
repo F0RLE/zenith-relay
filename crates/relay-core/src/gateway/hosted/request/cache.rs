@@ -1,10 +1,34 @@
 use super::only;
+use crate::protocol::token_counts::cache_write::{Layout, MESSAGES, RESPONSES};
 use ring::hmac;
 use serde_json::Value;
 
 const SHORT: i16 = 1;
-const LONG: i16 = 2;
+pub(super) const LONG: i16 = 2;
 const DISABLED: i16 = 4;
+
+fn routing_key(key: &hmac::Key, domain: &[u8], hint: &str, model: &str) -> [u8; 32] {
+    let mut mac = hmac::Context::with_key(key);
+    mac.update(domain);
+    mac.update(hint.as_bytes());
+    mac.update(b"\0");
+    mac.update(model.as_bytes());
+    mac.sign().as_ref().try_into().unwrap()
+}
+
+pub(super) fn messages_routing_key(
+    key: &hmac::Key,
+    headers: &axum::http::HeaderMap,
+    request: &Value,
+) -> Option<[u8; 32]> {
+    let hint = crate::gateway::request::message_affinity_hint(headers, request)?;
+    Some(routing_key(
+        key,
+        b"hosted-messages-routing-v1\0",
+        &hint,
+        request["model"].as_str()?,
+    ))
+}
 
 pub(super) fn scope_key(label: &str, key: Option<&hmac::Key>) -> Option<Option<String>> {
     if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
@@ -18,11 +42,11 @@ pub(super) fn scope_key(label: &str, key: Option<&hmac::Key>) -> Option<Option<S
     }))
 }
 
-fn lifetime(value: Option<&Value>, short: &str, long: &str) -> Option<i16> {
+fn lifetime(value: Option<&Value>, layout: &Layout) -> Option<i16> {
     match value {
         None => Some(SHORT),
-        Some(v) if v == short => Some(SHORT),
-        Some(v) if v == long => Some(LONG),
+        Some(v) if v == layout.short.ttl => Some(SHORT),
+        Some(v) if v == layout.long.ttl => Some(LONG),
         _ => None,
     }
 }
@@ -52,7 +76,7 @@ impl ResponsesCache {
                 Some(mode) if mode == "explicit" => false,
                 _ => return None,
             };
-            result.default = lifetime(options.get("ttl"), "30m", "12h")?;
+            result.default = lifetime(options.get("ttl"), &RESPONSES)?;
             result.prewarm = options.get("prewarm").map_or(Some(false), Value::as_bool)?;
         }
         Some(result)
@@ -65,7 +89,7 @@ impl ResponsesCache {
         }
         self.marked |= match value.get("ttl") {
             None => self.default,
-            ttl => lifetime(ttl, "30m", "12h")?,
+            ttl => lifetime(ttl, &RESPONSES)?,
         };
         Some(())
     }
@@ -88,12 +112,12 @@ impl ResponsesCache {
         if self.prewarm || self.policy() == DISABLED {
             return None;
         }
-        let mut mac = hmac::Context::with_key(key);
-        mac.update(b"hosted-responses-cache-routing-v1\0");
-        mac.update(label.as_bytes());
-        mac.update(b"\0");
-        mac.update(model.as_bytes());
-        Some(mac.sign().as_ref().try_into().unwrap())
+        Some(routing_key(
+            key,
+            b"hosted-responses-cache-routing-v1\0",
+            label,
+            model,
+        ))
     }
 }
 
@@ -146,5 +170,5 @@ impl ClaudeCache {
 fn claude_ttl(value: &Value) -> Option<i16> {
     only(value, &["type", "ttl"])?;
     (value["type"] == "ephemeral").then_some(())?;
-    lifetime(value.get("ttl"), "5m", "1h")
+    lifetime(value.get("ttl"), &MESSAGES)
 }

@@ -2,7 +2,6 @@ use crate::ProxyConfig;
 use crate::accounts::{
     TokenAuthority, TokenDispatchRevision, TokenPersistenceAdapter, TokenRefreshAdapter,
 };
-use crate::protocol::ClientWireApi;
 use crate::providers::chatgpt::{
     AgentIdentityCredential, CodexIdentityEnvelope, basis_points_headers,
 };
@@ -38,12 +37,19 @@ mod admission;
 pub(crate) use admission::AdmissionRoute;
 mod attempt;
 mod authentication;
+use authentication::KeyAccess;
 mod authorization;
 mod basis_points_access;
+#[cfg(feature = "desktop-transport")]
+pub(crate) mod boring_transport;
 mod request_usage;
-pub(crate) use authorization::{AuthorizationDispatch, DispatchUsage};
+pub(crate) use authorization::{
+    AuthorizationDispatch, DispatchUsage, has_unproven_authorization_rejection,
+};
 pub(crate) use request_usage::RequestIngressTiming;
 mod build;
+pub use build::PreparedAccountRevision;
+pub use build::{PreparedRuntimeSource, RuntimeSourcePrepareError};
 pub(crate) mod cache_context;
 mod candidates;
 pub(crate) mod catalog_hints;
@@ -73,15 +79,13 @@ mod upstream_protocol;
 pub use upstream_protocol::UpstreamProtocolPolicy;
 
 pub(in crate::runtime) use support::{
-    all_native_wire_apis, apply_candidate_policy, client_wire_apis_to_native, model_rules,
-    normalize_client_wire_api, normalize_prefix, normalized_responses_url, normalized_set,
-    parse_bearer, require_runtime_value, runtime_client, runtime_now_ms, runtime_websocket_client,
-    strip_prefix_ignore_ascii_case,
+    model_rules, normalize_prefix, normalized_responses_url, normalized_set, require_runtime_value,
+    runtime_client, runtime_now_ms, runtime_websocket_client, strip_prefix_ignore_ascii_case,
 };
 
 pub use config::{
-    DefaultServiceTier, GatewayRuntimeOptions, PoolAccess, PoolParticipant,
-    RESPONSE_AFFINITY_DELETE_CANDIDATE_SQL, RESPONSE_AFFINITY_DELETE_EXPIRED_SQL,
+    CodexMemoryStage, DefaultServiceTier, GatewayRequestPolicy, GatewayRuntimeOptions, PoolAccess,
+    PoolParticipant, RESPONSE_AFFINITY_DELETE_CANDIDATE_SQL, RESPONSE_AFFINITY_DELETE_EXPIRED_SQL,
     RESPONSE_AFFINITY_DELETE_SQL, RESPONSE_AFFINITY_FIND_SQL, RESPONSE_AFFINITY_UPSERT_SQL,
     ResponseAffinityBinding, ResponseAffinityStore, RuntimeActivitySnapshot,
     RuntimeCandidatePolicy, RuntimeLocalKey, RuntimeMixedLocalKey, RuntimeSource,
@@ -91,7 +95,6 @@ pub use config::{
 };
 
 pub(crate) use attempt::CandidateLease;
-use attempt::CandidateLeaseLane;
 pub use attempt::ExecutionFence;
 pub(crate) use control::CodexBackgroundTask;
 use control::RuntimeControl;
@@ -117,6 +120,14 @@ pub(crate) const WEBSOCKET_FAST_PATH_BACKOFF_MS: u64 = 30 * 1_000;
 const CHATGPT_TEAM_BREAKER_DEDUP_MS: u64 = 60 * 1_000;
 static NEXT_ACTIVITY_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
+type MuseRejectionHandler = dyn Fn(
+        &str,
+        crate::providers::partner::MuseRejection,
+        Option<crate::providers::partner::AuthorizationRevision>,
+    ) -> futures_util::future::BoxFuture<'static, ()>
+    + Send
+    + Sync;
+
 pub struct GatewayRuntime {
     diagnostics_enabled: fn() -> bool,
     rotation_debug: Option<Arc<dyn crate::RotationDebugSink>>,
@@ -125,28 +136,33 @@ pub struct GatewayRuntime {
     http3: http3::Http3Transport,
     http_recovery: http_recovery::HttpRecovery,
     source_state: RuntimeSourceState,
+    muse_rejected: std::sync::OnceLock<Box<MuseRejectionHandler>>,
     account_state: RuntimeAccountState,
     key_mac: hmac::Key,
     keys: Vec<RuntimeKey>,
     model_state: RuntimeModelState,
     scheduler: Arc<Mutex<PoolScheduler>>,
+    detached: std::sync::OnceLock<Box<build::DetachedGraph>>,
     candidate_availability: Arc<admission::AvailabilityEvents>,
-    admission: Mutex<admission::AdmissionQueue>,
+    admission: Arc<Mutex<admission::AdmissionQueue>>,
     provider_metadata: RuntimeProviderMetadata,
     continuation_state: RuntimeContinuationStores,
     session_state: RuntimeSessionState,
     control: RuntimeControl,
+    preserve_oauth_request_ownership: bool,
     max_retry_candidates: std::sync::atomic::AtomicUsize,
     quota_stale_after_ms: u64,
     default_service_tier_value: AtomicU8,
     response_affinity_store: Option<Arc<dyn ResponseAffinityStore>>,
     activity_callback: Arc<Mutex<RuntimeActivityCallback>>,
+    siwc_quota_callback: Arc<Mutex<SiwcQuotaCallback>>,
     activity_runtime_id: u64,
     activity_revision: Arc<AtomicU64>,
     pub(crate) usage: UsageCallback,
 }
 
 type RuntimeActivityCallback = Arc<dyn Fn(RuntimeActivitySnapshot) + Send + Sync>;
+type SiwcQuotaCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 type RuntimeTeamBreakerCallback = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
 #[derive(Clone, Debug)]
@@ -159,35 +175,22 @@ struct PassiveQuotaState {
 
 #[derive(Clone, Debug)]
 struct CachedModelManifest {
-    manifest_payload: Value,
+    manifest_payload: Arc<Value>,
     authorization: AuthorizationIncarnation,
     account_context: (Option<String>, u64),
+    clock_refusals: codex_metadata::ClockRefusals,
 }
 
 #[derive(Clone)]
 pub(crate) struct AuthenticatedKey {
     pub(crate) id: String,
     pub(crate) upstream_protocol: UpstreamProtocolPolicy,
-    scope: Arc<RwLock<CandidateScope>>,
-    scope_revision: Arc<AtomicU64>,
-    pub(crate) model_rules: ModelRules,
-    pub(crate) model_prefix: Option<String>,
-    client_wire_apis: Option<Vec<ClientWireApi>>,
-}
-
-impl AuthenticatedKey {
-    pub(crate) fn scope_snapshot(&self) -> CandidateScope {
-        crate::poison::read(&self.scope).clone()
-    }
-
-    fn scope_read(&self) -> std::sync::RwLockReadGuard<'_, CandidateScope> {
-        crate::poison::read(&self.scope)
-    }
+    access: Arc<KeyAccess>,
 }
 
 struct ChatGptAccountExecutor {
     images_only: bool,
-    oauth_client_kind: crate::providers::chatgpt::OAuthClientKind,
+    transport: AccountTransport,
     subscription_plan_type: RwLock<Option<String>>,
     id: String,
     source_id: String,
@@ -196,6 +199,7 @@ struct ChatGptAccountExecutor {
     basis_points_headers: Option<crate::providers::chatgpt::BasisPointsCapturedHeaders>,
     proxy_timezone: RwLock<Option<crate::request_timezone::ProxyTimezone>>,
     identity: CodexIdentityEnvelope,
+    device_identity: crate::providers::chatgpt::AccountDeviceIdentity,
     responses_url: Url,
     basis_points_url: Url,
     model_inventory: RwLock<AccountModelInventory>,
@@ -276,6 +280,7 @@ pub(crate) struct ExecutorRoute {
     /// routes currently rely on the shared reference catalog and keep this
     /// unset until the account endpoint reports model capabilities.
     pub(crate) route_capability: Option<crate::ModelEndpointCapability>,
+    pub(crate) profile: Option<Box<crate::model_metadata::rules::RouteProfile>>,
     pub(crate) diagnostics_enabled: bool,
     pub(crate) basis_points_discovery: bool,
     pub(crate) attempt: RouteAttemptContext,
@@ -286,10 +291,15 @@ pub(crate) struct ExecutorRoute {
 /// Request-local state carried across revalidation of the selected route.
 #[derive(Clone, Default)]
 pub(crate) struct RouteAttemptContext {
+    pub(crate) explicit_dialog: bool,
     pub(crate) half_open_probe: bool,
     pub(crate) routing: Option<RoutingDiagnostics>,
     pub(crate) client_transport: crate::UsageTransport,
     pub(crate) client_context_id: Option<String>,
+    pub(crate) siwc_origin: crate::protocol::NativeReplayOrigin,
+    pub(crate) siwc_tool_turn: crate::providers::chatgpt::SiwcToolTurn,
+    siwc_persistent: Option<codex_metadata::ClockRefusals>,
+    siwc_public_output: std::sync::OnceLock<Option<Arc<siwc_socket::PublicInputProof>>>,
 }
 
 impl RouteAttemptContext {
@@ -304,6 +314,7 @@ impl RouteAttemptContext {
             routing: Some(routing),
             client_transport,
             client_context_id: client_context_id.map(str::to_owned),
+            ..Self::default()
         }
     }
 }
@@ -327,6 +338,7 @@ pub(crate) struct PreparedAuthorization {
     pub(crate) authorization: HeaderValue,
     pub(crate) identity: Option<CodexIdentityEnvelope>,
     pub(crate) token_generation: Option<u64>,
+    pub(crate) token_status: Option<crate::accounts::PrepareStatus>,
     pub(crate) token_revision: Option<TokenDispatchRevision>,
     pub(crate) agent_task_id: Option<String>,
     pub(crate) agent_credential_fingerprint: Option<[u8; 32]>,
@@ -354,7 +366,12 @@ pub(crate) enum AuthorizedRequestError {
     HostedClaim(crate::gateway::hosted::ClaimError),
     Prepare(ExecutorPrepareError),
     Transport(reqwest::Error),
+    #[cfg(all(feature = "desktop-transport", not(test)))]
+    TransportBoring {
+        connect: bool,
+    },
     NotReplayable,
+    UnsupportedPartnerRequest,
     DispatchBudgetExhausted,
     ModelAccess(crate::providers::chatgpt::ModelDiscoveryFailure),
     ModelUnavailable,
@@ -384,13 +401,10 @@ struct RuntimeKey {
     upstream_protocol: RwLock<UpstreamProtocolPolicy>,
     enabled: bool,
     secret_tag: hmac::Tag,
-    scope: Arc<RwLock<CandidateScope>>,
-    scope_revision: Arc<AtomicU64>,
-    model_rules: ModelRules,
-    model_prefix: Option<String>,
-    client_wire_apis: Option<Vec<ClientWireApi>>,
+    access: Arc<KeyAccess>,
 }
 
+#[derive(Clone)]
 struct RuntimeHttpClients {
     http: reqwest::Client,
     websocket: reqwest::Client,
@@ -411,16 +425,18 @@ impl RuntimeHttpClients {
 
 impl GatewayRuntime {
     fn lock_scheduler(&self) -> MutexGuard<'_, PoolScheduler> {
-        crate::poison::mutex(&self.scheduler)
+        let scheduler = crate::poison::mutex(&self.scheduler);
+        // Check under the same lock used to publish a successor. A cached
+        // router must never gain access to the new generation's candidates.
+        if let Some(old) = self.detached.get() {
+            drop(scheduler);
+            return crate::poison::mutex(&old.closed);
+        }
+        scheduler
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AccountTransport {
-    NativeResponses,
-    Siwc,
-    ExcelBasisPoints,
-}
+pub(crate) use crate::providers::chatgpt::AccountTransport;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthorizationIdentityPolicy {
@@ -429,6 +445,10 @@ pub(crate) enum AuthorizationIdentityPolicy {
 }
 
 impl ChatGptAccountExecutor {
+    fn transport(&self) -> AccountTransport {
+        self.transport
+    }
+
     fn has_saved_model(&self, model: &str) -> bool {
         crate::poison::read(&self.model_inventory)
             .canonical_id(model)

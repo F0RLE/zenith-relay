@@ -4,6 +4,7 @@ use super::super::rejection::{
 use super::super::state::AttemptState;
 use super::prelude::*;
 use crate::gateway::response::{has_complete_rejection_body, populate_decoded_tokens};
+use crate::runtime::has_unproven_authorization_rejection;
 mod repair;
 mod settle;
 
@@ -55,8 +56,8 @@ struct CollectedRejection<'a> {
     local_key_id: &'a str,
     carry: RejectionCarry<'a>,
     event: UsageEvent,
-    bytes: Vec<u8>,
     failure: AttemptFailure,
+    response_missing: bool,
 }
 
 /// Classify one unsuccessful upstream response. Repairs and recoverable route
@@ -99,29 +100,35 @@ pub(super) async fn handle_upstream_failure(
         routing.attempt_outcome = Some(crate::AttemptOutcome::ReturnedFailure);
     }
     let basis_points = route.account_transport == AccountTransport::ExcelBasisPoints;
-    let bytes = match crate::transport::collect_with_progress(
-        upstream,
-        if basis_points {
-            crate::transport::basis_points_progress_timeout()
-        } else {
-            None
-        },
-        |event| basis_points && crate::gateway::response::stop_basis_points_event(event, None),
-    )
-    .await
+    let unproven_authorization = has_unproven_authorization_rejection(&upstream);
+    let mut buffer = crate::gateway::buffers::DESKTOP_BUFFERS.charge();
+    let bytes = match buffer
+        .collect(
+            upstream,
+            if basis_points {
+                crate::transport::basis_points_progress_timeout()
+            } else {
+                None
+            },
+            crate::gateway::buffers::MAX_BUFFERED_REPLY,
+            |event| basis_points && crate::gateway::response::stop_basis_points_event(event, None),
+        )
+        .await
     {
         Ok(bytes) => bytes,
         Err(error) => {
             let body = RejectionBody::new(&error.bytes);
             let failure = AttemptFailure::from_rejection(status, &body, Some(response_headers));
             populate_decoded_tokens(&mut event, body.bytes(), body.json());
-            if !basis_points
+            if !error.limited
+                && !unproven_authorization
+                && !basis_points
                 && retryable_route_status(route, status, carry.has_previous_response_id)
                 && has_complete_rejection_body(&body)
                 && !super::super::super::errors::failure_category_is_request_terminal(
                     failure.category,
                 )
-                && failure.execution.certainty == ExecutionCertainty::NotSent
+                && failure.execution.is_pre_execution()
             {
                 event.error_category = Some(failure.category.to_string());
                 let failure_state =
@@ -168,9 +175,20 @@ pub(super) async fn handle_upstream_failure(
         ));
     }
     let body = RejectionBody::new(&bytes);
-    let failure = classify_route_rejection(runtime, status, &body, response_headers);
+    let failure = classify_route_rejection(runtime, status, &body, response_headers)
+        .with_rejection_veto(unproven_authorization);
+    if status == StatusCode::BAD_REQUEST
+        && failure.execution.certainty == ExecutionCertainty::NotSent
+        && route.account_transport == AccountTransport::Siwc
+        && body
+            .strict_json()
+            .is_some_and(crate::gateway::errors::ResponsesToolRejection::rejects_clock)
+    {
+        route.record_siwc_clock_refusal();
+    }
     carry.state.retry.last_preserved_upstream_error =
         observe_upstream_rejection(&mut event, &body, &failure, response_headers);
+    let response_missing = body.previous_response_not_found();
 
     let mut rejection = CollectedRejection {
         status,
@@ -182,12 +200,12 @@ pub(super) async fn handle_upstream_failure(
         local_key_id,
         carry,
         event,
-        bytes,
         failure,
+        response_missing,
     };
     let immediate = settle::requires_immediate_settlement(&rejection);
     if !immediate {
-        match repair::try_repair(&mut rejection) {
+        match repair::try_repair(&mut rejection, &body) {
             Ok(Some(repair)) => return repair::settle_repair(rejection, repair),
             Ok(None) => {}
             Err(error) => {
@@ -201,5 +219,5 @@ pub(super) async fn handle_upstream_failure(
             }
         }
     }
-    settle::settle_collected_rejection(rejection, immediate)
+    settle::settle_collected_rejection(rejection, bytes, immediate)
 }

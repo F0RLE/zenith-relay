@@ -30,12 +30,15 @@ async fn disabling_wait_during_a_repeated_tpm_pause_preserves_the_rejection() {
     let pending_budget = budget.clone();
     let pending = tokio::spawn(async move {
         pending_runtime
-            .select_and_reserve_with_budget(
-                &key(&pending_runtime),
-                "model-a",
-                &[WireApi::Responses],
-                &HashSet::new(),
-                (None, None),
+            .select_and_reserve_route(
+                AdmissionRoute::text(
+                    &key(&pending_runtime),
+                    "model-a",
+                    &[WireApi::Responses],
+                    &HashSet::new(),
+                    None,
+                ),
+                None,
                 crate::unix_time_ms(),
                 &pending_budget,
             )
@@ -58,8 +61,24 @@ async fn transient_retry_waits_for_its_owner_instead_of_advancing_rotation() {
     let budget = SharedRequestBudget::for_incoming_request(4);
     let owner = rejected_owner(&runtime, &budget, true).await;
     let started = tokio::time::Instant::now();
-    let lease = reserve(&runtime, &budget, WireApi::Responses).await;
+    let (selection, lease) = runtime
+        .select_and_reserve_route(
+            AdmissionRoute::text(
+                &key(&runtime),
+                "model-a",
+                &[WireApi::Responses],
+                &HashSet::from([owner.clone()]),
+                None,
+            ),
+            None,
+            crate::unix_time_ms(),
+            &budget,
+        )
+        .await
+        .unwrap();
     assert_eq!(lease.candidate_id(), owner);
+    assert!(!selection.response_affinity_hit);
+    assert!(selection.rotation_request.owner.is_none());
     assert!(started.elapsed() >= std::time::Duration::from_secs(1));
     assert_eq!(budget.dispatches(), 1, "waiting does not send a generation");
     assert!(budget.retry_candidate().is_none());
@@ -81,12 +100,15 @@ async fn disabling_wait_releases_a_soft_retry_but_not_a_nonportable_owner() {
         let pending_budget = budget.clone();
         let pending = tokio::spawn(async move {
             pending_runtime
-                .select_and_reserve_with_budget(
-                    &key(&pending_runtime),
-                    "model-a",
-                    &[WireApi::Responses],
-                    &HashSet::new(),
-                    (None, None),
+                .select_and_reserve_route(
+                    AdmissionRoute::text(
+                        &key(&pending_runtime),
+                        "model-a",
+                        &[WireApi::Responses],
+                        &HashSet::new(),
+                        None,
+                    ),
+                    None,
                     crate::unix_time_ms(),
                     &pending_budget,
                 )
@@ -121,6 +143,41 @@ async fn removed_retry_owner_does_not_hold_a_portable_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn abandoning_exact_retry_keeps_the_requests_exclusions() {
+    let runtime = runtime();
+    runtime.set_route_recovery_enabled(true);
+    let budget = SharedRequestBudget::for_incoming_request(4);
+    let owner = rejected_owner(&runtime, &budget, true).await;
+    let tried = runtime
+        .lock_scheduler()
+        .candidates()
+        .filter(|candidate| candidate.id != owner)
+        .map(|candidate| candidate.id.clone())
+        .collect();
+    runtime.lock_scheduler().remove(&owner).unwrap();
+    assert!(
+        runtime
+            .select_and_reserve_route(
+                AdmissionRoute::text(
+                    &key(&runtime),
+                    "model-a",
+                    &[WireApi::Responses],
+                    &tried,
+                    None
+                ),
+                None,
+                crate::unix_time_ms(),
+                &budget,
+            )
+            .await
+            .is_none()
+    );
+    assert!(budget.retry_candidate().is_none());
+    assert!(budget.can_dispatch());
+    assert_eq!(budget.dispatches(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn readding_the_same_id_cannot_inherit_a_pending_owner_retry() {
     for allow_fallback in [false, true] {
         let runtime = runtime();
@@ -133,12 +190,15 @@ async fn readding_the_same_id_cannot_inherit_a_pending_owner_retry() {
             scheduler.upsert(removed);
         }
         let selected = runtime
-            .select_and_reserve_with_budget(
-                &key(&runtime),
-                "model-a",
-                &[WireApi::Responses],
-                &HashSet::new(),
-                (None, None),
+            .select_and_reserve_route(
+                AdmissionRoute::text(
+                    &key(&runtime),
+                    "model-a",
+                    &[WireApi::Responses],
+                    &HashSet::new(),
+                    None,
+                ),
+                None,
                 crate::unix_time_ms(),
                 &budget,
             )
@@ -228,6 +288,13 @@ async fn a_busy_retry_owner_waits_for_capacity_instead_of_using_the_backup() {
     tokio::time::advance(std::time::Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     assert!(!pending.is_finished());
+    assert!(budget.wait_diagnostics().unwrap().capacity.is_some());
+    let fresh = SharedRequestBudget::for_incoming_request(1);
+    let mut free = std::pin::pin!(reserve(&runtime, &fresh, WireApi::Responses));
+    let std::task::Poll::Ready(backup) = futures_util::poll!(&mut free) else {
+        panic!("the retry must not claim the free backup's turn");
+    };
+    assert_ne!(backup.candidate_id(), owner);
     drop(occupying.pop());
     let selected = pending.await.unwrap();
     assert_eq!(selected.candidate_id(), owner);

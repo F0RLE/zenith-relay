@@ -4,6 +4,7 @@ mod admission;
 mod cache_context;
 mod cache_policy;
 mod catalog;
+mod compaction_recovery;
 mod continuation;
 mod errors;
 mod inventory;
@@ -17,6 +18,14 @@ pub(super) mod upstream;
 mod warmup;
 
 async fn runtime(siwc: &AccessServer, native: &AccessServer) -> Arc<GatewayRuntime> {
+    runtime_with_sources(siwc, native, Vec::new()).await
+}
+
+async fn runtime_with_sources(
+    siwc: &AccessServer,
+    native: &AccessServer,
+    sources: Vec<RuntimeSource>,
+) -> Arc<GatewayRuntime> {
     siwc.state
         .websocket_generations
         .store(true, Ordering::SeqCst);
@@ -24,13 +33,13 @@ async fn runtime(siwc: &AccessServer, native: &AccessServer) -> Arc<GatewayRunti
         .state
         .websocket_generations
         .store(true, Ordering::SeqCst);
-    let mut runtime = retry_admission::pool_runtime(siwc, 1, true).await;
+    let mut runtime = retry_admission::pool_runtime_with_sources(siwc, 1, true, sources).await;
     let account = runtime
         .account_state
         .executors
         .get_mut("synthetic-account-0")
         .unwrap();
-    account.oauth_client_kind = OAuthClientKind::Siwc;
+    account.transport = OAuthClientKind::Siwc.transport();
     account.responses_url = siwc.responses_url.clone();
     runtime
         .account_state
@@ -146,12 +155,7 @@ async fn siwc_uses_websocket_upstream_for_both_client_modes_and_preserves_tool_h
             .collect();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].attempt, 1);
-        let first = attempts[0].ttft_ms.expect("upstream SSE first output");
-        assert!(first <= attempts[0].latency_ms);
-        assert_eq!(
-            attempts[0].generation_ms,
-            Some(attempts[0].latency_ms - first)
-        );
+        crate::gateway::test_support::assert_output_timing(attempts[0]);
         let transport = attempts[0].routing.as_ref().unwrap().transport.as_ref();
         assert_eq!(transport.is_some(), debug);
         if debug {
@@ -168,6 +172,24 @@ async fn siwc_uses_websocket_upstream_for_both_client_modes_and_preserves_tool_h
         assert_eq!(bodies[0]["store"], false);
         assert_eq!(bodies[0]["input"][0]["type"], "additional_tools");
         assert_eq!(bodies[0]["input"][0]["role"], "developer");
+        if let Some(payload) = transport.map(|t| t.request_payload.as_ref().unwrap()) {
+            let frames = crate::poison::mutex(&siwc.state.websocket_bodies);
+            let frame = &frames[0];
+            let sizes = payload.socket_frame_bytes.unwrap();
+            let declaration = crate::json_size::serialized_bytes(&frame["input"][0]);
+            let root = frame
+                .get("tools")
+                .map_or(0, crate::json_size::serialized_bytes);
+            assert_eq!(sizes.tools, declaration + root);
+            assert_eq!(
+                payload.json_bytes,
+                crate::json_size::serialized_bytes(frame)
+            );
+            assert_eq!(
+                sizes.tools + sizes.input + sizes.instructions + sizes.other,
+                payload.json_bytes
+            );
+        }
         assert_eq!(bodies[0]["input"][1], input[0]);
         assert_eq!(bodies[0]["input"][2], input[1]);
         assert_eq!(siwc.state.access_requests.load(Ordering::SeqCst), 0);
@@ -182,11 +204,14 @@ async fn siwc_uses_websocket_upstream_for_both_client_modes_and_preserves_tool_h
 }
 
 #[tokio::test]
-async fn siwc_compaction_summarizes_without_tools_and_reuses_the_checkpoint() {
-    for (endpoint, stream) in [
-        ("responses", false),
-        ("responses", true),
-        ("responses/compact", false),
+async fn siwc_compaction_keeps_the_generation_prefix_and_reuses_the_checkpoint() {
+    for (endpoint, stream, foreign, large) in [
+        ("responses", false, false, false),
+        ("responses", true, false, true),
+        ("responses/compact", false, false, false),
+        ("responses/compact", false, false, true),
+        ("responses/compact", false, true, false),
+        ("responses", true, true, false),
     ] {
         let siwc = AccessServer::start(json!([]), false).await;
         let native = AccessServer::start(json!([]), false).await;
@@ -198,28 +223,87 @@ async fn siwc_compaction_summarizes_without_tools_and_reuses_the_checkpoint() {
                 }]
             }], "usage":{"input_tokens":40,"output_tokens":10}
         });
+        let mut ordinary = summary.clone();
+        ordinary["id"] = json!("synthetic-siwc-ordinary");
         let mut followup = summary.clone();
         followup["id"] = json!("synthetic-siwc-followup");
-        crate::poison::mutex(&siwc.state.generation_replies)
-            .extend([(StatusCode::OK, summary), (StatusCode::OK, followup)]);
+        crate::poison::mutex(&siwc.state.generation_replies).extend([
+            (StatusCode::OK, ordinary),
+            (StatusCode::OK, summary),
+            (StatusCode::OK, followup),
+        ]);
         let runtime = runtime(&siwc, &native).await;
+        for (account, zone) in [
+            ("synthetic-account-0", "Asia/Tokyo"),
+            ("synthetic-account-1", "Europe/Amsterdam"),
+        ] {
+            runtime
+                .set_account_proxy_timezone(
+                    account,
+                    Some(crate::request_timezone::ProxyTimezone {
+                        timezone: zone.into(),
+                        observed_at_ms: crate::unix_time_ms(),
+                    }),
+                )
+                .unwrap();
+        }
+        if foreign {
+            compaction_recovery::siwc_only(&runtime);
+        }
         let (base, task) = recovery::gateway(runtime).await;
         let client = retry_admission::bounded_client();
-        let mut input = json!([{"role":"user","content":"Synthetic task history"}]);
+        let history = "Synthetic task history <environment_context><timezone>UTC</timezone></environment_context>";
+        let input = if foreign {
+            json!([
+                {"role":"user","content":"Retained task history"},
+                {"type":"compaction","encrypted_content":"foreign-compact"},
+                {"role":"user","content":history}
+            ])
+        } else {
+            json!([{"role":"user","content":history}])
+        };
+        let mut request = if large {
+            catalog::request(false)
+        } else {
+            json!({"model":"gpt-test","stream":false,
+                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+                "parallel_tool_calls":false,
+                "reasoning":{"effort":"high"},
+                "prompt_cache_key":"synthetic-siwc-compaction",
+                "prompt_cache_options":{"mode":"implicit","ttl":"30m"}})
+        };
+        request["tool_choice"] = json!("auto");
+        request["input"] = input.clone();
+        let session = "synthetic-siwc-compaction";
+        let ordinary = client
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .header("x-codex-session-id", session)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ordinary.status(), StatusCode::OK);
+        assert_eq!(
+            ordinary.json::<Value>().await.unwrap()["id"],
+            "synthetic-siwc-ordinary"
+        );
+        let cache_key = request["prompt_cache_key"].clone();
+        request["stream"] = json!(stream);
         if endpoint == "responses" {
-            input
+            request["input"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"type":"compaction_trigger"}));
+        } else if foreign {
+            // A self-contained compacted window makes the old predecessor redundant.
+            request["previous_response_id"] = json!("resp_before_foreign_checkpoint");
         }
         let response = client
             .post(format!("{base}/v1/{endpoint}"))
             .bearer_auth("local-secret")
-            .header("x-codex-session-id", "synthetic-siwc-compaction")
-            .json(&json!({"model":"gpt-test","input":input,"stream":stream,
-                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
-                "tool_choice":"auto","parallel_tool_calls":true,
-                "prompt_cache_key":"synthetic-siwc-compaction"}))
+            .header("x-codex-session-id", session)
+            .json(&request)
             .send()
             .await
             .unwrap();
@@ -241,32 +325,182 @@ async fn siwc_compaction_summarizes_without_tools_and_reuses_the_checkpoint() {
         assert_eq!(body["output"][0]["type"], "compaction");
         assert_eq!(body["usage"]["input_tokens"], 40);
         {
-            let bodies = crate::poison::mutex(&siwc.state.generation_bodies);
-            assert_eq!(bodies.len(), 1);
-            assert!(bodies[0].get("tools").is_none());
-            assert!(bodies[0].get("tool_choice").is_none());
-            assert_eq!(bodies[0]["input"].as_array().unwrap().len(), 2);
-            assert_eq!(bodies[0]["stream"], true);
+            let frames = crate::poison::mutex(&siwc.state.websocket_bodies);
+            let [normal, compacted] = frames.as_slice() else {
+                panic!("one ordinary and one summary generation, no discovery round");
+            };
+            assert!(
+                normal["input"]
+                    .to_string()
+                    .contains("<timezone>Asia/Tokyo</timezone>")
+            );
+            assert!(!normal["input"].to_string().contains("Europe/Amsterdam"));
+            assert_eq!(compacted["tool_choice"], "none");
+            let mut prefix = compacted.clone();
+            let instruction = prefix["input"].as_array_mut().unwrap().pop().unwrap();
+            assert!(
+                instruction["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Summarize this conversation")
+            );
+            prefix["tool_choice"] = normal["tool_choice"].clone();
+            assert_eq!(
+                prefix, *normal,
+                "{endpoint}: large={large}, foreign={foreign}"
+            );
+            assert!(!compacted["input"].to_string().contains("foreign-compact"));
+            assert_eq!(normal["prompt_cache_key"], cache_key);
+            assert!(
+                normal["input"][0]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == if large { "relay_catalog" } else { "lookup" })
+            );
         }
+        let mut followup_input = if foreign {
+            // Compaction can replace the checkpoint but retain past user messages.
+            json!([input[0], input[2]])
+        } else {
+            json!([])
+        };
+        followup_input.as_array_mut().unwrap().extend([
+            body["output"][0].clone(),
+            json!({"role":"user","content":"Continue the synthetic task"}),
+        ]);
         let response = client
             .post(format!("{base}/v1/responses"))
             .bearer_auth("local-secret")
-            .header("x-codex-session-id", "synthetic-siwc-compaction")
+            .header("x-codex-session-id", session)
             .json(
-                &json!({"model":"gpt-test","input":[body["output"][0].clone(),
-                {"role":"user","content":"Continue the synthetic task"}],"stream":false,
-                "prompt_cache_key":"synthetic-siwc-compaction"}),
+                &json!({"model":"gpt-test","input":followup_input,"stream":false,
+                "prompt_cache_key":cache_key}),
             )
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let bodies = crate::poison::mutex(&siwc.state.generation_bodies);
-        assert_eq!(bodies.len(), 2);
-        let restored = bodies[1]["input"].to_string();
+        assert_eq!(bodies.len(), 3);
+        let restored = bodies[2]["input"].to_string();
         assert!(restored.contains("Keep the synthetic task"));
+        assert_eq!(restored.contains("Retained task history"), foreign);
         assert!(!restored.contains("encrypted_content"));
         assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn siwc_compaction_rejects_tool_output_instead_of_executing_or_wrapping_it() {
+    for endpoint in ["responses", "responses/compact"] {
+        let siwc = AccessServer::start(json!([]), false).await;
+        let native = AccessServer::start(json!([]), false).await;
+        siwc.state.stream_generations.store(true, Ordering::SeqCst);
+        *crate::poison::mutex(&siwc.state.generation_body) = json!({
+            "id":"synthetic-summary-with-tool","status":"completed","model":"gpt-test",
+            "output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Synthetic summary"}]},
+                {"type":"function_call","id":"fc_synthetic","call_id":"call_synthetic",
+                    "name":"relay_catalog","arguments":"{\"names\":[\"files.read\"]}","status":"completed"}
+            ]
+        });
+        let (base, task) = recovery::gateway(runtime(&siwc, &native).await).await;
+        let mut request = catalog::request(false);
+        if endpoint == "responses" {
+            request["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"compaction_trigger"}));
+        }
+        let response = retry_admission::bounded_client()
+            .post(format!("{base}/v1/{endpoint}"))
+            .bearer_auth("local-secret")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{endpoint}");
+        assert!(
+            response
+                .json::<Value>()
+                .await
+                .unwrap()
+                .get("output")
+                .is_none()
+        );
+        assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn foreign_compaction_skips_siwc_and_preserves_history_on_native_codex() {
+    for endpoint in ["responses", "responses/compact"] {
+        let siwc = AccessServer::start(json!([]), false).await;
+        let native = AccessServer::start(json!([]), false).await;
+        let checkpoint = json!({
+            "type":"compaction","id":"cmp_external","encrypted_content":"foreign-synthetic"
+        });
+        let output = if endpoint == "responses/compact" {
+            // The mock serves Responses but has no legacy standalone compact
+            // endpoint, so native Codex falls back to the Responses trigger.
+            native
+                .state
+                .stream_generations
+                .store(true, Ordering::SeqCst);
+            json!([{"type":"compaction","encrypted_content":"native-synthetic"}])
+        } else {
+            json!([{"type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"Continued the synthetic task"}
+            ]}])
+        };
+        *crate::poison::mutex(&native.state.generation_body) =
+            json!({"id":"native-response","status":"completed","output":output});
+
+        let runtime = runtime(&siwc, &native).await;
+        let (base, task) = recovery::gateway(runtime).await;
+        let input = json!([
+            checkpoint,
+            {"type":"function_call","call_id":"call_lookup","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_lookup","output":"Synthetic result"},
+            {"role":"user","content":"Continue the synthetic task"}
+        ]);
+        let response = retry_admission::bounded_client()
+            .post(format!("{base}/v1/{endpoint}"))
+            .bearer_auth("local-secret")
+            .header("x-codex-session-id", "native-compaction")
+            .json(&json!({"model":"gpt-test","input":input,"stream":false,
+                "previous_response_id":"resp_external_codex"}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
+        assert_eq!(body["output"], output, "{endpoint}");
+        assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 0);
+        let bodies = crate::poison::mutex(&native.state.generation_bodies);
+        assert_eq!(bodies.len(), 1, "{endpoint}");
+        let sent_input = bodies[0]["input"].as_array().unwrap();
+        let original_input = input.as_array().unwrap();
+        assert!(
+            bodies[0].get("previous_response_id").is_none(),
+            "{endpoint}"
+        );
+        assert_eq!(
+            sent_input.get(..original_input.len()),
+            Some(original_input.as_slice()),
+            "{endpoint}"
+        );
+        if endpoint == "responses/compact" {
+            assert_eq!(body["object"], "response.compaction");
+            assert_eq!(sent_input.last().unwrap()["type"], "compaction_trigger");
+        } else {
+            assert_eq!(sent_input.len(), original_input.len());
+        }
         task.abort();
     }
 }
@@ -285,15 +519,26 @@ async fn siwc_compaction_rejects_foreign_state_and_never_falls_back_after_dispat
             let mut runtime = runtime(&siwc, &native).await;
             Arc::get_mut(&mut runtime).unwrap().usage =
                 Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+            if foreign_checkpoint {
+                assert!(runtime.update_key_scope(
+                    "key-1",
+                    crate::CandidateScope {
+                        account_ids: Some(BTreeSet::from(["synthetic-account-0".into()])),
+                        ..Default::default()
+                    }
+                ));
+            }
             runtime.set_route_recovery_enabled(true);
             let (base, task) = recovery::gateway(runtime).await;
-            let mut input = vec![json!({"type":"compaction_trigger"})];
-            if foreign_checkpoint {
-                input.insert(
-                    0,
-                    json!({"type":"compaction","encrypted_content":"foreign-synthetic"}),
-                );
-            }
+            let input = if foreign_checkpoint {
+                json!([
+                    {"role":"user","content":"Retained message from the old chat"},
+                    {"type":"compaction","encrypted_content":"foreign-synthetic"},
+                    {"role":"user","content":"Continue on the new connection"}
+                ])
+            } else {
+                json!([{"type":"compaction_trigger"}])
+            };
             let response = retry_admission::bounded_client()
                 .post(format!("{base}/v1/{endpoint}"))
                 .bearer_auth("local-secret")
@@ -314,6 +559,17 @@ async fn siwc_compaction_rejects_foreign_state_and_never_falls_back_after_dispat
             );
             assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
             if foreign_checkpoint {
+                assert_eq!(response.headers()["x-should-retry"], "false");
+                assert!(!response.headers().contains_key("retry-after"));
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], "adapter_compaction_unsupported");
+                assert_eq!(body["error"]["param"], "input");
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("provider and account that compacted this chat")
+                );
                 let usage = crate::poison::mutex(&usage);
                 assert_eq!(usage.len(), 1, "{endpoint}");
                 let event = &usage[0];
@@ -323,6 +579,7 @@ async fn siwc_compaction_rejects_foreign_state_and_never_falls_back_after_dispat
                 assert!(event.candidate_id.is_none());
                 assert!(event.total_tokens.is_none());
                 assert!(event.cooldown_scope.is_none());
+                assert!(event.retry_at_ms.is_none());
                 assert!(
                     !serde_json::to_string(event)
                         .unwrap()
@@ -419,13 +676,30 @@ async fn siwc_quota_rejection_before_output_rotates_to_the_next_pool_account() {
                 }]
             });
             let mut runtime = runtime(&exhausted, &next).await;
+            runtime.set_route_recovery_enabled(true);
+            let transitions = Arc::new(Mutex::new(Vec::new()));
+            let captured = transitions.clone();
+            Arc::get_mut(&mut runtime).unwrap().usage = Arc::new(move |event| {
+                if !event.is_request_completion() {
+                    crate::poison::mutex(&captured)
+                        .push((event.attempt, event.routing.unwrap().attempt_transition));
+                }
+            });
+            Arc::get_mut(&mut runtime)
+                .unwrap()
+                .preserve_oauth_request_ownership = true;
+            let hints = Arc::new(Mutex::new(Vec::new()));
+            let capture = hints.clone();
+            runtime.set_siwc_quota_callback(move |candidate, member| {
+                crate::poison::mutex(&capture).push((candidate.to_owned(), member.to_owned()));
+            });
             Arc::get_mut(&mut runtime)
                 .unwrap()
                 .account_state
                 .executors
                 .get_mut("synthetic-account-1")
                 .unwrap()
-                .oauth_client_kind = OAuthClientKind::Siwc;
+                .transport = OAuthClientKind::Siwc.transport();
             let (base, task) = recovery::gateway(runtime.clone()).await;
             let client = retry_admission::bounded_client();
             for _ in 0..2 {
@@ -447,6 +721,21 @@ async fn siwc_quota_rejection_before_output_rotates_to_the_next_pool_account() {
                 1
             );
             assert_eq!(next.state.generation_requests.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                *crate::poison::mutex(&transitions),
+                [
+                    (1, None),
+                    (2, Some(crate::AttemptTransition::RouteSwitch)),
+                    (1, None)
+                ]
+            );
+            assert_eq!(
+                *crate::poison::mutex(&hints),
+                [(
+                    "synthetic-account-0".to_owned(),
+                    "account:synthetic-account-0".to_owned()
+                )]
+            );
             let order = runtime.candidate_runtime_order_for_key("key-1");
             let waiting = order
                 .iter()
@@ -486,6 +775,29 @@ async fn siwc_quota_rejection_before_output_rotates_to_the_next_pool_account() {
                 scheduler.candidate("synthetic-account-0").unwrap().health,
                 CandidateHealth::Healthy
             );
+            drop(scheduler);
+            let reset = observed_at_ms + 3 * 60 * 60_000;
+            runtime.set_account_scheduling_resources(crate::AccountSchedulingResources {
+                quota_references: std::collections::BTreeMap::from([(
+                    "synthetic-account-0".into(),
+                    crate::CandidateQuotaReference {
+                        block_when_exhausted: true,
+                        source_account_id: "synthetic-linked-excel".into(),
+                        remaining_basis_points: 0,
+                        observed_at_ms,
+                        valid_until_ms: Some(observed_at_ms + 60_000),
+                        expected_reset_at_ms: Some(reset),
+                    },
+                )]),
+                ..Default::default()
+            });
+            let shared = runtime
+                .candidate_runtime_order_for_key("key-1")
+                .into_iter()
+                .find(|candidate| candidate.candidate_id == "synthetic-account-0")
+                .unwrap();
+            assert!(shared.linked_quota_wait && shared.quota_wait);
+            assert_eq!(shared.recovery_at_ms, Some(reset));
             task.abort();
         }
     }
@@ -643,7 +955,7 @@ async fn siwc_eligibility_refusal_does_not_block_a_later_client_request() {
         .executors
         .get_mut("synthetic-account-0")
         .unwrap();
-    account.oauth_client_kind = OAuthClientKind::Siwc;
+    account.transport = OAuthClientKind::Siwc.transport();
     let runtime = Arc::new(runtime);
     runtime.set_route_recovery_enabled(true);
     let (base, task) = recovery::gateway(runtime).await;

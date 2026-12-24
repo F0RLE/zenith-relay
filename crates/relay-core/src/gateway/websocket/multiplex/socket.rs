@@ -1,4 +1,4 @@
-use super::super::Message;
+use super::super::{Message, TokioInstant};
 use futures_util::Sink;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -45,7 +45,7 @@ pub(super) async fn write_outputs(
 }
 
 pub(super) struct Inputs {
-    pub(super) requests: mpsc::Sender<Message>,
+    pub(super) requests: mpsc::Sender<(Message, TokioInstant)>,
     pub(super) controls: mpsc::Sender<Message>,
 }
 
@@ -56,7 +56,7 @@ pub(super) enum Activity {
 
 pub(in crate::gateway::websocket) struct LaneSocket {
     worker: u64,
-    requests: mpsc::Receiver<Message>,
+    requests: mpsc::Receiver<(Message, TokioInstant)>,
     controls: mpsc::Receiver<Message>,
     ready: mpsc::Sender<Activity>,
     cancelled: watch::Receiver<bool>,
@@ -115,7 +115,7 @@ impl LaneSocket {
 
     pub(in crate::gateway::websocket) async fn recv(
         &mut self,
-    ) -> Option<Result<Message, axum::Error>> {
+    ) -> Option<Result<(Message, TokioInstant), axum::Error>> {
         if self.active {
             self.active = false;
             self.ready.send(Activity::Ready(self.worker)).await.ok()?;
@@ -130,7 +130,7 @@ impl LaneSocket {
                 self.active = message.is_some();
                 message.map(Ok)
             }
-            message = self.controls.recv() => message.map(Ok),
+            message = self.controls.recv() => message.map(|m| Ok((m, TokioInstant::now()))),
         }
     }
 

@@ -140,6 +140,11 @@ const RULES: &[Rule] = &[
         ],
         error_codes::UPSTREAM_MODEL_UNAVAILABLE,
     ),
+    Rule::Status(
+        StatusCode::PAYMENT_REQUIRED,
+        error_codes::UPSTREAM_BILLING_ERROR,
+    ),
+    Rule::Custom(insufficient_balance),
     Rule::Custom(quota_exhausted),
     Rule::Custom(unauthorized),
     Rule::Phrases(
@@ -257,6 +262,21 @@ const RULES: &[Rule] = &[
     Rule::Custom(server_error),
 ];
 
+pub(super) fn legacy_input_category(text: &str) -> Option<&'static str> {
+    let status = StatusCode::BAD_REQUEST;
+    if text.starts_with("missing ")
+        || text.starts_with("no tool ")
+        || text.starts_with("no matching tool ")
+        || text.starts_with("call_id ")
+    {
+        return tool_call_mismatch(status, text);
+    }
+    if text.starts_with("invalid ") {
+        return invalid_request(status, text);
+    }
+    context_too_large(status, text)
+}
+
 fn tool_call_mismatch(_status: StatusCode, text: &str) -> Option<&'static str> {
     (text_has_any(
         text,
@@ -298,29 +318,38 @@ fn context_too_large(status: StatusCode, text: &str) -> Option<&'static str> {
     .then_some(error_codes::UPSTREAM_CONTEXT_TOO_LARGE)
 }
 
-fn quota_exhausted(status: StatusCode, text: &str) -> Option<&'static str> {
-    (text_has_any(
+fn insufficient_balance(status: StatusCode, text: &str) -> Option<&'static str> {
+    (status != StatusCode::UNAUTHORIZED
+        && text_has_any(
+            text,
+            &[
+                "insufficient_balance",
+                "insufficient balance",
+                "insufficient funds",
+                "credit_balance_exhausted",
+                "credits_exhausted",
+                "credits exhausted",
+                "credit balance is too low",
+                "credit balance too low",
+                "out of credits",
+                "add credits to continue",
+            ],
+        ))
+    .then_some(error_codes::UPSTREAM_INSUFFICIENT_BALANCE)
+}
+
+fn quota_exhausted(_status: StatusCode, text: &str) -> Option<&'static str> {
+    text_has_any(
         text,
         &[
             "insufficient_quota",
             "usage_limit_reached",
-            "usage_limit_exceeded",
             "usage limit reached",
             error_codes::QUOTA_EXHAUSTED,
-            "quota exceeded",
             "billing_hard_limit_reached",
-            "organization_spend_limit_exceeded",
-            "project_spend_limit_exceeded",
-            "organization_usage_limit_exceeded",
-            "credit_balance_exhausted",
-            "credits_exhausted",
-            "credits exhausted",
-            "exceeded your current quota",
-            "out of credits",
-            "add credits to continue",
         ],
-    ) || status == StatusCode::PAYMENT_REQUIRED)
-        .then_some(error_codes::UPSTREAM_QUOTA_EXHAUSTED)
+    )
+    .then_some(error_codes::UPSTREAM_QUOTA_EXHAUSTED)
 }
 
 fn unauthorized(status: StatusCode, text: &str) -> Option<&'static str> {

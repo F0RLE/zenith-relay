@@ -95,7 +95,8 @@ impl ImageStream {
         self.finished = true;
         self.completion.finish(Some(category));
         Bytes::from(format!(
-            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"upstream_error\",\"code\":\"{category}\",\"message\":\"Image stream did not complete\"}}}}\n\n"
+            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"upstream_error\",\"code\":\"{category}\",\"message\":\"{}\"}}}}\n\n",
+            super::INCOMPLETE_IMAGE
         ))
     }
 

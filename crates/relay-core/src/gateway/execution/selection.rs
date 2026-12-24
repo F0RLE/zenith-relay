@@ -4,7 +4,6 @@ use crate::gateway::continuation::ContinuationOwnership;
 use crate::runtime::{AdmissionRoute, AuthenticatedKey, GatewayRuntime};
 use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
 use std::collections::HashSet;
-use tokio::time::Instant;
 
 /// One route and request budget for checks after a selection miss.
 /// The execution driver still decides when to replay history or change transport.
@@ -85,47 +84,32 @@ impl CandidateRecovery<'_> {
         affinity_key: Option<&str>,
         allow_persistent_wait: bool,
     ) -> RecoveryWait {
-        if self.wait_for_bounded_recovery(tried, affinity_key).await {
+        if self
+            .runtime
+            .all_applicable_cooldown(self.route(self.exclusions, affinity_key), now_ms())
+            .is_some_and(|(_, reason)| reason.blocking_category().is_some())
+        {
+            return RecoveryWait::NotWaiting;
+        }
+        if self.wait_for_event(tried, affinity_key, false).await {
             return RecoveryWait::Retry;
         }
         if !allow_persistent_wait {
             return RecoveryWait::NotWaiting;
         }
-        if self.wait_for_event(tried, affinity_key, None).await {
+        if self.wait_for_event(tried, affinity_key, true).await {
             RecoveryWait::Retry
         } else {
             RecoveryWait::Stopped
         }
     }
 
-    /// Only actionable recovery opens the bounded retry window.
-    async fn wait_for_bounded_recovery(
-        &self,
-        tried: &mut HashSet<String>,
-        affinity_key: Option<&str>,
-    ) -> bool {
-        if !self.budget.can_dispatch()
-            || self
-                .runtime
-                .recovery_retry_at(self.route(self.exclusions, affinity_key), now_ms())
-                .is_none()
-        {
-            return false;
-        }
-        let deadline = self
-            .budget
-            .retry_wait_deadline(self.runtime.route_recovery_window_ms());
-        self.wait_for_event(tried, affinity_key, Some(deadline))
-            .await
-    }
-
     async fn wait_for_event(
         &self,
         tried: &mut HashSet<String>,
         affinity_key: Option<&str>,
-        recovery_deadline: Option<Instant>,
+        persistent: bool,
     ) -> bool {
-        let persistent = recovery_deadline.is_none();
         // Persistent waiting drops spent candidates even if the wait ends
         // without a new pass. A bounded recovery miss keeps them for the caller.
         if persistent {
@@ -136,7 +120,6 @@ impl CandidateRecovery<'_> {
             .wait_for_recovery_event(
                 self.route(self.exclusions, affinity_key),
                 self.budget,
-                recovery_deadline,
                 persistent,
             )
             .await

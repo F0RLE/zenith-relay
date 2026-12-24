@@ -1,14 +1,14 @@
-use super::{ExecutorRoute, GatewayFailure, request_scope};
+use super::{ExecutorRoute, GatewayFailure, WEBSOCKET_PROTOCOLS, request_scope};
 use crate::error_codes;
 use crate::gateway::continuation::ContinuationOwnership;
 use crate::gateway::execution::rejection::RejectedRequest;
-use crate::gateway::request::{RequestToolPolicy, ServiceTierPolicy};
-use crate::runtime::CodexBackgroundTask;
+use crate::gateway::request::{ClientRequestIdentity, RequestToolPolicy, ServiceTierPolicy};
+use crate::runtime::{AdmissionRoute, AuthenticatedKey, CodexBackgroundTask};
 use crate::scheduler::rotation::SharedRequestBudget;
 use crate::usage::ReasoningEffortDiagnostics;
 use crate::{DefaultServiceTier, GatewayRuntime, ToolUseDiagnostics, WireApi};
 use axum::http::HeaderMap;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
@@ -46,12 +46,26 @@ pub(super) struct ClientRequest {
     pub(in crate::gateway::websocket) service_tier_policy: ServiceTierPolicy,
     pub(super) ownership: ContinuationOwnership,
     pub(super) prompt_affinity_key: Option<String>,
-    pub(super) client_context_id: Option<String>,
+    pub(super) client_identity: ClientRequestIdentity,
     pub(super) background_kind: Option<CodexBackgroundTask>,
     pub(super) websocket_authorization: Option<WebsocketAuthorization>,
 }
 
 impl ClientRequest {
+    pub(super) fn admission_route<'a>(
+        &'a self,
+        key: &'a AuthenticatedKey,
+        tried: &'a HashSet<String>,
+    ) -> AdmissionRoute<'a> {
+        AdmissionRoute::text(
+            key,
+            &self.resolved_model,
+            WEBSOCKET_PROTOCOLS,
+            tried,
+            self.ownership.affinity_key.as_deref(),
+        )
+    }
+
     pub(super) fn key_snapshot(
         &self,
         key: &crate::runtime::AuthenticatedKey,
@@ -87,11 +101,8 @@ impl ClientRequest {
         });
     }
 
-    pub(super) fn account_retained_input(&self) {
-        self.budget
-            .retain_input_bytes(crate::gateway::request_body::retained_request_bytes(
-                &self.request_body,
-            ));
+    pub(super) fn account_retained_input(&mut self) {
+        crate::gateway::request_body::account_for_work(&mut self.budget, &self.request_body);
     }
 
     pub(super) fn apply_service_tier(&mut self) {
@@ -124,27 +135,36 @@ impl ClientRequest {
         runtime: &GatewayRuntime,
         key: &crate::runtime::AuthenticatedKey,
     ) -> Result<(HashSet<String>, BTreeMap<String, ExecutorRoute>), GatewayFailure> {
-        use crate::gateway::execution::compatibility::{RouteCompatibility, incompatible_routes};
+        use crate::gateway::execution::compatibility::{
+            RouteCompatibility, compatible_request_routes,
+        };
         let key = self.key_snapshot(key);
-        let started = Instant::now();
-        let (excluded, admitted, error) = incompatible_routes(RouteCompatibility {
-            runtime,
-            key: &key,
-            model: &self.resolved_model,
-            client: WireApi::Responses,
-            request: &self.request_body,
-            message_thread: None,
-            stream: true,
-            tier_policy: &self.service_tier_policy,
-            now_ms: crate::unix_time_ms(),
-        });
+        let (excluded, admitted, error) = compatible_request_routes(
+            RouteCompatibility {
+                runtime,
+                key: &key,
+                model: &self.resolved_model,
+                client: WireApi::Responses,
+                request: &self.request_body,
+                dialog: self
+                    .client_identity
+                    .context_id
+                    .as_deref()
+                    .filter(|_| self.client_identity.explicit_dialog),
+                message_thread: None,
+                stream: true,
+                tier_policy: &self.service_tier_policy,
+                now_ms: crate::unix_time_ms(),
+            },
+            &self.budget,
+        );
         if admitted.is_empty()
             && let Some(error) = error.filter(|error| {
                 !(self.has_previous_response_id()
                     && error.code() == error_codes::ADAPTER_CONTINUATION_MISMATCH)
             })
         {
-            return Err(self.reject_adapter_request(runtime, error, started));
+            return Err(self.reject_adapter_request(runtime, error));
         }
         Ok((excluded, admitted))
     }
@@ -153,15 +173,18 @@ impl ClientRequest {
         &self,
         runtime: &GatewayRuntime,
         error: crate::AdapterError,
-        started: Instant,
     ) -> GatewayFailure {
+        let started = self
+            .budget
+            .websocket_ingress()
+            .map_or_else(Instant::now, |received| received.into_std());
         RejectedRequest {
             request_id: &self.request_id,
             attempt: 0,
             local_key_id: &self.local_key_id,
             requested_model: &self.requested_model,
             resolved_model: Some(&self.resolved_model),
-            client_context_id: self.client_context_id.as_deref(),
+            client_context_id: self.client_identity.context_id.as_deref(),
             wire_api: WireApi::Responses,
             transport: crate::UsageTransport::Websocket,
             service_tier: self.service_tier(),
@@ -184,7 +207,6 @@ impl ClientRequest {
         client_headers: &HeaderMap,
         prepared: &crate::runtime::PreparedAuthorization,
     ) -> Result<PreparedPayload, GatewayFailure> {
-        let started = Instant::now();
         runtime
             .validate_continuation_route(
                 route,
@@ -194,7 +216,7 @@ impl ClientRequest {
             )
             // No in-flight usage event exists until response.create is sent.
             // Record this final guard failure here, like admission rejection.
-            .map_err(|error| self.reject_adapter_request(runtime, error, started))?;
+            .map_err(|error| self.reject_adapter_request(runtime, error))?;
         if !GatewayRuntime::route_supports_service_tier(route, self.service_tier()) {
             return Err(GatewayFailure::unsupported_service_tier());
         }
@@ -247,19 +269,28 @@ impl ClientRequest {
             .map_err(GatewayFailure::invalid_request)?;
         }
         let routed_request = self.request_for_route(route);
+        let adjusted = route.profile_request(&routed_request).map_err(|_| {
+            GatewayFailure::invalid_request(
+                "Model rule does not support the requested tool or reasoning mode",
+            )
+        })?;
+        let filtered = crate::gateway::request::profile::filtered_count(&routed_request, &adjusted);
+        let routed_request = match adjusted {
+            std::borrow::Cow::Owned(value) => value,
+            std::borrow::Cow::Borrowed(_) => routed_request,
+        };
         let mut policy = self.tool_policy.clone();
         policy.capture_forwarded_catalog(&routed_request);
+        policy.diagnostics.filtered_tool_count = filtered;
         Ok((routed_request, policy.diagnostics))
     }
 
-    pub(super) fn http_payload(&self) -> Result<Vec<u8>, GatewayFailure> {
-        let mut request_body = self.request_body.clone();
-        let request_object = request_body
-            .as_object_mut()
-            .expect("request object was validated before routing");
+    pub(super) fn take_http_body(&mut self) -> Map<String, Value> {
+        let Value::Object(mut request_object) = self.request_body.take() else {
+            unreachable!("request object was validated before routing");
+        };
         request_object.insert("stream".to_string(), Value::Bool(true));
-        serde_json::to_vec(&request_body)
-            .map_err(|_| GatewayFailure::invalid_request("request could not be serialized"))
+        request_object
     }
 
     pub(super) fn reasoning_effort_for(&self, route: &ExecutorRoute) -> ReasoningEffortDiagnostics {
@@ -296,7 +327,7 @@ impl ClientRequest {
                 routed_object,
                 &self.local_key_id,
                 &self.resolved_model,
-                self.client_context_id.as_deref(),
+                self.client_identity.context_id.as_deref(),
             );
         }
         routed_request

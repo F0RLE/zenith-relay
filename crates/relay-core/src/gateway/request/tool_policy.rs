@@ -74,22 +74,26 @@ impl RequestToolPolicy {
     }
 
     pub(in crate::gateway) fn capture_forwarded_catalog(&mut self, request: &Value) {
-        let snapshot = crate::tool_policy::capture_tool_catalog(
-            request,
-            self.diagnostics.client_context.is_some(),
-        );
-        self.diagnostics.policy_mode = Some(crate::ToolPolicyMode::PassThrough);
+        self.diagnostics.capture_forwarded_catalog(request);
+    }
+}
+
+impl ToolUseDiagnostics {
+    pub(in crate::gateway) fn capture_forwarded_catalog(&mut self, request: &Value) {
+        let snapshot =
+            crate::tool_policy::capture_tool_catalog(request, self.client_context.is_some());
+        self.policy_mode = Some(crate::ToolPolicyMode::PassThrough);
         // Capture the forwarded catalog before transport encoding (BPS may
         // embed only loaded contracts as prompt text). Do not
         // deserialize the entire conversation again just to count its catalog.
         // Usage rows describe one attempt, not the maximum across other routes.
-        self.diagnostics.forwarded_tool_count = snapshot.stats.count;
-        self.diagnostics.forwarded_schema_bytes =
-            snapshot.context.as_ref().map(|_| snapshot.stats.bytes);
-        self.diagnostics.deferred_tool_search = snapshot.stats.deferred_search;
-        self.diagnostics.upstream_context = snapshot.context;
-        self.diagnostics.filtered_tool_count = 0;
-        self.diagnostics.policy_outcome = Some(crate::ToolPolicyOutcome::PassThrough);
+        self.forwarded_tool_count = snapshot.stats.count;
+        self.forwarded_schema_bytes = snapshot.context.as_ref().map(|_| snapshot.stats.bytes);
+        self.deferred_tool_search = snapshot.stats.deferred_search;
+        self.upstream_context = snapshot.context;
+        // Dispatch may capture the same attempt again after conversion.
+        // Keep the count of declarations omitted by its model profile.
+        self.policy_outcome = Some(crate::ToolPolicyOutcome::PassThrough);
     }
 }
 

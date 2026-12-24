@@ -23,6 +23,10 @@ impl ToolCallCapture {
         }
     }
 
+    pub(in crate::gateway) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.ids.iter().map(String::as_str)
+    }
+
     pub(in crate::gateway) fn bind(
         &self,
         runtime: &GatewayRuntime,
@@ -30,8 +34,6 @@ impl ToolCallCapture {
         route: &ExecutorRoute,
         now_ms: u64,
     ) {
-        for id in &self.ids {
-            runtime.bind_tool_call_route_affinity(local_key_id, id, route, now_ms);
-        }
+        runtime.bind_turn_affinity(local_key_id, self.ids(), None, route, now_ms, None);
     }
 }

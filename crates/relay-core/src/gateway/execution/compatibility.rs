@@ -1,6 +1,10 @@
-use crate::gateway::request::{ServiceTierPolicy, candidate_protocols, requested_reasoning_effort};
+use crate::gateway::request::{
+    ServiceTierPolicy, candidate_protocols, codex_turn_mode, requested_reasoning_effort,
+};
 use crate::protocol::message_threads::MessageThread;
+use crate::protocol::request_controls::explicit_reasoning_effort;
 use crate::runtime::{AccountTransport, AuthenticatedKey, DefaultServiceTier, ExecutorRoute};
+use crate::usage::{ReasoningConstraint, ReasoningLevel, ReasoningRejection};
 use crate::{AdapterError, AdapterRequestContext, GatewayRuntime, ProtocolFeature, WireApi};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -12,13 +16,37 @@ pub(in crate::gateway) struct RouteCompatibility<'a> {
     pub(in crate::gateway) model: &'a str,
     pub(in crate::gateway) client: WireApi,
     pub(in crate::gateway) request: &'a Value,
+    pub(in crate::gateway) dialog: Option<&'a str>,
     pub(in crate::gateway) message_thread: Option<&'a MessageThread>,
     pub(in crate::gateway) stream: bool,
     pub(in crate::gateway) tier_policy: &'a ServiceTierPolicy,
     pub(in crate::gateway) now_ms: u64,
 }
 
-pub(in crate::gateway) fn incompatible_routes(
+pub(in crate::gateway) fn compatible_request_routes(
+    input: RouteCompatibility<'_>,
+    budget: &crate::scheduler::rotation::SharedRequestBudget,
+) -> (
+    HashSet<String>,
+    BTreeMap<String, ExecutorRoute>,
+    Option<AdapterError>,
+) {
+    let runtime = input.runtime;
+    let (mut excluded, admitted, error) = incompatible_routes(input);
+    // Both HTTP and WebSocket recovery must wait for SIWC rather than reserve
+    // a linked reader that the dispatch fence will reject.
+    if budget.with_budget(|budget| budget.siwc_handoff()) {
+        excluded.extend(
+            admitted
+                .keys()
+                .filter(|id| !runtime.is_siwc_account(id))
+                .cloned(),
+        );
+    }
+    (excluded, admitted, error)
+}
+
+fn incompatible_routes(
     input: RouteCompatibility<'_>,
 ) -> (
     HashSet<String>,
@@ -31,6 +59,7 @@ pub(in crate::gateway) fn incompatible_routes(
         model,
         client,
         request,
+        dialog,
         message_thread,
         stream,
         tier_policy,
@@ -51,17 +80,30 @@ pub(in crate::gateway) fn incompatible_routes(
     let mut has_thread_route = false;
     let features = requested_features(request, stream);
     let effort = requested_reasoning_effort(request, client);
+    let codex_mode = if client == WireApi::Responses {
+        codex_turn_mode(request)
+    } else {
+        None
+    };
+    let siwc_compaction = std::cell::OnceCell::new();
+    let siwc_request = std::cell::OnceCell::new();
+    let mut validate_continuation = runtime.continuation_validator(&key.id, request, now_ms);
     // A picker is not an enforcement boundary. Check the same model policy
     // for every client, including Desktop's single opaque model entry.
-    let effort_denied_by_pool = effort.as_ref().is_some_and(|effort| {
-        runtime
-            .model_reasoning_policy_levels(model)
-            .is_some_and(|levels| {
+    let reasoning_policy = if effort.is_some() || codex_mode.is_some() {
+        runtime.model_reasoning_policy_levels(model)
+    } else {
+        None
+    };
+    let effort_denied_by_pool = codex_mode.is_none()
+        && effort.as_deref().is_some_and(|effort| {
+            reasoning_policy.as_ref().is_some_and(|levels| {
                 !levels
                     .iter()
                     .any(|level| level.eq_ignore_ascii_case(effort))
             })
-    });
+        });
+    let rejected_effort = std::cell::OnceCell::new();
     for mut route in runtime.configured_executor_routes_unfiltered(
         key,
         model,
@@ -71,32 +113,59 @@ pub(in crate::gateway) fn incompatible_routes(
         if admitted.contains_key(&route.candidate_id) {
             continue;
         }
+        // Admission and the selected attempt must see the same private
+        // conversation. Never promote a routing fallback to a dialog.
+        if !route.adapter.is_passthrough()
+            && let Some(dialog) = dialog
+        {
+            route.attempt.explicit_dialog = true;
+            route.attempt.client_context_id = Some(dialog.to_owned());
+        }
         if let Some(thread) = message_thread {
-            if !route.supports_message_threads()
-                || thread_owner.as_deref().map_or_else(
-                    || !key.upstream_protocol.allows(WireApi::Messages),
-                    |owner| !runtime.message_thread_route_matches(&route, owner),
-                )
-            {
+            if !route.supports_message_threads() {
+                excluded.insert(route.candidate_id);
+                continue;
+            }
+            route.message_thread = Some(thread.clone());
+            let allowed = match thread_owner.as_deref() {
+                None => key.upstream_protocol.allows(WireApi::Messages),
+                Some(owner) => match runtime.message_thread_route_matches(&route, owner) {
+                    Ok(matches) => matches,
+                    Err(error) => return (excluded, admitted, Some(error)),
+                },
+            };
+            if !allowed {
                 excluded.insert(route.candidate_id);
                 continue;
             }
             has_thread_route = true;
-            route.message_thread = Some(thread.clone());
         }
-        let validate = || {
+        let mut constraint = ReasoningConstraint::Adapter;
+        let mut validate = || {
             if effort_denied_by_pool {
+                constraint = ReasoningConstraint::PoolPolicy;
                 return Err(AdapterError::reasoning_unsupported());
             }
             // The scoped predecessor, not a global hint from an unrelated tool
             // call ID, determines where a native thread result may be sent.
             if thread_previous.is_none() {
-                runtime.validate_continuation_route(&route, &key.id, request, now_ms)?;
+                validate_continuation(&route)?;
                 runtime.validate_key_upstream_protocol(key, &route, request, now_ms)?;
             }
-            let projection = runtime
-                .model_capabilities(&route.source_model)
-                .project_route(route.route_capability.as_ref());
+            if client == WireApi::Responses && route.account_transport == AccountTransport::Siwc {
+                (*siwc_compaction
+                    .get_or_init(|| crate::protocol::reject_foreign_compaction(request)))?;
+            }
+            let projection = route.projection(runtime.reference_catalog_snapshot().as_deref());
+            let adjusted = route.profile_request(request)?;
+            let changed_features;
+            let features = if matches!(adjusted, std::borrow::Cow::Owned(_)) {
+                changed_features = requested_features(&adjusted, stream);
+                &changed_features
+            } else {
+                &features
+            };
+            let request = adjusted.as_ref();
             let capability = &projection.capabilities;
             route
                 .adapter
@@ -150,10 +219,39 @@ pub(in crate::gateway) fn incompatible_routes(
                         ProtocolFeature::StructuredOutput => "response_format",
                         ProtocolFeature::Reasoning => "reasoning",
                         ProtocolFeature::Images => "input.image",
+                        ProtocolFeature::OtherModalities => "input.media",
                         _ => "input",
                     }));
                 }
-                if effort.as_ref().is_some_and(|effort| {
+                if let Some(mode) = codex_mode {
+                    if !stream {
+                        constraint = ReasoningConstraint::StreamingRequired;
+                        return Err(AdapterError::reasoning_unsupported());
+                    }
+                    if !mode.allowed_on(
+                        runtime,
+                        &route,
+                        capability,
+                        reasoning_policy.as_deref(),
+                        effort.as_deref(),
+                    ) {
+                        constraint = if reasoning_policy
+                            .as_ref()
+                            .is_some_and(|levels| !levels.iter().any(|e| e == "max"))
+                        {
+                            ReasoningConstraint::PoolPolicy
+                        } else {
+                            ReasoningConstraint::CodexRoute
+                        };
+                        if constraint == ReasoningConstraint::CodexRoute
+                            && mode.diagnostic_level() == ReasoningLevel::Persistent
+                            && runtime.siwc_clock_refused(&route)
+                        {
+                            return Err(AdapterError::persistent_clock_unavailable());
+                        }
+                        return Err(AdapterError::reasoning_unsupported());
+                    }
+                } else if effort.as_ref().is_some_and(|effort| {
                     let levels = &capability.reasoning_effort_levels;
                     !(effort == "none" && capability.reasoning == Some(false))
                         && !levels.is_empty()
@@ -161,6 +259,7 @@ pub(in crate::gateway) fn incompatible_routes(
                             .iter()
                             .any(|level| level.eq_ignore_ascii_case(effort))
                 }) {
+                    constraint = ReasoningConstraint::ModelLevels;
                     return Err(AdapterError::reasoning_unsupported());
                 }
             }
@@ -173,7 +272,9 @@ pub(in crate::gateway) fn incompatible_routes(
                 && (client != WireApi::Messages || message_thread.is_some())
             {
                 if route.account_transport == AccountTransport::Siwc {
-                    crate::providers::chatgpt::validate_siwc_client_request(request)?;
+                    (*siwc_request.get_or_init(|| {
+                        crate::providers::chatgpt::validate_siwc_client_request(request)
+                    }))?;
                 }
                 return route
                     .adapter
@@ -211,8 +312,17 @@ pub(in crate::gateway) fn incompatible_routes(
             Ok(())
         };
         match validate() {
-            Err(error) => {
+            Err(mut error) => {
                 excluded.insert(route.candidate_id);
+                if error.code() == crate::error_codes::ADAPTER_REASONING_UNSUPPORTED {
+                    error = error.with_reasoning_rejection(ReasoningRejection {
+                        reason: constraint,
+                        effort: *rejected_effort.get_or_init(|| {
+                            explicit_reasoning_effort(request, client).map(ReasoningLevel::observed)
+                        }),
+                        codex_mode: codex_mode.map(|mode| mode.diagnostic_level()),
+                    });
+                }
                 if error.code() != crate::error_codes::UPSTREAM_PROTOCOL_UNAVAILABLE
                     || last_error.is_none()
                 {
@@ -329,11 +439,17 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
     {
         requested_features.push(ProtocolFeature::Reasoning);
     }
-    if ["input", "messages", "contents"]
-        .iter()
-        .any(|field_name| request.get(field_name).is_some_and(has_image))
-    {
+    let mut media = InputMedia::default();
+    for field in ["input", "messages", "contents"] {
+        if let Some(items) = request.get(field) {
+            media.observe(items);
+        }
+    }
+    if media.image {
         requested_features.push(ProtocolFeature::Images);
+    }
+    if media.other {
+        requested_features.push(ProtocolFeature::OtherModalities);
     }
     requested_features
 }
@@ -364,36 +480,59 @@ fn has_tool(request_value: &Value) -> bool {
     }
 }
 
-fn has_image(request_value: &Value) -> bool {
-    match request_value {
-        Value::Array(request_items) => request_items.iter().any(has_image),
-        Value::Object(request_object) => {
-            ["inlineData", "fileData"].iter().any(|field| {
-                request_object
-                    .get(*field)
-                    .and_then(|media| media.get("mimeType"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|mime| mime.starts_with("image/"))
-            }) || matches!(
-                request_object.get("type").and_then(Value::as_str),
-                Some("input_image" | "image_url" | "image")
-            ) || ["content", "parts"]
-                .iter()
-                .any(|field_name| request_object.get(*field_name).is_some_and(has_image))
-                || request_object
-                    .get("functionResponse")
-                    .and_then(|response| response.get("parts"))
-                    .is_some_and(has_image)
-                || match request_object.get("type").and_then(Value::as_str) {
-                    Some("function_result") => request_object.get("result"),
-                    Some("function_call_output" | "custom_tool_call_output") => {
-                        request_object.get("output")
-                    }
-                    _ => None,
-                }
-                .is_some_and(|parts| parts.is_array() && has_image(parts))
+#[derive(Default)]
+struct InputMedia {
+    image: bool,
+    other: bool,
+}
+
+impl InputMedia {
+    fn observe(&mut self, value: &Value) {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                self.observe(item);
+            }
+            return;
         }
-        _ => false,
+        let Some(item) = value.as_object() else {
+            return;
+        };
+        for field in ["inlineData", "fileData"] {
+            if let Some(mime) = item
+                .get(field)
+                .and_then(|media| media.get("mimeType"))
+                .and_then(Value::as_str)
+            {
+                self.image |= mime.starts_with("image/");
+                self.other |= !mime.starts_with("image/");
+            }
+        }
+        let kind = item.get("type").and_then(Value::as_str);
+        match kind {
+            Some("input_image" | "image_url" | "image") => self.image = true,
+            Some(
+                "input_file" | "file" | "document" | "input_audio" | "audio" | "input_video"
+                | "video",
+            ) => self.other = true,
+            _ => (),
+        }
+        let result = match kind {
+            Some("function_result") => item.get("result"),
+            Some("function_call_output" | "custom_tool_call_output") => item.get("output"),
+            _ => None,
+        };
+        // Arbitrary JSON returned by a function isn't a list of media parts.
+        for parts in [
+            item.get("content"),
+            item.get("parts"),
+            item.get("functionResponse").and_then(|v| v.get("parts")),
+            result.filter(|parts| parts.is_array()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.observe(parts);
+        }
     }
 }
 
@@ -452,6 +591,7 @@ mod tests {
                     model: "temperature-test",
                     client: WireApi::Gemini,
                     request: &request,
+                    dialog: None,
                     message_thread: None,
                     stream: false,
                     tier_policy: &tier_policy,
@@ -499,6 +639,26 @@ mod tests {
             ),
             [ProtocolFeature::Text, ProtocolFeature::StructuredOutput]
         );
+    }
+
+    #[test]
+    fn image_support_does_not_imply_document_or_audio_support() {
+        for part in [
+            json!({"type":"input_file"}),
+            json!({"type":"input_audio"}),
+            json!({"type":"document"}),
+            json!({"inlineData":{"mimeType":"video/mp4"}}),
+        ] {
+            let request = json!({"input":[{"content":[{"type":"input_image"},part]}]});
+            assert_eq!(
+                requested_features(&request, false),
+                [
+                    ProtocolFeature::Text,
+                    ProtocolFeature::Images,
+                    ProtocolFeature::OtherModalities
+                ]
+            );
+        }
     }
 
     #[test]

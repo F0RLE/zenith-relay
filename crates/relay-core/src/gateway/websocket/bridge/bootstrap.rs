@@ -210,16 +210,16 @@ pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: Upstrea
         *pending.recovery.progress().last_failure = Some(failure);
         return retry(bridge, pending, previous.as_deref()).await;
     }
-    let settled_failure = if terminal.outcome == Some(TerminalOutcome::Failure) {
-        let action = {
-            let attempt = bridge.bridge_state.in_flight.as_mut().unwrap();
-            handle_initial_terminal(
-                terminal,
-                Some(bytes),
-                &mut scope(attempt, runtime, key, pending.response_affinity_hit),
-                &mut pending.recovery.progress(),
-            )
-        };
+    let action = payload.rejection_body(bytes).map(|body| {
+        let attempt = bridge.bridge_state.in_flight.as_mut().unwrap();
+        handle_initial_terminal(
+            terminal,
+            &body,
+            &mut scope(attempt, runtime, key, pending.response_affinity_hit),
+            &mut pending.recovery.progress(),
+        )
+    });
+    let settled_failure = if let Some(action) = action {
         match action {
             Ok(action @ (TerminalAction::Continue | TerminalAction::Break)) => {
                 if matches!(action, TerminalAction::Break) {

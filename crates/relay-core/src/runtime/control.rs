@@ -1,5 +1,8 @@
-use crate::error_codes;
-use crate::{DefaultServiceTier, UsageCallback, UsageEvent, UsageTransport, WireApi};
+use crate::usage::workload::{self, CodexUsageTask};
+use crate::{
+    CodexMemoryStage, DefaultServiceTier, GatewayRequestPolicy, UsageCallback, UsageEvent,
+    UsageTransport, WireApi,
+};
 use reqwest::StatusCode;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -12,33 +15,31 @@ pub(crate) const DEFAULT_ROUTE_RECOVERY_WINDOW_MS: u64 = 30_000;
 pub(crate) enum CodexBackgroundTask {
     ActivitySummary,
     TaskTitle,
-    MemoryExtraction,
-    MemoryConsolidation,
+    Memory(CodexMemoryStage),
 }
 
 impl CodexBackgroundTask {
-    pub(crate) const fn origin(self) -> &'static str {
+    pub(crate) const fn usage_task(self) -> &'static CodexUsageTask {
         match self {
-            Self::ActivitySummary => "activity_summary",
-            Self::TaskTitle => "task_title",
-            Self::MemoryExtraction => "memory_extraction",
-            Self::MemoryConsolidation => "memory_consolidation",
+            Self::ActivitySummary => &workload::ACTIVITY_SUMMARY,
+            Self::TaskTitle => &workload::TASK_TITLE,
+            Self::Memory(CodexMemoryStage::Extraction) => &workload::MEMORY_EXTRACTION,
+            Self::Memory(CodexMemoryStage::Consolidation) => &workload::MEMORY_CONSOLIDATION,
         }
     }
 
+    pub(crate) const fn origin(self) -> &'static str {
+        self.usage_task().origin
+    }
+
     pub(crate) const fn blocked_code(self) -> &'static str {
-        match self {
-            Self::ActivitySummary => error_codes::CODEX_BACKGROUND_BLOCKED_ACTIVITY_SUMMARY,
-            Self::TaskTitle => error_codes::CODEX_BACKGROUND_BLOCKED_TASK_TITLE,
-            Self::MemoryExtraction => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_EXTRACTION,
-            Self::MemoryConsolidation => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_CONSOLIDATION,
-        }
+        self.usage_task().blocked
     }
 
     pub(crate) const fn blocked_status(self) -> StatusCode {
         match self {
             // An empty success would let the client mark a memory job complete.
-            Self::MemoryExtraction | Self::MemoryConsolidation => StatusCode::FORBIDDEN,
+            Self::Memory(_) => StatusCode::FORBIDDEN,
             Self::ActivitySummary | Self::TaskTitle => StatusCode::OK,
         }
     }
@@ -54,27 +55,29 @@ pub(crate) struct RuntimeControl {
     block_degraded_routes_enabled: AtomicBool,
     route_recovery_enabled: AtomicBool,
     route_recovery_window_ms: AtomicU64,
-    request_origins: Mutex<BTreeMap<String, &'static str>>,
+    request_origins: Mutex<BTreeMap<String, &'static CodexUsageTask>>,
     pub(super) request_usage: Mutex<super::request_usage::RequestUsageRegistry>,
 }
 
-impl Default for RuntimeControl {
-    fn default() -> Self {
+impl RuntimeControl {
+    pub(super) fn new(policy: GatewayRequestPolicy, route_recovery_enabled: bool) -> Self {
         Self {
-            codex_background_tasks_enabled: AtomicBool::new(true),
-            codex_memory_extraction_enabled: AtomicBool::new(true),
-            codex_memory_consolidation_enabled: AtomicBool::new(true),
-            codex_websockets_enabled: AtomicBool::new(true),
-            block_degraded_routes_enabled: AtomicBool::new(true),
-            route_recovery_enabled: AtomicBool::new(false),
+            codex_background_tasks_enabled: AtomicBool::new(policy.codex_background_tasks_enabled),
+            codex_memory_extraction_enabled: AtomicBool::new(
+                policy.codex_memory_extraction_enabled,
+            ),
+            codex_memory_consolidation_enabled: AtomicBool::new(
+                policy.codex_memory_consolidation_enabled,
+            ),
+            codex_websockets_enabled: AtomicBool::new(policy.codex_websockets_enabled),
+            block_degraded_routes_enabled: AtomicBool::new(policy.block_degraded_routes_enabled),
+            route_recovery_enabled: AtomicBool::new(route_recovery_enabled),
             route_recovery_window_ms: AtomicU64::new(DEFAULT_ROUTE_RECOVERY_WINDOW_MS),
             request_origins: Mutex::new(BTreeMap::new()),
             request_usage: Mutex::default(),
         }
     }
-}
 
-impl RuntimeControl {
     pub(crate) fn codex_background_tasks_enabled(&self) -> bool {
         self.codex_background_tasks_enabled.load(Ordering::Acquire)
     }
@@ -84,25 +87,19 @@ impl RuntimeControl {
             .store(enabled, Ordering::Release);
     }
 
-    pub(crate) fn codex_background_request_enabled(&self, kind: &str) -> bool {
-        const EXTRACTION: &str = CodexBackgroundTask::MemoryExtraction.origin();
-        const CONSOLIDATION: &str = CodexBackgroundTask::MemoryConsolidation.origin();
-        match kind {
-            EXTRACTION => self.codex_memory_extraction_enabled.load(Ordering::Acquire),
-            CONSOLIDATION => self
-                .codex_memory_consolidation_enabled
-                .load(Ordering::Acquire),
-            _ => self.codex_background_tasks_enabled(),
+    fn codex_memory_flag(&self, stage: CodexMemoryStage) -> &AtomicBool {
+        match stage {
+            CodexMemoryStage::Extraction => &self.codex_memory_extraction_enabled,
+            CodexMemoryStage::Consolidation => &self.codex_memory_consolidation_enabled,
         }
     }
 
-    pub(crate) fn set_codex_memory_extraction_enabled(&self, enabled: bool) {
-        self.codex_memory_extraction_enabled
-            .store(enabled, Ordering::Release);
+    pub(super) fn codex_memory_enabled(&self, stage: CodexMemoryStage) -> bool {
+        self.codex_memory_flag(stage).load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_codex_memory_consolidation_enabled(&self, enabled: bool) {
-        self.codex_memory_consolidation_enabled
+    pub(super) fn set_codex_memory_enabled(&self, stage: CodexMemoryStage, enabled: bool) {
+        self.codex_memory_flag(stage)
             .store(enabled, Ordering::Release);
     }
 
@@ -142,7 +139,7 @@ impl RuntimeControl {
             .store(window_ms.max(1_000), Ordering::Release);
     }
 
-    pub(crate) fn mark_request_origin(&self, request_id: &str, origin: &'static str) {
+    pub(crate) fn mark_request_origin(&self, request_id: &str, origin: &'static CodexUsageTask) {
         let mut origins = crate::poison::mutex(&self.request_origins);
         origins.insert(request_id.to_string(), origin);
         if origins.len() > MAX_TRACKED_REQUEST_ORIGINS {
@@ -154,13 +151,13 @@ impl RuntimeControl {
         }
     }
 
-    pub(crate) fn request_origin(&self, request_id: &str) -> Option<&'static str> {
+    pub(crate) fn request_origin(&self, request_id: &str) -> Option<&'static CodexUsageTask> {
         crate::poison::mutex(&self.request_origins)
             .get(request_id)
             .copied()
     }
 
-    pub(crate) fn blocked_codex_background_event(
+    pub(super) fn block_codex_background_if_disabled(
         &self,
         usage: &UsageCallback,
         request_id: &str,
@@ -168,7 +165,16 @@ impl RuntimeControl {
         requested_model: &str,
         transport: UsageTransport,
         kind: CodexBackgroundTask,
-    ) {
+    ) -> bool {
+        let enabled = match kind {
+            CodexBackgroundTask::Memory(stage) => self.codex_memory_enabled(stage),
+            CodexBackgroundTask::ActivitySummary | CodexBackgroundTask::TaskTitle => {
+                self.codex_background_tasks_enabled()
+            }
+        };
+        if enabled {
+            return false;
+        }
         let status = kind.blocked_status();
         let event = UsageEvent {
             request_id: request_id.to_string(),
@@ -211,6 +217,7 @@ impl RuntimeControl {
             image_usage: None,
         };
         usage(event);
+        true
     }
 }
 
@@ -220,24 +227,50 @@ mod tests {
 
     #[test]
     fn memory_policies_are_independent_and_preserve_existing_defaults() {
-        let control = RuntimeControl::default();
+        use CodexMemoryStage::{Consolidation, Extraction};
+        use std::sync::Arc;
+
+        let control = RuntimeControl::new(GatewayRequestPolicy::default(), false);
+        let events = Arc::new(Mutex::new(Vec::<UsageEvent>::new()));
+        let usage: UsageCallback = Arc::new({
+            let events = events.clone();
+            move |event| events.lock().unwrap().push(event)
+        });
+        let blocked = |kind| {
+            control.block_codex_background_if_disabled(
+                &usage,
+                "synthetic-request",
+                "synthetic-key",
+                "synthetic-model",
+                UsageTransport::Websocket,
+                kind,
+            )
+        };
         control.set_codex_background_tasks_enabled(false);
-        assert!(!control.codex_background_request_enabled("task_title"));
-        assert!(control.codex_background_request_enabled("memory_extraction"));
-        assert!(control.codex_background_request_enabled("memory_consolidation"));
-        control.set_codex_memory_extraction_enabled(false);
-        assert!(!control.codex_background_request_enabled("memory_extraction"));
-        assert!(control.codex_background_request_enabled("memory_consolidation"));
-        control.set_codex_memory_consolidation_enabled(false);
-        control.set_codex_memory_extraction_enabled(true);
-        assert!(control.codex_background_request_enabled("memory_extraction"));
-        assert!(!control.codex_background_request_enabled("memory_consolidation"));
-        assert!(!control.codex_background_tasks_enabled());
+        assert!(blocked(CodexBackgroundTask::TaskTitle));
+        assert!(!blocked(CodexBackgroundTask::Memory(Extraction)));
+        assert!(!blocked(CodexBackgroundTask::Memory(Consolidation)));
+        control.set_codex_memory_enabled(Extraction, false);
+        assert!(blocked(CodexBackgroundTask::Memory(Extraction)));
+        assert!(!blocked(CodexBackgroundTask::Memory(Consolidation)));
+        control.set_codex_memory_enabled(Consolidation, false);
+        control.set_codex_memory_enabled(Extraction, true);
+        assert!(!blocked(CodexBackgroundTask::Memory(Extraction)));
+        assert!(blocked(CodexBackgroundTask::Memory(Consolidation)));
+
+        let events = events.lock().unwrap();
+        let statuses = events
+            .iter()
+            .map(|event| event.http_status)
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, [200, 403, 403]);
+        assert!(events.iter().all(|event| event.total_tokens == Some(0)));
     }
 
     #[test]
     fn controls_default_to_enabled() {
-        let control = RuntimeControl::default();
+        let options = crate::GatewayRuntimeOptions::default();
+        let control = RuntimeControl::new(options.request_policy, options.route_recovery_enabled);
         assert!(control.codex_background_tasks_enabled());
         assert!(control.codex_websockets_enabled());
         assert!(control.block_degraded_routes_enabled());
@@ -246,11 +279,11 @@ mod tests {
 
     #[test]
     fn request_origin_registry_is_bounded() {
-        let control = RuntimeControl::default();
+        let control = RuntimeControl::new(GatewayRequestPolicy::default(), false);
         for index in 0..=MAX_TRACKED_REQUEST_ORIGINS {
-            control.mark_request_origin(&index.to_string(), "test");
+            control.mark_request_origin(&index.to_string(), &workload::WAKE);
         }
         assert_eq!(control.request_origin("0"), None);
-        assert_eq!(control.request_origin("4096"), Some("test"));
+        assert_eq!(control.request_origin("4096"), Some(&workload::WAKE));
     }
 }

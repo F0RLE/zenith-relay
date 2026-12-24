@@ -286,11 +286,14 @@ async fn discovery_streams_text_before_completion_with_and_without_a_lookup() {
         assert!(final_event.success, "{final_event:?}");
         // A JSON continuation has no token-arrival evidence of its own; the
         // preceding streamed lookup retains its separate first-output timing.
-        assert_eq!(final_event.ttft_ms.is_some(), !json_fallback);
-        assert_eq!(final_event.generation_ms.is_some(), !json_fallback);
+        if json_fallback {
+            assert_eq!(final_event.ttft_ms, None);
+            assert_eq!(final_event.generation_ms, None);
+        } else {
+            crate::gateway::test_support::assert_output_timing(final_event);
+        }
         if lookup {
-            assert!(events[0].ttft_ms.is_some());
-            assert!(events[0].generation_ms.is_some());
+            crate::gateway::test_support::assert_output_timing(&events[0]);
         }
         assert_eq!(final_event.attempt as usize, expected);
         if !reported {

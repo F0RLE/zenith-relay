@@ -1,0 +1,63 @@
+use super::*;
+
+pub(crate) fn retryable_status(status: StatusCode, has_previous_response_id: bool) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::PAYMENT_REQUIRED
+            | StatusCode::FORBIDDEN
+            | StatusCode::REQUEST_TIMEOUT
+            | StatusCode::CONFLICT
+            | StatusCode::TOO_MANY_REQUESTS
+    ) || status.is_server_error()
+        || (status == StatusCode::NOT_FOUND && !has_previous_response_id)
+}
+
+pub(crate) fn retryable_failure(
+    status: StatusCode,
+    category: &str,
+    has_previous_response_id: bool,
+) -> bool {
+    if !super::rejection_execution(status, category).is_pre_execution()
+        || !failure_category_requires_cooldown(category)
+    {
+        return false;
+    }
+    if category == error_codes::UPSTREAM_CANDIDATE_REJECTED {
+        // Selection preserves opaque ownership; only a complete local replay
+        // can release it. A generic rejection must not prevent that recovery.
+        return true;
+    }
+    retryable_status(status, has_previous_response_id)
+        || matches!(
+            category,
+            error_codes::UPSTREAM_UNAUTHORIZED
+                | error_codes::UPSTREAM_ACCOUNT_DISABLED
+                | error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED
+                | error_codes::UPSTREAM_FORBIDDEN
+                | error_codes::UPSTREAM_REGION_UNSUPPORTED
+                | error_codes::UPSTREAM_MODEL_NOT_FOUND
+                | error_codes::UPSTREAM_ROUTE_DEGRADED
+                | error_codes::UPSTREAM_MODEL_UNAVAILABLE
+                | error_codes::UPSTREAM_USAGE_NOT_INCLUDED
+                | error_codes::UPSTREAM_QUOTA_EXHAUSTED
+                | error_codes::UPSTREAM_INSUFFICIENT_BALANCE
+                | error_codes::UPSTREAM_MODEL_UNSUPPORTED
+                | error_codes::UPSTREAM_MODEL_CAPACITY
+                | error_codes::UPSTREAM_RATE_LIMITED
+                | error_codes::UPSTREAM_REFRESH_TOKEN_REUSED
+                | error_codes::UPSTREAM_REQUEST_TIMEOUT
+                | error_codes::UPSTREAM_OVERLOADED
+                | error_codes::UPSTREAM_EDGE_CHALLENGE
+                | error_codes::UPSTREAM_SERVER_ERROR
+                | error_codes::UPSTREAM_BAD_GATEWAY
+                | error_codes::UPSTREAM_UNAVAILABLE
+                | error_codes::UPSTREAM_GATEWAY_TIMEOUT
+                | error_codes::UPSTREAM_TRANSPORT_TIMEOUT
+                | error_codes::UPSTREAM_TRANSPORT_CONNECT
+                | error_codes::UPSTREAM_TRANSPORT_BODY
+                | error_codes::UPSTREAM_TRANSPORT_REQUEST
+                | error_codes::UPSTREAM_TRANSPORT
+                | error_codes::UPSTREAM_ERROR
+        )
+}

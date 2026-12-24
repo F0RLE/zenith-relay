@@ -1,3 +1,4 @@
+use crate::protocol::NativeReplayOrigin;
 use crate::{GatewayRuntime, NativeResponsesReplayState};
 use serde_json::{Map, Value};
 
@@ -21,6 +22,7 @@ pub(in crate::gateway) fn drop_materialized_previous_response_id(
         now_ms,
         ReplayPurpose::ModelSwitch,
     )
+    .is_some()
 }
 
 pub(super) fn materialize_response_owner_change(
@@ -29,7 +31,7 @@ pub(super) fn materialize_response_owner_change(
     request: &mut Value,
     model: &str,
     now_ms: u64,
-) -> bool {
+) -> Option<NativeReplayOrigin> {
     materialize_previous_response(
         runtime,
         local_key_id,
@@ -47,23 +49,18 @@ fn materialize_previous_response(
     model: &str,
     now_ms: u64,
     purpose: ReplayPurpose,
-) -> bool {
+) -> Option<NativeReplayOrigin> {
     if super::compacted::reset_compacted_history(request) {
-        return true;
+        return Some(NativeReplayOrigin::default());
     }
-    let Some(replay) = load_owned_previous_response(runtime, local_key_id, request, now_ms) else {
-        return false;
-    };
-    let Ok(mut materialized) = replay.replay_request(
-        request,
-        replay.model(),
-        request
-            .get("stream")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    ) else {
-        return false;
-    };
+    let replay = load_owned_previous_response(runtime, local_key_id, request, now_ms)?;
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut materialized = replay
+        .replay_request(request, replay.model(), stream)
+        .ok()?;
     // Owner changes on the same model replay the original native history,
     // including opaque reasoning. Local replay validates ownership and tool
     // pairs; upstream acceptance is not inferred from the ciphertext or model.
@@ -72,11 +69,15 @@ fn materialize_previous_response(
     if (!native_owner_change && !has_materialized_plaintext_history(&materialized))
         || has_provider_context_controls(request)
     {
-        return false;
+        return None;
     }
     materialized["model"] = Value::String(model.to_string());
     *request = materialized;
-    true
+    Some(if native_owner_change {
+        replay.origin()
+    } else {
+        NativeReplayOrigin::default()
+    })
 }
 
 /// Replays a saved native Responses turn after the provider explicitly rejects

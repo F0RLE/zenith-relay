@@ -3,6 +3,85 @@ use crate::codex_model_is_picker_eligible;
 use serde_json::json;
 
 #[test]
+fn siwc_supplies_listed_title_and_window_only_for_its_own_exact_model() {
+    let runtime = account_catalog_runtime(
+        None,
+        None,
+        &["siwc"],
+        &["gpt-6.3-astra"],
+        crate::providers::chatgpt::OAuthClientKind::Siwc,
+    );
+    let key = runtime.authenticate_secret("secret").unwrap();
+    let visible = runtime.visible_models(&key, &[WireApi::Responses], 0);
+    let baseline = build_codex_models_response(&runtime, &key, &visible, None).unwrap();
+    for (owner, visibility, listed) in [
+        ("siwc", "list", true),
+        ("siwc", "hide", false),
+        ("siwc", "experimental", false),
+        ("another", "list", false),
+    ] {
+        let manifest = json!({"models":[
+            {"slug":"vendor/gpt-6.3-astra","display_name":"Other","visibility":"list"},
+            {"slug":"gpt-6.3-astra","display_name":"Astra (preview)","visibility":visibility,
+                "context_window":999999,"supports_parallel_tool_calls":true}
+        ]});
+        let result = build_codex_models_response_from_manifests(
+            &runtime,
+            &key,
+            &visible,
+            [(owner.to_owned(), manifest)],
+        )
+        .unwrap();
+        let mut expected = baseline.clone();
+        if listed {
+            expected["models"][0]["display_name"] = json!("Astra (preview)");
+            expected["models"][0]["context_window"] = json!(999999);
+            expected["models"][0]["auto_compact_token_limit"] = json!(899999);
+        }
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn siwc_client_estimate_is_replaced_by_the_owning_window() {
+    let runtime = account_catalog_runtime(
+        None,
+        None,
+        &["siwc"],
+        &["gpt-test"],
+        crate::providers::chatgpt::OAuthClientKind::Siwc,
+    );
+    runtime.set_official_codex_modes(BTreeMap::from([("gpt-test".into(), json!({"slug":"gpt-test","context_window":500000,"max_context_window":872000,"effective_context_window_percent":95}))]));
+    let key = runtime.authenticate_secret("secret").unwrap();
+    let visible = runtime.visible_models(&key, &[WireApi::Responses], 0);
+    let result = build_codex_models_response(&runtime, &key, &visible, None).unwrap();
+    assert_eq!(result["models"][0]["context_window"], 500000);
+    assert_eq!(result["models"][0]["effective_context_window_percent"], 95);
+    assert_eq!(
+        runtime
+            .model_context_windows("gpt-test", ["siwc"])
+            .default_tokens,
+        Some(500000)
+    );
+    let manifest = json!({"models":[{"slug":"gpt-test","visibility":"list","context_window":128000,"max_context_window":256000}]});
+    runtime.remember_codex_model_manifest("siwc", manifest.clone(), 0);
+    let result = build_codex_models_response_from_manifests(
+        &runtime,
+        &key,
+        &visible,
+        [("siwc".into(), manifest)],
+    )
+    .unwrap();
+    assert_eq!(result["models"][0]["context_window"], 128000);
+    assert_eq!(
+        runtime
+            .model_context_windows("gpt-test", ["siwc"])
+            .maximum_tokens,
+        Some(256000)
+    );
+}
+
+#[test]
 fn native_account_catalog_uses_reference_capabilities_despite_conflicting_account_fields() {
     use crate::model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogHandle};
 
@@ -71,7 +150,7 @@ fn native_account_catalog_uses_reference_capabilities_despite_conflicting_accoun
         .expect("native catalog");
     let model = &response["models"][0];
     assert_eq!(model["slug"], "gpt-native");
-    assert_eq!(model["display_name"], "External catalog title");
+    assert_eq!(model["display_name"], "Native GPT");
     assert_eq!(model["input_modalities"], json!(["text"]));
     assert_eq!(model["output_modalities"], json!(["text"]));
     assert_eq!(model["supports_parallel_tool_calls"], true);
@@ -133,6 +212,20 @@ fn native_account_catalog_uses_reference_capabilities_despite_conflicting_accoun
     );
     assert_eq!(response["models"][0]["supports_search_tool"], false);
     assert_eq!(response["models"][0]["default_reasoning_level"], "low");
+
+    for invalid in [
+        json!(" \t"),
+        json!("malformed\nname"),
+        json!("x".repeat(257)),
+    ] {
+        unnamed["models"][0]["display_name"] = invalid;
+        let response =
+            build_codex_models_response(&runtime, &key, &visible, Some(&unnamed)).unwrap();
+        assert_eq!(
+            response["models"][0]["display_name"],
+            "External catalog title"
+        );
+    }
 
     let mut missing_context = upstream.clone();
     for field in [
@@ -309,7 +402,7 @@ fn native_catalog_follows_inventory_replacement_without_a_model_name_allowlist()
         for (index, model) in models.iter().enumerate() {
             let id = model["slug"].as_str().unwrap();
             assert!(inventory.contains(&id));
-            assert_eq!(model["display_name"], crate::codex_model_display_name(id));
+            assert_eq!(model["display_name"], format!("Upstream title for {id}"));
             assert_eq!(model["supports_parallel_tool_calls"], true);
             assert_eq!(
                 model["priority"],
@@ -359,7 +452,14 @@ fn native_card_selection_skips_invalid_owners_without_borrowing_foreign_cards() 
         assert_eq!(models.len(), 1);
         let model = &models[0];
         assert_eq!(model["slug"], "gpt-native");
-        assert_eq!(model["display_name"], "GPT Native");
+        assert_eq!(
+            model["display_name"],
+            if count == 3 {
+                "Native account name"
+            } else {
+                "GPT Native"
+            }
+        );
         assert_eq!(model["supports_parallel_tool_calls"], count == 3);
         assert_eq!(
             model["supported_reasoning_levels"]

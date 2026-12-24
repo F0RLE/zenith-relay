@@ -1,10 +1,8 @@
-use super::auth::{client_api_forbidden, invalid_host, unauthorized, valid_local_host};
+use super::auth::authorize_local_client;
 use super::request_body::{request_working_set_bytes, retained_object_bytes};
-use crate::protocol::ClientWireApi;
 use crate::{GatewayRuntime, WireApi};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, Request, Response};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -12,6 +10,7 @@ use std::sync::Arc;
 mod account;
 mod basis_points;
 mod diagnostics;
+pub(super) use diagnostics::image_header;
 mod execute;
 mod multipart;
 mod native;
@@ -92,15 +91,10 @@ async fn execute(
     let started = tokio::time::Instant::now();
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    if !valid_local_host(&headers) {
-        return invalid_host();
-    }
-    let Some(key) = runtime.authenticate(headers.get(AUTHORIZATION)) else {
-        return unauthorized();
+    let key = match authorize_local_client(&runtime, &headers, WireApi::ChatCompletions) {
+        Ok(key) => key,
+        Err(error) => return error.response(),
     };
-    if !runtime.allows_client_wire_api(&key, ClientWireApi::ChatCompletions) {
-        return client_api_forbidden();
-    }
     let body_started = runtime.diagnostics_enabled().then(std::time::Instant::now);
     let prepared = match prepare::prepare_request(&runtime, &key, &headers, body, endpoint).await {
         Ok(prepared) => prepared,

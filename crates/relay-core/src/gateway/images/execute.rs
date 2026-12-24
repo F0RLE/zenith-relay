@@ -1,8 +1,10 @@
-use super::super::errors::{AttemptFailure, api_error_with_origin_and_category, cooldown_error};
+use super::super::errors::{AttemptFailure, cooldown_error};
+use super::super::execution::attempt_error_response;
 use super::super::now_ms;
 use super::super::request::request_id;
 use super::{IMAGE_PROTOCOLS, ImageEndpoint, PreparedImageRequest};
 use crate::runtime::{AdmissionRoute, AuthenticatedKey, RouteAttemptContext};
+use crate::scheduler::rotation::RotationOperation;
 use crate::{ErrorOrigin, GatewayRuntime};
 use attempt::SelectedImageRoute;
 use attempt::run_selected_attempt;
@@ -14,6 +16,9 @@ use std::sync::Arc;
 mod attempt;
 mod response;
 mod stream;
+
+const INCOMPLETE_IMAGE: &str =
+    "The image response was incomplete. Check the result and usage before resending.";
 
 pub(super) enum ImageAttemptStep {
     Retry(AttemptFailure),
@@ -29,9 +34,12 @@ pub(super) async fn execute_prepared(
     ingress: crate::runtime::RequestIngressTiming,
 ) -> Response<Body> {
     let request_id = request_id();
-    let budget = crate::scheduler::rotation::SharedRequestBudget::for_incoming_request(
+    let mut budget = crate::scheduler::rotation::SharedRequestBudget::for_incoming_request(
         runtime.request_dispatch_budget(),
     );
+    let retained = prepared.retained_request_bytes();
+    budget.retain_input_bytes(retained);
+    budget.work = crate::scheduler::rotation::WorkEstimate::new(retained, 0);
     let scope = runtime.track_request_usage_from(&request_id, &budget, started, ingress);
     let response =
         execute_attempts(&runtime, &key, &prepared, endpoint, &request_id, &budget).await;
@@ -49,7 +57,14 @@ async fn execute_attempts(
     request_id: &str,
     budget: &crate::scheduler::rotation::SharedRequestBudget,
 ) -> Response<Body> {
-    budget.retain_input_bytes(prepared.retained_request_bytes());
+    let route = AdmissionRoute {
+        key,
+        model: &prepared.resolved_model,
+        protocols: IMAGE_PROTOCOLS,
+        tried: &HashSet::new(),
+        response_affinity: None,
+        operation: RotationOperation::Image,
+    };
     let mut tried = HashSet::new();
     let mut last_failure = None;
     let mut last_failure_origin = ErrorOrigin::Relay;
@@ -61,11 +76,12 @@ async fn execute_attempts(
         }
         let selection_started = runtime.diagnostics_enabled().then(std::time::Instant::now);
         let Some((selected, lease)) = runtime
-            .select_and_reserve_image_with_budget(
-                key,
-                &prepared.resolved_model,
-                IMAGE_PROTOCOLS,
-                &tried,
+            .select_and_reserve_route(
+                AdmissionRoute {
+                    tried: &tried,
+                    ..route
+                },
+                None,
                 now_ms(),
                 budget,
             )
@@ -89,7 +105,7 @@ async fn execute_attempts(
             prepared.client_context_id.as_deref(),
         );
         if let Some(started) = selection_started {
-            runtime.record_request_selection(request_id, started);
+            runtime.record_request_selection(request_id, started, None, None);
         }
         let lease = Arc::new(lease);
         let route_origin = super::super::response::route_error_origin(&route);
@@ -117,33 +133,17 @@ async fn execute_attempts(
         return error;
     }
     let failure = last_failure.unwrap_or_else(AttemptFailure::no_candidate);
-    if failure.status == StatusCode::TOO_MANY_REQUESTS
-        && let Some((retry_at, reason)) = runtime.all_applicable_cooldown(
-            AdmissionRoute {
-                key,
-                model: &prepared.resolved_model,
-                protocols: IMAGE_PROTOCOLS,
-                tried: &HashSet::new(),
-                response_affinity: None,
-                operation: crate::scheduler::rotation::RotationOperation::Image,
-            },
-            now_ms(),
-        )
+    if let Some((retry_at, reason)) = runtime.all_applicable_cooldown(route, now_ms())
+        && (failure.status == StatusCode::TOO_MANY_REQUESTS || reason.blocking_category().is_some())
     {
         return cooldown_error(
             retry_at,
             Some(&failure),
-            reason.is_rate_limit(),
+            reason,
             last_failure_origin,
+            Some(request_id),
         );
     }
     let origin = last_failure_origin.for_category(failure.category);
-    api_error_with_origin_and_category(
-        failure.status,
-        failure.message,
-        failure.category,
-        failure.category,
-        origin,
-        Some(request_id),
-    )
+    attempt_error_response(failure, None, origin, request_id)
 }

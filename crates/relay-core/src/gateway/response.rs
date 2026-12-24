@@ -11,6 +11,7 @@ pub(in crate::gateway) use pending_usage::PendingUsageObservation;
 pub(super) use crate::usage::emit_callback;
 #[cfg(test)]
 pub(super) use completion::completed_upstream_response;
+pub(crate) use completion::proves_text_authorization_rejection;
 pub(in crate::gateway) use completion::{
     AccountSseCompletion, BufferedResponseTiming, CollectedResponse, CompletedResponseBody,
     assemble_account_sse, collect_basis_points_response, collect_observed_account_body,

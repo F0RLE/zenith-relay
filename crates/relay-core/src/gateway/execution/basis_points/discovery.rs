@@ -6,8 +6,8 @@ use super::presentation::{
 use super::response::{invalid_tool_output, parse_transport_envelope, validate_tool_completion};
 use crate::json_size::serialized_bytes;
 use crate::protocol::AdapterError;
-use crate::runtime::siwc_socket::CatalogReplay;
-use crate::usage::{RequestContextSize, ToolUseDiagnostics};
+use crate::runtime::siwc_socket::{CatalogReplay, NativeCatalog};
+use crate::usage::{CatalogLookupIssue, RequestContextSize, ToolUseDiagnostics};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -426,15 +426,14 @@ impl DiscoverySession {
         &self,
         response: &mut Value,
         released_index: Option<usize>,
-    ) {
+    ) -> bool {
         let completed = response["status"] == "completed";
-        if completed
-            && let Some(replay) = self.siwc_catalog()
+        let reusable = completed
             && response["output"]
                 .as_array()
-                .is_some_and(|items| !items.iter().any(native::is_lookup))
-        {
-            replay.confirm(response, &self.prior_messages);
+                .is_some_and(|items| !items.iter().any(native::is_lookup));
+        if reusable && let Some(native) = self.native.as_ref() {
+            native.replay.confirm(response, &self.prior_messages);
         }
         if let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) {
             let mut index = 0;
@@ -454,6 +453,7 @@ impl DiscoverySession {
             });
             items.splice(0..0, self.prior_messages.iter().cloned());
         }
+        reusable
     }
 
     pub(in crate::gateway) fn is_native(&self) -> bool {
@@ -466,15 +466,14 @@ impl DiscoverySession {
         tool_use: &mut ToolUseDiagnostics,
     ) {
         if self.is_native() {
-            native::capture_wire_catalog(tool_use, upstream);
-            tool_use.capture_upstream_context(upstream);
+            tool_use.capture_forwarded_catalog(upstream);
         } else {
             capture_bps_context(upstream, tool_use);
         }
     }
 
-    pub(in crate::gateway) fn siwc_catalog(&self) -> Option<&CatalogReplay> {
-        self.native.as_ref().map(|native| &native.replay)
+    pub(in crate::gateway) fn siwc_catalog(&self) -> Option<&dyn NativeCatalog> {
+        self.native.as_ref().map(|_| self as &dyn NativeCatalog)
     }
 
     pub(in crate::gateway) fn retained_native_prefix_len(&self) -> usize {
@@ -484,7 +483,8 @@ impl DiscoverySession {
     pub(in crate::gateway) fn record(&self, tool_use: &mut ToolUseDiagnostics) {
         if let Some(catalog) = tool_use.basis_points_catalog.as_mut() {
             catalog.discovery_rounds = self.rounds;
-            catalog.loaded_tool_count = self.loaded.len().min(u16::MAX as usize) as u16;
+            catalog.loaded_tool_count =
+                (self.loaded.len() + native::inherited_count(self)).min(u16::MAX as usize) as u16;
             if let Some(bytes) = self.rendered_schema_bytes {
                 catalog.rendered_schema_bytes = bytes;
             }
@@ -496,23 +496,40 @@ fn lookup<'a>(
     tools: &'a [ClientTool],
     arguments: &Value,
 ) -> Result<Vec<&'a ClientTool>, AdapterError> {
-    let invalid = || invalid_tool_output("output.relay.catalog.arguments");
-    let arguments = arguments.as_object().ok_or_else(invalid)?;
+    checked_lookup(tools, arguments)
+        .map_err(|_| invalid_tool_output("output.relay.catalog.arguments"))
+}
+
+fn checked_lookup<'a>(
+    tools: &'a [ClientTool],
+    arguments: &Value,
+) -> Result<Vec<&'a ClientTool>, CatalogLookupIssue> {
+    use CatalogLookupIssue::*;
+    let arguments = arguments.as_object().ok_or(NotObject)?;
+    if arguments
+        .keys()
+        .any(|key| !matches!(key.as_str(), "names" | "query" | "limit"))
+    {
+        return Err(UnknownField);
+    }
     if let Some(names) = arguments.get("names") {
         if arguments.len() != 1 {
-            return Err(invalid());
+            return Err(MixedForms);
         }
         let names = names
             .as_array()
             .filter(|names| !names.is_empty() && names.len() <= MAX_LOOKUP_TOOLS)
-            .ok_or_else(invalid)?;
+            .ok_or(InvalidNames)?;
         let mut selected = Vec::new();
         for name in names {
-            let name = name.as_str().ok_or_else(invalid)?;
+            let name = name
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(InvalidNames)?;
             let tool = tools
                 .iter()
                 .find(|tool| tool.matches_key(name))
-                .ok_or_else(invalid)?;
+                .ok_or(UnknownName)?;
             if !selected
                 .iter()
                 .any(|selected: &&ClientTool| selected.matches_key(name))
@@ -522,22 +539,17 @@ fn lookup<'a>(
         }
         return Ok(selected);
     }
-    if arguments
-        .keys()
-        .any(|key| !matches!(key.as_str(), "query" | "limit"))
-    {
-        return Err(invalid());
-    }
     let query = arguments
         .get("query")
-        .and_then(Value::as_str)
+        .ok_or(MissingSelector)?
+        .as_str()
         .filter(|query| !query.trim().is_empty() && query.len() <= 500)
-        .ok_or_else(invalid)?;
+        .ok_or(InvalidQuery)?;
     let limit = match arguments.get("limit") {
         Some(value) => value
             .as_u64()
             .filter(|limit| (1..=MAX_LOOKUP_TOOLS as u64).contains(limit))
-            .ok_or_else(invalid)? as usize,
+            .ok_or(InvalidLimit)? as usize,
         None => 5,
     };
     let terms = query

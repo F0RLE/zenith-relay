@@ -38,7 +38,8 @@ pub(super) struct RequestExecution {
     pub(super) request_id: String,
     pub(super) forwarded_headers: HeaderMap,
     pub(super) client_context_id: Option<String>,
-    pub(super) client_affinity_id: Option<String>,
+    pub(super) explicit_dialog: bool,
+    pub(super) prompt_affinity_key: Option<String>,
     pub(super) siwc_socket_context: Option<String>,
     pub(super) state: AttemptState,
     pub(super) client_wire_api: WireApi,
@@ -66,6 +67,7 @@ struct HttpRequestContext<'a> {
     transport: UsageTransport,
     service_tier_policy: &'a ServiceTierPolicy,
     client_context_id: &'a Option<String>,
+    explicit_dialog: bool,
 }
 
 impl HttpRequestContext<'_> {

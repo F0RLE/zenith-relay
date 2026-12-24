@@ -6,6 +6,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 /// Own the socket while idle so peer heartbeats are serviced between turns.
 pub(super) struct IdleSocket {
     resume: Option<oneshot::Sender<()>>,
+    pub(super) prewarm_only: bool,
     task: tokio::task::JoinHandle<Result<IdleConnection, ConnectionResetReason>>,
 }
 
@@ -16,8 +17,16 @@ impl Drop for IdleSocket {
 }
 
 impl IdleSocket {
+    pub(super) fn still_parked(&self) -> bool {
+        !self.task.is_finished()
+    }
+
     pub(super) fn retain(mut connection: IdleConnection) -> Self {
         let (resume, resumed) = oneshot::channel();
+        let prewarm_only = connection
+            .checkpoint
+            .as_ref()
+            .is_some_and(planner::Checkpoint::prewarm_only);
         let task = tokio::spawn(async move {
             let age_remaining = MAX_AGE.saturating_sub(connection.opened.elapsed());
             let lifetime = IDLE_TTL.min(age_remaining);
@@ -70,6 +79,7 @@ impl IdleSocket {
         });
         Self {
             resume: Some(resume),
+            prewarm_only,
             task,
         }
     }

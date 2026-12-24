@@ -1,4 +1,5 @@
 use super::*;
+use crate::gateway::errors::RejectionBody;
 use crate::gateway::execution::AttemptRepairs;
 use serde_json::json;
 
@@ -30,7 +31,7 @@ async fn websocket_and_http_payloads_keep_each_turns_cache_policy_without_inheri
         if let Some(options) = &options {
             body["prompt_cache_options"] = options.clone();
         }
-        let request = ClientRequest::parse(
+        let mut request = ClientRequest::parse(
             &runtime,
             &key,
             &HeaderMap::new(),
@@ -41,12 +42,7 @@ async fn websocket_and_http_payloads_keep_each_turns_cache_policy_without_inheri
             .observed_payload_for(&runtime, &mut route, &HeaderMap::new(), &authorization)
             .unwrap_or_else(|error| panic!("payload should prepare: {}", error.message));
         let websocket: Value = serde_json::from_str(&prepared.payload).unwrap();
-        let http: Value = serde_json::from_slice(
-            &request
-                .http_payload()
-                .unwrap_or_else(|error| panic!("HTTP payload should prepare: {}", error.message)),
-        )
-        .unwrap();
+        let http = Value::Object(request.take_http_body());
         for sent in [&websocket, &http] {
             assert_eq!(sent.get("prompt_cache_options"), options.as_ref());
             assert!(sent.get("prompt_cache_retention").is_none());
@@ -175,6 +171,26 @@ async fn final_websocket_continuation_rejection_is_recorded_without_dispatch() {
     assert_eq!(details.http_status, Some(400));
     assert_eq!(details.code.as_deref(), Some(failure.category));
     assert_eq!(details.error_type.as_deref(), Some("relay_adapter"));
+    let mismatch = details.continuation_mismatch.unwrap();
+    assert_eq!(
+        mismatch.reason,
+        crate::usage::ContinuationMismatch::PreviousResponseRoute
+    );
+    assert!(!mismatch.runtime_retired);
+    let stored = serde_json::to_value(details.sanitized()).unwrap();
+    assert_eq!(
+        stored["continuationMismatch"]["reason"],
+        "previous_response_route"
+    );
+    assert_eq!(
+        crate::usage::UpstreamErrorDetails::from_value(Some(400), &stored).continuation_mismatch,
+        None,
+        "a provider cannot inject local routing evidence"
+    );
+    assert_eq!(
+        crate::usage::UpstreamErrorDetails::from(stored).continuation_mismatch,
+        Some(mismatch)
+    );
     assert_eq!(
         details.message.as_deref(),
         Some("the continuation belongs to a different model or source route")
@@ -186,6 +202,65 @@ async fn final_websocket_continuation_rejection_is_recorded_without_dispatch() {
             .contains("private-synthetic-context")
     );
     assert!(event.cooldown_scope.is_none());
+}
+
+#[test]
+fn websocket_reasoning_rejection_records_only_known_controls_before_any_send() {
+    use crate::usage::{ReasoningConstraint, ReasoningLevel, UpstreamErrorDetails};
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let runtime = runtime_with_events(Arc::new(move |event| {
+        captured.lock().unwrap().push(event);
+    }));
+    runtime
+        .set_model_reasoning_allowed_levels(std::collections::BTreeMap::from([(
+            "upstream-model".into(),
+            vec!["low".into()],
+        )]))
+        .unwrap();
+    let key = runtime
+        .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
+        .unwrap();
+    for (effort, expected) in [
+        ("extra_high", ReasoningLevel::Xhigh),
+        ("private-synthetic-input", ReasoningLevel::Other),
+    ] {
+        let request = ClientRequest::parse(
+            &runtime,
+            &key,
+            &HeaderMap::new(),
+            &serde_json::to_vec(&json!({
+                "type":"response.create", "model":"relay/upstream-model",
+                "input":"private-synthetic-input", "reasoning":{"effort":effort}
+            }))
+            .unwrap(),
+        )
+        .unwrap_or_else(|error| panic!("request should parse: {}", error.message));
+        let failure = request.compatible_routes(&runtime, &key).err().unwrap();
+        assert_eq!(failure.category, "adapter_reasoning_unsupported");
+        assert_eq!(request.budget.dispatches(), 0);
+        let mut events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        assert_eq!(event.attempt, 0);
+        assert!(event.account_id.is_none() && event.effective_reasoning_effort.is_none());
+        let details = event.upstream_error.unwrap();
+        let reason = details.reasoning_rejection.unwrap();
+        assert_eq!(reason.reason, ReasoningConstraint::PoolPolicy);
+        assert_eq!(reason.effort, Some(expected));
+        assert_eq!(reason.codex_mode, None);
+        let stored = serde_json::to_value(details.sanitized()).unwrap();
+        assert!(!stored.to_string().contains("private-synthetic"));
+        assert!(
+            UpstreamErrorDetails::from_value(Some(400), &stored)
+                .reasoning_rejection
+                .is_none()
+        );
+        assert_eq!(
+            UpstreamErrorDetails::from(stored).reasoning_rejection,
+            Some(reason)
+        );
+    }
 }
 
 #[test]
@@ -240,6 +315,16 @@ fn websocket_continuation_admission_rejection_is_recorded_once() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].request_id, request.request_id);
     assert_eq!(events[0].error_category.as_deref(), Some(failure.category));
+    let details = events[0].upstream_error.as_ref().unwrap();
+    assert_eq!(
+        details.continuation_mismatch.unwrap().reason,
+        crate::usage::ContinuationMismatch::ToolResultRoute
+    );
+    assert!(
+        !serde_json::to_string(details)
+            .unwrap()
+            .contains("call_synthetic")
+    );
 }
 
 #[tokio::test]
@@ -422,7 +507,10 @@ fn websocket_frame_identity_keeps_root_affinity_and_child_context_separate() {
     let second = parse("child-b", None::<&str>);
     assert!(first.prompt_affinity_key.is_some());
     assert_eq!(first.prompt_affinity_key, second.prompt_affinity_key);
-    assert_ne!(first.client_context_id, second.client_context_id);
+    assert_ne!(
+        first.client_identity.context_id,
+        second.client_identity.context_id
+    );
     assert!(!first.ownership.requires_owner);
     assert!(!second.ownership.requires_owner);
     let cached = parse("child-a", Some("explicit-cache"));
@@ -483,10 +571,13 @@ fn websocket_frame_identity_is_resolved_per_turn_without_claiming_response_owner
             with_headers.prompt_affinity_key,
             body_only.prompt_affinity_key
         );
-        assert_eq!(with_headers.client_context_id, body_only.client_context_id);
+        assert_eq!(
+            with_headers.client_identity.context_id,
+            body_only.client_identity.context_id
+        );
         assert!(!with_headers.ownership.requires_owner);
         assert!(with_headers.ownership.affinity_key.is_none());
-        contexts.push(with_headers.client_context_id);
+        contexts.push(with_headers.client_identity.context_id);
     }
     assert_ne!(contexts[0], contexts[1]);
 }
@@ -742,7 +833,7 @@ fn client_request_accepts_and_preserves_a_stream_id() {
     let key = runtime
         .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
         .unwrap();
-    let request = match ClientRequest::parse(
+    let mut request = match ClientRequest::parse(
         &runtime,
         &key,
         &HeaderMap::new(),
@@ -767,10 +858,7 @@ fn client_request_accepts_and_preserves_a_stream_id() {
     let payload: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(payload["type"], "response.create");
     assert_eq!(payload["stream_id"], "main");
-    let http = request
-        .http_payload()
-        .unwrap_or_else(|error| panic!("HTTP payload should serialize: {}", error.message));
-    let http: Value = serde_json::from_slice(&http).unwrap();
+    let http = request.take_http_body();
     assert!(http.get("type").is_none());
     assert!(http.get("stream_id").is_none());
     assert_eq!(http["stream"], true);
@@ -869,7 +957,9 @@ fn websocket_native_replay_retains_owner_only_for_same_owner_reconnect() {
         let repaired = if reconnect {
             request.materialize_connection_continuation(&runtime, &key.id, &route)
         } else {
-            request.replay_native_continuation(&runtime, &key.id, "source", &route.source_model)
+            request
+                .replay_native_continuation(&runtime, &key.id, "source", &route.source_model)
+                .map(|origin| origin.is_some_and(|origin| origin.snapshot().is_some()))
         };
         assert!(repaired.unwrap_or_else(|error| panic!("{}", error.message)));
         assert!(!request.has_previous_response_id());
@@ -957,9 +1047,10 @@ fn websocket_request_repairs_legacy_call_ids_and_recomputes_affinity() {
     };
 
     let mut repairs = AttemptRepairs::default();
-    let rejection = br#"{"error":{"message":"Missing required field: call_id"}}"#;
+    let rejection =
+        RejectionBody::new(br#"{"error":{"message":"Missing required field: call_id"}}"#);
     assert!(!request.ownership.has_unpaired_tool_output);
-    assert!(request.repair_legacy_tool_links(&mut repairs, rejection));
+    assert!(request.repair_legacy_tool_links(&mut repairs, &rejection));
     assert!(!request.ownership.has_unpaired_tool_output);
     assert!(!request.ownership.requires_owner);
 
@@ -983,7 +1074,7 @@ fn websocket_request_repairs_legacy_call_ids_and_recomputes_affinity() {
     assert_eq!(input.len(), 2);
     assert_eq!(input[0]["type"], "function_call");
     assert_eq!(input[0]["call_id"], input[1]["call_id"]);
-    assert!(!request.repair_legacy_tool_links(&mut repairs, rejection));
+    assert!(!request.repair_legacy_tool_links(&mut repairs, &rejection));
 }
 #[test]
 fn account_websocket_cache_key_matches_http_without_changing_api_source_requests() {
@@ -1002,7 +1093,7 @@ fn account_websocket_cache_key_matches_http_without_changing_api_source_requests
         if let Some(explicit) = explicit {
             body["prompt_cache_key"] = serde_json::json!(explicit);
         }
-        let request = ClientRequest::parse(
+        let mut request = ClientRequest::parse(
             &runtime,
             &key,
             &headers,
@@ -1041,7 +1132,7 @@ fn account_websocket_cache_key_matches_http_without_changing_api_source_requests
             &mut http_fields,
             &key.id,
             &request.resolved_model,
-            request.client_context_id.as_deref(),
+            request.client_identity.context_id.as_deref(),
         );
         assert_eq!(
             account_payload["prompt_cache_key"],
@@ -1052,12 +1143,7 @@ fn account_websocket_cache_key_matches_http_without_changing_api_source_requests
             account_payload["input"].as_array().unwrap()[0]["content"][0]["text"],
             "Synthetic question"
         );
-        let fallback: Value = serde_json::from_slice(
-            &request
-                .http_payload()
-                .unwrap_or_else(|_| panic!("synthetic fallback must serialize")),
-        )
-        .unwrap();
+        let fallback = request.take_http_body();
         assert_eq!(
             fallback.get("prompt_cache_key"),
             body.get("prompt_cache_key")

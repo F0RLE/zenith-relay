@@ -18,7 +18,7 @@ pub(in crate::gateway) fn normalize_codex_page_context(request: &mut Map<String,
     }
 }
 
-fn is_page_context(item: &Value) -> bool {
+pub(super) fn is_page_context(item: &Value) -> bool {
     let Some(fields) = item.as_object() else {
         return false;
     };

@@ -28,6 +28,8 @@ impl RuntimeSourceState {
 
 pub(super) struct RuntimeSourceExecutor {
     pub(super) connector: SourceConnector,
+    pub(super) authorization_revision: Option<crate::providers::partner::AuthorizationRevision>,
+    pub(super) rejected_child: std::sync::OnceLock<crate::providers::partner::MuseRejection>,
     pub(super) proxy_clients: Option<Box<RuntimeHttpClients>>,
     // Evidence belongs to a physical endpoint, not each client projection.
     capabilities: BTreeMap<WireApi, BTreeMap<String, ModelEndpointCapability>>,
@@ -53,6 +55,8 @@ impl RuntimeSourceExecutor {
         }
         Ok(Self {
             connector,
+            authorization_revision: None,
+            rejected_child: Default::default(),
             proxy_clients,
             capabilities,
         })
@@ -98,7 +102,7 @@ pub(super) struct RuntimeAccountState {
 pub(super) struct RuntimeProviderMetadata {
     pub(super) reference_catalog: Option<ModelMetadataCatalogHandle>,
     pub(super) codex_manifests: Mutex<BTreeMap<String, CachedModelManifest>>,
-    pub(super) official_codex_ultra: Mutex<BTreeMap<String, Value>>,
+    pub(super) official_codex_modes: Mutex<BTreeMap<String, Value>>,
     pub(super) websocket_transport_observations:
         Mutex<BTreeMap<(String, String), clients::WebsocketTransportObservation>>,
     pub(super) catalog_hints: Mutex<BTreeMap<String, catalog_hints::CatalogHint>>,
@@ -110,7 +114,7 @@ impl RuntimeProviderMetadata {
         Self {
             reference_catalog,
             codex_manifests: Mutex::new(BTreeMap::new()),
-            official_codex_ultra: Mutex::new(BTreeMap::new()),
+            official_codex_modes: Mutex::new(BTreeMap::new()),
             websocket_transport_observations: Mutex::new(BTreeMap::new()),
             catalog_hints: Mutex::new(BTreeMap::new()),
             catalog_hint_callback: Mutex::new(Arc::new(|_, _| false)),

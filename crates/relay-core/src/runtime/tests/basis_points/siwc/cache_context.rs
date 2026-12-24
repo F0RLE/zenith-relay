@@ -82,6 +82,7 @@ async fn siwc_preserves_append_only_tool_prefix_and_reports_cache_context_withou
                 {"role":"user","content":"Synthetic first turn"}
             ]);
             let writes = [Some((1_500, 500)), Some((0, 0)), None];
+            let reads = [10_000_u64, 384, 10_000];
             for (turn, buckets) in writes.into_iter().enumerate() {
                 let output = match turn {
                     0 => {
@@ -94,7 +95,7 @@ async fn siwc_preserves_append_only_tool_prefix_and_reports_cache_context_withou
                         json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Synthetic final reply"}]}])
                     }
                 };
-                let mut input_details = json!({"cached_tokens":10_000});
+                let mut input_details = json!({"cached_tokens":reads[turn]});
                 if let Some((short, long)) = buckets {
                     input_details["cache_write_tokens"] = json!(short + long);
                     input_details["cache_write_tokens_details"] =
@@ -103,6 +104,8 @@ async fn siwc_preserves_append_only_tool_prefix_and_reports_cache_context_withou
                 *crate::poison::mutex(&siwc.state.generation_body) = json!({
                     "id":format!("synthetic-siwc-cache-{turn}"),"status":"completed","model":"gpt-test",
                     "output":output,
+                    "input_transformations":[{"type":"reasoning","action":"removed",
+                        "reason":"prefix_mismatch","id":"synthetic-private-reasoning"}],
                     "prompt_cache_diagnostics":{"type":"cache_miss","reason":"input_changed","cache_missed_tokens":2048},
                     "usage":{"input_tokens":12_000,"input_tokens_details":input_details,"output_tokens":30,"total_tokens":12_030}
                 });
@@ -164,10 +167,10 @@ async fn siwc_preserves_append_only_tool_prefix_and_reports_cache_context_withou
                 1,
                 "one upstream connection must serve the identified conversation: stream={stream}, debug={debug}"
             );
-            for (event, buckets) in events.iter().zip(writes) {
+            for (turn, (event, buckets)) in events.iter().zip(writes).enumerate() {
                 assert!(event.success);
                 assert_eq!(event.input_tokens, Some(12_000));
-                assert_eq!(event.cached_input_tokens, Some(10_000));
+                assert_eq!(event.cached_input_tokens, Some(reads[turn]));
                 assert_eq!(
                     event.cache_write_input_tokens,
                     buckets.map(|(short, long)| short + long)
@@ -187,9 +190,27 @@ async fn siwc_preserves_append_only_tool_prefix_and_reports_cache_context_withou
                 );
             }
             if debug {
-                for event in events.iter() {
+                for (turn, event) in events.iter().enumerate() {
                     let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
                     let payload = transport.request_payload.as_ref().unwrap();
+                    if turn == 0 {
+                        assert!(payload.socket_cache_baseline.is_none());
+                    } else {
+                        let parent = payload.socket_cache_baseline.as_ref().unwrap();
+                        assert_eq!(parent.previous_input_tokens, 12_000);
+                        assert_eq!(parent.previous_cached_input_tokens, reads[turn - 1]);
+                        assert_eq!(parent.previous_prefix_mismatch_count, Some(1));
+                        assert_eq!(parent.comparison_matches_checkpoint, Some(true));
+                        assert!(!parent.lookup_round && !parent.previous_lookup_round);
+                        assert_eq!(
+                            parent.first_suffix_kind,
+                            if turn == 1 {
+                                crate::usage::SocketReplayItemKind::FunctionCallOutput
+                            } else {
+                                crate::usage::SocketReplayItemKind::CustomToolCallOutput
+                            }
+                        );
+                    }
                     assert_eq!(
                         payload.content_encoding,
                         crate::usage::RequestContentEncoding::Identity
@@ -229,6 +250,9 @@ async fn siwc_preserves_append_only_tool_prefix_and_reports_cache_context_withou
                     CacheHistoryComparison::Unchanged
                 );
                 let encoded = serde_json::to_string(diagnostics(2)).unwrap();
+                let removals = diagnostics(2).reasoning_removals.as_ref().unwrap();
+                assert_eq!(removals.prefix_mismatch, 1);
+                assert!(!encoded.contains("synthetic-private-reasoning"));
                 assert!(encoded.contains("input_changed"));
                 assert!(!encoded.contains("synthetic-siwc-cache"));
                 assert!(!encoded.contains("Synthetic"));
@@ -394,7 +418,7 @@ async fn siwc_websocket_http_bridge_keeps_cache_context_across_tool_history() {
     let mutable = Arc::get_mut(&mut runtime).unwrap();
     mutable.diagnostics_enabled = || true;
     mutable.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
-    let (base, task) = recovery::gateway(runtime).await;
+    let (base, task) = recovery::gateway(runtime.clone()).await;
     let mut socket = retry_admission::bounded_client()
         .get(format!("{base}/v1/responses"))
         .bearer_auth("local-secret")
@@ -409,6 +433,10 @@ async fn siwc_websocket_http_bridge_keeps_cache_context_across_tool_history() {
     let mut input = json!([{"role":"user","content":"Synthetic first turn"}]);
     let mut generated_key = None;
     for turn in 0..2 {
+        let gate = Arc::new(Semaphore::new(0));
+        if turn == 1 {
+            crate::poison::mutex(&siwc.state.generation_header_gates).push_back(gate.clone());
+        }
         socket
             .send(Message::Text(
                 json!({
@@ -419,6 +447,17 @@ async fn siwc_websocket_http_bridge_keeps_cache_context_across_tool_history() {
             ))
             .await
             .unwrap();
+        if turn == 1 {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while siwc.state.generation_requests.load(Ordering::SeqCst) != 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            runtime.retire_for_replacement();
+            gate.add_permits(1);
+        }
         let terminal = tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(message) = socket.next().await {
                 if let Message::Text(text) = message.unwrap() {
@@ -476,6 +515,20 @@ async fn siwc_websocket_http_bridge_keeps_cache_context_across_tool_history() {
             .unwrap()
             .push(json!({"role":"user","content":"Synthetic next turn"}));
     }
+    // The old graph cannot admit a third turn. Ask for a fresh upgrade
+    // instead of reporting a spurious client history error.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = socket.next().await {
+            match frame.unwrap() {
+                Message::Close { .. } => return,
+                Message::Text(text) => panic!("unexpected frame after retirement: {text}"),
+                _ => {}
+            }
+        }
+        panic!("retirement must close the socket cleanly");
+    })
+    .await
+    .unwrap();
     let events = crate::poison::mutex(&events);
     assert_eq!(events.len(), 2);
     for event in events.iter() {

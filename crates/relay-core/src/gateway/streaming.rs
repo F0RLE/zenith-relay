@@ -1,9 +1,7 @@
 use super::errors::{
     AttemptFailure, CooldownInput, PreservedUpstreamError, RateLimitBodyHint, api_error_type,
-    apply_failure_state, canonical_upstream_status, current_failure_state,
-    failure_category_requires_cooldown, failure_cooldown, preserved_upstream_error_value,
-    rate_limit_body_hint_value, upstream_event_failure_category, upstream_failure_status,
-    upstream_status_from_value,
+    apply_failure_state, current_failure_state, failure_category_requires_cooldown,
+    failure_cooldown, rate_limit_body_hint_value, upstream_failure_status,
 };
 use super::now_ms;
 use super::request::response_tool_call_ids;
@@ -59,9 +57,8 @@ use input::{ResponsesEventStream, StreamChunk, StreamInput};
 pub(crate) use replay::NativeReplayCapture;
 
 pub(super) use events::{
-    TerminalEvent, has_generation_evidence, has_output_delta, has_semantic_output,
-    is_compaction_payload, is_empty_responses_terminal, is_known_non_output_event, parse_sse_event,
-    preserved_stream_error, rewrite_bridge_failure, served_model_is_rejected,
+    FrameOutput, TerminalEvent, has_response_generation_evidence, is_empty_responses_terminal,
+    parse_sse_event, preserved_stream_error, rewrite_bridge_failure,
 };
 
 mod bootstrap;
@@ -226,7 +223,10 @@ impl StreamExecution {
                     .as_ref()
                     .and_then(|routing| routing.transport.as_ref())
                     .and_then(|transport| transport.request_payload.clone()),
-                socket: None,
+                siwc_transport: discovery
+                    .socket
+                    .clone()
+                    .map(crate::usage::SiwcResponseTransport::Socket),
                 headers: None,
             }))
         });

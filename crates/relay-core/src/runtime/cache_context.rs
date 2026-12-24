@@ -292,6 +292,7 @@ fn diagnostics(
         candidate_changed: None,
         previous_completed_age_ms: previous.map(|old| now_ms.saturating_sub(old.completed_at_ms)),
         provider: None,
+        reasoning_removals: None,
         provider_response_id: None,
     }
 }

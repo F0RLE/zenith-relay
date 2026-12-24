@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+mod stream;
+
 fn prompt_runtime(store: Arc<dyn ResponseAffinityStore>) -> Arc<GatewayRuntime> {
     Arc::new(
         GatewayRuntime::from_pool(
@@ -100,6 +102,145 @@ fn blocking_store(
         entered_rx,
         release_tx,
     )
+}
+
+#[test]
+fn turn_batch_orders_invalidation_without_holding_scheduler_or_route_locks() {
+    let mut runtime = prompt_runtime(Arc::new(RecordedResponseAffinityStore::default()));
+    let key = runtime.response_affinity_key(Some("synthetic")).unwrap();
+    let (store, entered, release) = blocking_store(&key, BlockedOperation::Upsert);
+    Arc::get_mut(&mut runtime).unwrap().response_affinity_store = Some(store.clone());
+    let route = runtime
+        .executor_route(
+            "source-a",
+            "gpt-test",
+            &Default::default(),
+            &[WireApi::Responses],
+            false,
+        )
+        .unwrap();
+    let writer = runtime.clone();
+    let write = std::thread::spawn(move || {
+        writer.bind_turn_affinity(
+            "key-1",
+            ["call", "call", " call "],
+            Some("synthetic"),
+            &route,
+            100,
+            None,
+        );
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(runtime.scheduler.try_lock().is_ok());
+    assert!(runtime.continuation_state.routes.try_lock().is_ok());
+    let invalidator = runtime.clone();
+    let (started, ready) = mpsc::channel();
+    let (ended, done) = mpsc::channel();
+    let invalidation = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        let removed = invalidator.invalidate_response_affinity(Some(&key));
+        ended.send(removed).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(done.recv_timeout(Duration::from_millis(100)).is_err());
+    release.send(()).unwrap();
+    write.join().unwrap();
+    invalidation.join().unwrap();
+    assert!(done.recv().unwrap());
+    let bindings = crate::poison::mutex(&store.bindings);
+    let call = runtime.tool_call_affinity_key("key-1", "call").unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.contains_key(&call) && bindings.contains_key(&format!("route:{call}")));
+}
+
+#[test]
+fn shared_admission_skips_paired_result_reads_but_rechecks_unpaired_ownership() {
+    let store = Arc::new(RecordedResponseAffinityStore::default());
+    let runtime = prompt_runtime(store.clone());
+    let [a, b] = ["source-a", "source-b"].map(|id| {
+        runtime
+            .executor_route(
+                id,
+                "gpt-test",
+                &Default::default(),
+                &[WireApi::Responses],
+                false,
+            )
+            .unwrap()
+    });
+    let request = serde_json::json!({"input":[
+        {"type":"function_call","call_id":"paired","name":"read","arguments":"{}"},
+        {"type":"function_call_output","call_id":"paired","output":"synthetic"},
+        {"type":"function_call_output","call_id":"orphan","output":"synthetic"}
+    ]});
+    let mut validate = runtime.continuation_validator("key-1", &request, 105);
+    assert!(validate(&a).is_ok());
+    let tool_reads = || {
+        crate::poison::mutex(&store.found)
+            .iter()
+            .filter(|key| key.starts_with("route:tool:"))
+            .count()
+    };
+    assert_eq!(tool_reads(), 1);
+    runtime.bind_tool_call_route_affinity("key-1", "orphan", &a, 100);
+    assert!(validate(&b).is_err());
+    assert!(validate(&a).is_ok());
+    assert_eq!(tool_reads(), 1);
+}
+
+#[test]
+#[ignore = "local comparison of independent and request-scoped history validation"]
+fn measure_route_history_reuse() {
+    use serde_json::json;
+    let runtime = prompt_runtime(Arc::new(RecordedResponseAffinityStore::default()));
+    let routes = ["source-a", "source-b"].map(|id| {
+        runtime
+            .executor_route(
+                id,
+                "gpt-test",
+                &Default::default(),
+                &[WireApi::Responses],
+                false,
+            )
+            .unwrap()
+    });
+    let mut items = vec![json!({"role":"user","content":"synthetic"})];
+    for index in 0..128 {
+        let id = format!("call_{index}");
+        items.push(json!({"type":"function_call","call_id":id,"name":"read","arguments":"{}"}));
+        items.push(json!({"type":"function_call_output","call_id":id,"output":"x".repeat(8192)}));
+    }
+    let request = json!({"input":items,"model":"gpt-test"});
+    assert!(
+        crate::protocol::portable_history_key(WireApi::Responses, &request, "gpt-test")
+            .unwrap()
+            .is_some()
+    );
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..16 {
+        for mode in [round % 2, 1 - round % 2] {
+            let start = std::time::Instant::now();
+            if mode == 0 {
+                for route in &routes {
+                    runtime
+                        .validate_continuation_route(route, "key-1", &request, 100)
+                        .unwrap();
+                }
+            } else {
+                let mut check = runtime.continuation_validator("key-1", &request, 100);
+                for route in &routes {
+                    check(route).unwrap();
+                }
+            }
+            if round > 0 {
+                samples[mode].push(start.elapsed());
+            }
+        }
+    }
+    for (label, mut times) in ["independent", "shared"].into_iter().zip(samples) {
+        times.sort_unstable();
+        eprintln!("{label}: two routes, 128 pairs, median {:?}", times[7]);
+    }
 }
 
 #[test]

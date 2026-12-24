@@ -1,4 +1,6 @@
-use super::{GatewayFailure, MAX_WEBSOCKET_MESSAGE_BYTES, Message, request::RequestEnvelope};
+use super::{
+    GatewayFailure, MAX_WEBSOCKET_MESSAGE_BYTES, Message, TokioInstant, request::RequestEnvelope,
+};
 use axum::extract::ws::WebSocket as RawWebSocket;
 use futures_util::Sink;
 use std::collections::VecDeque;
@@ -17,19 +19,22 @@ struct PendingRequests {
 
 struct PendingRequest {
     message: Message,
+    received: TokioInstant,
     lane: Option<String>,
     needs_idle: bool,
 }
 
 impl PendingRequests {
+    #[cfg(test)]
     fn push(&mut self, message: Message) -> Result<bool, GatewayFailure> {
-        self.push_with_policy(message, false)
+        self.push_with_policy(message, false, TokioInstant::now())
     }
 
     fn push_with_policy(
         &mut self,
         message: Message,
         needs_idle: bool,
+        received: TokioInstant,
     ) -> Result<bool, GatewayFailure> {
         let payload = match &message {
             Message::Text(text) => text.as_bytes(),
@@ -56,13 +61,14 @@ impl PendingRequests {
         self.messages.push_back(PendingRequest {
             lane: envelope.stream_id().ok().flatten(),
             message,
+            received,
             needs_idle,
         });
         Ok(true)
     }
 
-    fn pop(&mut self) -> Option<Message> {
-        self.remove(0)
+    fn pop(&mut self) -> Option<(Message, TokioInstant)> {
+        self.remove(0).map(|entry| (entry.message, entry.received))
     }
 
     fn select_ready(
@@ -92,9 +98,13 @@ impl PendingRequests {
         true
     }
 
-    fn hold_for_preparation(&mut self, message: Message) -> Result<(), GatewayFailure> {
+    fn hold_for_preparation(
+        &mut self,
+        message: Message,
+        received: TokioInstant,
+    ) -> Result<(), GatewayFailure> {
         if self.selected.is_none() {
-            if !self.push(message)? {
+            if !self.push_with_policy(message, false, received)? {
                 return Err(GatewayFailure::invalid_request(
                     "only response.create messages are supported",
                 ));
@@ -110,14 +120,14 @@ impl PendingRequests {
         }
     }
 
-    fn remove(&mut self, index: usize) -> Option<Message> {
-        let message = self.messages.remove(index)?.message;
-        self.bytes -= match &message {
+    fn remove(&mut self, index: usize) -> Option<PendingRequest> {
+        let entry = self.messages.remove(index)?;
+        self.bytes -= match &entry.message {
             Message::Text(text) => text.len(),
             Message::Binary(bytes) => bytes.len(),
             _ => unreachable!("only request data frames are queued"),
         };
-        Some(message)
+        Some(entry)
     }
 }
 
@@ -127,6 +137,8 @@ pub(super) struct WebSocket {
     socket: Socket,
     pending: PendingRequests,
     connection_id: String,
+    pub(super) rotate_at: Option<super::TokioInstant>,
+    unserved: bool,
 }
 
 enum Socket {
@@ -138,6 +150,8 @@ impl WebSocket {
     pub(super) fn new(socket: RawWebSocket) -> Self {
         Self {
             socket: Socket::Raw(Box::new(socket)),
+            rotate_at: None,
+            unserved: false,
             pending: PendingRequests::default(),
             connection_id: crate::gateway::request::request_id(),
         }
@@ -146,6 +160,8 @@ impl WebSocket {
     pub(super) fn from_lane(socket: super::multiplex::LaneSocket) -> Self {
         Self {
             socket: Socket::Lane(Box::new(socket)),
+            rotate_at: None,
+            unserved: false,
             pending: PendingRequests::default(),
             connection_id: crate::gateway::request::request_id(),
         }
@@ -153,7 +169,7 @@ impl WebSocket {
 
     pub(super) fn siwc_socket_context(&self, request: &super::ClientRequest) -> Option<String> {
         let stream = request.stream_id.as_deref();
-        let context = request.client_context_id.as_deref();
+        let context = request.client_identity.context_id.as_deref();
         if stream.is_none() && context.is_some() {
             return None; // Preserve shared HTTP/WS affinity for an identified chat.
         }
@@ -170,6 +186,28 @@ impl WebSocket {
         matches!(self.socket, Socket::Lane(_))
     }
 
+    pub(super) fn idle_physical_socket(&self) -> bool {
+        !self.is_http_lane() && self.pending.messages.is_empty()
+    }
+
+    pub(super) fn rotating(&self) -> bool {
+        self.rotate_at
+            .is_some_and(|at| super::TokioInstant::now() >= at)
+    }
+
+    pub(super) async fn rotate(&mut self, handoff_pending: bool) {
+        let unserved = handoff_pending || self.unserved || !self.pending.messages.is_empty();
+        super::close_for_rotation(self, unserved).await;
+    }
+
+    pub(super) fn stop_admission(&mut self) -> bool {
+        if self.rotating() {
+            self.unserved = true;
+            return true;
+        }
+        false
+    }
+
     pub(super) async fn note_request_prepared(&mut self) -> Result<(), ()> {
         match &mut self.socket {
             Socket::Raw(_) => Ok(()),
@@ -177,12 +215,15 @@ impl WebSocket {
         }
     }
 
-    pub(super) async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+    pub(super) async fn recv(&mut self) -> Option<Result<(Message, TokioInstant), axum::Error>> {
         if let Some(message) = self.pending.pop() {
             return Some(Ok(message));
         }
         match &mut self.socket {
-            Socket::Raw(socket) => socket.recv().await,
+            Socket::Raw(socket) => socket
+                .recv()
+                .await
+                .map(|m| m.map(|m| (m, TokioInstant::now()))),
             Socket::Lane(socket) => socket.recv().await,
         }
     }
@@ -199,7 +240,9 @@ impl WebSocket {
         idle: bool,
         ready: impl Fn(Option<&str>) -> bool,
     ) -> Option<(Result<Message, axum::Error>, bool)> {
-        if let Some(message) = self.pending.select_ready(idle, ready) {
+        if !self.rotating()
+            && let Some(message) = self.pending.select_ready(idle, ready)
+        {
             return Some((Ok(message), true));
         }
         self.recv_live().await.map(|message| (message, false))
@@ -209,8 +252,19 @@ impl WebSocket {
         self.pending.finish_selected();
     }
 
-    pub(super) fn hold_for_preparation(&mut self, message: &Message) -> Result<(), GatewayFailure> {
-        self.pending.hold_for_preparation(message.clone())
+    pub(super) fn selected_ingress(&self) -> TokioInstant {
+        self.pending
+            .selected
+            .map(|index| self.pending.messages[index].received)
+            .unwrap_or_else(TokioInstant::now)
+    }
+
+    pub(super) fn hold_for_preparation(
+        &mut self,
+        message: &Message,
+        received: TokioInstant,
+    ) -> Result<(), GatewayFailure> {
+        self.pending.hold_for_preparation(message.clone(), received)
     }
 
     pub(super) fn request_lane(&self, message: &Message) -> Option<String> {
@@ -238,9 +292,10 @@ impl WebSocket {
     pub(super) async fn defer_until_idle(
         &mut self,
         message: &Message,
+        received: TokioInstant,
     ) -> Result<(), GatewayFailure> {
         if !self.pending.defer_selected_until_idle() {
-            self.defer_with_policy(message, true).await?;
+            self.defer_with_policy(message, true, received).await?;
         }
         Ok(())
     }
@@ -249,19 +304,23 @@ impl WebSocket {
         &mut self,
         message: &Message,
     ) -> Result<bool, GatewayFailure> {
-        self.defer_with_policy(message, false).await
+        if self.rotating() && super::is_generation(message) {
+            self.unserved = true;
+            return Ok(true);
+        }
+        self.defer_with_policy(message, false, TokioInstant::now())
+            .await
     }
 
     async fn defer_with_policy(
         &mut self,
         message: &Message,
         needs_idle: bool,
+        received: TokioInstant,
     ) -> Result<bool, GatewayFailure> {
-        let queued = if needs_idle {
-            self.pending.push_with_policy(message.clone(), true)
-        } else {
-            self.pending.push(message.clone())
-        };
+        let queued = self
+            .pending
+            .push_with_policy(message.clone(), needs_idle, received);
         match queued {
             Ok(queued) => Ok(queued),
             Err(failure) => {
@@ -330,7 +389,7 @@ mod tests {
         }
         assert!(pending.push(request(MAX_QUEUED_REQUESTS)).is_err());
         for index in 0..MAX_QUEUED_REQUESTS {
-            assert_eq!(pending.pop(), Some(request(index)));
+            assert_eq!(pending.pop().unwrap().0, request(index));
         }
         assert!(pending.pop().is_none());
         assert_eq!(pending.bytes, 0);
@@ -344,7 +403,7 @@ mod tests {
             Message::Text(format!(r#"{{"stream_id":"{lane}","input":{index}}}"#).into())
         };
         assert!(matches!(
-            pending.push_with_policy(frame("a", 0), true),
+            pending.push_with_policy(frame("a", 0), true, TokioInstant::now()),
             Ok(true)
         ));
         assert!(matches!(pending.push(frame("a", 1)), Ok(true)));
@@ -367,7 +426,7 @@ mod tests {
             Some(request(4))
         );
         pending.finish_selected();
-        assert_eq!(pending.pop(), Some(frame("a", 3)));
+        assert_eq!(pending.pop().unwrap().0, frame("a", 3));
         assert_eq!(pending.bytes, 0);
     }
 
@@ -383,7 +442,7 @@ mod tests {
         assert!(pending.select_ready(false, |_| true).is_none());
         assert_eq!(pending.select_ready(true, |_| true), Some(request(0)));
         pending.finish_selected();
-        assert_eq!(pending.pop(), Some(request(1)));
+        assert_eq!(pending.pop().unwrap().0, request(1));
         assert!(matches!(
             pending.push(request(MAX_QUEUED_REQUESTS)),
             Ok(true)
@@ -396,13 +455,18 @@ mod tests {
         let discovery = Message::Text(r#"{"stream_id":"lookup","model":"cold"}"#.into());
         let later = Message::Text(r#"{"stream_id":"lookup","model":"warm"}"#.into());
         assert!(matches!(pending.push(request(0)), Ok(true)));
-        assert!(pending.hold_for_preparation(discovery.clone()).is_ok());
+        let received = TokioInstant::now() - std::time::Duration::from_secs(2);
+        assert!(
+            pending
+                .hold_for_preparation(discovery.clone(), received)
+                .is_ok()
+        );
         assert!(matches!(pending.push(later.clone()), Ok(true)));
         assert!(pending.defer_selected_until_idle());
         assert!(pending.select_ready(false, |_| true).is_none());
-        assert_eq!(pending.pop(), Some(request(0)));
-        assert_eq!(pending.pop(), Some(discovery));
-        assert_eq!(pending.pop(), Some(later));
+        assert_eq!(pending.pop().unwrap().0, request(0));
+        assert_eq!(pending.pop(), Some((discovery, received)));
+        assert_eq!(pending.pop().unwrap().0, later);
         assert_eq!(pending.bytes, 0);
     }
 
@@ -435,7 +499,7 @@ mod tests {
         assert!(matches!(pending.push(frame.clone()), Ok(true)));
         assert_eq!(pending.bytes, MAX_QUEUED_BYTES);
         assert!(pending.push(request(1)).is_err());
-        assert_eq!(pending.pop(), Some(frame));
+        assert_eq!(pending.pop().unwrap().0, frame);
         assert_eq!(pending.bytes, 0);
     }
 }

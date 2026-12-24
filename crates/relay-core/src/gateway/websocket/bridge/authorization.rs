@@ -65,7 +65,8 @@ pub(super) async fn prepare(bridge: &mut LiveBridge<'_>, pending: PendingAdmissi
             .await
     });
     let mut reservation = Some(lease);
-    let super::preparation::Preparation::Ready(result) = bridge
+    use super::preparation::Preparation as Step;
+    let result = match bridge
         .while_preparing(
             Some(&request.request_id),
             request.stream_id.as_deref(),
@@ -73,8 +74,10 @@ pub(super) async fn prepare(bridge: &mut LiveBridge<'_>, pending: PendingAdmissi
             task,
         )
         .await
-    else {
-        return Preparation::Closed;
+    {
+        Step::Ready(result) => result,
+        Step::Rotating => return Preparation::Rejected,
+        Step::Closed | Step::RetryFirst => return Preparation::Closed,
     };
     let lease = reservation.expect("completed authorization retains its reservation");
     let prepared = match result {

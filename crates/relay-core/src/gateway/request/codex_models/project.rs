@@ -1,8 +1,16 @@
 use super::*;
-use crate::model_metadata::ModelCapabilities;
 
 mod routes;
 use routes::CodexCatalogRoutes;
+
+fn account_title(card: &Value, model: &str) -> Option<String> {
+    card.get("display_name")?
+        .as_str()
+        .filter(|name| name.len() <= 256 && !name.chars().any(char::is_control))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| crate::catalog::codex_picker_title(model, name))
+}
 
 #[cfg(test)]
 pub(in crate::gateway) fn build_codex_models_response(
@@ -63,10 +71,6 @@ pub(super) fn build_codex_models_response_from_manifests(
                     slug,
                     runtime.block_degraded_routes_enabled(),
                 )
-                || object
-                    .get("visibility")
-                    .and_then(Value::as_str)
-                    .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hide"))
             {
                 continue;
             }
@@ -92,15 +96,22 @@ pub(super) fn build_codex_models_response_from_manifests(
             continue;
         }
         let priority = crate::CODEX_CATALOG_PRIORITY_BASE.saturating_add(index as u64);
-        let mut capabilities = catalog.map_or_else(ModelCapabilities::unknown_model, |catalog| {
-            catalog.capabilities_for(&upstream_id)
-        });
+        let reference = catalog
+            .map(|catalog| catalog.model_reference(&upstream_id))
+            .unwrap_or_default();
+        let mut capabilities = reference.capabilities();
+        let cards = upstream_by_model
+            .get(&normalized)
+            .map_or(&[][..], Vec::as_slice);
+        let installed = runtime.official_codex_modes(&upstream_id);
         let Some(routes) = CodexCatalogRoutes::project(
             runtime,
             key,
             &upstream_id,
             catalog,
             &capabilities.service_tiers,
+            cards,
+            installed.as_ref(),
         ) else {
             continue;
         };
@@ -108,23 +119,47 @@ pub(super) fn build_codex_models_response_from_manifests(
         if !has_native_account_route {
             routes.limits.constrain(&mut capabilities);
         }
-        let display_name = catalog.map_or_else(
-            || crate::codex_model_display_name(&upstream_id),
-            |catalog| catalog.codex_display_name(&upstream_id),
-        );
-        // Only the owning account can supply native transport metadata.
-        let native_catalog_model = upstream_by_model
-            .get(&normalized)
-            .filter(|_| has_native_account_route)
-            .into_iter()
-            .flatten()
-            .filter(|(id, _)| id.is_empty() || routes.native_account_ids.contains(id))
+        if routes.other_modalities_denied {
+            capabilities.restrict_media(!routes.images_denied);
+        }
+        if routes.profiled {
+            capabilities.parallel_tool_call = Some(routes.parallel);
+            if routes.images
+                && !capabilities
+                    .input_modalities
+                    .iter()
+                    .any(|mode| mode == "image")
+            {
+                capabilities.input_modalities.push("image".into());
+            }
+        }
+        // Hidden rows can veto the bundled fallback, never supply a template.
+        let cards = cards.iter().filter(|(_, card)| {
+            !card["visibility"]
+                .as_str()
+                .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hide"))
+        });
+        // SIWC windows and modes are independent of native transport templates.
+        let display_name = cards
+            .clone()
+            .filter(|(id, card)| {
+                routes.siwc_account_ids.contains(id) && card["visibility"] == "list"
+            })
+            .find_map(|(_, card)| account_title(card, &upstream_id))
+            .unwrap_or_else(|| reference.codex_display_name(&upstream_id));
+        let native_catalog_model = cards
+            .filter(|(id, _)| {
+                has_native_account_route
+                    && (id.is_empty() || routes.native_account_ids.contains(id))
+            })
             .find_map(|(_, manifest)| {
                 // Overlay shared semantics before validating the native
                 // template; participant reasoning and media fields are advisory.
                 let mut entry = manifest.clone();
                 capabilities.apply_to_native_codex(&mut entry);
-                entry["display_name"] = json!(display_name);
+                entry["display_name"] = Value::String(
+                    account_title(manifest, &upstream_id).unwrap_or_else(|| display_name.clone()),
+                );
                 normalize_native_codex_catalog_entry(
                     entry.as_object()?,
                     &upstream_id,
@@ -140,7 +175,7 @@ pub(super) fn build_codex_models_response_from_manifests(
                 entry["display_name"] = Value::String(display_name);
                 capabilities.apply_to_codex(&mut entry);
                 // Without its own card an account does not inherit an API window.
-                if !has_native_account_route {
+                if !routes.has_accounts {
                     crate::publish_routed_codex_context(&mut entry, capabilities.context_limit);
                 }
                 (entry, None)
@@ -154,41 +189,36 @@ pub(super) fn build_codex_models_response_from_manifests(
         if crate::catalog::codex_model_uses_public_id(&upstream_id, has_native_account_route) {
             catalog_model["slug"] = Value::String(display_id.clone());
         }
-        let mut supported = routes.efforts;
-        let native_ultra = native_manifest.is_some_and(|official| {
-            apply_codex_ultra_from_official_model(&mut catalog_model, official, &upstream_id)
-        });
-        // Codex reads this live catalog, not the managed file. Use the same
-        // installed official card, and only for that exact model.
-        let installed_ultra = !native_ultra
-            && runtime
-                .official_codex_ultra_model(&upstream_id)
-                .is_some_and(|official| {
-                    apply_codex_ultra_from_official_model(
-                        &mut catalog_model,
-                        &official,
-                        &upstream_id,
-                    )
-                });
-        if (native_ultra || installed_ultra)
-            && routes.ultra_available
-            && !supported.iter().any(|level| level == "ultra")
-        {
-            supported.push("ultra".into());
-        }
-        let policy = runtime.model_reasoning_policy_levels(&upstream_id);
-        let keep_reference_default = policy.is_none();
-        if let Some(mut allowed) = policy {
-            allowed.retain(|level| supported.contains(level));
-            supported = allowed;
-        }
-        publish_reasoning_levels(&mut catalog_model, &supported, keep_reference_default);
         set_codex_service_tiers(&mut catalog_model, &routes.service_tiers);
+        let windows = routes.accounts.windows;
+        let has_windows = windows != Default::default();
+        if routes.has_accounts && (has_windows || native_manifest.is_none()) {
+            let fields = catalog_model
+                .as_object_mut()
+                .expect("constructed catalog entry");
+            fields.remove("context_window");
+            fields.remove("max_context_window");
+            if let Some(default) = windows.default_tokens {
+                fields.insert("context_window".into(), default.into());
+            }
+            if has_windows
+                && let Some(max) = windows
+                    .maximum_tokens
+                    .into_iter()
+                    .chain(routes.api_max)
+                    .min()
+            {
+                fields.insert("max_context_window".into(), max.into());
+            }
+            if let Some(percent) = routes.accounts.percent {
+                fields.insert("effective_context_window_percent".into(), percent.into());
+            }
+        }
         runtime.apply_model_context(
             &mut catalog_model,
             &upstream_id,
-            has_native_account_route,
-            native_manifest.is_some(),
+            routes.has_accounts,
+            native_manifest.is_some() || has_windows,
             &capabilities,
         );
         restrict_catalog_route_features(
@@ -196,7 +226,7 @@ pub(super) fn build_codex_models_response_from_manifests(
             routes.images_denied,
             routes.tools_denied,
         );
-        if !has_native_account_route
+        if !routes.has_accounts
             && let Some(slug) = catalog_model.get("slug").and_then(Value::as_str)
         {
             let model =
@@ -206,6 +236,10 @@ pub(super) fn build_codex_models_response_from_manifests(
                 json!(capabilities.token_limits()),
             );
         }
+        if let Some(preferred) = &routes.preferred {
+            catalog_model["default_reasoning_level"] = json!(preferred);
+        }
+        routes.publish_modes(&upstream_id, &mut catalog_model);
         models.push(catalog_model);
     }
 
@@ -215,6 +249,31 @@ pub(super) fn build_codex_models_response_from_manifests(
     } else {
         Some(json!({ "models": models, "relay_context_limits": context_limits }))
     }
+}
+
+impl CodexCatalogRoutes<'_> {
+    fn publish_modes(self, model: &str, entry: &mut Value) {
+        // Only the Codex picker mixes client modes with fixed efforts. Apply
+        // the pool rule to the latter before deriving any client options.
+        let policy = self.policy;
+        let mut supported = self.efforts;
+        supported.retain(|level| {
+            !is_client_mode(level) && policy.as_ref().is_none_or(|levels| levels.contains(level))
+        });
+        if let Some(card) = self.modes.ultra
+            && apply_codex_ultra_from_official_model(entry, card, model)
+        {
+            supported.push("ultra".into());
+        }
+        if self.modes.persistent {
+            supported.push("persistent".into());
+        }
+        publish_reasoning_levels(entry, &supported, policy.is_none());
+    }
+}
+
+fn is_client_mode(level: &str) -> bool {
+    matches!(level, "ultra" | "persistent")
 }
 
 fn restrict_catalog_route_features(model: &mut Value, images_denied: bool, tools_denied: bool) {
@@ -241,8 +300,12 @@ pub(super) fn publish_reasoning_levels(
         return;
     };
     let allowed = crate::canonicalize_reasoning_levels(allowed_levels);
-    let fallback = match allowed.as_slice() {
-        [only] => Some(only.as_str()),
+    let mut fixed = allowed
+        .iter()
+        .map(String::as_str)
+        .filter(|level| !is_client_mode(level));
+    let fallback = match (fixed.next(), fixed.next()) {
+        (only, None) => only,
         _ => allowed
             .iter()
             .find(|level| *level == "medium")
@@ -282,9 +345,14 @@ pub(super) fn publish_reasoning_levels(
     let levels = allowed
         .into_iter()
         .map(|effort| {
-            detected
-                .remove(&effort)
-                .unwrap_or_else(|| json!({"effort": effort, "description": effort}))
+            detected.remove(&effort).unwrap_or_else(|| {
+                let description = match effort.as_str() {
+                    "ultra" => "Ultra (agents)",
+                    "persistent" => "Persistent",
+                    _ => effort.as_str(),
+                };
+                json!({"effort": effort, "description": description})
+            })
         })
         .collect();
     model.insert("supported_reasoning_levels".into(), Value::Array(levels));
@@ -299,29 +367,4 @@ pub(super) fn upstream_codex_models(catalog_response: &Value) -> Option<&Vec<Val
         .get("models")
         .and_then(Value::as_array)
         .filter(|models| models.len() <= 4_096)
-}
-
-pub(super) fn allowed_openai_model_protocols(
-    runtime: &GatewayRuntime,
-    key: &AuthenticatedKey,
-) -> Vec<WireApi> {
-    let mut protocols = Vec::new();
-    if runtime.allows_client_wire_api(key, ClientWireApi::Responses) {
-        protocols.push(WireApi::Responses);
-    }
-    if runtime.allows_client_wire_api(key, ClientWireApi::ChatCompletions) {
-        protocols.push(WireApi::ChatCompletions);
-    }
-    protocols
-}
-
-pub(super) fn allowed_codex_model_protocols(
-    runtime: &GatewayRuntime,
-    key: &AuthenticatedKey,
-) -> Vec<WireApi> {
-    if runtime.allows_client_wire_api(key, ClientWireApi::Responses) {
-        vec![WireApi::Responses]
-    } else {
-        Vec::new()
-    }
 }

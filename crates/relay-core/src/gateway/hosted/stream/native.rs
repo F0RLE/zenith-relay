@@ -1,22 +1,25 @@
 use super::{
     HostedExecutionError, HostedGeminiToken, HostedStreamFrame, HostedStreamObservation,
-    HostedTerminalKind, HostedUnknown, HostedUsage, INVALID_RESPONSE,
+    HostedTerminalKind, HostedUsage, INVALID_RESPONSE,
 };
-use crate::WireApi;
 use crate::gateway::hosted::meter::CacheWrites;
 use crate::gateway::hosted::native::{
-    MessagesUsage, gemini_counts, gemini_shape, hosted_has_text, message_identity,
+    MessagesUsage, gemini_counts, gemini_reply, message_identity,
 };
 use crate::protocol::{
     completion::{GeminiStreamCompletion, MessagesStreamCompletion, ResponseCompletion},
     message_threads::ThreadStreamResponse,
+    response_text::gemini_has_text,
 };
 use axum::body::Bytes;
 use serde_json::Value;
 
-type Observation = Result<HostedStreamObservation, HostedExecutionError>;
+pub(super) type Observation = Result<HostedStreamObservation, HostedExecutionError>;
 
-fn update(previous: &mut HostedUsage, next: HostedUsage) -> Result<(), HostedExecutionError> {
+pub(super) fn update(
+    previous: &mut HostedUsage,
+    next: HostedUsage,
+) -> Result<(), HostedExecutionError> {
     if previous
         .counts
         .iter()
@@ -29,6 +32,7 @@ fn update(previous: &mut HostedUsage, next: HostedUsage) -> Result<(), HostedExe
     if next.counts[0].is_some() || next.writes != CacheWrites::None {
         previous.counts[..2].copy_from_slice(&next.counts[..2]);
         previous.writes = next.writes;
+        previous.reported_reads = next.reported_reads;
     }
     if next.counts[2].is_some() {
         previous.counts[2] = next.counts[2];
@@ -36,7 +40,11 @@ fn update(previous: &mut HostedUsage, next: HostedUsage) -> Result<(), HostedExe
     Ok(())
 }
 
-fn terminal(outcome: ResponseCompletion, usage: HostedUsage, text_delta: bool) -> Observation {
+pub(super) fn terminal(
+    outcome: ResponseCompletion,
+    usage: HostedUsage,
+    text_delta: bool,
+) -> Observation {
     let kind = match outcome {
         ResponseCompletion::Completed => HostedTerminalKind::Completed,
         ResponseCompletion::Incomplete => HostedTerminalKind::Incomplete,
@@ -53,16 +61,19 @@ fn terminal(outcome: ResponseCompletion, usage: HostedUsage, text_delta: bool) -
 #[derive(Default)]
 pub(super) struct Messages {
     completion: MessagesStreamCompletion,
+    pub(super) probe: Option<Box<super::message_probe::Content>>,
     counters: MessagesUsage,
     usage: HostedUsage,
-    text: bool,
+    pub(super) text: bool,
     thread: Option<(String, ThreadStreamResponse)>,
+    converted_model: Option<String>,
 }
 
 impl Messages {
-    pub(super) fn new(thread_model: Option<String>) -> Self {
+    pub(super) fn new(thread_model: Option<String>, converted_model: Option<String>) -> Self {
         Self {
             thread: thread_model.map(|model| (model, ThreadStreamResponse::default())),
+            converted_model,
             ..Self::default()
         }
     }
@@ -72,18 +83,13 @@ impl Messages {
     }
 
     pub(super) fn observe(&mut self, kind: &str, value: &Value) -> Observation {
-        if kind == "error"
-            && value["error"]["type"] == "overloaded_error"
-            && value["error"]["message"].is_string()
-        {
-            return Err(HostedExecutionError::OutcomeUnknown(
-                HostedUnknown::MessagesOverloaded,
-            ));
-        }
         let done = self
             .completion
             .observe(value)
             .map_err(|_| INVALID_RESPONSE)?;
+        if let Some(probe) = &mut self.probe {
+            probe.observe(kind, value).ok_or(INVALID_RESPONSE)?;
+        }
         if let Some((model, thread)) = &mut self.thread {
             if kind == "message_start" && value["message"]["model"] != *model {
                 self.thread = None;
@@ -95,6 +101,13 @@ impl Messages {
             "message_start" | "message_delta" => {
                 let usage = if kind == "message_start" {
                     message_identity(&value["message"]).ok_or(INVALID_RESPONSE)?;
+                    if self
+                        .converted_model
+                        .as_ref()
+                        .is_some_and(|model| value["message"]["model"] != *model)
+                    {
+                        return Err(INVALID_RESPONSE);
+                    }
                     &value["message"]["usage"]
                 } else {
                     &value["usage"]
@@ -131,22 +144,30 @@ impl Messages {
 #[derive(Default)]
 pub(super) struct Gemini {
     completion: GeminiStreamCompletion,
+    conversion: Option<(String, bool)>,
     usage: HostedUsage,
-    text: bool,
+    pub(super) text: bool,
     pending: Vec<u8>,
     pub(super) continuation: Option<HostedGeminiToken>,
 }
 
 impl Gemini {
-    pub(super) fn new(allow_empty_stop: bool) -> Self {
+    pub(super) fn new(allow_empty_stop: bool, conversion: Option<(String, bool)>) -> Self {
         Self {
             completion: GeminiStreamCompletion::with_empty_stop(allow_empty_stop),
+            conversion,
             ..Self::default()
         }
     }
 
     pub(super) fn observe(&mut self, value: &Value) -> Observation {
-        gemini_shape(value).ok_or(INVALID_RESPONSE)?;
+        // Check each native frame before the clean-EOF buffer joins the final
+        // candidate and any trailing usage-only frames into a single batch.
+        gemini_reply(
+            value,
+            self.conversion.as_ref().map(|(m, t)| (m.as_str(), *t)),
+        )
+        .ok_or(INVALID_RESPONSE)?;
         if !value["candidates"].is_array()
             && !value["promptFeedback"].is_object()
             && !value["usageMetadata"].is_object()
@@ -159,7 +180,7 @@ impl Gemini {
         if let Some(token) = HostedGeminiToken::from_response(value) {
             self.continuation = Some(token);
         }
-        self.text |= hosted_has_text(WireApi::Gemini, value);
+        self.text |= gemini_has_text(value);
         if let Some(usage) = value.get("usageMetadata")
             && !usage.is_null()
         {

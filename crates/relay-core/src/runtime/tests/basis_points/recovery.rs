@@ -567,7 +567,7 @@ async fn bps_401_does_not_fallback_to_another_eligible_account() {
     *crate::poison::mutex(&bps.state.generation_body) = json!({"error":{"code":"token_expired"}});
     let mut bps_account = quota_account(QuotaSnapshot::default());
     bps_account.oauth_client_kind = OAuthClientKind::ExcelBps;
-    bps_account.priority = 100;
+    bps_account.policy.priority = 100;
     let mut native_account = quota_account(QuotaSnapshot::default());
     native_account.id = "native-account".into();
     native_account.chatgpt_account_id = "synthetic-native-provider".into();

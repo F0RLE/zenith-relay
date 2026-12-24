@@ -232,8 +232,26 @@ impl GatewayRuntime {
         );
     }
 
-    /// The saved dispatch limit applies to the entire incoming request.
+    pub(crate) fn text_request_budget(
+        &self,
+        wire: crate::WireApi,
+    ) -> crate::scheduler::rotation::SharedRequestBudget {
+        use crate::scheduler::rotation::SharedRequestBudget;
+        if self.preserve_oauth_request_ownership
+            && (wire == crate::WireApi::Responses || self.route_recovery_enabled())
+        {
+            SharedRequestBudget::for_owned_text(self.max_retry_candidates.load(Ordering::Relaxed))
+        } else {
+            SharedRequestBudget::for_incoming_request(self.request_dispatch_budget())
+        }
+    }
+
+    /// Owned requests start with one dispatch. Only text can earn a quota retry.
     pub(crate) fn request_dispatch_budget(&self) -> usize {
-        self.max_retry_candidates.load(Ordering::Relaxed)
+        if self.preserve_oauth_request_ownership {
+            1
+        } else {
+            self.max_retry_candidates.load(Ordering::Relaxed)
+        }
     }
 }

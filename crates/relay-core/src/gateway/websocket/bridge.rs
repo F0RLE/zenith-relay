@@ -16,7 +16,9 @@ use terminal::finish_incomplete;
 use upstream_item::handle_upstream_item;
 
 pub(in crate::gateway::websocket) use connection::send_request;
-pub(in crate::gateway::websocket) use events::{semantic_output_payload, semantic_output_value};
+#[cfg(test)]
+pub(in crate::gateway::websocket) use events::visible_output_payload;
+pub(in crate::gateway::websocket) use events::visible_output_value;
 
 pub(super) struct InFlight {
     lease: CandidateLease,
@@ -272,6 +274,12 @@ pub(super) async fn bridge(
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
+        if bridge_state.active_count() == 0 && downstream.rotating() {
+            let unserved =
+                !bridge_state.pending_retries.is_empty() || bridge_state.http_handoff.is_some();
+            downstream.rotate(unserved).await;
+            break;
+        }
         if bridge_state.active_count() == 0
             && let Some((handoff, request)) = bridge_state.pending_retries.pop_front()
             && !handoff
@@ -321,7 +329,19 @@ pub(super) async fn bridge(
             return;
         }
         let idle_deadline = last_activity + WEBSOCKET_IDLE_TIMEOUT;
+        let drained = bridge_state.active_count() == 0
+            && bridge_state.pending_preparation.is_none()
+            && bridge_state.pending_retries.is_empty()
+            && downstream.idle_physical_socket();
         tokio::select! {
+            () = wait_for_rotation(downstream.rotate_at), if bridge_state.active_count() == 0 => {
+                downstream.rotate(false).await;
+                break;
+            }
+            () = runtime.wait_for_retirement(), if drained => {
+                close_retired_connection(downstream).await;
+                break;
+            }
             // Reap an unused connection, never a provider's active generation.
             _ = sleep_until(idle_deadline), if bridge_state.active_count() == 0 => {
                 let _ = send_message(downstream, Message::Close(Some(CloseFrame {
@@ -351,9 +371,14 @@ pub(super) async fn bridge(
                     break;
                 };
                 let Ok(message) = message else {
-                    finish_incomplete(&runtime, bridge_state, "client_websocket");
+                    finish_incomplete(&runtime, bridge_state, error_codes::CLIENT_WEBSOCKET);
                     break;
                 };
+                if downstream.rotating() && is_generation(&message) {
+                    downstream.stop_admission();
+                    downstream.finish_selected();
+                    continue;
+                }
                 let lane = downstream.request_lane(&message);
                 if !queued && (!bridge_state.can_start_lane(lane.as_deref())
                     || (bridge_state.active_count() > 0 && downstream.waits_for_idle())

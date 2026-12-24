@@ -314,6 +314,15 @@ async fn bps_missing_replay_reports_local_state_loss_without_a_provider_send() {
             Some("adapter_continuation_missing")
         );
         assert!(rejection.candidate_id.is_none());
+        assert_eq!(
+            rejection
+                .upstream_error
+                .as_ref()
+                .unwrap()
+                .native_replay_miss,
+            Some(crate::usage::NativeReplayMiss::Unobserved)
+        );
+        assert!(!body.to_string().contains("nativeReplayMiss"));
         assert!(rejection.input_tokens.is_none());
         assert!(rejection.output_tokens.is_none());
         task.abort();
@@ -403,6 +412,14 @@ async fn websocket_bps_replay_budget_loss_allows_full_history_recovery() {
     assert!(recorded[0].success && recorded[2].success);
     assert_eq!(recorded[1].attempt, 0);
     assert_eq!(recorded[1].error_origin(), Some(crate::ErrorOrigin::Relay));
+    assert_eq!(
+        recorded[1]
+            .upstream_error
+            .as_ref()
+            .unwrap()
+            .native_replay_miss,
+        Some(crate::usage::NativeReplayMiss::Oversized)
+    );
     assert!(recorded[1].input_tokens.is_none());
     task.abort();
 }

@@ -5,6 +5,22 @@ use serde_json::Value;
 struct TokenDigest([u8; 32]);
 
 impl TokenDigest {
+    fn interaction(id: &str, checkpoint: Option<&str>, calls: &[(&str, &str)]) -> Option<Self> {
+        if !crate::is_ascii_token(id, 4096)
+            || checkpoint.is_some_and(|t| {
+                t.is_empty()
+                    || t.len() > 64 * 1024
+                    || t.trim() != t
+                    || t.chars().any(char::is_control)
+            })
+        {
+            return None;
+        }
+        crate::json_fingerprint::sha256(&("interaction-hop-v1", id, checkpoint, calls))
+            .ok()
+            .map(Self)
+    }
+
     fn from_opaque(token: &str) -> Self {
         let mut hash = digest::Context::new(&digest::SHA256);
         if let Some(body) = base64_body(token) {
@@ -62,6 +78,38 @@ pub struct HostedGeminiToken {
 }
 
 impl HostedGeminiToken {
+    pub(super) fn interaction(value: &Value) -> Option<Self> {
+        let resource = crate::protocol::interactions::resource(value);
+        let id = resource["id"]
+            .as_str()
+            .or_else(|| resource["interaction_id"].as_str())?;
+        let mut calls = Vec::new();
+        let checkpoint = match resource["status"].as_str()? {
+            "requires_continuation" | "incomplete" => {
+                Some(resource["continuation_token"].as_str()?)
+            }
+            "completed" => None,
+            "requires_action" => {
+                for call in crate::protocol::interactions::output(resource)?
+                    .as_array()?
+                    .iter()
+                    .filter(|v| v["type"] == "function_call")
+                {
+                    calls.push((call["id"].as_str()?, call["name"].as_str()?));
+                }
+                if calls.is_empty() || calls.len() > 64 {
+                    return None;
+                }
+                None
+            }
+            _ => return None,
+        };
+        Some(Self {
+            digest: TokenDigest::interaction(id, checkpoint, &calls)?,
+            exhausted: false,
+        })
+    }
+
     pub(super) fn from_response(value: &Value) -> Option<Self> {
         let [candidate] = value["candidates"].as_array()?.as_slice() else {
             return None;
@@ -88,19 +136,36 @@ pub struct HostedGeminiContinuation {
 }
 
 impl HostedGeminiContinuation {
+    // The database pins this commitment to the purchased inventory item and
+    // authority epoch. A call result must match the whole ordered call group.
+    pub(super) fn interaction(value: &Value, dialog: [u8; 32], key: &hmac::Key) -> Option<Self> {
+        let mut mac = hmac::Context::with_key(key);
+        mac.update(b"hosted-ultra-stored-interaction-v1\0");
+        mac.update(&dialog);
+        mac.update(value["model"].as_str()?.as_bytes());
+        let resume = if let Some(id) = value["previous_interaction_id"].as_str() {
+            let mut calls = Vec::new();
+            if let Some(results) = value["input"].as_array() {
+                for result in results {
+                    calls.push((result["call_id"].as_str()?, result["name"].as_str()?));
+                }
+            }
+            Some(TokenDigest::interaction(
+                id,
+                value["continuation_token"].as_str(),
+                &calls,
+            )?)
+        } else {
+            None
+        };
+        Some(Self {
+            namespace: mac.sign().as_ref().try_into().ok()?,
+            resume,
+        })
+    }
+
     pub(super) fn new(model: &str, value: &Value, key: &hmac::Key) -> Option<Self> {
-        let context =
-            crate::json_fingerprint::canonical_fields_sha256(value.as_object()?.iter().filter(
-                |(name, _)| !matches!(name.as_str(), "continuationToken" | "generationConfig"),
-            ))
-            .ok()?;
-        let config = crate::json_fingerprint::canonical_fields_sha256(
-            value["generationConfig"]
-                .as_object()?
-                .iter()
-                .filter(|(name, _)| name.as_str() != "maxOutputTokens"),
-        )
-        .ok()?;
+        let (context, config) = crate::gateway::continuation::gemini::context_digest(value)?;
         let mut mac = hmac::Context::with_key(key);
         mac.update(b"gemini-continuation-context-v1\0");
         mac.update(&context);

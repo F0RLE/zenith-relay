@@ -89,7 +89,7 @@ async fn catalog_hints_ignore_non_codex_accounts_and_untrusted_origins() {
             .executors
             .get_mut("account-1")
             .unwrap()
-            .oauth_client_kind = kind;
+            .transport = kind.transport();
         runtime.observe_codex_models_etag("account-1", &url, &headers, &prepared);
     }
     assert!(crate::poison::mutex(&runtime.provider_metadata.catalog_hints).is_empty());

@@ -6,14 +6,15 @@ use crate::GatewayRuntime;
 use crate::gateway::continuation;
 use crate::gateway::execution::rejection::RejectedRequest;
 use crate::gateway::request::{
-    RequestToolPolicy, ServiceTierPolicy, client_request_identity, codex_background_request_kind,
-    is_managed_codex_client, normalize_codex_reasoning_placeholder,
+    CodexCompactionIngress, RequestToolPolicy, ServiceTierPolicy, client_request_identity,
+    codex_background_request_kind, is_managed_codex_client, normalize_codex_reasoning_placeholder,
+    recover_siwc_codex_compaction,
 };
-use crate::scheduler::rotation::SharedRequestBudget;
 use crate::strict_json::{self, ParseError};
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::sync::Arc;
+use tokio::time::Instant;
 
 impl super::ClientRequest {
     pub(in crate::gateway::websocket) fn error_stream_id(request_bytes: &[u8]) -> Option<String> {
@@ -26,8 +27,11 @@ impl super::ClientRequest {
         key: &AuthenticatedKey,
         headers: &HeaderMap,
         request_bytes: &[u8],
+        started: Instant,
     ) -> Result<Self, GatewayFailure> {
-        let parsed = Self::parse_on_connection(runtime, key, headers, request_bytes, None);
+        let parse =
+            || Self::parse_on_connection(runtime, key, headers, request_bytes, None, started);
+        let parsed = parse();
         if Self::needs_model_discovery(&parsed) {
             let stream_id = Self::error_stream_id(request_bytes);
             await_while_client_connected(
@@ -36,7 +40,7 @@ impl super::ClientRequest {
                 stream_id.as_deref(),
             )
             .await?;
-            return Self::parse_on_connection(runtime, key, headers, request_bytes, None);
+            return parse();
         }
         parsed
     }
@@ -56,7 +60,7 @@ impl super::ClientRequest {
         headers: &HeaderMap,
         request_bytes: &[u8],
     ) -> Result<Self, GatewayFailure> {
-        Self::parse_on_connection(runtime, key, headers, request_bytes, None)
+        Self::parse_on_connection(runtime, key, headers, request_bytes, None, Instant::now())
     }
 
     pub(in crate::gateway::websocket) fn parse_on_connection(
@@ -65,15 +69,14 @@ impl super::ClientRequest {
         headers: &HeaderMap,
         request_bytes: &[u8],
         connection_responses: Option<&super::super::connection_responses::ConnectionResponses>,
+        started: Instant,
     ) -> Result<Self, GatewayFailure> {
-        let started = std::time::Instant::now();
         // Authentication belongs to the socket; the protocol preference belongs
         // to this response.create. Keep retries and continuations request-scoped.
         let key = runtime.snapshot_request_key(key);
         let key = &key;
         validate_request_size(request_bytes)?;
         let mut request_body = strict_json::parse_slice(request_bytes).map_err(invalid_json)?;
-        let mut tool_policy = RequestToolPolicy::for_responses(runtime, &request_body);
         let request_object = request_body
             .as_object_mut()
             .ok_or_else(|| GatewayFailure::invalid_request("request must be a JSON object"))?;
@@ -92,6 +95,13 @@ impl super::ClientRequest {
             Some(Value::String(stream_id)) if valid_stream_id(&stream_id) => Some(stream_id),
             Some(_) => return Err(GatewayFailure::invalid_stream_id()),
         };
+        if request_object
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some_and(continuation::is_retired_response_id)
+        {
+            return Err(GatewayFailure::continuation_unavailable());
+        }
         let requested_model = request_object
             .get("model")
             .and_then(Value::as_str)
@@ -99,6 +109,7 @@ impl super::ClientRequest {
             .filter(|model| !model.is_empty())
             .ok_or_else(|| GatewayFailure::invalid_request("model must be a non-empty string"))?
             .to_string();
+        let mut tool_policy = RequestToolPolicy::for_responses(runtime, &request_body);
         normalize_codex_reasoning_placeholder(runtime, key, headers, &mut request_body);
         runtime
             .agent_message_context(&key.id)
@@ -112,38 +123,30 @@ impl super::ClientRequest {
         let background_kind = codex_background_request_kind(headers, &request_body);
         let request_id = crate::gateway::request::request_id();
         if let Some(kind) = background_kind {
-            runtime.mark_request_origin(&request_id, kind.origin());
-            if !runtime.codex_background_request_enabled(kind.origin())
-                && let Some(failure) = GatewayFailure::blocked_memory(kind)
-            {
-                runtime.blocked_codex_background_event(
+            runtime.mark_request_origin(&request_id, kind.usage_task());
+            // A disabled memory stage must fail even without a routable model.
+            if let Some(failure) = GatewayFailure::blocked_memory(kind)
+                && runtime.block_codex_background_if_disabled(
                     &request_id,
                     &key.id,
                     &requested_model,
                     crate::UsageTransport::Websocket,
                     kind,
-                );
+                )
+            {
                 return Err(failure);
             }
         }
-        let mut client_identity = client_request_identity(headers, &request_body);
-        if client_identity.affinity_id.is_none()
-            && !request_body
-                .get("prompt_cache_key")
-                .and_then(Value::as_str)
-                .is_some_and(|key| !key.trim().is_empty())
-        {
-            client_identity.affinity_id =
-                crate::gateway::request::history_affinity_fingerprint(&key.id, &request_body);
-        }
-        let client_context_id = client_identity.context_id;
+        let client_identity = client_request_identity(headers, &request_body)
+            .with_history_fallback(&key.id, &request_body);
+        let client_context_id = client_identity.context_id.as_deref();
         if background_kind.is_none() {
             tool_policy.capture_cache_context(
                 runtime,
                 &request_body,
                 &key.id,
                 &request_id,
-                client_context_id.as_deref(),
+                client_context_id,
             );
         }
         let resolved_model = runtime
@@ -183,6 +186,17 @@ impl super::ClientRequest {
             )
             .map_err(GatewayFailure::invalid_request)?;
         }
+        if background_kind.is_none() {
+            recover_siwc_codex_compaction(
+                runtime,
+                key,
+                &resolved_model,
+                headers,
+                &mut request_body,
+                CodexCompactionIngress::WebSocket,
+            )
+            .map_err(GatewayFailure::adapter)?;
+        }
         let connection_affinity_key = request_body
             .get("previous_response_id")
             .and_then(Value::as_str)
@@ -201,26 +215,26 @@ impl super::ClientRequest {
                 local_key_id: &key.id,
                 requested_model: &requested_model,
                 resolved_model: Some(&resolved_model),
-                client_context_id: client_context_id.as_deref(),
+                client_context_id,
                 wire_api: crate::WireApi::Responses,
                 transport: crate::UsageTransport::Websocket,
                 service_tier: service_tier_policy.selected_tier(),
             }
-            .record_continuation(runtime, started);
+            .record_continuation(runtime, started.into_std());
             GatewayFailure::continuation_unavailable()
         })?;
-        let prompt_affinity_key = runtime.prompt_affinity_key(
-            &key.id,
-            &resolved_model,
-            request_body.get("prompt_cache_key").and_then(Value::as_str),
-            client_identity.affinity_id.as_deref(),
-        );
+        let prompt_affinity_key =
+            client_identity.prompt_affinity_key(runtime, &key.id, &resolved_model, &request_body);
+        let mut budget = runtime.text_request_budget(crate::WireApi::Responses);
+        budget.mark_websocket_ingress(started);
+        budget.reasoning =
+            crate::gateway::request::latency_reasoning(&request_body, crate::WireApi::Responses);
         Ok(Self {
             local_key_id: key.id.clone(),
             upstream_protocol: key.upstream_protocol,
             tool_policy,
             request_id,
-            budget: SharedRequestBudget::for_incoming_request(runtime.request_dispatch_budget()),
+            budget,
             request_body,
             requested_model,
             resolved_model,
@@ -229,7 +243,7 @@ impl super::ClientRequest {
             service_tier_policy,
             ownership,
             prompt_affinity_key,
-            client_context_id,
+            client_identity,
             background_kind,
             websocket_authorization: None,
         })

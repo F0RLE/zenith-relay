@@ -4,7 +4,7 @@ use super::super::super::continuation::{
 use super::super::super::errors::{
     AttemptFailure, RejectionBody, api_error, apply_failure_state, blocks_rejection_repair,
     can_retry_http_rejection, classify_route_rejection, is_deactivated_workspace_value,
-    previous_response_not_found, prompt_cache_write_rejected, recoverable_response_affinity_miss,
+    prompt_cache_write_rejected, recoverable_response_affinity_miss,
     recoverable_response_model_switch, settle_route_failure,
 };
 use super::super::super::now_ms;
@@ -17,7 +17,6 @@ use super::super::{HistoryStream, settle_repaired_candidate};
 use super::ReturnedAccountAttempt;
 use crate::error_codes;
 use crate::gateway::request::AccountEndpoint;
-use crate::scheduler::rotation::ExecutionCertainty;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use serde_json::Value;
@@ -29,6 +28,7 @@ pub(super) enum AccountStatusFailure {
 
 pub(super) struct AccountStatusFailureInput<'a> {
     pub(super) response: ReturnedAccountAttempt<'a>,
+    pub(super) unproven_authorization: bool,
     pub(super) request: &'a mut Value,
     pub(super) resolved_model: &'a str,
     pub(super) response_affinity_hit: bool,
@@ -40,8 +40,10 @@ pub(super) struct AccountStatusFailureInput<'a> {
 /// loop; a terminal upstream error leaves it.
 pub(super) fn handle_account_status_failure(
     mut input: AccountStatusFailureInput<'_>,
+    bytes: &[u8],
 ) -> AccountStatusFailure {
-    let failure = classify_account_failure(&mut input);
+    let body = RejectionBody::new(bytes);
+    let failure = classify_account_failure(&mut input, &body);
     if blocks_rejection_repair(failure.category) {
         let mut response = input.response;
         let state = settle_route_failure(
@@ -60,8 +62,9 @@ pub(super) fn handle_account_status_failure(
             response.request_id,
         ));
     }
-    if failure.execution.certainty == ExecutionCertainty::NotSent
-        && (repair_account_body(&mut input) || repair_account_history(&mut input, failure.category))
+    if failure.execution.is_pre_execution()
+        && (repair_account_body(&mut input, &body)
+            || repair_account_history(&mut input, failure.category, bytes))
     {
         let response = input.response;
         emit_repair(response.runtime, response.event);
@@ -71,14 +74,17 @@ pub(super) fn handle_account_status_failure(
             .remember_failure(failure, response.selected_error_origin);
         return AccountStatusFailure::Continue;
     }
-    settle_account_failure(input, failure)
+    settle_account_failure(input, failure, &body)
 }
 
-fn repair_account_body(input: &mut AccountStatusFailureInput<'_>) -> bool {
+fn repair_account_body(
+    input: &mut AccountStatusFailureInput<'_>,
+    body: &RejectionBody<'_>,
+) -> bool {
     if input
         .state
         .continuation
-        .repair_http_identifiers(input.request, &input.response.bytes, true)
+        .repair_http_identifiers(input.request, body, true)
     {
         settle_repaired_candidate(&mut input.state.retry.tried, input.response.lease);
         return true;
@@ -86,18 +92,23 @@ fn repair_account_body(input: &mut AccountStatusFailureInput<'_>) -> bool {
     false
 }
 
-fn classify_account_failure(input: &mut AccountStatusFailureInput<'_>) -> AttemptFailure {
+fn classify_account_failure(
+    input: &mut AccountStatusFailureInput<'_>,
+    body: &RejectionBody<'_>,
+) -> AttemptFailure {
     let response = &mut input.response;
-    let body = RejectionBody::new(&response.bytes);
     let failure = classify_route_rejection(
         response.runtime,
         response.status,
-        &body,
+        body,
         response.response_headers,
-    );
+    )
+    .with_rejection_veto(input.unproven_authorization);
     if response.status == StatusCode::PAYMENT_REQUIRED
         && response.route.account_id.is_some()
-        && body.json().is_some_and(is_deactivated_workspace_value)
+        && body
+            .strict_json()
+            .is_some_and(is_deactivated_workspace_value)
     {
         response
             .runtime
@@ -105,14 +116,18 @@ fn classify_account_failure(input: &mut AccountStatusFailureInput<'_>) -> Attemp
     }
     input.state.retry.last_preserved_upstream_error = observe_upstream_rejection(
         &mut response.event,
-        &body,
+        body,
         &failure,
         response.response_headers,
     );
     failure
 }
 
-fn repair_account_history(input: &mut AccountStatusFailureInput<'_>, category: &str) -> bool {
+fn repair_account_history(
+    input: &mut AccountStatusFailureInput<'_>,
+    category: &str,
+    bytes: &[u8],
+) -> bool {
     let response = &input.response;
     let supports_responses_history = matches!(
         response.endpoint,
@@ -126,7 +141,7 @@ fn repair_account_history(input: &mut AccountStatusFailureInput<'_>, category: &
             &response.route.candidate_id,
             input.request,
             category,
-            &response.bytes,
+            bytes,
         )
     {
         settle_repaired_candidate(&mut input.state.retry.tried, response.lease);
@@ -138,7 +153,7 @@ fn repair_account_history(input: &mut AccountStatusFailureInput<'_>, category: &
             response.local_key_id,
             input.request,
             input.resolved_model,
-            &response.bytes,
+            bytes,
             HistoryStream::FromRequest,
         )
     {
@@ -152,7 +167,7 @@ fn repair_account_history(input: &mut AccountStatusFailureInput<'_>, category: &
             category,
             input.has_previous_response_id,
             continuation.ownership.has_unpaired_tool_output,
-            &response.bytes,
+            bytes,
         )
         && continuation.reset_materialized_history(
             response.runtime,
@@ -171,12 +186,12 @@ fn repair_account_history(input: &mut AccountStatusFailureInput<'_>, category: &
 fn settle_account_failure(
     input: AccountStatusFailureInput<'_>,
     failure: AttemptFailure,
+    body: &RejectionBody<'_>,
 ) -> AccountStatusFailure {
     let AccountStatusFailureInput {
         response:
             ReturnedAccountAttempt {
                 status,
-                bytes,
                 response_headers,
                 runtime,
                 lease,
@@ -199,12 +214,13 @@ fn settle_account_failure(
         retry,
         continuation,
     } = state;
-    let not_sent = failure.execution.certainty == ExecutionCertainty::NotSent;
+    let not_sent = failure.execution.is_pre_execution();
+    let bytes = body.bytes();
     let affinity_miss = not_sent
         && recoverable_response_affinity_miss(
             status,
             has_previous_response_id,
-            previous_response_not_found(&bytes),
+            body.previous_response_not_found(),
         );
     if affinity_miss {
         event.error_category = Some(error_codes::RESPONSE_AFFINITY_MISS.to_string());
@@ -229,7 +245,7 @@ fn settle_account_failure(
         ));
     }
     let rejection_state = settle_route_failure(runtime, lease, route, &failure, response_headers);
-    let cache_write_rejected = prompt_cache_write_rejected(&bytes);
+    let cache_write_rejected = prompt_cache_write_rejected(bytes);
     if cache_write_rejected {
         runtime.reject_prompt_affinity(lease);
     }
@@ -254,7 +270,7 @@ fn settle_account_failure(
         route,
         status,
         response_headers,
-        &bytes,
+        bytes,
         &failure,
         request_id,
         client_headers,

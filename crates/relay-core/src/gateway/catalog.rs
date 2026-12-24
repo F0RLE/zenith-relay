@@ -1,6 +1,7 @@
-use super::auth::{client_api_forbidden, invalid_host, unauthorized, valid_local_host};
+use super::auth::{ClientAuthError, authenticate_local_client, authorize_local_client};
 use super::errors::api_error;
-use crate::{GatewayRuntime, WireApi, error_codes, protocol::ClientWireApi};
+use crate::runtime::AuthenticatedKey;
+use crate::{GatewayRuntime, WireApi, error_codes};
 use axum::{
     Json,
     body::Body,
@@ -10,6 +11,20 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+pub(super) const OPENAI_CATALOG_PROTOCOLS: &[WireApi] =
+    &[WireApi::Responses, WireApi::ChatCompletions];
+
+pub(super) fn allowed_catalog_protocols(
+    key: &AuthenticatedKey,
+    protocols: &[WireApi],
+) -> Vec<WireApi> {
+    protocols
+        .iter()
+        .copied()
+        .filter(|&protocol| key.allows_client_protocol(protocol))
+        .collect()
+}
 
 pub(super) fn catalog_protocol(headers: &HeaderMap) -> Option<WireApi> {
     if headers.contains_key("x-goog-api-key") {
@@ -40,20 +55,10 @@ async fn catalog_response(
     protocol: WireApi,
     model: Option<&str>,
 ) -> Response<Body> {
-    if !valid_local_host(headers) {
-        return invalid_host();
-    }
-    let Some(key) = super::auth::authenticate_client(runtime, headers, protocol) else {
-        return unauthorized();
+    let key = match authorize_local_client(runtime, headers, protocol) {
+        Ok(key) => key,
+        Err(error) => return error.response(),
     };
-    let client = if protocol == WireApi::Gemini {
-        ClientWireApi::Gemini
-    } else {
-        ClientWireApi::Messages
-    };
-    if !runtime.allows_client_wire_api(&key, client) {
-        return client_api_forbidden();
-    }
     runtime.refresh_basis_points_access(&key).await;
     let models = runtime.visible_models(&key, &[protocol], super::now_ms());
     let build_catalog_entry = |model_id: &str| -> Value {
@@ -113,25 +118,13 @@ pub(super) async fn native_model(
     if let Some(protocol) = catalog_protocol(&headers) {
         return native_catalog(&runtime, &headers, protocol, Some(&model)).await;
     }
-    if !valid_local_host(&headers) {
-        return invalid_host();
-    }
-    let Some(key) = super::auth::authenticate_client(&runtime, &headers, WireApi::Responses) else {
-        return unauthorized();
+    let key = match authenticate_local_client(&runtime, &headers, WireApi::Responses) {
+        Ok(key) => key,
+        Err(error) => return error.response(),
     };
-    let protocols = [WireApi::Responses, WireApi::ChatCompletions]
-        .into_iter()
-        .filter(|protocol| {
-            let client = if *protocol == WireApi::Responses {
-                ClientWireApi::Responses
-            } else {
-                ClientWireApi::ChatCompletions
-            };
-            runtime.allows_client_wire_api(&key, client)
-        })
-        .collect::<Vec<_>>();
+    let protocols = allowed_catalog_protocols(&key, OPENAI_CATALOG_PROTOCOLS);
     if protocols.is_empty() {
-        return client_api_forbidden();
+        return ClientAuthError::ForbiddenProtocol.response();
     }
     runtime.refresh_basis_points_access(&key).await;
     if runtime

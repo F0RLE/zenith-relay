@@ -1,57 +1,14 @@
 use super::MAX_IDLE_CONNECTIONS_PER_HOST;
-use crate::protocol::ClientWireApi;
 use crate::sources::{is_http_endpoint, is_loopback_url, url_has_userinfo};
-use crate::{
-    Error, ModelRules, ProxyConfig, Result, RuntimeCandidate, RuntimeCandidatePolicy, WireApi,
-};
+use crate::{Error, ModelRules, ProxyConfig, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use url::Url;
 
 pub(in crate::runtime) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(in crate::runtime) fn normalize_client_wire_api(wire_api: ClientWireApi) -> ClientWireApi {
-    // Older key records could carry `images` as if it were an independent
-    // client protocol. Image requests are authorized by the
-    // Chat-Completions-compatible surface, so retain backward compatibility
-    // without exposing a dead standalone scope.
-    match wire_api {
-        ClientWireApi::Images => ClientWireApi::ChatCompletions,
-        other => other,
-    }
-}
-
-pub(in crate::runtime) fn all_native_wire_apis() -> Vec<WireApi> {
-    WireApi::ALL_NATIVE.to_vec()
-}
-
-pub(in crate::runtime) fn client_wire_apis_to_native(
-    client_wire_apis: &[ClientWireApi],
-) -> Vec<WireApi> {
-    client_wire_apis
-        .iter()
-        .map(|wire_api| match wire_api {
-            ClientWireApi::Responses => WireApi::Responses,
-            ClientWireApi::ChatCompletions | ClientWireApi::Images => WireApi::ChatCompletions,
-            ClientWireApi::Messages => WireApi::Messages,
-            ClientWireApi::Gemini => WireApi::Gemini,
-            ClientWireApi::GeminiInteractions => WireApi::GeminiInteractions,
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 pub(in crate::runtime) fn runtime_now_ms() -> u64 {
     crate::unix_time_ms()
-}
-
-pub(in crate::runtime) fn parse_bearer(authorization_header: &str) -> Option<&str> {
-    let (scheme, secret) = authorization_header
-        .trim()
-        .split_once(char::is_whitespace)?;
-    let secret = secret.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && !secret.is_empty()).then_some(secret)
 }
 
 pub(in crate::runtime) fn normalized_set<'a>(
@@ -74,18 +31,6 @@ pub(in crate::runtime) fn model_rules(allowed: &[String], excluded: &[String]) -
         allowed: normalized_set(allowed.iter()),
         excluded: normalized_set(excluded.iter()),
     }
-}
-
-pub(in crate::runtime) fn apply_candidate_policy(
-    candidate: &mut RuntimeCandidate,
-    policy: &RuntimeCandidatePolicy,
-    rules: &ModelRules,
-) {
-    candidate.enabled = policy.enabled;
-    candidate.draining = policy.draining;
-    candidate.priority = policy.priority;
-    candidate.weight = policy.weight;
-    candidate.model_rules = rules.clone();
 }
 
 pub(in crate::runtime) fn normalize_prefix(prefix: Option<String>) -> Option<String> {
@@ -125,6 +70,7 @@ pub(in crate::runtime) fn runtime_client_builder(
         .tcp_nodelay(true)
         // All wire retries must pass Relay's ownership and dispatch budget.
         .retry(reqwest::retry::never())
+        .http1_title_case_headers()
         .redirect(reqwest::redirect::Policy::none());
     match proxy {
         Some(proxy) => proxy.apply(builder),

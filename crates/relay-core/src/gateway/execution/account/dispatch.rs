@@ -15,8 +15,11 @@ use super::super::dispatch::{TextDispatch, TextPreparation};
 use super::super::state::{ContinuationState, RetryState};
 use super::super::{RequestFailureInput, attempt_error_response, finish_request_failure};
 use super::prepare::{AccountPayload, PreparedAccountAttempt};
-use crate::runtime::{AdmissionRoute, AuthenticatedKey, CandidateLease, ExecutorRoute};
-use crate::scheduler::rotation::{ExecutionCertainty, RotationOperation, SharedRequestBudget};
+use crate::runtime::{
+    AdmissionRoute, AuthenticatedKey, CandidateLease, ExecutorRoute,
+    has_unproven_authorization_rejection,
+};
+use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
 use crate::usage::{ReasoningEffortDiagnostics, ToolUseDiagnostics, UsageEvent};
 use crate::{ErrorOrigin, GatewayRuntime, WireApi};
 use axum::body::Body;
@@ -37,8 +40,10 @@ pub(super) struct DispatchedAccountAttempt {
     pub(super) bps_catalog: Option<super::super::basis_points::RequestCatalog>,
     pub(super) route: ExecutorRoute,
     pub(super) status: StatusCode,
+    pub(super) unproven_authorization: bool,
     pub(super) response_headers: HeaderMap,
     pub(super) bytes: Vec<u8>,
+    pub(super) buffer: crate::gateway::buffers::Charge,
     pub(super) attempt: u16,
     pub(super) started: Instant,
     pub(super) reasoning_effort: ReasoningEffortDiagnostics,
@@ -150,15 +155,7 @@ pub(super) async fn dispatch_account_attempt(
     let failure_tool_use = tool_use.clone();
     let failed_usage = |route: &ExecutorRoute, attempt, failure: AttemptFailure| {
         let mut event = dispatch.failure_usage(route, attempt, &failure_tool_use, failure);
-        if let Some(routing) = event.routing.as_mut() {
-            routing.attempt_outcome = Some(
-                if failure.execution.certainty == ExecutionCertainty::Unknown {
-                    crate::AttemptOutcome::ExecutionUncertain
-                } else {
-                    crate::AttemptOutcome::ReturnedFailure
-                },
-            );
-        }
+        event.record_returned_failure(failure.execution.certainty);
         event
     };
     let mut request_headers = if basis_points_route {
@@ -225,7 +222,6 @@ pub(super) async fn dispatch_account_attempt(
             if basis_points_route {
                 match super::super::basis_points::discovery::resolve(
                     upstream,
-                    original_request,
                     Cow::Borrowed(&upstream_body),
                     dispatch.discovery_execution(
                         discovery_session,
@@ -256,30 +252,34 @@ pub(super) async fn dispatch_account_attempt(
         }
     };
     let mut status = upstream.status();
+    let unproven_authorization = has_unproven_authorization_rejection(&upstream);
     let mut response_headers = upstream.headers().clone();
     let mut pending_usage =
         PendingUsageObservation::new(runtime, request_id, u16::from(budget.dispatches()));
     let expected_model = (basis_points_route && runtime.block_degraded_routes_enabled())
         .then_some(route.source_model.as_str());
-    let mut bytes = match crate::transport::collect_with_progress(
-        upstream,
-        if basis_points_route {
-            crate::transport::basis_points_progress_timeout()
-        } else {
-            None
-        },
-        |frame| {
+    let mut buffer = crate::gateway::buffers::DESKTOP_BUFFERS.charge();
+    let mut bytes = match buffer
+        .collect(
+            upstream,
             if basis_points_route {
-                let event = parse_sse_event(frame);
-                pending_usage.observe_event(&event, frame.len());
-                event.ends_buffered_account_stream(expected_model)
+                crate::transport::basis_points_progress_timeout()
             } else {
-                pending_usage.observe_frame(frame);
-                false
-            }
-        },
-    )
-    .await
+                None
+            },
+            crate::gateway::buffers::MAX_BUFFERED_REPLY,
+            |frame| {
+                if basis_points_route {
+                    let event = parse_sse_event(frame);
+                    pending_usage.observe_event(&event, frame.len());
+                    event.ends_buffered_account_stream(expected_model)
+                } else {
+                    pending_usage.observe_frame(frame);
+                    false
+                }
+            },
+        )
+        .await
     {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -300,6 +300,7 @@ pub(super) async fn dispatch_account_attempt(
         && budget.can_dispatch()
         && super::super::super::compaction::missing_legacy_endpoint(status, &bytes)
     {
+        drop((bytes, buffer));
         match fallback_missing_compact(
             runtime,
             key,
@@ -319,10 +320,11 @@ pub(super) async fn dispatch_account_attempt(
         )
         .await
         {
-            Ok((fallback_headers, fallback_body)) => {
+            Ok((fallback_headers, fallback_body, fallback_buffer)) => {
                 status = StatusCode::OK;
                 response_headers = fallback_headers;
                 bytes = fallback_body;
+                buffer = fallback_buffer;
             }
             Err(step) => return step,
         }
@@ -331,8 +333,10 @@ pub(super) async fn dispatch_account_attempt(
         bps_catalog,
         route,
         status,
+        unproven_authorization,
         response_headers,
         bytes,
+        buffer,
         attempt: u16::from(budget.dispatches()),
         started,
         reasoning_effort,
@@ -360,6 +364,11 @@ fn reject_unreadable_body(
     });
     let failure_state = current_failure_state(runtime, &route.candidate_id, &route.source_model);
     let mut event = failed_usage(route, attempt, failure);
+    // Buffered account endpoints lose the stream error chain during collection.
+    // Use only the dispatch's own close evidence, not a previous circuit vote.
+    if let Some(detail) = lease.siwc_peer_close() {
+        event.upstream_error = Some(crate::usage::UpstreamErrorDetails::websocket_close(detail));
+    }
     populate_tokens(&mut event, &error.bytes);
     apply_failure_state(&mut event, failure_state);
     if let Some(routing) = event.routing.as_mut() {
@@ -391,7 +400,7 @@ async fn fallback_missing_compact(
     response_affinity_key: Option<&str>,
     selected_error_origin: ErrorOrigin,
     request_id: &str,
-) -> Result<(HeaderMap, Vec<u8>), AccountDispatch> {
+) -> Result<(HeaderMap, Vec<u8>, crate::gateway::buffers::Charge), AccountDispatch> {
     match super::super::super::compaction::execute(
         runtime,
         route,
@@ -403,7 +412,7 @@ async fn fallback_missing_compact(
     )
     .await
     {
-        Ok((fallback_headers, fallback_body)) => Ok((fallback_headers, fallback_body)),
+        Ok(response) => Ok(response),
         Err(error) => {
             let (failure, headers) = *error;
             let mut event = failed_usage(route, u16::from(budget.dispatches()), failure);

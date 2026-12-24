@@ -224,7 +224,7 @@ fn generation_evidence_uses_protocol_usage_without_inventing_a_first_token() {
         serde_json::json!({"usageMetadata":{"candidatesTokenCount":0,"thoughtsTokenCount":7}}),
     ] {
         assert!(has_generated_tokens(&payload));
-        assert!(!crate::gateway::streaming::has_output_delta(&payload, None));
+        assert!(!crate::gateway::streaming::FrameOutput::classify(&payload, None).delta);
     }
     for usage in [
         serde_json::json!({"input_tokens":50,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":30}}),
@@ -270,9 +270,47 @@ fn generated_usage_prevents_replaying_json_and_buffered_stream_failures() {
 }
 
 #[test]
+fn buffered_failures_keep_the_service_outcome_instead_of_replaying_on_prose() {
+    use crate::error_codes;
+
+    for (error, category, status) in [
+        (
+            serde_json::json!({"code":"relay_outcome_pending","message":"The service is overloaded."}),
+            error_codes::RELAY_OUTCOME_PENDING,
+            503,
+        ),
+        (
+            serde_json::json!({"type":"timeout_error","message":"overloaded"}),
+            error_codes::UPSTREAM_GATEWAY_TIMEOUT,
+            504,
+        ),
+        (
+            serde_json::json!({"code":504,"status":"DEADLINE_EXCEEDED","message":"rate_limit_exceeded"}),
+            error_codes::UPSTREAM_GATEWAY_TIMEOUT,
+            504,
+        ),
+    ] {
+        let payload = serde_json::json!({"error":error});
+        let failure = completed_upstream_response(payload.to_string().as_bytes(), false, None)
+            .unwrap_err()
+            .failure;
+        assert_eq!(failure.category, category);
+        assert_eq!(failure.status.as_u16(), status);
+        assert_eq!(
+            failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Unknown
+        );
+    }
+}
+
+#[test]
 fn duplicate_buffered_error_codes_do_not_authorize_basis_points_replay() {
     let bytes = br#"{"error":{"code":"provider_unknown","code":"rate_limit_exceeded"}}"#;
     let failure = completed_upstream_response(bytes, true, None).unwrap_err();
+    assert_eq!(
+        failure.failure.execution.certainty,
+        crate::scheduler::rotation::ExecutionCertainty::Unknown
+    );
     assert_eq!(
         failure.failure.status,
         reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -333,6 +371,27 @@ fn buffered_timing_keeps_first_output_through_completion_and_failure() {
             assert_eq!(event.latency_ms, 120);
             assert_eq!(event.generation_ms, Some(70));
             assert_eq!(event.success, success);
+        }
+    }
+}
+
+#[test]
+fn buffered_and_streamed_text_require_a_measurable_generation_interval() {
+    for (first, expected) in [(0, Some(100)), (99, Some(1)), (100, None), (101, None)] {
+        for terminal in [false, true] {
+            let mut timing = BufferedResponseTiming::default();
+            timing.observe_first_output(first);
+            let mut event = test_usage_event();
+            event.generation_ms = Some(123);
+            if terminal {
+                timing.finish(100);
+            } else {
+                event.latency_ms = 100;
+            }
+            timing.apply(&mut event);
+            assert_eq!(event.ttft_ms, Some(first));
+            assert_eq!(event.latency_ms, 100);
+            assert_eq!(event.generation_ms, expected);
         }
     }
 }
@@ -512,9 +571,7 @@ async fn buffered_collectors_time_fragmented_output_and_keep_partial_failures() 
             assert_eq!(event.ttft_ms, None);
             assert_eq!(event.generation_ms, None);
         } else {
-            let first = event.ttft_ms.expect("complete output delta was observed");
-            assert!(first <= event.latency_ms);
-            assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+            crate::gateway::test_support::assert_output_timing(&event);
             assert!(String::from_utf8_lossy(&bytes).contains("synthetic"));
         }
     }
@@ -583,7 +640,7 @@ fn discovery_completion_can_assemble_sse_without_a_content_type() {
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"status\":\"completed\",\"output\":[]}}\n\n",
     );
     let mut event = test_usage_event();
-    let response = CollectedResponse::from_bytes(bytes.as_bytes().to_vec())
+    let (response, _buffer) = CollectedResponse::from_bytes(bytes.as_bytes().to_vec())
         .complete_account_json(None, |raw, json| {
             assert!(json.is_none());
             populate_decoded_tokens(&mut event, raw, json);
@@ -1037,8 +1094,7 @@ async fn buffered_account_collectors_resume_a_split_frame_and_stop_at_terminal()
             .expect("collector must stop without waiting for EOF");
             let mut event = test_usage_event();
             timing.apply(&mut event);
-            let first_output = event.ttft_ms.expect("bootstrap observed the first delta");
-            assert_eq!(event.generation_ms, Some(event.latency_ms - first_output));
+            crate::gateway::test_support::assert_output_timing(&event);
             if let Some((category, certainty)) = failure {
                 let rejected = result.unwrap_err();
                 assert_eq!(rejected.failure.category, category);

@@ -106,9 +106,6 @@ pub(super) fn finish_terminal(
         }
     };
     if terminal_success {
-        in_flight
-            .tool_call_capture
-            .bind(runtime, &state.local_key_id, &in_flight.route, now_ms());
         if let Some(response) = in_flight
             .native_replay_capture
             .finish(terminal.response, in_flight.response_id.as_deref())
@@ -122,10 +119,13 @@ pub(super) fn finish_terminal(
                 now_ms(),
             );
         }
-        runtime.bind_response_route_affinity(
+        runtime.bind_turn_affinity(
+            &state.local_key_id,
+            in_flight.tool_call_capture.ids(),
             in_flight.response_id.as_deref(),
             &in_flight.route,
             now_ms(),
+            None,
         );
     } else if let Some(failure_state) = failure_state {
         let (status, category) = resolved_terminal_failure(&terminal);
@@ -158,7 +158,10 @@ fn finish_incomplete_request(runtime: &GatewayRuntime, state: &mut BridgeState, 
     in_flight.event.error_category = Some(category.to_string());
     if let Some(routing) = in_flight.event.routing.as_mut() {
         routing.attempt_outcome = Some(
-            if matches!(category, error_codes::CLIENT_CANCELLED | "client_websocket") {
+            if matches!(
+                category,
+                error_codes::CLIENT_CANCELLED | error_codes::CLIENT_WEBSOCKET
+            ) {
                 crate::AttemptOutcome::ClientDisconnected
             } else {
                 crate::AttemptOutcome::ExecutionUncertain

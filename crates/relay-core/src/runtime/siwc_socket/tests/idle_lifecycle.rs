@@ -77,6 +77,128 @@ async fn idle_socket_sends_only_control_heartbeats_and_drops_with_its_owner() {
 }
 
 #[tokio::test]
+async fn replacement_observation_does_not_claim_busy_or_prewarm_lanes() {
+    use std::sync::Mutex;
+
+    let store = SocketStore::default();
+    store
+        .published
+        .set((SocketRuntimeStart::FirstListener, 1, Instant::now()))
+        .unwrap();
+    let observations = Mutex::new(SessionObservations::default());
+    for key in 0..4 {
+        observations.lock().unwrap().observe([key; 32], 1);
+    }
+    let _busy = store.acquire([0; 32]).unwrap();
+    let mut warm = Fixture::start().await;
+    let mut body = request(json!([{"role":"user","content":"test"}]));
+    body["prompt_cache_options"] = json!({"prewarm":true});
+    let mut socket = warm.connection.take().unwrap();
+    socket.checkpoint = plan(&body, None)
+        .state
+        .complete(&json!({"id":"synthetic", "status":"completed", "output":[]}));
+    assert!(socket.checkpoint.as_ref().unwrap().prewarm_only());
+    store.acquire([1; 32]).unwrap().idle = Some(idle::IdleSocket::retain(socket));
+    observations.lock().unwrap().observe([3; 32], 2);
+    store.observe_replacement(&observations);
+    let parked = |key| {
+        observations
+            .lock()
+            .unwrap()
+            .observe([key; 32], 3)
+            .unwrap()
+            .turn_parked
+    };
+    assert_eq!(parked(0), None);
+    assert_eq!(parked(1), Some(false));
+    assert_eq!(parked(2), Some(false));
+    assert_eq!(parked(3), None);
+    assert!(store.acquire([1; 32]).unwrap().idle.is_some());
+}
+
+#[tokio::test]
+async fn capacity_reclaims_disconnected_lanes_before_a_live_idle_socket() {
+    let mut fixture = Fixture::start().await;
+    let store = SocketStore::default();
+    let live = planner::fingerprint(&json!("live"));
+    let disconnected = planner::fingerprint(&json!("disconnected"));
+    let mut lane = store.acquire(live).unwrap();
+    lane.idle = Some(idle::IdleSocket::retain(fixture.connection.take().unwrap()));
+    lane.touched = Instant::now() - Duration::from_secs(60);
+    drop(lane);
+    drop(store.acquire(disconnected).unwrap());
+    let _busy: Vec<_> = (2..MAX_SESSIONS)
+        .map(|id| store.acquire(planner::fingerprint(&json!(id))).unwrap())
+        .collect();
+    let _incoming = store.acquire(planner::fingerprint(&json!("new"))).unwrap();
+    assert!(!crate::poison::read(&store.lanes).contains_key(&disconnected));
+    let mut retained = store.acquire(live).unwrap();
+    let socket = retained.idle.take().unwrap().resume().await.unwrap();
+    drop(socket);
+    assert_eq!(fixture.events.recv().await, Some("closed"));
+}
+
+#[tokio::test]
+async fn pressure_reclaims_prewarm_before_completed_chat_and_reports_eviction_on_return() {
+    let store = SocketStore::default();
+    let mut chat = Fixture::start().await;
+    let mut warm = Fixture::start().await;
+    let mut body = request(json!([{"role":"user","content":"test"}]));
+    for (key, fixture, prewarm) in [([0; 32], &mut chat, false), ([1; 32], &mut warm, true)] {
+        body["prompt_cache_options"] = json!({"prewarm":prewarm});
+        let mut socket = fixture.connection.take().unwrap();
+        let output = if prewarm {
+            json!([])
+        } else {
+            json!([{"type":"message","content":[]}])
+        };
+        socket.checkpoint = Some(
+            plan(&body, None)
+                .state
+                .complete(&json!({"id":"synthetic", "status":"completed", "output":output}))
+                .unwrap(),
+        );
+        let mut lane = store.acquire(key).unwrap();
+        lane.idle = Some(idle::IdleSocket::retain(socket));
+        if !prewarm {
+            lane.touched = Instant::now() - Duration::from_secs(90);
+        }
+    }
+    let _pinned: Vec<_> = (2..MAX_SESSIONS)
+        .map(|i| store.acquire([i as u8; 32]).unwrap())
+        .collect();
+    let incoming = store.acquire([100; 32]).unwrap();
+    assert_eq!(
+        incoming.reset_reason,
+        Some(ConnectionResetReason::NewSession)
+    );
+    assert!(!crate::poison::read(&store.lanes).contains_key(&[1; 32]));
+    let mut original = store.acquire([0; 32]).unwrap();
+    assert!(original.idle.take().unwrap().resume().await.is_ok());
+    drop(incoming);
+    let returning = store.acquire([1; 32]).unwrap();
+    assert_eq!(
+        returning.reset_reason,
+        Some(ConnectionResetReason::SessionEvicted)
+    );
+    assert!(returning.idle.is_none() && returning.authority.is_none());
+}
+
+#[test]
+fn unrelated_admission_preserves_expiry_reason_but_not_the_old_lane() {
+    let store = SocketStore::default();
+    store.acquire([1; 32]).unwrap().touched = Instant::now() - IDLE_TTL;
+    drop(store.acquire([2; 32]).unwrap());
+    assert!(!crate::poison::read(&store.lanes).contains_key(&[1; 32]));
+    let returning = store.acquire([1; 32]).unwrap();
+    assert_eq!(
+        returning.reset_reason,
+        Some(ConnectionResetReason::SessionExpired)
+    );
+    assert!(returning.idle.is_none());
+}
+
+#[tokio::test]
 async fn same_authority_retains_checkpoint_while_credential_or_incarnation_changes_close_it() {
     use crate::accounts::{AccountAuthState, TokenAuthority, TokenSet};
     use crate::runtime::AuthorizationIncarnation;

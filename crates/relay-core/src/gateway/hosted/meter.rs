@@ -8,6 +8,7 @@ pub struct HostedUsage {
     // Input includes cache reads and writes. Output already includes reasoning.
     pub(super) counts: Counts,
     pub(super) writes: CacheWrites,
+    pub(super) reported_reads: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -29,10 +30,30 @@ pub(super) struct WriteLifetimes {
 }
 
 impl HostedUsage {
-    pub(super) fn without_writes(counts: Counts) -> Self {
+    pub(super) fn without_writes([input, reads, output]: Counts) -> Self {
         Self {
-            counts,
+            // These native meters have always valued an omitted read as zero.
+            // Do not turn that accounting convention into a measured miss.
+            counts: [input, input.map(|_| reads.unwrap_or(0)), output],
+            reported_reads: input.is_some() && reads.is_some(),
             ..Self::default()
+        }
+    }
+
+    /// Diagnostics only. Includes verified reads alongside separate writes.
+    pub fn measured_cache(&self) -> Option<(i64, i64)> {
+        let [Some(input), Some(reads), Some(_)] = self.counts else {
+            return None;
+        };
+        (self.reported_reads && input > 0 && (0..=input).contains(&reads)).then_some((input, reads))
+    }
+
+    /// Diagnostics must not turn the meter's omitted-write convention into zero.
+    pub fn measured_writes(&self) -> Option<i64> {
+        match self.writes {
+            CacheWrites::None => Some(0),
+            CacheWrites::Observed { total, .. } => Some(total),
+            CacheWrites::Invalid | CacheWrites::Unreported => None,
         }
     }
 
@@ -141,6 +162,7 @@ impl CacheWrites {
         HostedUsage {
             counts: [None, None, output],
             writes: Self::Invalid,
+            reported_reads: false,
         }
     }
 }
@@ -177,6 +199,7 @@ pub fn response_usage(value: &Value) -> HostedUsage {
     HostedUsage {
         counts: [input, cached.filter(|_| input.is_some()), output],
         writes,
+        reported_reads: input.is_some() && cached.is_some(),
     }
 }
 
@@ -197,8 +220,10 @@ pub(super) fn messages_usage(value: &Value) -> Option<HostedUsage> {
         return Some(HostedUsage {
             counts: [None, None, output],
             writes,
+            reported_reads: false,
         });
     }
+    let reported_reads = read.is_some();
     let read = read.unwrap_or(0);
     let total = messages_total_input(
         input.map(i64::cast_unsigned),
@@ -212,6 +237,7 @@ pub(super) fn messages_usage(value: &Value) -> Option<HostedUsage> {
     Some(HostedUsage {
         counts: [total, total.map(|_| read), output],
         writes,
+        reported_reads: total.is_some() && reported_reads,
     })
 }
 
@@ -227,6 +253,7 @@ mod tests {
                 "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}
         }}));
         assert_eq!(usage.billable(), [None, None, Some(50)]);
+        assert_eq!(usage.measured_cache(), Some((12000, 4000)));
         assert_eq!(
             usage.cache_write_evidence(),
             Some(

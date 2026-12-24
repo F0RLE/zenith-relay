@@ -1,15 +1,16 @@
-use super::RateLimitBodyHint;
+use super::{RateLimitBodyHint, ResponsesToolRejection};
 use crate::usage::UpstreamErrorDetails;
 use serde_json::Value;
 use std::{borrow::Cow, cell::OnceCell, time::SystemTime};
 
-/// One upstream body shared by classification, retry evidence and telemetry.
+/// One upstream body shared by classification, repair, retry evidence and telemetry.
 /// Ordinary JSON is useful for diagnostics, but does not prove unique fields.
 pub(in crate::gateway) struct RejectionBody<'a> {
     bytes: Option<&'a [u8]>,
     json: Option<Cow<'a, Value>>,
     strict: OnceCell<bool>,
     hint: OnceCell<RateLimitBodyHint>,
+    tool_rejection: OnceCell<ResponsesToolRejection>,
 }
 
 impl<'a> RejectionBody<'a> {
@@ -18,23 +19,24 @@ impl<'a> RejectionBody<'a> {
     }
 
     pub(in crate::gateway) fn from_optional(bytes: Option<&'a [u8]>) -> Self {
-        Self {
-            bytes,
-            json: bytes
-                .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                .map(Cow::Owned),
-            strict: OnceCell::new(),
-            hint: OnceCell::new(),
-        }
+        let json = bytes
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .map(Cow::Owned);
+        Self::from_parts(bytes, json)
     }
 
     /// Reuse the JSON decoded from these exact bytes by a buffered reader.
     pub(in crate::gateway) fn from_json(bytes: &'a [u8], json: &'a Value) -> Self {
+        Self::from_parts(Some(bytes), Some(Cow::Borrowed(json)))
+    }
+
+    fn from_parts(bytes: Option<&'a [u8]>, json: Option<Cow<'a, Value>>) -> Self {
         Self {
-            bytes: Some(bytes),
-            json: Some(Cow::Borrowed(json)),
+            bytes,
+            json,
             strict: OnceCell::new(),
             hint: OnceCell::new(),
+            tool_rejection: OnceCell::new(),
         }
     }
 
@@ -50,12 +52,36 @@ impl<'a> RejectionBody<'a> {
         self.json.as_deref()
     }
 
-    pub(super) fn strict_json(&self) -> Option<&Value> {
+    pub(in crate::gateway) fn previous_response_not_found(&self) -> bool {
+        self.json()
+            .is_some_and(super::failure::previous_response_not_found_value)
+    }
+
+    pub(in crate::gateway) fn previous_response_requires_websocket(&self) -> bool {
+        self.json().is_some_and(|payload| {
+            let text = serde_json::to_string(payload)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            text.contains("previous_response_id") && text.contains("websocket")
+        })
+    }
+
+    pub(in crate::gateway) fn tool_rejection(&self) -> ResponsesToolRejection {
+        *self
+            .tool_rejection
+            .get_or_init(|| ResponsesToolRejection::from_body(self))
+    }
+
+    pub(in crate::gateway) fn strict_json(&self) -> Option<&Value> {
         self.json().filter(|_| {
             *self
                 .strict
                 .get_or_init(|| crate::strict_json::validate_slice(self.bytes()).is_ok())
         })
+    }
+
+    pub(in crate::gateway) fn ambiguous_json(&self) -> bool {
+        self.json().is_some() && self.strict_json().is_none()
     }
 
     pub(in crate::gateway) fn retry_hint(&self) -> RateLimitBodyHint {

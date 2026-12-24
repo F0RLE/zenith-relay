@@ -12,6 +12,170 @@ fn checkpoint(body: &Value, output: &Value, diagnostics: bool) -> planner::Check
 }
 
 #[test]
+fn frame_sizes_use_final_utf8_values_and_leave_full_and_delta_bytes_unchanged() {
+    let catalog = json!({"type":"additional_tools","role":"developer","tools":[
+        {"type":"function","name":"PRIVATE_TOOL","description":"Тест \"\\\n🦀"}
+    ]});
+    let rules = json!({"role":"system","content":"PRIVATE_RULES"});
+    let history = json!({"role":"user","content":"PRIVATE_HISTORY"});
+    let suffix = json!({"role":"user","content":"Новая строка\nPRIVATE_SUFFIX"});
+    let mut first = request(json!([catalog, rules, history]));
+    first["tools"] = json!([{"type":"function","name":"PRIVATE_ROOT"}]);
+    first["instructions"] = json!("PRIVATE_INSTRUCTIONS\n");
+    let answer = json!({"type":"message","role":"assistant","content":"PRIVATE_ANSWER"});
+    let parent = checkpoint(&first, &json!([answer]), true);
+    let mut next = first.clone();
+    next["input"]
+        .as_array_mut()
+        .unwrap()
+        .extend([answer, suffix.clone()]);
+    let json_len = |value: &Value| serde_json::to_vec(value).unwrap().len() as u64;
+    for previous in [None, Some(&parent)] {
+        let encoded = plan(&next, previous);
+        let plain = planner::parse_observed(&serde_json::to_vec(&next).unwrap(), false)
+            .unwrap()
+            .with_diagnostics(false, None)
+            .plan(previous);
+        assert_eq!(plain.payload, encoded.payload);
+        assert!(plain.frame_bytes.is_none());
+        let frame: Value = serde_json::from_str(&encoded.payload).unwrap();
+        let full = previous.is_none();
+        assert_eq!(encoded.full_request_reason.is_some(), full);
+        assert_eq!(
+            encoded.repeated_tools_bytes(),
+            (!full).then(|| json_len(&next["tools"]))
+        );
+        assert_eq!(plain.repeated_tools_bytes(), None);
+        let sizes = encoded.frame_bytes.unwrap().parts;
+        let declaration = if full { json_len(&catalog) } else { 0 };
+        let system = if full { json_len(&rules) } else { 0 };
+        assert_eq!(sizes.tools, json_len(&next["tools"]) + declaration);
+        assert_eq!(sizes.instructions, json_len(&next["instructions"]) + system);
+        assert_eq!(
+            sizes.input,
+            json_len(&frame["input"]) - declaration - system
+        );
+        if !full {
+            assert_eq!(frame["input"], json!([suffix]));
+        }
+        assert_eq!(
+            sizes.input + sizes.tools + sizes.instructions + sizes.other,
+            encoded.payload.len() as u64
+        );
+        assert!(!serde_json::to_string(&sizes).unwrap().contains("PRIVATE"));
+    }
+    next["tools"][0]["name"] = json!("PRIVATE_CHANGED");
+    let changed = plan(&next, Some(&parent));
+    assert_eq!(
+        changed.full_request_reason,
+        Some(FullRequestReason::SocketSettingsChanged)
+    );
+    assert_eq!(changed.repeated_tools_bytes(), None);
+}
+
+#[test]
+fn cache_baseline_uses_only_proven_deltas_and_valid_parent_usage() {
+    let first = request(json!([{"role":"user","content":"PRIVATE_HISTORY"}]));
+    let answer = json!({"type":"message","role":"assistant","content":"PRIVATE_ANSWER"});
+    let mut next = request(json!([
+        first["input"][0],answer,{"role":"user","content":"PRIVATE_SUFFIX"}
+    ]));
+    let complete = |debug, usage: Value| {
+        planner::parse_observed(&serde_json::to_vec(&first).unwrap(), debug)
+            .unwrap()
+            .with_diagnostics(debug, None)
+            .plan(None)
+            .state
+            .complete(&json!({"id":"PRIVATE_PARENT","status":"completed",
+                "usage":usage,"output":[answer]}))
+            .unwrap()
+    };
+    let valid = json!({"input_tokens":2048,"input_tokens_details":{"cached_tokens":0}});
+    for parent in [
+        complete(false, valid.clone()),
+        complete(true, Value::Null),
+        complete(true, json!({"input_tokens":2048})),
+        complete(
+            true,
+            json!({"input_tokens":2,"input_tokens_details":{"cached_tokens":3}}),
+        ),
+    ] {
+        let delta = plan(&next, Some(&parent));
+        assert!(delta.full_request_reason.is_none());
+        assert!(delta.cache_baseline.is_none());
+    }
+    let parent = complete(true, valid);
+    for (id, expected) in [
+        (None, None),
+        (Some(Value::Null), None),
+        (Some(json!("PRIVATE_OTHER")), Some(false)),
+        (Some(json!("PRIVATE_PARENT")), Some(true)),
+    ] {
+        if let Some(id) = id {
+            next["prompt_cache_options"] = json!({"comparison_response_id":id});
+        }
+        let delta = plan(&next, Some(&parent));
+        let evidence = delta.cache_baseline.unwrap();
+        assert_eq!(evidence.previous_input_tokens, 2048);
+        assert_eq!(evidence.previous_cached_input_tokens, 0);
+        assert!(evidence.previous_prefix_mismatch_count.is_none());
+        assert_eq!(evidence.suffix_items, 1);
+        assert_eq!(
+            evidence.first_suffix_kind,
+            SocketReplayItemKind::UserMessage
+        );
+        assert_eq!(evidence.comparison_matches_checkpoint, expected);
+        assert!(evidence.catalog_wire_changes.is_none());
+        let encoded = serde_json::to_string(&evidence).unwrap();
+        assert!(!encoded.contains("PRIVATE"));
+        let quiet = planner::parse_observed(&serde_json::to_vec(&next).unwrap(), false)
+            .unwrap()
+            .plan(Some(&parent));
+        assert!(quiet.cache_baseline.is_none());
+        assert_eq!(quiet.payload, delta.payload);
+    }
+    next["input"][0]["content"] = json!("PRIVATE_EDIT");
+    let full = plan(&next, Some(&parent));
+    assert_eq!(
+        full.full_request_reason,
+        Some(FullRequestReason::SocketHistoryChanged)
+    );
+    assert!(full.cache_baseline.is_none());
+}
+
+#[test]
+fn cache_parent_prefix_counts_require_a_complete_classified_report() {
+    let body = request(json!([]));
+    let output = json!({"type":"message","role":"assistant","content":"done"});
+    let next = request(json!([output, {"role":"user","content":"next"}]));
+    let mismatch = json!({"type":"reasoning","action":"removed",
+        "reason":"prefix_mismatch","id":"PRIVATE_REASONING"});
+    for (transformations, expected) in [
+        (Value::Null, None),
+        (json!([]), Some(0)),
+        (json!([mismatch]), Some(1)),
+        (json!([mismatch, {}]), None),
+        (Value::Array(vec![mismatch; 1025]), None),
+    ] {
+        let parent = plan(&body, None)
+            .state
+            .complete(
+                &json!({"id":"parent","status":"completed","output":[output],
+                "input_transformations":transformations,
+                "usage":{"input_tokens":600,"input_tokens_details":{"cached_tokens":100}}}),
+            )
+            .unwrap();
+        let evidence = plan(&next, Some(&parent)).cache_baseline.unwrap();
+        assert_eq!(evidence.previous_prefix_mismatch_count, expected);
+        assert!(
+            !serde_json::to_string(&evidence)
+                .unwrap()
+                .contains("PRIVATE")
+        );
+    }
+}
+
+#[test]
 fn output_mismatch_reports_only_fixed_field_labels_and_relative_index() {
     let body = request(json!([{"role":"user","content":"synthetic private input"}]));
     let reasoning = json!({"type":"reasoning","id":"synthetic-reasoning-id",

@@ -30,11 +30,7 @@ impl GatewayRuntime {
         allowed_protocols: &[WireApi],
         upstream_stream: bool,
     ) -> Vec<ExecutorRoute> {
-        if !self
-            .lock_scheduler()
-            .candidate(candidate_id)
-            .is_some_and(|candidate| candidate.is_configured(model, allowed_protocols, scope))
-        {
+        if !self.route_configured(candidate_id, model, allowed_protocols, scope) {
             return Vec::new();
         }
         self.executor_routes_for_configured_candidate(
@@ -121,11 +117,7 @@ impl GatewayRuntime {
         scope: &CandidateScope,
         allowed_protocols: &[WireApi],
     ) -> Option<ExecutorRoute> {
-        if !self
-            .lock_scheduler()
-            .candidate(candidate_id)
-            .is_some_and(|candidate| candidate.is_configured(model, allowed_protocols, scope))
-        {
+        if !self.route_configured(candidate_id, model, allowed_protocols, scope) {
             return None;
         }
         if let Some(source) = self.source_state.candidate(candidate_id) {
@@ -140,10 +132,10 @@ impl GatewayRuntime {
                 .find_map(|binding| self.source_executor_route(source, binding, model, false));
         }
         let account = self.account_state.executors.get(candidate_id)?;
-        if !super::super::images::account_images_available(
-            account.oauth_client_kind,
-            crate::poison::read(&account.subscription_plan_type).as_deref(),
-        ) {
+        if !account
+            .transport()
+            .images_available(crate::poison::read(&account.subscription_plan_type).as_deref())
+        {
             return None;
         }
         if !super::super::is_image_model_id(model) {
@@ -186,6 +178,7 @@ impl GatewayRuntime {
             account_transport: AccountTransport::NativeResponses,
             source_model: source_model.to_owned(),
             route_capability: source.route_capability(binding, source_model).cloned(),
+            profile: self.route_profile(source_model, &connector.id, None),
             diagnostics_enabled: self.diagnostics_enabled(),
             basis_points_discovery: false,
             attempt: RouteAttemptContext::default(),
@@ -221,15 +214,7 @@ impl GatewayRuntime {
         wire_api: WireApi,
     ) -> Option<ExecutorRoute> {
         let adapter = SourceAdapter::between(wire_api, WireApi::Responses)?;
-        let account_transport = if account.oauth_client_kind
-            == crate::providers::chatgpt::OAuthClientKind::ExcelBps
-        {
-            AccountTransport::ExcelBasisPoints
-        } else if account.oauth_client_kind == crate::providers::chatgpt::OAuthClientKind::Siwc {
-            AccountTransport::Siwc
-        } else {
-            AccountTransport::NativeResponses
-        };
+        let account_transport = account.transport();
         Some(ExecutorRoute {
             candidate_id: account.id.clone(),
             source_id: account.source_id.clone(),
@@ -259,9 +244,11 @@ impl GatewayRuntime {
                     &account.chatgpt_account_id,
                     account.chatgpt_user_id.as_deref(),
                     account.basis_points_headers.as_ref(),
+                    Some(&account.device_identity),
                 ),
             },
             account_transport,
+            profile: self.route_profile(&source_model, &account.id, Some(account_transport)),
             source_model,
             route_capability: None,
             diagnostics_enabled: self.diagnostics_enabled(),

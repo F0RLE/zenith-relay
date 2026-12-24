@@ -1,5 +1,7 @@
 use super::*;
 
+mod tool_first;
+
 #[tokio::test]
 async fn siwc_streams_native_and_converted_output_before_upstream_completion() {
     incremental_stream(Some("text/event-stream")).await;
@@ -106,16 +108,29 @@ async fn incremental_stream(content_type: Option<&str>) {
         assert_eq!(attempts.len(), 1);
         let event = attempts[0];
         assert!(event.success);
-        let first = event.ttft_ms.expect("observed upstream output has TTFT");
-        assert!(first <= event.latency_ms);
-        assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+        let first = crate::gateway::test_support::assert_output_timing(event);
         let transport = event
             .routing
             .as_ref()
             .and_then(|routing| routing.transport.as_ref());
         if debug {
+            let transport = transport.unwrap();
+            let reads = transport.websocket_reads.as_ref().unwrap();
+            assert!(reads.event_count > reads.text_delta_count);
+            assert_eq!(reads.text_delta_count, 1);
+            assert_eq!(
+                reads.text_delta_bytes,
+                "Synthetic incremental answer".len() as u64
+            );
+            assert_eq!(reads.largest_text_delta_bytes, reads.text_delta_bytes);
+            assert!(reads.first_event_ms.unwrap() <= reads.first_text_ms.unwrap());
+            assert_eq!(reads.first_text_ms, reads.last_text_ms);
+            assert_eq!(reads.max_text_gap_ms, None);
+            assert!(
+                reads.last_text_ms.unwrap() <= transport.websocket_send_to_terminal_ms.unwrap()
+            );
+            assert!(transport.pending_socket_timer.is_none());
             let reasoning = transport
-                .unwrap()
                 .stream_response
                 .as_ref()
                 .unwrap()

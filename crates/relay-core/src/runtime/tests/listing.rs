@@ -23,7 +23,7 @@ fn streaming_profile_catalog_keeps_only_routes_for_the_authenticated_key() {
     use crate::protocol::{ClientWireApi, ModelProtocolRoute, ModelSummary};
     use serde_json::json;
 
-    let mut runtime = GatewayRuntime::from_pool(
+    let runtime = GatewayRuntime::build(
         vec![
             RuntimeSource::unrestricted(source("native", "upstream-a", &["profile-model"])),
             RuntimeSource::unrestricted(ProviderSource {
@@ -32,21 +32,25 @@ fn streaming_profile_catalog_keeps_only_routes_for_the_authenticated_key() {
             }),
             RuntimeSource::unrestricted(source("outside", "upstream-c", &["outside-model"])),
         ],
+        Vec::new(),
         vec![
-            RuntimeLocalKey {
+            RuntimeMixedLocalKey {
                 source_ids: Some(vec!["native".into(), "messages".into()]),
-                ..RuntimeLocalKey::unrestricted(key("profile", "synthetic-profile-key"))
+                wire_apis: Some(vec![ClientWireApi::Responses]),
+                ..RuntimeLocalKey::unrestricted(key("profile", "synthetic-profile-key")).into()
             },
             RuntimeLocalKey {
                 enabled: false,
                 ..RuntimeLocalKey::unrestricted(key("disabled", "synthetic-disabled-key"))
-            },
+            }
+            .into(),
         ],
+        None,
+        ReachabilityRequirement::RequireReachable,
         GatewayRuntimeOptions::default(),
         Arc::new(|_| {}),
     )
     .unwrap();
-    runtime.keys[0].client_wire_apis = Some(vec![ClientWireApi::Responses]);
     assert!(runtime.set_key_upstream_protocol("profile", UpstreamProtocolPolicy::Responses));
     assert!(runtime.update_candidate_availability(
         "native",
