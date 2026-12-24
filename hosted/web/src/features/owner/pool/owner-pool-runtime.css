@@ -1,0 +1,75 @@
+.hosted-app .relay-button.owner-pool-add { min-block-size: var(--owner-heading-row); }
+.hosted-app .owner-pool-actions > .relay-icon-button {
+  --pool-action-size: 34px;
+  --control-bg: transparent;
+  flex: none; inline-size: var(--pool-action-size); block-size: var(--pool-action-size);
+  min-inline-size: var(--pool-action-size); min-block-size: var(--pool-action-size);
+  padding: 0; color: var(--secondary);
+}
+.relay-app.hosted-app :is(.owner-pool-add, .owner-pool-actions > .relay-icon-button):focus-visible {
+  outline: 1px solid currentColor; outline-offset: 1px;
+}
+.hosted-app .owner-pool-actions .relay-icon-button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.hosted-app .owner-pool-actions .relay-icon-button[aria-disabled="true"] { background: transparent; color: var(--muted); cursor: not-allowed; }
+.hosted-app .owner-resource-toolbar.owner-pool-toolbar { grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+.owner-pool-toolbar :is(.owner-resource-selection, .owner-pool-runtime) { min-block-size: 44px; }
+.hosted-app .owner-pool-toolbar .owner-resource-selection > span { white-space: normal; overflow-wrap: anywhere; }
+.hosted-app .owner-pool-toolbar :is(.owner-pool-actions, .owner-resource-bulk) {
+  position: static; grid-column: -2; justify-self: end; display: flex; flex-wrap: wrap;
+  align-items: center; justify-content: flex-end; gap: 6px; max-inline-size: 100%;
+}
+.owner-pool-toolbar .owner-resource-bulk .relay-button { flex: none; white-space: nowrap; }
+.owner-pool-select-all { display: flex; flex: none; }
+.owner-pool-runtime { min-width: 0; flex: 1; display: grid; align-content: center; gap: 4px; }
+.owner-pool-route { min-width: 0; display: flex; align-items: center; gap: 12px; font-size: 12px; line-height: 18px; }
+.owner-pool-route > strong { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--secondary); font-weight: 500; }
+.owner-pool-route > strong[data-working] { color: var(--accent); }
+.owner-pool-active-models { min-width: 0; display: flex; align-items: center; gap: 7px; color: var(--secondary); font-size: 12px; line-height: 18px; }
+.owner-pool-active-models > span { min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.owner-pool-active-models svg { flex: none; width: 14px; height: 14px; }
+.hosted-app .owner-resource-card[data-current="true"] { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.hosted-app .owner-resource-card[data-current="true"]:not([data-selected]) { background: color-mix(in srgb, var(--accent-soft) 18%, var(--surface)); }
+.hosted-app .owner-resource-card[data-active-requests] { transition: border-color 160ms ease-out, background-color 160ms ease-out; }
+@container relay-page (max-width: 400px) {
+  .hosted-app .owner-resource-toolbar.owner-pool-toolbar { grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1); }
+  .owner-pool-toolbar .owner-resource-selection { grid-column: 1 / -1; }
+  .owner-pool-toolbar .owner-resource-selection:has(> .owner-pool-runtime) { display: contents; }
+  .owner-pool-toolbar .owner-pool-runtime { grid-area: 1 / 1 / 2 / -1; }
+  .owner-pool-toolbar .owner-resource-selection:has(> .owner-pool-runtime) > .owner-pool-select-all { grid-area: 2 / 1; }
+  .hosted-app .owner-pool-toolbar .owner-pool-actions { grid-area: 2 / 2; gap: 0; }
+  .hosted-app .owner-pool-toolbar .owner-resource-bulk { grid-area: 2 / 1 / 3 / -1; }
+}
+@container relay-page (max-width: 320px) {
+  .hosted-app .owner-resource-toolbar.owner-pool-toolbar { column-gap: 0; }
+}
+@media (max-width: 639px) {
+  .hosted-app .relay-shell[data-page="pools"] .relay-workspace-header.owner-section-header {
+    align-items: center; gap: var(--space-1) var(--space-2);
+  }
+  .hosted-app .relay-shell[data-page="pools"] .owner-section-header :is(.relay-tabs button, .owner-pool-add) {
+    min-inline-size: 44px; padding-inline: var(--space-2);
+  }
+  @container relay-page (max-width: 510px) {
+    .hosted-app .relay-shell[data-page="pools"] .owner-section-header > .relay-page-navigation {
+      order: 1; flex-basis: 100%;
+    }
+  }
+  @container relay-page (max-width: 340px) {
+    .hosted-app .relay-shell[data-page="pools"] .owner-section-header .relay-tabs button {
+      padding-inline: var(--space-1); font-size: 12px;
+    }
+  }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .owner-pool-actions > .relay-icon-button { --pool-action-size: 44px; }
+}
+@media (forced-colors: none) {
+  .hosted-app .owner-pool-actions > .relay-icon-button { --control-edge: transparent; --control-border: transparent; }
+}
+@media (hover: hover) {
+  .hosted-app .owner-pool-actions .relay-icon-button:not(:disabled, [aria-disabled="true"], [aria-pressed="true"]):hover {
+    background: var(--subtle); color: var(--text);
+  }
+}
+@media (prefers-reduced-motion: reduce) { .hosted-app .owner-resource-card[data-active-requests] { transition: none; } }
+@media (forced-colors: active) { .hosted-app .owner-resource-card[data-current="true"] { border: 2px solid Highlight; } }

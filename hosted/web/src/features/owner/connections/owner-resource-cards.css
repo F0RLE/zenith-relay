@@ -1,0 +1,159 @@
+@import "../../../../../../shared/frontend/quota/quota-limit-caption.css";
+
+/* Desktop AccountCard anatomy, using Hosted palette and accessible controls. */
+.hosted-app .owner-resource-grid { display: grid; gap: 10px; margin-top: 16px; align-items: stretch; }
+.owner-resource-icon {
+  --connection-card-ready-ink: var(--relay-accent);
+  --connection-card-neutral-ink: var(--relay-secondary);
+  --connection-card-saved-fill: transparent;
+}
+.hosted-app .request-dialog.local-account-status-dialog { width: min(440px, calc(100% - 24px)); }
+.hosted-app .local-account-status-dialog .dialog-body { gap: 12px; padding: 16px 20px; }
+.hosted-app .local-account-status-dialog .dialog-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 20px; }
+.local-account-status-dialog .relay-button svg { width: 16px; height: 16px; }
+.hosted-app .owner-resource-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; }
+.hosted-app .owner-resource-meta > span { padding: 2px 4px; font-size: 10px; line-height: 15px; overflow-wrap: anywhere; }
+.hosted-app .owner-account-plan { color: var(--accent); background: var(--accent-soft); border-radius: 3px; }
+.hosted-app .owner-resource-card[data-kind="account"]:not(.owner-trash-card) .owner-resource-meta { min-block-size: 24px; }
+.hosted-app .owner-resource-meta > .owner-account-route,
+.relay-app.hosted-app .owner-resource-meta .option-menu > .option-trigger.owner-account-route-trigger {
+  display: flex;
+  align-items: center;
+  min-block-size: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 16px;
+}
+.relay-app.hosted-app .owner-resource-meta .option-menu > .option-trigger.owner-account-route-trigger {
+  position: relative;
+  gap: 4px;
+  border: 0;
+}
+.relay-app.hosted-app .owner-resource-meta .option-menu > .option-trigger.owner-account-route-trigger:is(:hover:not(:disabled), :focus-visible, [aria-expanded="true"]) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.relay-app.hosted-app .owner-resource-meta .option-menu > .option-trigger.owner-account-route-trigger:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.relay-app.hosted-app .owner-resource-meta .option-menu > .option-trigger.owner-account-route-trigger > svg {
+  width: 12px;
+  height: 12px;
+  color: currentColor;
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .relay-app.hosted-app .owner-resource-meta .option-menu > .option-trigger.owner-account-route-trigger {
+    min-inline-size: 44px;
+  }
+  /* Use the space from below the title to the quota inset without stretching the header. */
+  .owner-account-route-trigger::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    inset-block-start: calc(0px - var(--connection-card-identity-gap));
+    block-size: 44px;
+  }
+}
+.hosted-app .owner-resource-header-actions .resource-menu-trigger {
+  width: var(--connection-card-control-size);
+  min-width: var(--connection-card-control-size);
+  height: var(--connection-card-control-size);
+  min-height: var(--connection-card-control-size);
+}
+.hosted-app .owner-account-quota { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 10px 16px; padding: 10px; flex: 1; min-height: 82px; }
+.hosted-app .local-account-card :is(.account-quota-refresh-state, .account-quota-sign-in) { grid-column: 1 / -1; align-self: center; }
+.hosted-app .owner-account-quota:has(> :is(.account-quota-sign-in, .requires_reauth, [data-state="requires_reauth"])) { align-content: center; }
+.hosted-app .local-account-card .account-quota-refresh-state:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.hosted-app .local-account-note { display: flex; align-items: start; gap: 8px; margin: 0 10px; padding: 8px 0 10px; border-top: 1px solid var(--border); color: var(--secondary); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.hosted-app .local-account-note svg { flex: 0 0 16px; width: 16px; height: 16px; }
+.hosted-app .owner-quota-meter { min-width: 0; display: grid; justify-items: center; align-content: start; text-align: center; font-variant-numeric: tabular-nums; }
+.hosted-app .owner-quota-meter:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.hosted-app .owner-quota-meter > span { font-size: 11px; line-height: 16px; }
+.hosted-app .owner-quota-meter strong { font-size: 15px; line-height: 18px; font-weight: 650; }
+.hosted-app .owner-quota-meter small { font-size: 10px; line-height: 15px; color: var(--secondary); }
+.hosted-app .owner-quota-meter .owner-quota-reset { min-height: 32px; font-size: 12px; }
+.hosted-app .owner-quota-track { width: 100%; height: 4px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.hosted-app .owner-quota-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.owner-quota-adjustment { width: 100%; min-width: 0; user-select: none; }
+.hosted-app .owner-quota-adjustment .quota-cap-label[data-reached] { color: var(--warning); }
+.owner-quota-hit { display: grid; align-items: center; position: relative; width: 100%; min-height: 22px; }
+.owner-quota-adjustment .owner-quota-track { opacity: var(--quota-track-opacity, 1); }
+.hosted-app .owner-quota-hit input.owner-quota-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent);
+  opacity: var(--quota-range-opacity, 0);
+  cursor: default;
+  touch-action: pan-y;
+}
+.hosted-app .owner-quota-hit input.owner-quota-range[data-hover-ready] { cursor: ew-resize; }
+.hosted-app .owner-quota-hit input.owner-quota-range:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.owner-quota-adjustment:is([data-editing], :has(.owner-quota-range:is([data-hover-ready], :focus-visible))) {
+  --quota-range-opacity: 1;
+  --quota-track-opacity: 0;
+}
+@media (hover: none), (pointer: coarse) {
+  .owner-quota-hit { min-height: 44px; }
+  .hosted-app .owner-quota-meter .owner-quota-reset { min-height: 44px; }
+  .owner-quota-adjustment { --quota-range-opacity: 1; --quota-track-opacity: 0; }
+}
+.hosted-app .owner-quota-meter[data-level="low"] strong { color: var(--warning); }
+.hosted-app .owner-quota-meter[data-level="low"] .owner-quota-track > span { background: var(--warning); }
+.hosted-app .owner-quota-meter[data-level="critical"] strong { color: var(--error); }
+.hosted-app .owner-quota-meter[data-level="critical"] .owner-quota-track > span { background: var(--error); }
+.hosted-app .owner-quota-meter[data-stale] .owner-quota-track > span { background: var(--secondary); }
+.hosted-app .owner-quota-meter[data-stale] strong { color: var(--secondary); }
+.hosted-app .owner-quota-empty { grid-column: 1 / -1; align-self: center; text-align: center; color: var(--secondary); font-size: 12px; line-height: 18px; }
+.hosted-app .owner-quota-empty[data-state="failed"], .hosted-app .owner-quota-empty[data-state="requires_reauth"] { color: var(--error); }
+.hosted-app :is(.owner-account-token, .owner-account-subscription, .owner-provider-credits) { min-height: 30px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; margin: 0 10px; padding: 7px 0; font-size: 10px; line-height: 15px; font-variant-numeric: tabular-nums; color: var(--secondary); }
+.hosted-app :is(.owner-account-subscription, .owner-provider-credits) { border-top: 1px solid var(--border); }
+.hosted-app .owner-account-subscription strong { font-size: inherit; font-weight: 550; color: var(--text); }
+.hosted-app .owner-account-subscription[data-expired] { color: var(--error); }
+.hosted-app .owner-account-values { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--subtle) 45%, transparent); }
+.hosted-app .owner-account-values > div { min-width: 0; display: grid; grid-template-rows: 1fr auto; gap: 2px; padding: 8px 4px; text-align: center; }
+.hosted-app .owner-account-values > div + div { border-left: 1px solid var(--border); }
+.hosted-app .owner-account-values dt { font-size: 10px; line-height: 14px; color: var(--secondary); }
+.hosted-app .owner-account-values dd { margin: 0; font-size: 12px; line-height: 18px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.hosted-app .owner-account-values [data-paid] dd { color: var(--accent); }
+.owner-source-costs { min-block-size: 30px; }
+.owner-source-costs > :is(time, small, span) { display: block; padding: var(--space-2); text-align: center; color: var(--secondary); font-size: 12px; }
+.hosted-app .owner-source-costs .owner-account-values { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.hosted-app .owner-resource-footer .relay-icon-button { display: flex; justify-content: center; align-items: center; color: var(--secondary); box-shadow: none; }
+.hosted-app .owner-resource-footer .danger-button { --resource-action-hover: var(--error-soft); --resource-action-ink: var(--error); }
+.hosted-app .owner-resource-footer .relay-icon-button:not(:disabled, [aria-disabled="true"]):is(:hover, :focus-visible, :active) {
+  background: var(--resource-action-hover, var(--accent-soft));
+  color: var(--resource-action-ink, var(--accent));
+}
+.hosted-app .owner-resource-footer .relay-icon-button[aria-disabled="true"] { background: transparent; opacity: .55; cursor: default; }
+.hosted-app .owner-resource-footer .relay-icon-button[data-failed] { color: var(--error); }
+.hosted-app .owner-account-values[data-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.relay-app.hosted-app .owner-resource-footer .relay-icon-button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.hosted-app .owner-resource-footer .owner-membership-action[aria-pressed="true"] { color: var(--accent); }
+.hosted-app .owner-resource-meta > .owner-source-endpoint { display: block; min-width: 0; max-width: 100%; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--secondary); }
+.hosted-app .owner-source-body { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.hosted-app .owner-source-values { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
+.hosted-app .owner-source-values > div { display: grid; align-content: center; gap: 3px; min-width: 0; min-height: 58px; padding: 8px; text-align: center; }
+.hosted-app .owner-source-values > div + div { border-inline-start: 1px solid var(--border); }
+.hosted-app .owner-source-values dt, .hosted-app .owner-source-models > span { color: var(--secondary); font-size: 11px; line-height: 16px; }
+.hosted-app .owner-source-values dd { display: grid; gap: 2px; margin: 0; font-size: 14px; line-height: 19px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.hosted-app .owner-source-values[data-stale] dd { color: var(--secondary); }
+.hosted-app .owner-pool-grid .owner-source-body:has(.owner-source-values) { display: grid; grid-template-rows: repeat(2, 1fr); }
+.hosted-app .owner-source-models { display: grid; place-content: center; gap: 2px; flex: 1; width: 100%; min-height: 52px; padding: 8px 12px; color: var(--text); text-align: center; }
+.hosted-app :is(.owner-source-values, .owner-source-costs) + :is(.owner-source-models, .owner-source-values) { border-top: 1px solid var(--border); }
+.hosted-app .owner-source-models strong { font-size: 14px; line-height: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+@media (forced-colors: active) {
+  .hosted-app .owner-quota-track { background: Canvas; border: 1px solid CanvasText; }
+  .hosted-app .owner-quota-track > span { background: Highlight; }
+}

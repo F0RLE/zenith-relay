@@ -1,0 +1,12 @@
+.saved-source-card .owner-source-body > * + * { border-block-start: 1px solid var(--border); }
+.hosted-app .saved-source-card .owner-resource-meta { flex-wrap: nowrap; gap: 5px; }
+.hosted-app .saved-source-card .owner-resource-meta > .owner-source-proxy {
+  display: inline-flex;
+  flex: none;
+  padding: 0;
+  color: var(--secondary);
+}
+.owner-source-proxy svg { width: 13px; height: 13px; }
+.saved-connections .connection-command-selection .resource-menu-trigger { flex-basis: var(--connection-size); }
+.hosted-app .saved-connections .relay-icon-button[aria-disabled="true"] { opacity: .55; cursor: default; }
+.saved-connections-pager { margin-block-start: 16px; }

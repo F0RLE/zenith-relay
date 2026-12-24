@@ -1,0 +1,31 @@
+@import "../../../../../../shared/frontend/proxies/proxy-card.css";
+
+.hosted-app .owner-proxies { min-width: 0; }
+.owner-proxy-card .owner-source-endpoint { width: 100%; }
+.hosted-app .owner-proxy-card .proxy-card-details :focus-visible { outline-offset: -2px; }
+.hosted-app .owner-proxy-dialog { width: min(620px, calc(100vw - 24px)); }
+.hosted-app .owner-proxy-dialog .dialog-body { padding: 24px; }
+.hosted-app .owner-proxy-export { width: min(420px, calc(100vw - 24px)); }
+.hosted-app .request-dialog.owner-proxy-export .dialog-body { gap: 16px; }
+.hosted-app .owner-proxy-export .dialog-body > .form-note { margin: 0; font-size: 13px; }
+.hosted-app .owner-proxy-export-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.hosted-app .owner-proxy-export-actions .copy-control { display: contents; }
+.hosted-app .owner-proxy-export-actions .button { grid-row: 1; min-height: 44px; justify-content: center; gap: 6px; padding-inline: 8px; font-size: 13px; }
+.hosted-app .owner-proxy-export-actions .button > svg { flex: none; width: 16px; height: 16px; }
+.hosted-app .owner-proxy-export-actions :is(.form-note, .copy-fallback) { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.hosted-app .owner-proxy-form { display: grid; gap: 20px; min-width: 0; }
+.hosted-app .owner-proxy-form > label { display: grid; gap: 8px; color: var(--text); font-size: 13px; font-weight: 500; }
+.hosted-app .owner-proxy-form input:not([type="checkbox"]) { width: 100%; min-width: 0; padding: 10px 12px; color: var(--text); background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px; font: inherit; font-size: 13px; line-height: 1.6; caret-color: var(--accent); }
+.hosted-app .owner-proxy-form .button-row { justify-content: flex-end; flex-wrap: wrap; }
+.hosted-app .owner-proxy-context { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; color: var(--secondary); font-size: 13px; }
+.hosted-app .owner-proxy-context svg { width: 20px; height: 20px; flex-shrink: 0; }
+.hosted-app .owner-proxy-linked-accounts { margin: 0; padding: 0; list-style: none; }
+.hosted-app .owner-proxy-linked-accounts > li { display: flex; align-items: center; gap: 8px; min-height: 40px; padding-block: 8px; overflow-wrap: anywhere; }
+.hosted-app .owner-proxy-linked-accounts > li + li { border-block-start: 1px solid var(--border); }
+.hosted-app .owner-proxy-linked-accounts svg { width: 16px; height: 16px; flex: none; color: var(--secondary); }
+@media (max-width: 359px) {
+  .hosted-app .owner-proxy-export-actions .button { font-size: 12px; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .owner-proxy-dialog .dialog-body { padding: 20px 16px; }
+}

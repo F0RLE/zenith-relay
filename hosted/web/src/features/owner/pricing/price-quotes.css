@@ -1,0 +1,152 @@
+.price-quotes { display: grid; gap: 12px; min-width: 0; }
+.price-quotes-bar { display: flex; align-items: center; min-width: 0; min-block-size: 44px; }
+.price-quotes-bar h3 {
+  display: flex; flex: none; align-items: baseline; gap: var(--space-2); margin: 0;
+  font-size: 16px; line-height: 1.4; font-weight: 600;
+}
+.price-quotes-bar small { color: var(--muted); font-size: 14px; font-weight: 500; }
+.hosted-app .price-quotes-bar .owner-pool-toolbar {
+  width: 100%; min-width: 0; min-height: 44px; padding: 0; grid-template-columns: auto minmax(0, 1fr);
+}
+.hosted-app .price-quotes-bar .owner-pool-actions { min-width: 0; gap: var(--space-2); flex-wrap: nowrap; }
+.hosted-app .price-quotes-bar .option-menu { width: auto; max-width: 100%; }
+.price-quotes-bar .owner-catalog-search { max-width: 14rem; flex-basis: 12rem; }
+.price-quotes-bar .option-value { display: flex; align-items: center; gap: var(--space-2); }
+.price-quotes-bar .option-value > svg { width: 16px; height: 16px; flex: none; }
+.price-quotes-bar .option-value > span { overflow: hidden; text-overflow: ellipsis; }
+.price-quotes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 264px), 1fr));
+  gap: 12px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.price-quotes-grid:has(> :nth-child(3)) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--quote-width, 264px)), 1fr));
+}
+.price-quote-card {
+  --quote-inset: 16px;
+  --quote-tools: 44px;
+  overflow: clip;
+  overflow-wrap: anywhere;
+}
+.price-quote-card small, .price-quote-card dt { color: var(--price-muted); font-size: 13px; }
+.price-quote-card dl, .price-quote-card dd { margin: 0; }
+.price-quote-card dl { padding: 0 var(--quote-inset) 12px; }
+.price-quote-card dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-block: 5px; line-height: 20px; }
+.price-quote-card dd { text-align: end; font-size: 14px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.price-quote-card dl > div:nth-child(3) {
+  margin-block-start: 5px; padding-block-start: 10px; border-block-start: 1px solid var(--price-line);
+}
+.price-quote-card:has(.owner-member-switch:not(:checked)) dd { color: var(--price-muted); }
+.price-quote-card:has(.price-quote-selected) {
+  border-color: var(--price-active);
+  background: color-mix(in srgb, var(--price-active-soft) 55%, var(--price-panel));
+}
+.price-quote-selected {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 44px;
+  color: var(--price-active); background: var(--price-active-soft);
+  font-size: 13px; font-weight: 550;
+}
+.price-quote-selected svg { width: 16px; height: 16px; }
+.price-quote-card .owner-resource-footer .relay-icon-button {
+  height: auto; padding-inline: var(--space-2); white-space: normal;
+}
+.price-quote-card .owner-resource-meta small { font-size: 12px; line-height: 16px; }
+.price-quote-card .owner-catalog-switch { min-height: 44px; }
+.price-quote-card:has(footer button[aria-pressed="true"]) { border-color: var(--price-active); }
+.hosted-app .price-quote-card footer .relay-icon-button[aria-pressed="true"] { background: var(--price-active-soft); color: var(--price-active); }
+.account-quote-tools {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px 6px 0 calc(var(--quote-inset) - 8px);
+  min-height: var(--quote-tools);
+  color: var(--price-muted); font-size: 13px;
+}
+.account-quote-tools > span:first-child { flex: 1; padding-inline-start: 8px; }
+.account-quote-tools > small[role="alert"] { flex-basis: 100%; padding: 6px 8px; color: var(--error); }
+.account-quote-tools .relay-icon-button { width: 36px; height: 36px; }
+.account-quote-tools .relay-icon-button svg { width: 16px; height: 16px; }
+.relay-app.hosted-app .account-quote-tools .account-quote-discount {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
+  flex: 1; min-height: 36px; padding: 0 8px; border-radius: var(--radius-control);
+  border: none; background: transparent; color: inherit; font: inherit;
+}
+.account-quote-discount bdi { font-weight: 600; color: var(--price-active); font-variant-numeric: tabular-nums; }
+.relay-app.hosted-app .account-quote-tools .account-quote-discount:enabled:is(:hover,:focus-visible) {
+  background: var(--price-active-soft); color: var(--price-active); cursor: pointer;
+}
+.price-quote-card > small { margin: 0 var(--quote-inset) 14px; line-height: 1.45; }
+.price-quote-card header + small[role="alert"] { margin-block: 12px 0; }
+.price-quote-card > small[role="alert"] { color: var(--error); }
+.price-quote-card .account-capacity {
+  position: relative; display: flex; align-items: flex-start; gap: 8px; margin: 0 14px 14px;
+  font-size: 12px; line-height: 1.5; color: var(--secondary); cursor: pointer;
+}
+.account-capacity input { flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+.price-quote-target:empty { display: none; }
+.price-quote-target { grid-column: 1 / -1; min-width: 0; }
+.owner-current-rates { scroll-margin-block: 100px 12px; }
+.price-apply-panel, .price-apply-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.price-apply-panel { border-block-start: 1px solid var(--border); padding: 10px var(--rate-inset); }
+.price-apply-panel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.price-apply-actions { margin-inline-start: auto; }
+.hosted-app .price-apply-actions .relay-button { min-height: 36px; font-size: 13px; padding-inline: 12px; }
+@container relay-page (720px <= width < 816px) {
+  .price-quotes-grid { --quote-width: 232px; }
+  .price-quote-card { --quote-inset: 12px; }
+}
+@container relay-page (641px <= width < 800px) {
+  .hosted-app .price-apply-panel .price-timing { gap: 8px; }
+  .hosted-app .price-apply-panel .price-time-input input { padding-inline: 6px; }
+  .hosted-app .price-apply-actions .relay-button { padding-inline: 8px; }
+}
+@container relay-page (max-width: 640px) {
+  .hosted-app .price-quotes-bar .owner-resource-selection { grid-column: 1; }
+  .hosted-app .price-quotes-bar .owner-pool-actions:not(:has(.owner-catalog-search)) { grid-area: 1 / 2; }
+  .hosted-app .price-quotes-bar .owner-pool-toolbar .owner-resource-bulk { grid-area: 1 / 2; gap: 2px; }
+  .hosted-app .price-quotes-bar .owner-pool-actions:has(.owner-catalog-search) { grid-area: 2 / 1 / 3 / -1; width: 100%; }
+  .price-quotes-bar .owner-catalog-search { flex: 1 1 6rem; max-width: none; }
+  .price-apply-actions { width: 100%; }
+  .price-apply-actions .relay-button { flex: 1 1 auto; }
+}
+@container relay-page (max-width: 480px) {
+  .price-quotes-bar .price-sort .option-value > span { display: none; }
+  .price-quotes-bar .owner-resource-selection { gap: 0; }
+  .price-apply-panel .price-time-input { width: 100%; }
+}
+.hosted-app .account-model-price-dialog > .dialog-header { padding: 14px 20px; }
+.hosted-app .account-model-price-dialog .dialog-heading { min-width: 0; display: grid; gap: 4px; }
+.hosted-app .account-model-price-dialog .dialog-subtitle {
+  margin: 0; font-size: 13px; color: var(--secondary); overflow-wrap: anywhere;
+}
+.local-discount-panel:popover-open {
+  position: fixed; inset: auto; margin: 0; width: min(280px, calc(100% - 32px));
+  overflow-y: auto; overscroll-behavior: contain; padding: 16px;
+  border: 0; border-radius: 12px; box-shadow: var(--overlay-lift);
+  background: var(--surface); color: var(--text); text-align: start;
+}
+.local-discount-panel:popover-open:not([data-positioned]) { visibility: hidden; }
+.local-discount-panel > .catalog-actions { margin-block-start: 12px; }
+.price-discount-form {
+  min-width: 0; display: grid; align-items: stretch;
+  grid-template-columns: minmax(0, 1fr) auto; gap: 10px 8px;
+}
+.price-discount-form label { grid-column: 1 / -1; font-size: 13px; font-weight: 550; line-height: 18px; }
+.price-discount-form .price-percent { inline-size: 100%; }
+.price-discount-form .price-percent input { block-size: 100%; padding-inline-start: 12px; text-align: start; }
+.price-discount-form .price-percent input:focus:not([aria-invalid]) { border-color: var(--price-active); }
+.price-discount-form > small {
+  grid-column: 1 / -1; font-size: 12px; line-height: 18px; color: var(--price-muted);
+  white-space: pre-line; overflow-wrap: anywhere;
+}
+@media (forced-colors: active) {
+  .local-discount-panel:popover-open { outline: 1px solid CanvasText; }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .owner-current-rates { scroll-margin-block-start: 132px; }
+  .account-quote-tools .relay-icon-button { width: 44px; height: 44px; }
+  .relay-app.hosted-app .account-quote-tools .account-quote-discount { min-height: 44px; }
+  .price-quotes-bar .option-trigger, .hosted-app .price-apply-actions .relay-button { min-block-size: 44px; }
+  .price-quote-card { --quote-tools: 48px; }
+}

@@ -1,0 +1,99 @@
+.owner-report-page, .owner-usage { min-width:0; text-align:start; }
+.owner-report-page .report-refresh[aria-disabled="true"] { opacity:.55; cursor:default; }
+.owner-overview :is(.owner-model-limit, .owner-overview-notice) { margin:0 0 12px; color:var(--secondary); font-size:13px; }
+.hosted-app .owner-overview-tabs { height: auto; border: 0; align-items: center; overflow: visible; }
+.hosted-app .owner-overview-tabs button { height: auto; min-height: var(--overview-control-size); }
+.owner-overview .overview-filters > .option-menu { margin-inline-start: auto; }
+@media (min-width: 640px) {
+  .hosted-app .owner-overview .overview-heading:has(> [data-title-in-sidebar]) { padding-inline-end: var(--hosted-tools-space); }
+  .hosted-app[data-desktop-pane] .owner-overview-tabs button { padding-inline: var(--space-2); }
+  @container hosted-overview (width < 730px) {
+    .hosted-app .owner-overview .overview-title { flex-basis: auto; margin-inline-end: 0; }
+    .hosted-app:not([data-desktop-pane]) .owner-overview .overview-heading:not(:has(.worker-add)) {
+      padding-inline-end: 0;
+    }
+    .hosted-app:not([data-desktop-pane]) .owner-overview .overview-filters {
+      --overview-filter-width: 172px;
+      display: flex;
+      flex: 1 0 100%;
+      justify-content: space-between;
+    }
+    .hosted-app:not([data-desktop-pane]) .owner-overview .overview-filters > .option-menu { margin-inline-start: 0; }
+  }
+  @container hosted-overview (730px <= width <= 970px) {
+    .hosted-app:not([data-desktop-pane]) .owner-overview .overview-filters { --overview-filter-width: 116px; }
+    .hosted-app:not([data-desktop-pane]) .owner-overview .overview-heading { gap: 6px; }
+    .hosted-app:not([data-desktop-pane]) .owner-overview :is(.relay-tabs, .overview-period) { gap: 2px; }
+    .hosted-app:not([data-desktop-pane]) .owner-overview .relay-tabs button { padding-inline: 5px; font-size: 12px; }
+    .hosted-app:not([data-desktop-pane]) .owner-overview .option-trigger { padding-inline: 6px; font-size: 12px; }
+  }
+  @container hosted-overview (max-width: 760px) {
+    .hosted-app[data-desktop-pane] .owner-overview .overview-filters { --overview-filter-width: 115px; }
+    .hosted-app[data-desktop-pane] .owner-overview .relay-tabs button { padding-inline: 5px; font-size: 12px; }
+    .hosted-app[data-desktop-pane] .owner-overview .option-trigger { padding-inline: 6px; font-size: 12px; }
+  }
+}
+@media (max-width: 639px) {
+  .hosted-app .owner-overview .overview-heading { gap: var(--space-2); }
+  .hosted-app .owner-overview-tabs { flex: 1 0 auto; min-width: 0; }
+  .hosted-app .owner-overview-tabs button { flex: 1; padding-inline: 7px; }
+  .hosted-app .owner-overview .overview-filters > .option-menu { flex-basis: 100%; }
+  .hosted-app .owner-overview .worker-add { order: -1; }
+  .hosted-app .owner-overview .overview-title { order: -2; }
+}
+.owner-usage-heading-controls { display:flex; flex:1 1 220px; min-width:0; align-items:center; justify-content:space-between; gap:var(--space-2); }
+.owner-usage-heading-controls .option-menu { inline-size:min(12rem,100%); min-inline-size:0; }
+.owner-usage-actions { display:flex; flex:none; gap:var(--space-2); }
+.hosted-app :is(.owner-usage-heading-controls, .owner-usage-period-options) .option-value {
+  display:inline-flex; align-items:center; min-width:0; gap:var(--space-2);
+}
+.owner-usage-heading-controls .option-value > span { overflow:hidden; text-overflow:ellipsis; }
+.owner-usage-heading-controls .option-value > svg { width:16px; height:16px; }
+.hosted-app .owner-usage-heading-controls .option-trigger { min-block-size:var(--owner-heading-row, 44px); }
+.hosted-app .owner-usage-actions > .icon-button {
+  min-block-size:var(--owner-heading-row, 44px); inline-size:var(--owner-heading-row, 44px);
+}
+.hosted-app .usage-page .owner-usage-toolbar {
+  grid-template-columns:repeat(2, minmax(0, 1fr)) minmax(0, 1.35fr) minmax(0, 1.25fr) minmax(0, 1.6fr);
+  margin-block-end:var(--space-3);
+}
+.owner-request-controls { display:flex; align-items:start; gap:var(--space-2); min-width:0; }
+.owner-request-lookup { display:flex; flex:1; flex-wrap:wrap; align-items:start; min-width:0; }
+.owner-request-lookup label { flex:1; min-width:0; }
+.hosted-app :is(.owner-request-controls, .owner-request-lookup) > .icon-button {
+  flex:none; inline-size:var(--usage-control-size); block-size:var(--usage-control-size); min-block-size:var(--usage-control-size);
+}
+.hosted-app .owner-request-lookup > .icon-button {
+  --control-bg:var(--surface);
+  --control-edge:var(--border);
+  --control-border:var(--border);
+  border-inline-start:0; border-start-start-radius:0; border-end-start-radius:0;
+}
+.hosted-entry .owner-request-lookup input { font:inherit; font-size:14px; }
+.hosted-app .owner-usage .owner-request-lookup input[type="search"] {
+  width:100%; min-width:0;
+  min-block-size:var(--usage-control-size); block-size:var(--usage-control-size);
+  padding:8px var(--control-chevron-inset);
+  border:1px solid var(--control-border); border-radius:var(--radius-control);
+  border-start-end-radius:0; border-end-end-radius:0;
+  background:var(--surface); color:var(--text); caret-color:var(--accent);
+}
+.owner-request-lookup input::placeholder { color:var(--secondary); opacity:1; }
+.owner-request-lookup input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.hosted-app .owner-usage .owner-request-lookup input[aria-invalid="true"] { border-color:var(--error); }
+.owner-request-lookup small { flex-basis:100%; margin-block-start:4px; color:var(--error); }
+.owner-customer-case-link { display: inline-flex; align-items: center; min-height: 44px; max-width: 100%; overflow-wrap: anywhere; }
+@container relay-page (max-width: 950px) {
+  .hosted-app .usage-page .owner-usage-toolbar { grid-template-columns:repeat(4,minmax(0,1fr)); }
+  .owner-request-controls { grid-column:1 / -1; }
+}
+@container relay-page (max-width: 560px) {
+  .hosted-app .usage-page .owner-usage-toolbar { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:639px) {
+  .hosted-entry .owner-request-lookup input { font-size:16px; }
+  .hosted-app .owner-usage .relay-workspace-header > h1 { flex-basis:100%; }
+}
+@media (forced-colors:active) {
+  .owner-request-lookup input:focus-visible { outline:1px solid Highlight; outline-offset:2px; }
+}

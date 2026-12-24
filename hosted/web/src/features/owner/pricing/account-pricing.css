@@ -1,0 +1,156 @@
+.account-pricing {
+  container-type: inline-size;
+  min-inline-size: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--price-ink);
+}
+.account-pricing-toolbar, .account-pricing-toolbar label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.account-pricing-toolbar { justify-content: space-between; margin-block-end: 14px; }
+.account-pricing-toolbar label { font-weight: 550; }
+.account-pricing-toolbar > span, .account-pricing-columns { font-size: 12px; color: var(--price-muted); }
+.account-pricing-list {
+  display: grid;
+  border: 1px solid var(--price-line);
+  border-radius: 12px;
+  overflow: clip;
+  background: var(--price-panel);
+}
+.account-pricing-model, .account-pricing-columns, .account-pricing-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+}
+.account-pricing-columns, .account-pricing-row { align-items: center; column-gap: 6px; padding: 8px 12px; }
+.account-pricing-columns { background: var(--price-soft); line-height: 1.35; }
+.account-pricing-columns > span { text-wrap: balance; }
+.account-pricing-columns > span, .account-pricing-value { min-inline-size: 0; overflow-wrap: anywhere; }
+.account-pricing-row { min-block-size: 52px; border-block-start: 1px solid var(--price-line); }
+.account-pricing-row .price-percent { justify-self: end; }
+.account-pricing-value, .account-pricing-columns > span:not(:first-child) { text-align: center; }
+.account-pricing-value { font-weight: 550; }
+.account-pricing-value[data-inherited] { color: var(--price-muted); font-weight: 450; }
+.account-pricing-model-toggle {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-inline-size: 0;
+  min-block-size: var(--price-control);
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+.account-pricing-model-toggle:hover:enabled, .account-pricing-model-toggle[aria-expanded="true"] { color: var(--price-active); }
+.relay-app .account-pricing-model-toggle .relay-icon { width: 14px; height: 14px; flex: none; }
+.account-pricing-model-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.account-pricing-model-toggle span { overflow-wrap: anywhere; }
+.account-pricing-model[data-open] .account-pricing-row { background: var(--price-active-soft); }
+.account-pricing-detail {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  background: var(--price-soft);
+}
+.account-pricing-controls, .account-pricing-cells {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 84px), 1fr));
+  align-items: end;
+  gap: 10px;
+}
+.account-pricing-controls { grid-template-columns: repeat(auto-fit, minmax(min(100%, 164px), 1fr)); }
+.account-pricing-controls > div, .account-pricing-cells label {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  color: var(--price-muted);
+  font-size: 12px;
+  text-wrap: balance;
+}
+.account-pricing-controls .option-menu, .hosted-app .account-pricing-controls .option-trigger { inline-size: 100%; }
+.hosted-app :is(.owner-price-range, .account-pricing-controls) .catalog-choice-buttons {
+  display: flex; border: 1px solid var(--border); background: var(--surface);
+}
+.hosted-app :is(.owner-price-range, .account-pricing-controls) .catalog-choice-buttons button {
+  flex: 1; min-block-size: var(--price-control, 36px); padding-inline: 10px; font-size: 13px; white-space: nowrap;
+}
+.owner-price-range { justify-self: end; max-inline-size: 100%; font-variant-numeric: tabular-nums; }
+.hosted-app .account-pricing-controls .option-trigger { min-block-size: calc(var(--price-control) + 8px); }
+.account-pricing-controls .catalog-choice { font-variant-numeric: tabular-nums; }
+@media (max-width: 640px), (pointer: coarse) {
+  .owner-price-range { --price-control: 44px; }
+}
+.account-pricing-empty { margin: 0; color: var(--price-muted); }
+.hosted-app .request-dialog.account-model-price-dialog { width: min(580px, calc(100% - 24px)); }
+.hosted-app .request-dialog.account-model-price-dialog[open] {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden;
+}
+.hosted-app .request-dialog.account-model-price-dialog > .dialog-body {
+  min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px 20px; gap: 14px;
+}
+.hosted-app .account-model-price-dialog > .dialog-footer {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px;
+  border-block-start: 1px solid var(--border); padding: 12px 20px;
+}
+.account-model-price-dialog .account-price-reset { margin-inline-end: auto; }
+.account-pricing-single .account-pricing-model { display: block; }
+.account-pricing-single .account-pricing-detail { background: none; padding: 0; gap: 16px; }
+.account-pricing-single .account-pricing-cells { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.account-pricing-single .account-pricing-cells label { font-size: 13px; }
+@container (width > 440px) {
+  .account-pricing-single .account-pricing-cells:has(> :nth-child(5):last-child) {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    > label { grid-column: span 2; }
+    > label:nth-child(-n+2) { grid-column: span 3; }
+  }
+}
+@container (max-width: 440px) {
+  .account-pricing-single .account-pricing-cells:has(> :nth-child(5):last-child) > label:nth-child(3) {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 480px) {
+  .hosted-app .request-dialog.account-model-price-dialog > :is(.dialog-body, .dialog-footer) { padding-inline: 14px; }
+  .account-model-price-dialog .account-price-reset { width: 100%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .account-pricing-model-toggle svg { transition: transform 160ms ease-out; }
+}
+@container (max-width: 552px) {
+  .account-pricing-list, .account-pricing-model { display: block; }
+  .account-pricing-toolbar { gap: 10px; }
+  .account-pricing-columns { display: none; }
+  .account-pricing-columns + .account-pricing-model .account-pricing-row { border-block-start: 0; }
+  .account-pricing-row { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 8px; padding-block: 8px 12px; }
+  .account-pricing-value[data-unavailable] { display: none; }
+  .account-pricing-value { align-self: start; text-align: start; }
+  .account-pricing-model-toggle { grid-column: 1 / -2; grid-row: 1; }
+  .account-pricing-row .price-percent { grid-column: -2; grid-row: 1; }
+  .account-pricing-value::before {
+    content: attr(data-caption); display: block; font-size: 12px; font-weight: 400; color: var(--price-muted);
+  }
+  .account-pricing-detail { padding: 12px; }
+}
+@container (356px < width <= 495px) {
+  .account-pricing-cells:has(> :nth-child(5)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 356px) {
+  .account-pricing-toolbar label { width: 100%; justify-content: space-between; }
+  .account-pricing-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .account-pricing-row .price-percent { grid-column: 2; }
+  .account-pricing-cells { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

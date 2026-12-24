@@ -1,0 +1,44 @@
+.hosted-app .price-timing,
+.price-plan header, .price-plan-actions, .price-plan dl, .price-plan dl > div, .price-notify {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+}
+.hosted-app .price-timing {
+  min-inline-size: 0; margin: 0; border: 0; padding: 0; font-size: 13px;
+}
+.price-notify { gap: 8px; min-height: 36px; cursor: pointer; }
+.price-timing:disabled .price-notify { cursor: default; }
+.price-time-input { display: grid; min-width: 0; gap: 4px; }
+.hosted-app .price-time-input input {
+  width: 100%; min-width: 0; min-height: 36px; border: 1px solid var(--control-border);
+  border-radius: var(--radius-control); background: var(--surface); padding: 6px 8px;
+  color: var(--text); font: inherit; font-variant-numeric: tabular-nums;
+}
+.price-plan {
+  display: grid; gap: 12px; min-width: 0; padding: 14px 16px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+  color: var(--text); font-size: 13px;
+}
+.price-plan header { font-size: 14px; gap: 4px 12px; }
+.price-plan time, .price-plan dt, .price-plan del { color: var(--secondary); }
+.price-plan dl { margin: 0; column-gap: 24px; }
+.price-plan dl:empty { display: none; }
+.price-plan dl > div { gap: 4px 8px; }
+.price-plan dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.price-plan bdi { font-weight: 600; }
+.price-plan-actions { border-block-start: 1px solid var(--border); padding-block-start: 12px; gap: 8px; }
+.price-plan-actions .price-timing { margin-inline-end: auto; }
+.hosted-app .price-plan-actions .relay-button { min-height: 36px; font-size: 13px; padding-inline: 12px; }
+.hosted-app .price-plan-actions .price-plan-cancel { border-color: transparent; background: transparent; color: var(--secondary); }
+.hosted-app .price-plan-actions .price-plan-cancel:hover { background: var(--subtle); color: var(--text); }
+@container relay-page (width < 660px) {
+  .price-plan-actions .price-timing { flex-basis: 100%; }
+  .price-plan-actions .relay-button { flex: 1 1 auto; }
+}
+@container relay-page (width < 480px) {
+  .price-plan { padding: 12px; gap: 8px; }
+  .price-plan dl, .price-plan dl > div { width: 100%; justify-content: space-between; }
+  .price-plan-actions .price-plan-cancel { flex-basis: 100%; order: 1; }
+}
+@media (pointer: coarse) {
+  .hosted-app .price-plan-actions .relay-button, .hosted-app .price-time-input input, .price-notify { min-height: 44px; }
+}
