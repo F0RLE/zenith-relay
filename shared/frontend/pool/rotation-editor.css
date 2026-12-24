@@ -1,0 +1,63 @@
+.pool-routing-editor { display: grid; min-width: 0; }
+.pool-routing-editor h3 { margin: 0; color: var(--relay-secondary); font-size: 12px; font-weight: 600; }
+.pool-routing-strategy { display: grid; min-width: 0; padding: 20px 12px; }
+.pool-routing-strategy > h3 { padding-inline: 8px; }
+.pool-routing-modes { display: grid; gap: 2px; }
+.pool-routing-modes button {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  background: transparent; color: var(--relay-secondary); font: inherit; font-size: 12px;
+  line-height: 1.4; text-align: start; cursor: pointer;
+}
+.pool-routing-modes button[aria-checked="true"] { background: var(--relay-accent-soft); font-weight: 600; }
+.pool-routing-modes button:disabled { cursor: not-allowed; opacity: .5; }
+.pool-routing-modes svg { width: 16px; height: 16px; flex: none; }
+.pool-routing-modes button span { min-width: 0; overflow-wrap: anywhere; }
+.pool-routing-shares { display: flex; align-items: center; justify-content: space-between; color: var(--relay-secondary); font-size: 12px; }
+.pool-routing-content { min-width: 0; padding: 20px; }
+.pool-routing-members { min-width: 0; }
+
+/* The header and every row share exactly the columns enabled for this pool. */
+.pool-routing-editor[data-request-shares] { --rotation-share-column: var(--rotation-share-width); }
+.pool-routing-editor[data-member-limits] { --rotation-limit-column: var(--rotation-limit-width); }
+.pool-routing-editor[data-minute-limits] { --rotation-minute-column: 92px; }
+.pool-routing-editor[data-manual-order] { --rotation-order-column: var(--rotation-order-width); }
+.pool-routing-columns, .pool-routing-member {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) var(--rotation-share-column,) var(--rotation-limit-column,) var(--rotation-minute-column,) var(--rotation-order-column,);
+}
+.pool-routing-columns { align-items: center; color: var(--relay-muted); font-size: 11px; line-height: 1.4; }
+.pool-routing-columns > span { padding-inline: 6px; text-align: center; }
+.pool-routing-members-heading { grid-column: span 2; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pool-routing-members-heading > span {
+  min-width: 22px; padding: 2px 6px; background: var(--relay-subtle);
+  font-size: 11px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.pool-routing-order { display: grid; gap: 4px; }
+.pool-routing-member { min-width: 0; border-radius: 8px; background: var(--pool-member-row-background, var(--relay-subtle)); }
+.pool-routing-member:is([data-dragging], [data-drop-target]) { background: var(--relay-accent-soft); }
+.pool-routing-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pool-routing-handle {
+  display: grid; place-items: center; flex: none; padding: 0; border: 0; background: transparent;
+  cursor: grab; touch-action: none; user-select: none;
+}
+.pool-routing-handle:active { cursor: grabbing; }
+.pool-routing-rank { flex: none; min-width: 12px; font-size: 11px; text-align: center; font-variant-numeric: tabular-nums; }
+.pool-routing-name { display: grid; flex: 1; min-width: 0; }
+.pool-routing-name strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 550; }
+.pool-routing-name small {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--relay-secondary);
+  font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums;
+}
+.pool-routing-locked { place-items: center; color: var(--relay-muted); }
+.pool-routing-number { display: grid; min-width: 0; border-inline-start: 1px solid var(--relay-border); text-align: center; }
+.pool-routing-number > span { display: none; }
+.pool-routing-number input::-webkit-inner-spin-button,
+.pool-routing-number input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.pool-routing-order-actions { border-inline-start: 1px solid var(--relay-border); }
+.pool-routing-member .pool-routing-order-actions button + button { border-inline-start: 1px solid var(--relay-border); }
+@media (hover: hover) {
+  .pool-routing-modes button[aria-checked="false"]:hover:not(:disabled) { color: var(--relay-text); background: var(--relay-subtle); }
+}
+@media (forced-colors: active) {
+  .pool-routing-modes button[aria-checked="true"] { outline: 1px solid Highlight; outline-offset: -1px; }
+}

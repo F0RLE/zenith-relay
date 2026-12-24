@@ -1,0 +1,97 @@
+.connection-card-heading {
+  --connection-card-heading-height: 54px;
+  --connection-card-identity-gap: 3px;
+  --connection-card-control-size: 40px;
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr) auto;
+  align-items: stretch;
+  min-height: var(--connection-card-heading-height);
+  padding: 0;
+  border-block-end: 1px solid var(--relay-border);
+}
+
+.connection-card-heading > .connection-card-indicator {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  inline-size: 100%;
+  block-size: auto;
+  min-block-size: var(--connection-card-heading-height);
+  padding: 0;
+  border: 0;
+  border-inline-end: 1px solid var(--relay-border);
+  border-radius: 0;
+  border-start-start-radius: var(--connection-card-corner, 0px);
+  color: var(--connection-card-ready-ink, var(--relay-accent-hover));
+  background: var(--relay-accent-soft);
+  transition: background-color 240ms ease, color 240ms ease;
+}
+
+.connection-card-heading > .connection-card-indicator[data-status="warning"] {
+  color: var(--relay-warning);
+  background: var(--relay-warning-soft);
+}
+.connection-card-heading > .connection-card-indicator[data-status="error"] { color: var(--relay-error); background: var(--relay-error-soft); }
+.connection-card-heading > .connection-card-indicator[data-status="info"] {
+  color: var(--relay-info);
+  background: var(--relay-info-soft);
+}
+.connection-card-heading > .connection-card-indicator:is([data-status="idle"], [data-status="disabled"]) {
+  color: var(--connection-card-neutral-ink, var(--relay-muted));
+  background: var(--relay-subtle);
+}
+.connection-card-heading > .connection-card-indicator[data-status="saved"] {
+  color: var(--relay-text);
+  background: var(--connection-card-saved-fill, var(--relay-surface));
+}
+.connection-card-heading > button.connection-card-indicator { cursor: pointer; }
+.connection-card-heading > button.connection-card-indicator:hover:not(:disabled) { background: var(--relay-subtle); }
+.connection-card-heading > .connection-card-indicator:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+
+.connection-card-identity {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--connection-card-identity-gap);
+  padding: var(--space-1) var(--space-2);
+}
+
+.connection-card-heading > .connection-card-identity > :is(strong, h2) {
+  display: block;
+  margin: 0;
+  overflow: hidden;
+  color: var(--relay-text);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connection-card-controls {
+  display: flex;
+  align-self: center;
+  align-items: center;
+  gap: 2px;
+  padding-inline-end: 4px;
+}
+
+.connection-card-controls > .relay-selection-control {
+  --selection-control-size: var(--connection-card-control-size);
+}
+
+/* A sidebar can leave less than one normal card track. Keep full-size targets. */
+@container (width < 274px) {
+  .connection-card-controls { flex-direction: column; gap: 0; }
+  .connection-card-identity { padding-inline: 4px; }
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .connection-card-heading { --connection-card-control-size: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .connection-card-heading > .connection-card-indicator { transition: none; }
+}

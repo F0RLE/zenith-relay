@@ -1,0 +1,11 @@
+{
+  "poolHealth": {
+    "label": "状态",
+    "all": "全部",
+    "ready": "正常",
+    "cooldown": "冷却中",
+    "error": "不可用",
+    "disabled": "已停用",
+    "info": "需要恢复"
+  }
+}

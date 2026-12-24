@@ -1,0 +1,89 @@
+.relay-content {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.relay-page {
+  container: relay-page / inline-size;
+  min-width: 0;
+  width: 100%;
+  padding: 0 24px 32px;
+}
+
+.relay-page:has(> .relay-empty) {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.relay-page > .relay-empty {
+  min-height: 240px;
+  flex: 1;
+}
+
+.relay-page-header {
+  min-height: 68px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0 9px;
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.relay-page-header h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+}
+
+.relay-page-header > div:first-child {
+  min-width: 0;
+}
+
+.relay-page-actions,
+.inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.relay-render-error {
+  min-height: 100%;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 48px;
+  color: var(--relay-text);
+  text-align: center;
+}
+
+.relay-render-error h1,
+.relay-render-error p {
+  max-width: 620px;
+  margin: 0;
+}
+
+.relay-render-error p {
+  color: var(--relay-muted);
+}
+
+.relay-render-error button {
+  min-height: 34px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--relay-accent);
+  color: var(--relay-on-accent);
+  cursor: pointer;
+}
+
+.relay-page-actions .relay-button span {
+  white-space: nowrap;
+}

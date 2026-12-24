@@ -1,0 +1,33 @@
+/* Functional icons share one optical weight. Request outcomes own their strokes. */
+svg.relay-icon:where(:not(.request-status-glyph)) {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  vertical-align: middle;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.relay-icon:where(:not(.request-status-glyph)) > * { vector-effect: non-scaling-stroke; }
+.relay-sidebar :is(.sidebar-nav-group, .sidebar-nav-utilities, .sidebar-bottom-actions, .mode-picker) .relay-icon,
+.relay-action-menu summary > .relay-icon,
+.connection-command-actions .connection-icon-menu .relay-option-trigger > .relay-icon,
+.hosted-app .table-status > .relay-icon,
+:is(.icon-button, .relay-icon-button) > .relay-icon,
+.landing [data-theme-toggle] > .relay-icon { width: 20px; height: 20px; }
+.relay-button > .relay-icon,
+.connection-card-heading .connection-card-indicator > .relay-icon { width: 18px; height: 18px; }
+:is(.relay-status-summary, .owner-resource-summary, .owner-resource-economics) .relay-icon,
+:is(.account-subscription-line, .account-token-expiry, .owner-account-token, .owner-account-subscription) .relay-icon,
+.connection-command-search > .relay-icon,
+:is(.relay-action-menu, .resource-menu) [role="menuitem"] > .relay-icon,
+.hosted-app .hosted-balance .relay-icon,
+.request-details-subtitle .relay-icon,
+.relay-app .option-list .relay-icon { width: 16px; height: 16px; }
+.relay-shell .mode-picker-trigger > .relay-icon:last-child,
+.relay-button.transfer-trigger > span > .relay-icon,
+:is(.relay-option-trigger, .option-trigger) > .relay-icon { width: 14px; height: 14px; }
+.account-route-selector > button > .relay-icon { width: 12px; height: 12px; }

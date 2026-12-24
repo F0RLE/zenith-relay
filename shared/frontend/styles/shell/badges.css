@@ -1,0 +1,99 @@
+.relay-table tr.selected td {
+  background: var(--relay-accent-soft);
+}
+
+.scope-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+
+.scope-grid label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.scope-grid label:has(> small) {
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
+  display: grid;
+}
+
+.scope-grid label > span,
+.scope-grid label > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scope-grid label > small {
+  color: var(--relay-muted);
+}
+
+.account-badges {
+  min-width: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.account-identity-meta > .account-badges:has(.account-route-selector) { flex: 0 1 auto; }
+.account-route-selector { display: inline-flex; max-width: 100%; min-width: 0; }
+.account-route-selector > button {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 4px;
+  gap: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--relay-muted) 12%, var(--relay-surface));
+  color: var(--relay-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.account-plan-badge,
+.account-client-badge {
+  --plan-accent: var(--relay-muted);
+  width: fit-content;
+  max-width: 100%;
+  height: 24px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--plan-accent) 16%, var(--relay-surface));
+  color: var(--plan-accent);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 500;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-plan-badge[data-plan="plus"] { --plan-accent: var(--relay-accent-hover); }
+.account-plan-badge[data-plan^="pro"] { --plan-accent: var(--relay-info); }
+.account-plan-badge[data-plan="business"] { --plan-accent: #8257c7; }
+.account-plan-badge[data-plan="enterprise"] { --plan-accent: var(--relay-warning); }
+.account-plan-badge[data-plan="go"] { --plan-accent: #15869a; }
+.account-plan-badge[data-plan="edu"],
+.account-plan-badge[data-plan="k12"] { --plan-accent: #ad4f82; }
+
+.account-client-badge {
+  --plan-accent: var(--relay-accent-hover);
+}
+
+@media (max-width: 1023px) {
+  .scope-grid {
+    grid-template-columns: 1fr;
+  }
+}

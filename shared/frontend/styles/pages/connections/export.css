@@ -1,0 +1,138 @@
+.account-export-description-field {
+  --relay-dialog-field-background: var(--relay-surface);
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--relay-subtle);
+}
+
+.account-export-description-toolbar,
+.account-export-description-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-export-description-toolbar {
+  min-height: 32px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.account-export-description-toolbar > label {
+  font-weight: 650;
+}
+
+.account-export-description-controls {
+  margin-left: auto;
+}
+
+.account-export-description-controls > input[type="file"] {
+  display: none;
+}
+
+.account-export-description-controls > .relay-icon-button {
+  width: 30px;
+  min-height: 30px;
+}
+
+.markdown-mode-switch {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--relay-subtle);
+}
+
+.markdown-mode-switch button {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--relay-muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+
+.markdown-mode-switch button:hover {
+  color: var(--relay-primary);
+}
+
+.markdown-mode-switch button[aria-pressed="true"] {
+  background: var(--relay-surface);
+  box-shadow: none;
+  color: var(--relay-primary);
+}
+
+.markdown-mode-switch svg {
+  width: 13px;
+  height: 13px;
+}
+
+.account-export-description-field textarea,
+.account-export-markdown-preview {
+  min-height: 96px;
+  max-height: 180px;
+}
+
+.account-export-description-field textarea {
+  resize: vertical;
+}
+
+.account-export-markdown-preview {
+  overflow: auto;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--relay-surface);
+}
+
+.account-export-markdown-preview > p {
+  margin: 0;
+  color: var(--relay-muted);
+  font-size: 12px;
+}
+
+.account-export-description-field small {
+  color: var(--relay-muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+@media (max-height: 620px) {
+  .account-export-description-field textarea,
+  .account-export-markdown-preview {
+    min-height: 62px;
+    max-height: 62px;
+  }
+}
+
+.account-token-expiry {
+  min-width: 0;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 10px;
+  color: var(--relay-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 14px;
+}
+
+.account-token-expiry span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

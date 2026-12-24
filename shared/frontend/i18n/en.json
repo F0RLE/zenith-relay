@@ -1,0 +1,40 @@
+{
+  "poolHealth": {
+    "label": "Status",
+    "all": "All",
+    "ready": "Working",
+    "cooldown": "Cooldown",
+    "error": "Unavailable",
+    "disabled": "Disabled",
+    "info": "Recovery required"
+  },
+  "automations": {
+    "add": "Add automation",
+    "type": "Automation type",
+    "countdownAction": "Start quota countdown",
+    "countdownHint": "Relay sends a short request after the primary quota recovers.",
+    "weeklyResetAction": "Reset weekly quota",
+    "weeklyResetHint": "Relay can use a saved reset credit when weekly quota runs out or reaches your threshold.",
+    "condition": "Condition",
+    "weeklyTiming": "Reset timing",
+    "weeklyReserve": "Keep as reserve",
+    "weeklyThreshold": "At a quota threshold",
+    "weeklyRemainingPercent": "Weekly quota remaining (%)",
+    "weeklyThresholdHelp": "0 or blank means exhausted only. A full quota never triggers a reset.",
+    "weeklyThresholdInvalid": "Enter a whole percentage from 0 to 100.",
+    "accountSelection": "Accounts",
+    "allEligible": "All pool accounts",
+    "selectedAccounts": "Selected accounts",
+    "noPoolModels": "No available models",
+    "selectedModelUnavailable": "This model is unavailable for the selected accounts. Choose another.",
+    "lightest": "Lightest pool model"
+  },
+  "moveErrors": {
+    "account_move_busy": "An account is in use or updating its sign-in. Try again when it is idle.",
+    "account_move_conflict": "An account already exists at the destination, is in the trash, or has changed.",
+    "account_move_invalid": "The selection is too large or contains invalid account data.",
+    "account_move_pending": "Finish the pending account move first.",
+    "account_move_storage": "The account move could not be saved. Resume the move after checking storage.",
+    "account_move_unsupported": "This connection cannot be moved with its saved sign-in."
+  }
+}

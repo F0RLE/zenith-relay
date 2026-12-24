@@ -1,0 +1,270 @@
+.connection-controls {
+  min-width: 0;
+  container: connection-controls / inline-size;
+  border: 1px solid var(--relay-border);
+  border-radius: var(--radius-panel);
+  background: var(--relay-surface);
+}
+
+.connection-controls[data-layout="search"] {
+  border: 0;
+  background: transparent;
+}
+
+.connection-command-bar {
+  --connection-size: 36px;
+  --connection-radius: var(--radius-control);
+  --connection-gap: 6px;
+  --connection-select-inset: 0px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 4px 8px;
+}
+
+.connection-controls[data-layout="search"] .connection-command-bar { padding: 0; }
+.connection-command-bar[data-select-all] { --connection-select-inset: calc(var(--connection-size) + 4px); }
+.connection-command-bar > * { grid-area: 1 / 1; }
+
+/* The hidden search row reserves the list position, not sticky space. */
+.connection-command-bar[data-selection="true"] { grid-template-rows: 1fr max-content; }
+.connection-command-bar > [inert] { grid-row: 1 / -1; }
+.connection-command-bar[data-selection="true"] > :not([inert]) { grid-row: 2; }
+
+.connection-select-all {
+  place-self: start;
+  z-index: 1;
+}
+
+.connection-command-bar .relay-selection-control { --selection-control-size: var(--connection-size); }
+
+.connection-command-row,
+.connection-command-filters,
+.connection-command-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: var(--connection-gap);
+}
+
+.connection-command-row { align-self: start; }
+.connection-command-row[inert] { visibility: hidden; }
+
+.connection-command-search {
+  position: relative;
+  display: flex;
+  flex: 1 1 136px;
+  min-width: min(136px, calc(100% - var(--connection-select-inset)));
+  margin-inline-start: var(--connection-select-inset);
+}
+
+.connection-command-row:not(:has(> .connection-command-filters)) .connection-command-search {
+  flex-basis: 0;
+  min-width: 0;
+}
+
+.connection-command-search > svg {
+  position: absolute;
+  inset-inline-start: 10px;
+  top: 50%;
+  color: var(--relay-secondary);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.connection-controls .connection-command-bar :is(.connection-command-search input, .connection-command-filters :is(.relay-option-trigger, .option-trigger)) {
+  width: 100%;
+  min-width: 0;
+  height: var(--connection-size);
+  min-height: var(--connection-size);
+  padding-block: 0;
+  border-radius: var(--connection-radius);
+  box-shadow: none;
+  font-size: 12px;
+}
+
+.connection-command-bar .connection-command-search > input { padding-inline: 32px 8px; }
+.connection-command-search input::placeholder { color: var(--relay-muted); opacity: 1; }
+
+.connection-command-filters { max-width: 100%; }
+.connection-command-bar .connection-command-filters > :is(.option-menu, .relay-option-menu) {
+  width: max-content;
+  max-width: min(240px, 100%);
+}
+.connection-command-bar .connection-command-filters :is(.option-trigger, .relay-option-trigger) {
+  gap: 6px;
+  padding-inline: 9px;
+}
+
+.connection-controls .connection-command-bar .connection-command-filters :is(.option-trigger, .relay-option-trigger):not([aria-expanded="true"]),
+.connection-controls:not([data-layout="search"]) .connection-command-bar .connection-command-search input {
+  border-color: transparent;
+  background: transparent;
+}
+
+.connection-controls .connection-command-bar .connection-command-filters
+  :is(.connection-filter-active, .relay-option-trigger[data-value]:not([data-value="all"])):not([aria-expanded="true"]) {
+  color: var(--relay-accent);
+  background: var(--relay-accent-soft);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .connection-controls:not([data-layout="search"]) .connection-command-bar .connection-command-search input:hover,
+  .connection-controls .connection-command-bar .connection-command-filters
+    :is(.option-trigger, .relay-option-trigger):hover:not(:disabled, [aria-expanded="true"], .connection-filter-active, [data-value]:not([data-value="all"])) {
+    background: var(--relay-subtle);
+  }
+}
+
+.connection-command-selection {
+  min-height: var(--connection-size);
+}
+
+.connection-command-selection > span {
+  flex: 1 1 40px;
+  align-content: center;
+  min-height: var(--connection-size);
+  max-width: calc(100% - var(--connection-select-inset));
+  margin-inline-start: var(--connection-select-inset);
+  color: var(--relay-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.connection-command-actions {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+}
+
+.connection-command-actions > .relay-button { min-height: var(--connection-size); }
+
+.connection-controls .connection-filter-toggle,
+.connection-controls .connection-command-actions :is(.relay-icon-button, .connection-icon-menu > .relay-option-trigger, .relay-action-menu > summary) {
+  flex: 0 0 var(--connection-size);
+  width: var(--connection-size);
+  height: var(--connection-size);
+  min-width: var(--connection-size);
+  min-height: var(--connection-size);
+  justify-content: center;
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--connection-radius);
+  box-shadow: none;
+  color: var(--connection-action-color, var(--relay-secondary));
+  background: var(--connection-action-bg, transparent);
+}
+
+.connection-command-actions .connection-icon-menu .relay-option-trigger > svg {
+  color: inherit;
+  transform: none;
+}
+
+.connection-filter-toggle:is([data-active], [aria-expanded="true"]),
+.connection-command-actions .relay-icon-button[aria-pressed="true"] {
+  --connection-action-color: var(--relay-accent);
+  --connection-action-bg: var(--relay-accent-soft);
+  --connection-action-hover: color-mix(in srgb, var(--relay-accent) 10%, var(--relay-accent-soft));
+}
+
+.connection-command-actions .relay-icon-button:is(.danger, .danger-button) {
+  --connection-action-color: var(--relay-error);
+  --connection-action-hover: var(--relay-error-soft);
+}
+
+.connection-controls .connection-command-actions
+  :is(.relay-icon-button, .connection-icon-menu > .relay-option-trigger, .relay-action-menu > summary):is(:hover, [aria-expanded="true"]):not(:disabled, [aria-disabled="true"]),
+.connection-controls .connection-command-actions .relay-action-menu[open] > summary {
+  border-color: transparent;
+  background: var(--connection-action-hover, var(--relay-subtle));
+}
+
+.connection-controls .connection-command-actions .relay-icon-button[aria-disabled="true"] {
+  color: var(--relay-muted);
+  cursor: not-allowed;
+}
+
+.connection-controls .connection-command-bar :is(.relay-option-trigger, .option-trigger, .relay-button, .relay-icon-button, summary, input[type="search"]):focus-visible {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .connection-controls .connection-command-bar :is(.relay-option-trigger, .option-trigger, .relay-button, .relay-icon-button, summary, input[type="search"]):focus-visible {
+    outline-color: Highlight;
+  }
+}
+
+@container connection-controls (min-width: 720px) {
+  .connection-command-search:not(:last-child) {
+    border-inline-end: 1px solid var(--relay-border);
+    padding-inline-end: 8px;
+  }
+}
+
+.connection-controls .connection-filter-toggle { display: none; }
+.connection-filter-toggle small { font-size: 12px; font-variant-numeric: tabular-nums; }
+
+@container connection-controls (max-width: 540px) {
+  .connection-command-bar:has(.connection-command-filters):not(:has(.connection-filter-toggle))
+    :is(.connection-command-search, .connection-command-selection > span) {
+    flex-basis: calc(100% - var(--connection-select-inset));
+  }
+  .connection-command-row:has(.connection-filter-toggle) { column-gap: 0; }
+  .connection-controls .connection-filter-toggle { display: inline-flex; gap: 3px; }
+  .connection-command-row:has(.connection-filter-toggle) .connection-command-search { flex: 1 0 88px; min-width: 0; }
+  .connection-filter-toggle[aria-expanded="false"] + .connection-command-filters { display: none; }
+  .connection-filter-toggle + .connection-command-filters {
+    order: 1;
+    flex: 1 0 100%;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));
+  }
+  /* Keep expanded criteria readable but inert above the pinned bulk row. */
+  .connection-command-row[inert] .connection-filter-toggle + .connection-command-filters {
+    visibility: visible;
+    order: -1;
+    opacity: .65;
+  }
+  .connection-command-bar .connection-filter-toggle + .connection-command-filters > :is(.option-menu, .relay-option-menu) {
+    width: 100%;
+    max-width: none;
+  }
+  .connection-command-actions { column-gap: 0; }
+}
+
+@container connection-controls (max-width: 440px) {
+  .connection-command-filters:has(> :only-child) { flex: 1 1 0; }
+  .connection-command-bar .connection-command-filters:has(> :only-child) :is(.option-trigger, .relay-option-trigger) { padding-inline: 4px; }
+  .connection-command-selection { column-gap: 2px; }
+}
+
+@container connection-controls (max-width: 372px) {
+  .connection-command-bar:has(.connection-filter-toggle):has(.connection-command-row:not(.connection-command-selection) .connection-command-actions > :nth-child(4))
+    :is(.connection-command-search, .connection-command-selection > span) {
+    flex-basis: calc(100% - var(--connection-select-inset));
+  }
+}
+
+@container connection-controls (max-width: 326px) {
+  .connection-command-row:has(.connection-filter-toggle) .connection-command-search,
+  .connection-command-bar:has(.connection-filter-toggle) .connection-command-selection > span {
+    flex-basis: calc(100% - var(--connection-select-inset));
+  }
+}
+
+@container connection-controls (max-width: 350px) {
+  .connection-controls:not([data-layout="search"]) .connection-command-bar {
+    /* Keep five 44px touch targets on one line beside a collapsed Desktop sidebar. */
+    padding-inline: clamp(0px, (100cqi - 5 * var(--connection-size)) / 2, 6px);
+  }
+}
+
+@container connection-controls (max-width: 280px) {
+  .connection-command-bar[data-select-all] { --connection-select-inset: var(--connection-size); }
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .connection-command-bar { --connection-size: 44px; }
+  .connection-controls .connection-command-bar .connection-command-search input { font-size: 16px; }
+}

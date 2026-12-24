@@ -1,0 +1,21 @@
+@font-face {
+  font-family: "Golos Text";
+  src: url("/fonts/GolosText-variable.ttf");
+  font-weight: 400 900;
+  font-display: swap;
+}
+
+:root {
+  --relay-sans: "Golos Text", "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  --relay-mono: "Cascadia Code", Consolas, monospace;
+  font-family: var(--relay-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select, textarea {
+  font: inherit;
+}
+
+code, kbd, pre, samp, input[type="url"], input[type="password"] {
+  font-family: var(--relay-mono);
+}

@@ -1,0 +1,132 @@
+/* A field message should not become a second panel inside a form. */
+:where(.relay-app, .relay-shell) [role="alert"]:not(.sr-only) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  line-height: 1.45;
+}
+:where(.relay-app, .relay-shell) :is(p, small, span)[role="alert"]:not(.sr-only) {
+  color: var(--relay-error);
+  font-size: 13px;
+}
+.relay-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  min-width: 0;
+  max-width: 560px;
+  padding: 20px;
+  border: 1px solid var(--relay-border);
+  border-radius: var(--radius-large);
+  background: var(--relay-surface);
+  color: var(--relay-secondary);
+  text-align: start;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.relay-problem .relay-problem-copy[role] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px 10px;
+  flex-basis: 100%;
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  text-wrap: pretty;
+}
+.relay-problem-copy > svg {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  color: var(--relay-error);
+  background: var(--relay-error-soft);
+}
+[data-warning] > .relay-problem-copy > svg {
+  color: var(--relay-warning);
+  background: var(--relay-warning-soft);
+}
+.relay-problem-copy > svg:has(+ h3) { width: 28px; height: 28px; }
+.relay-problem .relay-problem-copy > h3 {
+  margin: 0;
+  align-self: center;
+  color: var(--relay-text);
+  font-size: 18px;
+  line-height: 1.35;
+  font-weight: 550;
+  letter-spacing: -.02em;
+  text-wrap: balance;
+}
+.relay-problem-copy h3 + div { grid-column: 1 / -1; }
+.relay-problem-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.relay-problem-wait { flex-basis: 100%; order: -1; }
+.relay-problem-copy { order: -2; }
+.relay-problem-actions:empty { display: none; }
+.relay-problem-details {
+  display: contents;
+  font-size: 13px;
+}
+.relay-problem-details:not([open])::details-content { display: none; }
+.relay-problem-details::details-content, .relay-problem-details dl { flex-basis: 100%; min-width: 0; }
+.relay-problem-details summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  cursor: pointer;
+  color: var(--relay-secondary);
+  font-weight: 550;
+  list-style: none;
+}
+.relay-problem-details summary::-webkit-details-marker { display: none; }
+.relay-problem-details summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.relay-problem-details[open] summary::after { transform: rotate(225deg); }
+.relay-problem-details summary:is(:hover, :focus-visible) {
+  color: var(--relay-accent);
+}
+.relay-problem-details dl { margin: 0; user-select: text; border-top: 1px solid var(--relay-border); }
+.relay-problem-details dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: center;
+  padding-block: 6px;
+}
+.relay-problem-details dt { flex: 1 1 100px; }
+.relay-problem-details dd {
+  flex: 3 1 240px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  color: var(--relay-text);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+:is(dialog, .relay-dialog) .relay-problem:not(.relay-problem-floating) {
+  max-width: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+}
+@media (max-width: 600px) {
+  .relay-problem { padding: 16px; gap: 8px 16px; }
+  .relay-problem :is(summary, button) { min-height: 44px; }
+}

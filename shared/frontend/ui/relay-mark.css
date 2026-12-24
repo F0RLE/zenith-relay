@@ -1,0 +1,13 @@
+.relay-mark-mint { display: none; }
+:where([data-theme="dark"]) .relay-mark-ink { display: none; }
+:where([data-theme="dark"]) .relay-mark-mint { display: inline; }
+
+@media (prefers-color-scheme: dark) {
+  :where([data-theme="system"]) .relay-mark-ink { display: none; }
+  :where([data-theme="system"]) .relay-mark-mint { display: inline; }
+}
+
+@media (forced-colors: active) {
+  .relay-mark-ink { display: none; }
+  .relay-mark-mint { display: inline; fill: CanvasText; }
+}

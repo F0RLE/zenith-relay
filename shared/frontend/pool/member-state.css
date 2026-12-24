@@ -1,0 +1,10 @@
+:is(.pool-picker-state, .pool-routing-avatar) {
+  display: grid;
+  background: var(--relay-surface);
+  color: var(--relay-muted);
+}
+:is(.pool-picker-state, .pool-routing-avatar) svg { width: 17px; height: 17px; }
+:is(.pool-picker-state, .pool-routing-avatar)[data-status="ready"] { background: var(--relay-accent-soft); color: var(--relay-accent-hover); }
+:is(.pool-picker-state, .pool-routing-avatar)[data-status="warning"] { background: var(--relay-warning-soft); color: var(--relay-warning); }
+:is(.pool-picker-state, .pool-routing-avatar)[data-status="error"] { background: var(--relay-error-soft); color: var(--relay-error); }
+:is(.pool-picker-state, .pool-routing-avatar)[data-status="info"] { background: var(--relay-info-soft); color: var(--relay-info); }

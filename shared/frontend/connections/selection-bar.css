@@ -1,0 +1,9 @@
+.relay-content:has([data-selection-panel]) {
+  scroll-padding-block-start: var(--selection-padding);
+}
+
+.relay-page [data-selection-panel] {
+  position: sticky;
+  top: var(--selection-top);
+  z-index: 7;
+}

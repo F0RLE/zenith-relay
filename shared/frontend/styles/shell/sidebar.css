@@ -1,0 +1,200 @@
+.relay-shell {
+  --sidebar-expanded-width: 232px;
+  --sidebar-width: var(--sidebar-expanded-width);
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(56px, calc(var(--sidebar-width) + var(--sidebar-drag-offset, 0px)), var(--sidebar-expanded-width)) minmax(0, 1fr);
+  background: var(--relay-bg);
+}
+
+.relay-shell.sidebar-collapsed {
+  --sidebar-width: 56px;
+}
+
+.relay-sidebar {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid color-mix(in srgb, var(--relay-border) 65%, transparent);
+  background: var(--relay-sidebar);
+}
+
+/* Keep the mark inside the sidebar; the Hosted child view can cover the other side. */
+.sidebar-grip {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: -16px;
+  z-index: 1;
+  inline-size: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--relay-muted);
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.sidebar-grip::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 1px;
+  top: 50%;
+  inline-size: 7px;
+  block-size: 20px;
+  transform: translateY(-50%);
+  box-sizing: border-box;
+  border-inline: 2px solid currentColor;
+  border-radius: 2px;
+}
+
+.sidebar-grip:focus-visible::before {
+  outline: 1px solid currentColor;
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-grip:not(:active, :focus-visible)::before { opacity: 0; }
+  .sidebar-grip:hover:not(:active, :focus-visible)::before {
+    opacity: 1;
+    /* A hover dwell, not an animation; keep it in reduced motion too. */
+    transition: opacity 0s 280ms !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .sidebar-grip::before { forced-color-adjust: none; border-color: ButtonText; }
+  .sidebar-grip:focus-visible::before { outline-color: Highlight; }
+}
+
+.mode-picker-trigger,
+.mode-menu button,
+.sidebar-link,
+.sidebar-update {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--relay-text);
+  text-align: start;
+  cursor: pointer;
+}
+
+.mode-picker-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.mode-menu button {
+  gap: 7px;
+}
+
+.mode-menu {
+  position: absolute;
+  z-index: 40;
+  top: calc(50% + 24px);
+  inset-inline: var(--sidebar-inset);
+  padding: var(--relay-popover-padding);
+  max-height: min(360px, calc(100dvh - 132px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mode-menu button span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mode-menu button[aria-checked="true"] {
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+  font-weight: 650;
+}
+
+.mode-menu .mode-check {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+}
+
+.sidebar-navigation {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 12px 12px;
+}
+
+.sidebar-nav-group,
+.sidebar-nav-utilities,
+.sidebar-bottom-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sidebar-link > span {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-sidebar svg,
+.relay-button svg,
+.relay-icon-button svg,
+.relay-status svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.sidebar-bottom {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin-top: auto;
+}
+
+.sidebar-feedback,
+.sidebar-update-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 var(--sidebar-inset) 8px;
+}
+
+.sidebar-update {
+  min-height: 36px;
+  padding-inline: 10px;
+  gap: 12px;
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.sidebar-update > span {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

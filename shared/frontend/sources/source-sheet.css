@@ -1,0 +1,124 @@
+/* The editor rail and its panel stay put; only the active section scrolls. */
+.source-sheet {
+  --sheet-inset: 20px;
+  --sheet-rail: 146px;
+}
+.source-sheet .source-sheet-workspace {
+  display: grid;
+  grid-template-columns: var(--sheet-rail) minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.source-sheet .source-sheet-workspace > [role="tablist"] {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  align-self: stretch;
+  gap: 4px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 12px 8px;
+  border: 0;
+  border-radius: 0;
+  background: var(--relay-subtle);
+}
+.source-sheet .source-sheet-workspace > [role="tablist"] > [role="tab"] {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  min-width: 0;
+  height: auto;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--relay-secondary);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+}
+.source-sheet .source-sheet-workspace > [role="tablist"] > [aria-selected="true"] {
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+  font-weight: 600;
+}
+.source-sheet [role="tab"] > svg { flex: none; width: 16px; height: 16px; }
+.source-sheet .source-sheet-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px var(--sheet-inset);
+}
+.source-sheet .source-sheet-workspace:has(> [aria-orientation="horizontal"]) {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.source-sheet .source-sheet-workspace > [aria-orientation="horizontal"] {
+  flex-direction: row;
+  flex-wrap: wrap;
+  margin: 12px var(--sheet-inset) 0;
+  padding: 3px;
+  border-radius: 10px;
+}
+.source-sheet .source-sheet-workspace > [aria-orientation="horizontal"] > [role="tab"] {
+  flex: 1 0 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  justify-content: center;
+  padding-inline: 4px;
+}
+.source-sheet [aria-orientation="horizontal"] > [role="tab"] > svg { display: none; }
+.source-sheet [role="tab"]:focus-visible {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: -2px;
+}
+.source-generation-head, .source-generation-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, min(52%, 196px));
+  align-items: center;
+  gap: 12px;
+}
+.source-generation-head { padding-block-end: 10px; color: var(--relay-secondary); font-size: 12px; }
+.source-generation-head > :last-child { padding-inline-start: 10px; }
+.source-generation-list { margin: 0; padding: 0; list-style: none; }
+.source-generation-list > li { min-height: 54px; padding-block: 6px; border-block-start: 1px solid var(--relay-border); }
+.source-generation-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.source-generation-group strong { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.source-generation-count { color: var(--relay-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.source-generation-warning { display: inline-flex; align-items: center; color: var(--relay-warning); }
+.source-generation-warning svg { width: 16px; height: 16px; }
+.source-generation-picker { min-width: 0; }
+.source-sheet .source-generation-picker :is(.relay-option-trigger, .option-trigger) {
+  min-width: 0;
+  width: 100%;
+  min-height: 38px;
+  padding-inline: 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--relay-subtle);
+}
+.source-generation-list [data-manual="true"] .source-generation-picker :is(.relay-option-trigger, .option-trigger) {
+  color: var(--relay-accent-hover);
+  background: var(--relay-accent-soft);
+}
+.source-sheet .source-generation-picker :is(.relay-option-trigger, .option-trigger):is(:hover, [aria-expanded="true"]):not(:disabled) {
+  background: var(--relay-field-focus-background, var(--relay-accent-soft));
+}
+.source-sheet-empty { display: grid; place-content: center; justify-items: center; gap: 8px; min-height: 140px; margin: 0; color: var(--relay-secondary); font-size: 13px; }
+.source-sheet-empty svg { width: 22px; height: 22px; }
+@media (max-width: 680px), (pointer: coarse) {
+  .source-sheet { --sheet-inset: 16px; }
+  .source-sheet .source-sheet-workspace > [role="tablist"] > [role="tab"],
+  .source-sheet .source-generation-picker :is(.relay-option-trigger, .option-trigger) { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .source-sheet .source-sheet-workspace > [role="tablist"] > [aria-selected="true"] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}

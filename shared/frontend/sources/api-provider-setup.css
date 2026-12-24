@@ -1,0 +1,99 @@
+.api-provider-setup {
+  display: grid;
+  grid-template-columns: minmax(230px, .86fr) minmax(0, 1.2fr);
+  gap: 20px;
+  min-width: 0;
+}
+.api-provider-picker,
+.api-provider-configuration {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+}
+.api-provider-picker { gap: 16px; }
+.api-provider-configuration {
+  gap: 12px;
+  padding-inline-start: 20px;
+  border-inline-start: 1px solid var(--relay-border);
+}
+.api-provider-setup h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.api-provider-picker h3 { color: var(--relay-muted); }
+.api-provider-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+.api-provider-options button {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--relay-secondary);
+  text-align: start;
+  cursor: pointer;
+}
+.api-provider-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  font-weight: 600;
+}
+.api-provider-options [aria-checked="true"] {
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+}
+.api-provider-options button:disabled { opacity: .6; cursor: default; }
+.api-provider-identity { display: grid; min-width: 0; gap: 12px; }
+.api-provider-key-field { min-width: 0; }
+.api-provider-key-field .relay-field-label-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+}
+.api-key-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--relay-accent-hover);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.api-key-link svg { flex: none; width: 14px; height: 14px; }
+.api-key-link:is(:hover, :focus-visible) { text-decoration: underline; }
+@media (hover: hover) {
+  .api-provider-options button:not(:disabled, [aria-checked="true"]):hover { background: var(--relay-subtle); }
+}
+@media (max-width: 640px) {
+  .api-provider-setup { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .api-provider-configuration {
+    padding: 16px 0 0;
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--relay-border);
+  }
+}
+@media (min-width: 401px) and (max-width: 640px) {
+  .api-provider-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .api-provider-options button { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .api-provider-options [aria-checked="true"] { outline: 1px solid Highlight; outline-offset: -1px; }
+}

@@ -3,7 +3,7 @@ input,
 textarea {
   min-height: 36px;
   border: 1px solid var(--relay-border-strong);
-  border-radius: 6px;
+  border-radius: var(--radius-compact);
   background: var(--relay-surface);
   color: var(--relay-text);
   padding: 6px 10px;
@@ -41,7 +41,7 @@ input[type="checkbox"] {
 input[type="checkbox"]::before {
   width: 10px;
   height: 8px;
-  background: #ffffff;
+  background: light-dark(#fff, var(--relay-bg));
   clip-path: polygon(14% 44%, 0 59%, 40% 100%, 100% 20%, 84% 6%, 39% 70%);
   content: "";
   transform: scale(0);
@@ -71,7 +71,7 @@ input[type="checkbox"]:checked::before {
   border-radius: var(--relay-popover-item-radius);
   font-size: 12px;
   line-height: 16px;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 
 .relay-popover-item:focus-visible {
@@ -96,24 +96,6 @@ input[type="checkbox"]:indeterminate::before {
   transform: scale(1);
 }
 
-:root[data-theme="dark"] input[type="checkbox"]:checked::before {
-  background: var(--relay-bg);
-}
-
-:root[data-theme="dark"] input[type="checkbox"]:indeterminate::before {
-  background: var(--relay-bg);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root[data-theme="system"] input[type="checkbox"]:checked::before {
-    background: var(--relay-bg);
-  }
-
-  :root[data-theme="system"] input[type="checkbox"]:indeterminate::before {
-    background: var(--relay-bg);
-  }
-}
-
 input[type="checkbox"]:disabled {
   cursor: not-allowed;
   opacity: 0.5;
@@ -129,6 +111,7 @@ input[type="checkbox"]:disabled {
   padding: 0;
   border-radius: 999px;
   background: var(--relay-border-strong);
+  transition: background-color var(--motion-toggle), border-color var(--motion-toggle);
 }
 
 :root input.relay-switch[type="checkbox"]::before {
@@ -141,7 +124,18 @@ input[type="checkbox"]:disabled {
   background: var(--relay-surface);
   clip-path: none;
   transform: none;
-  transition: transform 140ms ease;
+  transition: transform var(--motion-control) var(--ease-arrive), background-color var(--motion-fast), scale var(--motion-fast);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root input.relay-switch[type="checkbox"]:enabled:active::before {
+    scale: 1.12 .94;
+  }
+
+  input[type="checkbox"]:not(.relay-switch)::before,
+  input[type="radio"]::before {
+    transition: transform var(--motion-fast) var(--ease-arrive);
+  }
 }
 
 :root input.relay-switch[type="checkbox"]:checked {
@@ -149,18 +143,22 @@ input[type="checkbox"]:disabled {
 }
 
 :root input.relay-switch[type="checkbox"]:checked::before {
-  background: #ffffff;
+  background: var(--relay-on-accent);
   transform: translateX(16px);
 }
 
-:root input.relay-switch[type="checkbox"]:focus-visible {
-  outline: none;
+:root input.relay-switch[type="checkbox"]:indeterminate {
+  border-color: var(--relay-border-strong);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  :root input.relay-switch[type="checkbox"]::before {
-    transition: none;
-  }
+:root input.relay-switch[type="checkbox"]:indeterminate::before {
+  background: var(--relay-surface);
+  transform: translateX(8px);
+}
+
+:root input.relay-switch[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: 2px;
 }
 
 input[type="radio"] {
@@ -215,7 +213,6 @@ textarea {
   width: 100%;
   min-height: 150px;
   resize: vertical;
-  font-family: "Cascadia Code", Consolas, monospace;
 }
 
 .search-field input {
@@ -330,12 +327,6 @@ textarea {
 .relay-status-summary span {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.relay-status-summary svg {
-  width: 14px;
-  height: 14px;
-  flex: 0 0 14px;
 }
 
 .relay-status-summary [data-tone="ready"] > svg { color: var(--relay-accent-hover); }

@@ -1,0 +1,39 @@
+.transfer-option { min-inline-size: 0; }
+.transfer-option label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 36px;
+  color: var(--relay-text);
+  font-size: 13px;
+  transition: color var(--motion-fast);
+}
+.transfer-option label:has(input:enabled) { cursor: pointer; }
+.transfer-option label > span { overflow-wrap: anywhere; }
+.transfer-reveal {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+  transition: block-size var(--motion-control) var(--ease-arrive), opacity var(--motion-fast), display var(--motion-control) allow-discrete;
+}
+.transfer-reveal[hidden] { block-size: 0; opacity: 0; }
+@starting-style {
+  .transfer-reveal { block-size: 0; opacity: 0; }
+}
+.transfer-option small {
+  display: block;
+  padding-inline-start: 24px;
+  color: var(--relay-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.transfer-option-hint { padding-block-end: 6px; line-height: 1.45; }
+@media (hover: hover) {
+  .transfer-option label:has(input:enabled):hover { color: var(--relay-accent-hover); }
+}
+@media (max-width: 520px) {
+  .account-export-settings .transfer-option label { min-block-size: 44px; }
+}
+@media (pointer: coarse) {
+  .transfer-option label { min-block-size: 44px; }
+}

@@ -1,0 +1,40 @@
+/* Anchors and dialog footers are measured while opening. Keep their boxes final
+   from the first frame, and never defer focus or dismissal. */
+@media (prefers-reduced-motion: no-preference) {
+  .relay-modal-backdrop,
+  .hosted-app dialog.request-dialog[open]::backdrop,
+  .hosted-app .drawer-backdrop {
+    animation: relay-shade-in var(--motion-control) ease-out;
+  }
+
+  .relay-modal-backdrop > .relay-dialog,
+  .hosted-app dialog.request-dialog[open] {
+    animation: relay-surface-in var(--motion-arrive) var(--ease-arrive);
+  }
+
+  .relay-popover-panel:not([data-positioned="false"]),
+  .hosted-app .notification-panel {
+    animation: relay-surface-in var(--motion-fast) var(--ease-arrive);
+  }
+
+  .relay-tabs button {
+    transition: background-color var(--motion-control) var(--ease-arrive), color var(--motion-fast);
+  }
+
+  /* Keep hit boxes and the rotation of busy icons independent of press feedback. */
+  :where(.relay-button, .relay-icon-button, .hosted-app .button, .hosted-app .icon-button) > svg {
+    transition: scale var(--motion-toggle) var(--ease-arrive);
+  }
+  :where(.relay-button, .relay-icon-button, .hosted-app .button, .hosted-app .icon-button):enabled:active:not([aria-disabled="true"], [aria-busy="true"]) > svg {
+    scale: .86;
+    transition-duration: 60ms;
+  }
+}
+
+@keyframes relay-shade-in {
+  from { background-color: transparent; }
+}
+
+@keyframes relay-surface-in {
+  from { opacity: 0; }
+}

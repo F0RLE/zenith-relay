@@ -1,0 +1,70 @@
+.proxy-address {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) auto;
+  justify-content: start;
+  container-type: inline-size;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.proxy-address-host { overflow: hidden; text-overflow: ellipsis; }
+.proxy-address:not([data-inline]) :is(.proxy-address-host, .proxy-address-port) {
+  font-size: clamp(11px, 9cqi, 13px);
+}
+
+/* With no custom name, the address is the title and the transport is its metadata. */
+.proxy-address:not([data-inline]) .proxy-address-scheme {
+  grid-area: 2 / 1 / 3 / -1;
+  margin-block-start: var(--connection-card-identity-gap);
+  color: var(--relay-muted);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+.proxy-address:not([data-inline]) .proxy-address-scheme > span { display: none; }
+.proxy-address[data-inline] { grid-template-columns: auto minmax(0, max-content) auto; }
+
+.proxy-card-details {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(48px, auto));
+}
+
+.proxy-card-location, .proxy-card-latency, .proxy-speed-value, .proxy-card-accounts {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 12px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.proxy-card-location { color: var(--relay-secondary); font-size: 11px; }
+.proxy-card-latency, .proxy-speed-value { color: var(--relay-muted); font-variant-numeric: tabular-nums; }
+.proxy-card-latency { white-space: nowrap; }
+.proxy-speed-value { overflow-wrap: anywhere; }
+.proxy-speed-value, .proxy-card-accounts { border-block-start: 1px solid var(--relay-border); }
+.proxy-card-latency, .proxy-card-accounts { border-inline-start: 1px solid var(--relay-border); }
+.proxy-card-accounts { gap: 5px; color: var(--relay-secondary); font-variant-numeric: tabular-nums; }
+.proxy-card-accounts > svg { width: 14px; height: 14px; flex: none; }
+
+.proxy-card-uses {
+  min-width: 0;
+  min-height: 28px;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-block-start: 1px solid var(--relay-border);
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+.proxy-card-uses > span { display: inline-flex; align-items: center; gap: 4px; }
+.proxy-card-uses svg { width: 13px; height: 13px; flex: none; }

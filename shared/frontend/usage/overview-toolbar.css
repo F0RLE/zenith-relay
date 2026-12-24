@@ -1,0 +1,96 @@
+.overview-filters,
+.overview-period {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.overview-filters { flex-wrap: wrap; gap: 8px 12px; }
+.overview-period { gap: 8px; }
+
+.overview-filters > :is(.option-menu, .relay-option-menu) {
+  inline-size: var(--overview-filter-width, 192px);
+  min-inline-size: 0;
+  min-block-size: var(--overview-control-size, 36px);
+  align-content: center;
+}
+
+.overview-filters :is(.option-trigger, .relay-option-trigger) {
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: none;
+  padding-inline: var(--control-chevron-inset, 12px);
+  border-color: var(--relay-border);
+  border-radius: var(--radius-control);
+  box-shadow: none;
+  font-size: 13px;
+}
+
+.overview-filters .overview-period .relay-tabs {
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 4px;
+  block-size: auto;
+  min-inline-size: 0;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+}
+
+.overview-filters .overview-period .relay-tabs button {
+  block-size: auto;
+  min-block-size: var(--overview-control-size, 36px);
+  padding: 4px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--relay-secondary);
+  font-size: 13px;
+  font-weight: 550;
+  box-shadow: none;
+}
+
+.overview-filters .overview-period .relay-tabs button.active {
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent);
+}
+
+.overview-filters .overview-period .relay-tabs button:focus-visible {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: -2px;
+}
+
+.overview-period button[aria-disabled="true"] { opacity: .55; cursor: default; }
+
+@media (hover: hover) and (pointer: fine) {
+  .overview-filters .overview-period .relay-tabs button:hover:not(.active, [aria-disabled="true"]) {
+    background: var(--relay-subtle);
+    color: var(--relay-text);
+  }
+}
+
+@container (max-width: 900px) {
+  .overview-filters .overview-period .relay-tabs button { padding-inline: 8px; }
+}
+
+@container (max-width: 510px) {
+  .overview-period { flex: 1 0 100%; }
+
+  .overview-filters .overview-period .relay-tabs {
+    display: grid;
+    flex: 1;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
+
+  .overview-filters .overview-period .relay-tabs button {
+    padding: 4px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.25;
+  }
+}
+
+@container (max-width: 330px) {
+  .overview-filters .overview-period .relay-tabs:has(> :nth-child(4)) button { font-size: 12px; }
+}

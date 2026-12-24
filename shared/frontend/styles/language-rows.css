@@ -1,0 +1,5 @@
+.relay-language-rows {
+  max-block-size: min(var(--option-available-height, 100dvh), calc(5 * var(--language-row-height) + var(--language-list-insets, 0px)));
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}

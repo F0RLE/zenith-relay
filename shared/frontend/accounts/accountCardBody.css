@@ -1,0 +1,25 @@
+[data-token-state="retry"] .relay-icon { opacity: .6; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-token-state="renewing"] .relay-icon { animation: account-token-renewal 1s ease-in-out infinite alternate; }
+  @keyframes account-token-renewal { to { opacity: .4; } }
+}
+
+dl > div:has(.account-cost-entry) { position: relative; }
+dd button.account-cost-entry {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+dd .account-cost-entry::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+dd .account-cost-entry:is(:hover, :focus-visible)::after {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}

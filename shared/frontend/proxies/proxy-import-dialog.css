@@ -1,0 +1,136 @@
+.relay-dialog.proxy-import-dialog,
+.hosted-app .request-dialog.proxy-import-dialog {
+  --sheet-inset: 20px;
+  inline-size: min(560px, 100%);
+  border-radius: 16px;
+}
+.hosted-app .request-dialog.proxy-import-dialog {
+  inline-size: min(560px, calc(100% - 24px));
+  max-block-size: calc(100dvh - 24px);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+.hosted-app .proxy-import-dialog[open] { display: grid; }
+.hosted-app .proxy-import-dialog > .dialog-header {
+  position: static;
+  min-block-size: 64px;
+  padding: 14px var(--sheet-inset);
+}
+.hosted-app .proxy-import-dialog > .dialog-header h2 {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.hosted-app .proxy-import-dialog > .dialog-header .icon-button {
+  inline-size: 32px;
+  block-size: 32px;
+  min-block-size: 32px;
+  flex: none;
+}
+:is(.relay-dialog, .request-dialog).proxy-import-dialog > :is(.relay-dialog-body, .dialog-body) {
+  display: block;
+  min-block-size: 0;
+  padding: 16px var(--sheet-inset);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: auto;
+}
+.proxy-import-dialog > :is(footer, .dialog-footer) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  min-block-size: 62px;
+  gap: 8px;
+  padding: 10px var(--sheet-inset);
+  border-block-start: 1px solid var(--relay-border);
+}
+.proxy-import-dialog > :is(footer, .dialog-footer) > .relay-button {
+  min-block-size: 40px;
+  padding: 8px 13px;
+  border-color: transparent;
+  border-radius: 9px;
+  line-height: 18px;
+  box-shadow: none;
+}
+.proxy-import-dialog > :is(footer, .dialog-footer) > .secondary:not(:hover) {
+  background: var(--relay-subtle);
+}
+.proxy-import-dialog > :is(footer, .dialog-footer) > .proxy-import-submit:disabled {
+  background: var(--relay-border);
+  color: var(--relay-secondary);
+  opacity: 1;
+}
+.proxy-import-submit svg, .proxy-import-summary svg {
+  inline-size: 16px;
+  block-size: 16px;
+  flex: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .proxy-import-submit[aria-busy="true"] svg { animation: proxy-import-spin 1s linear infinite; }
+}
+@keyframes proxy-import-spin { to { transform: rotate(1turn); } }
+
+.proxy-import-content, .proxy-import-field { display: grid; min-inline-size: 0; }
+.proxy-import-content { gap: 8px; }
+.proxy-import-field { gap: 5px; }
+.proxy-import-field > label { color: var(--relay-secondary); font-size: 12px; line-height: 16px; }
+.proxy-import-input { position: relative; min-inline-size: 0; }
+.proxy-import-dialog .proxy-import-input > textarea {
+  display: block;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 42px;
+  padding: 10px 46px 10px 12px;
+  border: 0;
+  border-radius: 9px;
+  color: var(--relay-text);
+  background: var(--relay-dialog-field-background, var(--relay-subtle));
+  font: 13px/1.5 var(--relay-mono);
+  resize: vertical;
+}
+.proxy-import-dialog .proxy-import-input > textarea:focus {
+  background: var(--relay-field-focus-background, color-mix(in srgb, var(--relay-border) 18%, var(--relay-subtle)));
+}
+.proxy-import-input > textarea::placeholder { color: var(--relay-muted); opacity: 1; }
+.proxy-import-input > textarea.proxy-import-masked { -webkit-text-security: disc; }
+.proxy-import-dialog .proxy-import-input > textarea:focus-visible,
+.proxy-import-dialog .proxy-import-input > textarea[aria-invalid="true"] {
+  outline: 1px solid var(--relay-border-strong);
+  outline-offset: -1px;
+}
+.proxy-import-dialog .proxy-import-input > textarea[aria-invalid="true"] { outline-color: var(--relay-error); }
+.proxy-import-dialog .proxy-import-input > .proxy-import-reveal {
+  position: absolute;
+  inset: 6px 6px auto auto;
+  display: grid;
+  place-items: center;
+  inline-size: 34px;
+  block-size: 34px;
+  min-block-size: 34px;
+  padding: 0;
+  border: 0;
+  color: var(--relay-secondary);
+  background: transparent;
+}
+.proxy-import-dialog .proxy-import-input > .proxy-import-reveal:is(:hover, :focus-visible) { color: var(--relay-text); background: transparent; }
+.proxy-import-dialog > :is(header, footer) > button:focus-visible,
+.proxy-import-dialog .proxy-import-input > .proxy-import-reveal:focus-visible {
+  outline: 1px solid var(--relay-accent);
+  outline-offset: -2px;
+}
+.proxy-import-reveal svg { inline-size: 16px; block-size: 16px; }
+.proxy-import-summary, .proxy-import-error { margin: 0; font-size: 13px; line-height: 1.5; }
+.proxy-import-summary { display: flex; align-items: center; gap: 8px; color: var(--relay-accent-hover); }
+.proxy-import-error { color: var(--relay-error); overflow-wrap: anywhere; }
+
+@media (max-width: 680px) {
+  .relay-dialog.proxy-import-dialog, .hosted-app .request-dialog.proxy-import-dialog { --sheet-inset: 16px; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .proxy-import-dialog > :is(footer, .dialog-footer) > .relay-button { flex: 1 1 auto; min-block-size: 44px; }
+  .relay-dialog.proxy-import-dialog > header > .relay-icon-button,
+  .hosted-app .proxy-import-dialog > .dialog-header .icon-button,
+  .proxy-import-dialog .proxy-import-input > .proxy-import-reveal { inline-size: 44px; block-size: 44px; min-block-size: 44px; }
+  .proxy-import-dialog .proxy-import-input > textarea { padding-inline-end: 56px; }
+}
