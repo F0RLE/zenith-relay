@@ -1,6 +1,6 @@
 use super::super::{
-    AdapterError, AdapterResult, Message, OutputFormat, Reasoning, Request, Role, ToolChoice,
-    checked, optional_u64, required_text,
+    AdapterError, AdapterResult, Message, OutputFormat, Reasoning, ReasoningDisplay, Request, Role,
+    ToolChoice, checked, optional_bool, optional_u64, required_text,
 };
 use crate::WireApi;
 use serde_json::Value;
@@ -75,6 +75,7 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
                 "responseMimeType",
                 "responseSchema",
                 "responseJsonSchema",
+                "responseFormat",
                 "thinkingConfig",
                 "candidateCount",
             ],
@@ -90,47 +91,26 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
             "topP",
             "stopSequences",
         )?;
-        let response_schema = super::content::schema_field(
-            generation_config,
-            "responseJsonSchema",
-            "responseSchema",
-        )?;
-        let mime = generation_config
-            .get("responseMimeType")
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                value.as_str().ok_or_else(|| {
-                    AdapterError::invalid_request()
-                        .with_parameter("generationConfig.responseMimeType")
-                })
-            })
-            .transpose()?;
-        if response_schema.is_some() && mime != Some("application/json") {
-            return Err(
-                AdapterError::invalid_request().with_parameter("generationConfig.responseMimeType")
-            );
-        }
-        if let Some(mime) = mime {
-            decoded_request.output_format = match mime {
-                "text/plain" => None,
-                "application/json" => {
-                    Some(response_schema.map_or(OutputFormat::JsonObject, |schema| {
-                        OutputFormat::JsonSchema {
-                            name: "response".into(),
-                            description: None,
-                            schema,
-                            strict: None,
-                        }
-                    }))
-                }
-                _ => return Err(AdapterError::parameter_unsupported()),
-            };
-        }
+        decoded_request.output_format = output_format(generation_config)?;
         if let Some(thinking) = generation_config
             .get("thinkingConfig")
             .filter(|thinking| !thinking.is_null())
         {
-            checked(thinking, &["thinkingLevel", "thinkingBudget"])?;
+            checked(
+                thinking,
+                &["thinkingLevel", "thinkingBudget", "includeThoughts"],
+            )?;
+            decoded_request.reasoning_display = optional_bool(thinking, "includeThoughts")
+                .map_err(|error| {
+                    error.with_parameter("generationConfig.thinkingConfig.includeThoughts")
+                })?
+                .map(|include| {
+                    if include {
+                        ReasoningDisplay::Summarized
+                    } else {
+                        ReasoningDisplay::Omitted
+                    }
+                });
             let budget = thinking
                 .get("thinkingBudget")
                 .filter(|value| !value.is_null());
@@ -159,6 +139,66 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
         }
     }
     Ok(decoded_request)
+}
+
+fn output_format(config: &Value) -> AdapterResult<Option<OutputFormat>> {
+    let mut mime_path = "generationConfig.responseMimeType";
+    let (mime, schema) = if let Some(format) = config.get("responseFormat").filter(|v| !v.is_null())
+    {
+        let path = "generationConfig.responseFormat";
+        if ["responseMimeType", "responseJsonSchema", "responseSchema"]
+            .into_iter()
+            .any(|key| config.get(key).is_some_and(|v| !v.is_null()))
+        {
+            return Err(AdapterError::invalid_request().with_parameter(path));
+        }
+        checked(format, &["text"]).map_err(|err| err.with_parameter(path))?;
+        let Some(text) = format.get("text").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        checked(text, &["mimeType", "schema"])
+            .map_err(|err| err.with_parameter("generationConfig.responseFormat.text"))?;
+        mime_path = "generationConfig.responseFormat.text.mimeType";
+        let mime = match text.get("mimeType").filter(|v| !v.is_null()) {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some("MIME_TYPE_UNSPECIFIED") => None,
+                Some("TEXT_PLAIN") => Some("text/plain"),
+                Some("APPLICATION_JSON") => Some("application/json"),
+                _ => return Err(AdapterError::invalid_request().with_parameter(mime_path)),
+            },
+        };
+        let schema = text.get("schema").filter(|v| !v.is_null());
+        if schema.is_some_and(|value| !value.is_object()) {
+            return Err(AdapterError::invalid_request()
+                .with_parameter("generationConfig.responseFormat.text.schema"));
+        }
+        (mime, schema.cloned())
+    } else {
+        let mime = config
+            .get("responseMimeType")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| AdapterError::invalid_request().with_parameter(mime_path))
+            })
+            .transpose()?;
+        let schema = super::content::schema_field(config, "responseJsonSchema", "responseSchema")?;
+        (mime, schema)
+    };
+    match (mime, schema) {
+        (Some("application/json"), Some(schema)) => Ok(Some(OutputFormat::JsonSchema {
+            name: "response".into(),
+            description: None,
+            schema,
+            strict: None,
+        })),
+        (Some("application/json"), None) => Ok(Some(OutputFormat::JsonObject)),
+        (None | Some("text/plain"), None) => Ok(None),
+        (_, Some(_)) => Err(AdapterError::invalid_request().with_parameter(mime_path)),
+        _ => Err(AdapterError::parameter_unsupported_for(mime_path)),
+    }
 }
 
 fn tool_choice(request_body: &Value) -> AdapterResult<Option<ToolChoice>> {

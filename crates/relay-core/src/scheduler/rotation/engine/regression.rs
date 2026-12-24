@@ -8,17 +8,13 @@ fn account_health_failures_remain_isolated_by_model_and_protocol_route() {
     let mut engine = engine(&["b"]);
     engine.upsert(candidate).unwrap();
     fail(&mut engine, "a", 1, 0);
-    assert!(
-        engine
-            .health
-            .contains_key(&("a".into(), "responses:text".into()))
-    );
+    assert!(engine.health.get("a", "responses:text").is_some());
     for (id, route, model) in [
         ("a", "messages:text", "text-model"),
         ("a", "responses:other", "other-model"),
         ("b", "responses:text", "text-model"),
     ] {
-        assert!(!engine.health.contains_key(&(id.into(), route.into())));
+        assert!(engine.health.get(id, route).is_none());
         let request = RotationRequest::new(RequestId(2), route, model).with_owner(id);
         assert!(matches!(
             engine.candidate_availability(&request, id, 0),
@@ -62,7 +58,11 @@ fn cancelling_one_dispatched_lease_never_releases_or_penalizes_a_live_peer() {
         .unwrap();
     assert_eq!(engine.active_leases(), 0);
     assert_eq!(
-        engine.health[&("a".into(), "responses:text".into())].failure_score_milli,
+        engine
+            .health
+            .get("a", "responses:text")
+            .unwrap()
+            .failure_score_milli,
         0
     );
 }
@@ -207,6 +207,44 @@ fn moving_alias_recomputes_the_previous_physical_limit() {
 }
 
 #[test]
+fn replacement_registration_does_not_inherit_the_previous_members_cooldown_or_lease() {
+    let mut engine = engine(&[]);
+    let original = member("route").with_capacity("physical-a", 3);
+    engine.upsert(original.clone()).unwrap();
+    let pending = engine.reserve(&request(1), 100).unwrap();
+    let sent = engine.reserve(&request(2), 100).unwrap();
+    let mut sent_budget = RequestBudget::default_for(sent.request_id);
+    engine
+        .begin_dispatch_at(sent.lease_id, &mut sent_budget, 100)
+        .unwrap();
+    fail(&mut engine, "route", 3, 100);
+    assert!(engine.select(&request(4), 100).is_none());
+
+    engine
+        .upsert(member("route").with_capacity("physical-b", 1))
+        .unwrap();
+    let replacement = engine
+        .reserve(&request(4), 100)
+        .expect("distinct physical member");
+    assert_eq!(engine.in_flight("route"), 1);
+    assert!(engine.release_unstarted(replacement.lease_id));
+    engine.upsert(original).unwrap();
+    let mut pending_budget = RequestBudget::default_for(pending.request_id);
+    assert_eq!(
+        engine.begin_dispatch_at(pending.lease_id, &mut pending_budget, 100),
+        Err(DispatchStartError::CandidateChanged)
+    );
+    assert_eq!(pending_budget.dispatches(), 0);
+    assert!(engine.release_unstarted(pending.lease_id));
+    let current = engine.reserve(&request(5), 100).unwrap();
+    let late = engine.cancel(sent.lease_id, &sent_budget, 100).unwrap();
+    assert!(!late.observation_current);
+    assert_eq!(engine.in_flight("route"), 1);
+    assert_eq!(engine.capacity_in_flight("physical-a"), 1);
+    assert!(engine.release_unstarted(current.lease_id));
+}
+
+#[test]
 fn begin_dispatch_rechecks_removed_disabled_and_replaced_routes() {
     for change in 0..3 {
         let mut engine = engine(&["a"]);
@@ -301,6 +339,89 @@ fn begin_dispatch_rechecks_new_quota_rate_auth_and_circuit_blocks() {
 }
 
 #[test]
+fn dispatch_rechecks_unchanged_rate_deadlines_at_the_current_time() {
+    let not_before_ms = 1_000;
+    for route_only in [false, true] {
+        let mut engine = engine(&["a"]);
+        let request = request(1);
+        let limited = RateState::Limited { not_before_ms };
+        if route_only {
+            engine.sync_candidate_route_rate("a", &request.route_key, limited);
+        } else {
+            engine.set_rate("a", limited);
+        }
+        let lease = engine.reserve(&request, not_before_ms).unwrap();
+        let mut budget = RequestBudget::default_for(lease.request_id);
+
+        let earlier = not_before_ms - 1;
+        assert_eq!(
+            engine.candidate_availability(&request, "a", earlier),
+            CandidateAvailability::WaitUntil {
+                at_ms: not_before_ms,
+                reason: CandidateBlockReason::RateLimited,
+            }
+        );
+        assert_eq!(
+            engine.begin_dispatch_at(lease.lease_id, &mut budget, earlier),
+            Err(DispatchStartError::CandidateChanged)
+        );
+        assert_eq!(budget.dispatches(), 0);
+        assert_eq!(
+            engine.begin_dispatch_at(lease.lease_id, &mut budget, not_before_ms),
+            Ok(AttemptId(1))
+        );
+        engine
+            .cancel(lease.lease_id, &budget, not_before_ms)
+            .unwrap();
+    }
+}
+
+#[test]
+fn model_replacement_clears_only_the_replaced_routes_rate_limit() {
+    let mut member = RotationCandidate::new("a", "changed-route", "old-model");
+    member.add_route("steady-route", "steady-model", RotationOperation::Text);
+    let mut engine = RotationEngine::default();
+    engine.upsert(member.clone()).unwrap();
+    for (route, deadline) in [("changed-route", 1_000), ("steady-route", 2_000)] {
+        engine.sync_candidate_route_rate(
+            "a",
+            route,
+            RateState::Limited {
+                not_before_ms: deadline,
+            },
+        );
+    }
+    member.add_route("changed-route", "new-model", RotationOperation::Text);
+    engine.upsert(member).unwrap();
+    let changed = RotationRequest::new(RequestId(1), "changed-route", "new-model");
+    let steady = RotationRequest::new(RequestId(2), "steady-route", "steady-model");
+    assert_eq!(
+        engine.candidate_availability(&changed, "a", 100),
+        CandidateAvailability::Ready { recovery: false }
+    );
+    assert_eq!(
+        engine.candidate_availability(&steady, "a", 100),
+        CandidateAvailability::WaitUntil {
+            at_ms: 2_000,
+            reason: CandidateBlockReason::RateLimited,
+        }
+    );
+    engine.set_rate(
+        "a",
+        RateState::Limited {
+            not_before_ms: 3_000,
+        },
+    );
+    assert_eq!(
+        engine.candidate_availability(&changed, "a", 100),
+        CandidateAvailability::WaitUntil {
+            at_ms: 3_000,
+            reason: CandidateBlockReason::RateLimited,
+        }
+    );
+}
+
+#[test]
 fn another_routes_rate_change_does_not_revoke_a_reserved_operation() {
     let mut engine = engine(&["a"]);
     let lease = engine.reserve(&request(1), 0).unwrap();
@@ -386,22 +507,20 @@ fn aliases_neither_double_weight_nor_accumulate_absent_debt() {
     for id in 1..=120 {
         let lease = engine.reserve(&request(id), 0).unwrap();
         *counts.entry(lease.candidate_id.clone()).or_insert(0) += 1;
+        let mut budget = RequestBudget::default_for(lease.request_id);
         engine
-            .cancel(
-                lease.lease_id,
-                &RequestBudget::default_for(lease.request_id),
-                0,
-            )
+            .begin_dispatch_at(lease.lease_id, &mut budget, 0)
             .unwrap();
+        engine.cancel(lease.lease_id, &budget, 0).unwrap();
     }
     assert_eq!(
         counts,
         BTreeMap::from([("a".to_owned(), 60), ("b".to_owned(), 60)])
     );
-    assert_eq!(engine.rotation_credit.len(), 2);
+    assert_eq!(engine.credits().count(), 2);
     engine.set_enabled("b", false);
     let lease = engine.reserve(&request(121), 0).unwrap();
-    assert_eq!(engine.rotation_credit.len(), 1);
+    assert_eq!(engine.credits().count(), 1);
     engine
         .cancel(
             lease.lease_id,

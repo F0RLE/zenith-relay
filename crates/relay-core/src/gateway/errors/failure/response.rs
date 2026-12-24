@@ -1,4 +1,4 @@
-use super::super::{normalized_error_text, text_has_any, upstream_error_text};
+use super::super::{RejectionBody, normalized_error_text, text_has_any, upstream_error_text};
 use crate::error_codes;
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -6,7 +6,6 @@ use serde_json::Value;
 pub(crate) fn recoverable_response_affinity_miss(
     status: StatusCode,
     has_previous_response_id: bool,
-    _response_affinity_hit: bool,
     previous_response_not_found: bool,
 ) -> bool {
     has_previous_response_id
@@ -17,75 +16,75 @@ pub(crate) fn recoverable_response_affinity_miss(
         )
 }
 
-pub(crate) fn previous_response_not_found(error_response_body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(error_response_body)
-        .ok()
-        .is_some_and(|error_payload| previous_response_not_found_value(&error_payload))
+#[derive(Clone, Copy, Default)]
+pub(in crate::gateway) struct ResponsesToolRejection {
+    pub(in crate::gateway) links_rejected: bool,
+    pub(in crate::gateway) invalid_output_call_id: bool,
 }
 
-pub(crate) fn previous_response_requires_websocket(error_response_body: &[u8]) -> bool {
-    let Ok(error_payload) = serde_json::from_slice::<Value>(error_response_body) else {
-        return false;
-    };
-    let text = serde_json::to_string(&error_payload)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    text.contains("previous_response_id") && text.contains("websocket")
+impl ResponsesToolRejection {
+    /// Match a provider validation error, never a mention in input, tool output
+    /// or arbitrary diagnostic text. This is not permission to retry.
+    pub(in crate::gateway) fn rejects_clock(payload: &Value) -> bool {
+        let mut errors = ["/error", "/response/error", "/body/error"]
+            .into_iter()
+            .filter_map(|path| payload.pointer(path))
+            .filter(|item| !item.is_null());
+        let Some(error) = errors.next() else {
+            return false;
+        };
+        errors.next().is_none()
+            && (error["type"] == "invalid_request_error"
+                || error["code"] == "invalid_request_error")
+            && error["message"].as_str().is_some_and(|message| {
+                let text = message.trim();
+                text.strip_suffix('.')
+                    .unwrap_or(text)
+                    .eq_ignore_ascii_case("Unsupported tool type: clock")
+            })
+    }
+
+    pub(in crate::gateway::errors) fn from_body(body: &RejectionBody<'_>) -> Self {
+        if let Some(payload) = body.json() {
+            // Buffered refusals check the bounded wire text for missing output.
+            return Self::from_decoded(payload, |_| {
+                responses_tool_call_is_missing_output(body.bytes())
+            });
+        }
+        let text = normalized_error_text(body.bytes());
+        Self {
+            links_rejected: responses_call_id_is_missing_text(&text) || missing_output_text(&text),
+            invalid_output_call_id: false,
+        }
+    }
+
+    pub(in crate::gateway) fn from_event(payload: &Value) -> Self {
+        Self::from_decoded(payload, missing_output_text)
+    }
+
+    fn from_decoded(payload: &Value, missing_output: impl FnOnce(&str) -> bool) -> Self {
+        let text = upstream_error_text(payload);
+        let invalid_output_call_id = text_has_any(
+            &text,
+            &[
+                "invalid call_id for function_call_output",
+                "invalid call id for function_call_output",
+                "invalid_call_id_for_function_call_output",
+                "invalid_function_call_output_call_id",
+            ],
+        );
+        Self {
+            links_rejected: invalid_output_call_id
+                || missing_call_id_code(payload)
+                || responses_call_id_is_missing_text(&text)
+                || missing_output(&text),
+            invalid_output_call_id,
+        }
+    }
 }
 
-pub(crate) fn responses_function_call_output_has_invalid_call_id(
-    error_response_body: &[u8],
-) -> bool {
-    let Ok(error_payload) = serde_json::from_slice::<Value>(error_response_body) else {
-        return false;
-    };
-    responses_function_call_output_has_invalid_call_id_value(&error_payload)
-}
-
-pub(crate) fn responses_function_call_output_has_invalid_call_id_value(
-    error_payload: &Value,
-) -> bool {
-    responses_function_call_output_has_invalid_call_id_text(&upstream_error_text(error_payload))
-}
-
-fn responses_function_call_output_has_invalid_call_id_text(text: &str) -> bool {
-    text_has_any(
-        text,
-        &[
-            "invalid call_id for function_call_output",
-            "invalid call id for function_call_output",
-            "invalid_call_id_for_function_call_output",
-            "invalid_function_call_output_call_id",
-        ],
-    )
-}
-
-pub(crate) fn responses_tool_call_links_rejected(error_response_body: &[u8]) -> bool {
-    responses_call_id_is_missing(error_response_body)
-        || responses_tool_call_is_missing_output(error_response_body)
-        || responses_function_call_output_has_invalid_call_id(error_response_body)
-}
-
-pub(crate) fn responses_tool_call_links_rejected_value(error_payload: &Value) -> bool {
-    let text = upstream_error_text(error_payload);
-    responses_call_id_is_missing_value(error_payload)
-        || responses_tool_call_is_missing_output_message(&text)
-        || responses_function_call_output_has_invalid_call_id_text(&text)
-}
-
-/// Detects the narrow Responses validation failure caused by a historical
-/// tool item that omitted `call_id`. This deliberately does not match generic
-/// invalid-call-id or arbitrary required-field errors: the request repair is
-/// allowed only when the upstream identifies the missing field itself.
-pub(crate) fn responses_call_id_is_missing(error_response_body: &[u8]) -> bool {
-    let Ok(error_payload) = serde_json::from_slice::<Value>(error_response_body) else {
-        return responses_call_id_is_missing_text(&normalized_error_text(error_response_body));
-    };
-    responses_call_id_is_missing_value(&error_payload)
-}
-
-pub(crate) fn responses_call_id_is_missing_value(error_payload: &Value) -> bool {
-    let code = [
+fn missing_call_id_code(error_payload: &Value) -> bool {
+    [
         "/code",
         "/error/code",
         "/body/error/code",
@@ -95,16 +94,19 @@ pub(crate) fn responses_call_id_is_missing_value(error_payload: &Value) -> bool 
     .filter_map(|path| error_payload.pointer(path).and_then(Value::as_str))
     .map(str::trim)
     .any(|code| {
-        matches!(
-            code.to_ascii_lowercase().as_str(),
-            "missing_call_id" | "call_id_required" | "missing_required_call_id"
-        )
-    });
-    code || responses_call_id_is_missing_text(&upstream_error_text(error_payload))
+        [
+            "missing_call_id",
+            "call_id_required",
+            "missing_required_call_id",
+        ]
+        .iter()
+        .any(|expected| code.eq_ignore_ascii_case(expected))
+    })
 }
 
+/// Matches an explicit missing field in normalized error text, not generic
+/// invalid-call-id or arbitrary required-field errors.
 pub(in crate::gateway::errors) fn responses_call_id_is_missing_text(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
     if (!text.contains("call_id") && !text.contains("call id"))
         || text.contains("invalid call_id")
         || text.contains("invalid call id")
@@ -166,12 +168,12 @@ pub(in crate::gateway::errors) fn responses_call_id_is_missing_text(text: &str) 
 /// contains a tool call without its matching output. The caller must still
 /// prove that the request contains such an incomplete call before recovery.
 pub(crate) fn responses_tool_call_is_missing_output(error_response_body: &[u8]) -> bool {
-    responses_tool_call_is_missing_output_message(&normalized_error_text(error_response_body))
+    missing_output_text(&normalized_error_text(error_response_body))
 }
 
-pub(crate) fn responses_tool_call_is_missing_output_message(message: &str) -> bool {
+fn missing_output_text(text: &str) -> bool {
     text_has_any(
-        &message.to_ascii_lowercase(),
+        text,
         &[
             "no tool output found for function call",
             "no tool output found for custom tool call",
@@ -181,8 +183,7 @@ pub(crate) fn responses_tool_call_is_missing_output_message(message: &str) -> bo
     )
 }
 
-/// Recognize the legacy Gateway envelope. Its generic text is not evidence of
-/// a broken route, lost response, or tool-link failure.
+/// Recognize the legacy Gateway invalid-request envelope.
 #[cfg(test)]
 pub(crate) fn zenith_gateway_invalid_request(error_response_body: &[u8]) -> bool {
     let Ok(error_payload) = serde_json::from_slice::<Value>(error_response_body) else {
@@ -208,51 +209,64 @@ pub(crate) fn zenith_gateway_invalid_request_value(error_payload: &Value) -> boo
     .any(|message| message.trim().eq_ignore_ascii_case(MESSAGE))
 }
 
-/// Strict Responses endpoints use a separate `fc_` namespace for
-/// `function_call.id`; the matching `call_id` is unchanged. This is only a
-/// recovery signal. The request repair itself still verifies that it has a
-/// call-prefixed function item before retrying.
-pub(crate) fn responses_function_item_id_requires_fc_prefix(error_response_body: &[u8]) -> bool {
-    let text = normalized_error_text(error_response_body);
-    text.contains("input") && text.contains("expected an id that begins with 'fc'")
+/// Item-ID validation signals, distinct from tool `call_id` rejections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponsesItemId {
+    FunctionCall,
+    CustomToolCall,
+    ToolSearchCall,
+    Message,
 }
 
-/// Strict Responses endpoints use `ctc_` for `custom_tool_call.id`.
-pub(crate) fn responses_custom_tool_item_id_requires_ctc_prefix(
-    error_response_body: &[u8],
-) -> bool {
-    let text = normalized_error_text(error_response_body);
-    text.contains("input")
-        && text.contains(".id")
-        && (text.contains("expected an id that begins with 'ctc'")
-            || text.contains("expected an id that begins with 'ctc_'")
-            || text.contains("expected an id that starts with 'ctc'"))
-}
-
-pub(crate) fn responses_tool_search_item_id_requires_tsc_prefix(body: &[u8]) -> bool {
-    let text = normalized_error_text(body);
-    text.contains("input[")
-        && text.contains(".id")
-        && [
-            "expected an id that begins with 'tsc'",
-            "expected an id that begins with 'tsc_'",
-            "expected an id that starts with 'tsc'",
+impl ResponsesItemId {
+    pub(crate) fn rejected_in(body: &[u8]) -> impl Iterator<Item = Self> {
+        let text = normalized_error_text(body);
+        [
+            Self::FunctionCall,
+            Self::CustomToolCall,
+            Self::ToolSearchCall,
+            Self::Message,
         ]
-        .iter()
-        .any(|expected| text.contains(expected))
-}
+        .into_iter()
+        .filter(move |item| item.is_rejected(&text))
+    }
 
-/// Strict Responses endpoints require server-owned `msg_` item identifiers on
-/// message inputs. This only identifies the precise upstream validation error;
-/// the repair still verifies the foreign `item_` identifier before retrying.
-pub(crate) fn responses_message_item_id_requires_msg_prefix(error_response_body: &[u8]) -> bool {
-    let text = normalized_error_text(error_response_body);
-    text.contains("input[")
-        && text.contains(".id")
-        && text.contains("expected an id that begins with 'msg'")
-        // Some Responses-compatible gateways report stale message items
-        // after context compaction as a missing text part instead.
-        || text.contains("text part msg_") && text.contains(" not found")
+    fn is_rejected(self, text: &str) -> bool {
+        let indexed_input_id = text.contains("input[") && text.contains(".id");
+        match self {
+            Self::FunctionCall => {
+                text.contains("input") && text.contains("expected an id that begins with 'fc'")
+            }
+            Self::CustomToolCall => {
+                text.contains("input")
+                    && text.contains(".id")
+                    && text_has_any(
+                        text,
+                        &[
+                            "expected an id that begins with 'ctc'",
+                            "expected an id that begins with 'ctc_'",
+                            "expected an id that starts with 'ctc'",
+                        ],
+                    )
+            }
+            Self::ToolSearchCall => {
+                indexed_input_id
+                    && text_has_any(
+                        text,
+                        &[
+                            "expected an id that begins with 'tsc'",
+                            "expected an id that begins with 'tsc_'",
+                            "expected an id that starts with 'tsc'",
+                        ],
+                    )
+            }
+            Self::Message => {
+                (indexed_input_id && text.contains("expected an id that begins with 'msg'"))
+                    // Stale message items can also be reported as missing text parts.
+                    || (text.contains("text part msg_") && text.contains(" not found"))
+            }
+        }
+    }
 }
 
 /// A client can deliberately switch models in a Responses conversation.  The

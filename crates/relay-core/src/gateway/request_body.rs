@@ -1,25 +1,156 @@
+use super::buffers::{BufferError, Charge};
 use super::errors::api_error;
 use crate::error_codes;
+use crate::strict_json::{self, ParseError};
 use axum::body::Body;
-use axum::http::{HeaderMap, Response, StatusCode, header::CONTENT_ENCODING};
+use axum::http::{
+    HeaderMap, Response, StatusCode,
+    header::{CONTENT_ENCODING, CONTENT_LENGTH},
+};
+use futures_util::StreamExt;
 use serde_json::{Map, Value};
-use std::{io::Read, sync::LazyLock};
+use std::{
+    io::Read,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout_at};
+
+mod limits;
+use limits::{DESKTOP_JSON, Limits};
+
+pub(super) type JsonInput = (Map<String, Value>, Charge);
 
 const MAX_INLINE_JSON_BYTES: usize = 64 * 1024;
-// Keep CPU-heavy decoding off network workers without filling Tokio's blocking
-// pool with one runnable parser per incoming request. The permit follows the
-// worker even when the caller disconnects.
-static JSON_READ_JOBS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
-    tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from))
+const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const DUPLICATE_JSON_FIELDS: &str = "JSON object fields must be unique";
+// Admit large bodies before buffering them, then retain the same permit through
+// decoding/parsing, including when the caller disconnects during blocking work.
+static JSON_READ_JOBS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    Arc::new(Semaphore::new(
+        std::thread::available_parallelism().map_or(1, usize::from),
+    ))
 });
+
+struct BufferedRequest {
+    bytes: Vec<u8>,
+    charge: Charge,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+#[cfg(test)]
+async fn buffer_request(
+    body: Body,
+    admit_before_read: bool,
+    jobs: &Arc<Semaphore>,
+) -> Result<BufferedRequest, Box<Response<Body>>> {
+    buffer_with_limit(
+        body,
+        admit_before_read,
+        jobs,
+        &DESKTOP_JSON,
+        DESKTOP_JSON.wire,
+    )
+    .await
+}
+
+async fn buffer_with_limit(
+    body: Body,
+    admit_before_read: bool,
+    jobs: &Arc<Semaphore>,
+    limits: &Limits,
+    limit: usize,
+) -> Result<BufferedRequest, Box<Response<Body>>> {
+    let acquire = || async {
+        Arc::clone(jobs)
+            .acquire_owned()
+            .await
+            .map_err(|_| BufferError::Unavailable.rejection())
+    };
+    let mut permit = if admit_before_read {
+        Some(acquire().await?)
+    } else {
+        None
+    };
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    let mut charge = limits.pool.charge();
+    let mut read_deadline = Instant::now() + REQUEST_BODY_IDLE_TIMEOUT;
+    while let Some(chunk) = timeout_at(read_deadline, stream.next())
+        .await
+        .map_err(|_| Box::new(body_read_timeout()))?
+    {
+        let chunk = chunk.map_err(|_| Box::new(unread_body()))?;
+        if chunk.is_empty() {
+            // Empty frames are not upload progress. Check explicitly because
+            // timeout_at accepts an immediately ready future after its deadline.
+            if Instant::now() >= read_deadline {
+                return Err(Box::new(body_read_timeout()));
+            }
+            tokio::task::yield_now().await;
+            continue;
+        }
+        let next = bytes.len().saturating_add(chunk.len());
+        if next > limit {
+            return Err(BufferError::TooLarge.rejection());
+        }
+        if permit.is_none() && next > MAX_INLINE_JSON_BYTES {
+            // Unknown/chunked lengths use a small prefix. Do not continue
+            // polling or copying the large body while its worker is occupied.
+            let mut crossing = limits.pool.charge();
+            crossing
+                .resize(chunk.len())
+                .map_err(BufferError::rejection)?;
+            permit = Some(acquire().await?);
+        }
+        charge
+            .append(&mut bytes, &chunk, limit)
+            .map_err(BufferError::rejection)?;
+        // Waiting for our own admission is not client idleness. Start a fresh
+        // read deadline after admission and actual bytes, never for parsing.
+        read_deadline = Instant::now() + REQUEST_BODY_IDLE_TIMEOUT;
+    }
+    Ok(BufferedRequest {
+        bytes,
+        charge,
+        permit,
+    })
+}
 
 /// Upper-biased envelope accounting without serializing another copy. Include
 /// parsed container allocations, repair/bridge copies and fixed request state;
 /// compressed length alone would severely undercharge arrays and uploads.
 pub(super) fn retained_request_bytes(request_json: &Value) -> usize {
-    retained_value_bytes(request_json)
-        .saturating_mul(3)
-        .saturating_add(16 * 1024)
+    request_working_set_bytes(retained_value_bytes(request_json))
+}
+
+/// Share one bounded size walk between queue accounting and scheduling. The
+/// output limit is an upper-bound hint, never token or settlement evidence.
+pub(super) fn account_for_work(
+    budget: &mut crate::scheduler::rotation::SharedRequestBudget,
+    body: &Value,
+) {
+    let input = retained_value_bytes(body);
+    budget.retain_input_bytes(request_working_set_bytes(input));
+    let output = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
+        .iter()
+        .find_map(|field| body.get(*field).and_then(Value::as_u64))
+        .or_else(|| {
+            body.get("generationConfig")?
+                .get("maxOutputTokens")?
+                .as_u64()
+        })
+        .unwrap_or_default();
+    budget.work = crate::scheduler::rotation::WorkEstimate::new(
+        input,
+        u32::try_from(output).unwrap_or(u32::MAX),
+    );
+}
+
+/// Reserve for retained input, temporary copies, and fixed request state.
+pub(super) fn request_working_set_bytes(input_bytes: usize) -> usize {
+    input_bytes.saturating_mul(3).saturating_add(16 * 1024)
 }
 
 pub(super) fn retained_object_bytes(request_fields: &Map<String, Value>) -> usize {
@@ -53,33 +184,51 @@ fn retained_value_bytes(json_value: &Value) -> usize {
 #[derive(Debug, PartialEq)]
 enum ReadError {
     InvalidEncoding,
-    InvalidJson,
+    Json(ParseError),
+    Buffer(BufferError),
 }
 
-fn decode(encoded_body: &[u8], encoding: &str) -> Result<Vec<u8>, ReadError> {
-    let mut reader: Box<dyn Read + '_> = match encoding {
-        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(encoded_body)),
-        "zstd" => {
-            let mut decoder = zstd::stream::read::Decoder::new(encoded_body)
-                .map_err(|_| ReadError::InvalidEncoding)?;
-            decoder
-                .window_log_max(26)
-                .map_err(|_| ReadError::InvalidEncoding)?;
-            Box::new(decoder)
-        }
-        _ => return Err(ReadError::InvalidEncoding),
-    };
-    let mut decoded_request_body = Vec::new();
-    reader
-        .read_to_end(&mut decoded_request_body)
-        .map_err(|_| ReadError::InvalidEncoding)?;
-    Ok(decoded_request_body)
+impl From<BufferError> for ReadError {
+    fn from(error: BufferError) -> Self {
+        Self::Buffer(error)
+    }
 }
 
 pub(super) async fn read_json_object(
     headers: &HeaderMap,
     request_body: Body,
-) -> Result<Map<String, Value>, Box<Response<Body>>> {
+) -> Result<JsonInput, Box<Response<Body>>> {
+    read_with_limits(
+        headers,
+        request_body,
+        false,
+        DESKTOP_JSON.clone(),
+        &JSON_READ_JOBS,
+    )
+    .await
+}
+
+pub(super) async fn read_responses_json_object(
+    headers: &HeaderMap,
+    request_body: Body,
+) -> Result<JsonInput, Box<Response<Body>>> {
+    read_with_limits(
+        headers,
+        request_body,
+        true,
+        DESKTOP_JSON.clone(),
+        &JSON_READ_JOBS,
+    )
+    .await
+}
+
+async fn read_with_limits(
+    headers: &HeaderMap,
+    request_body: Body,
+    codex_page_context: bool,
+    limits: Arc<Limits>,
+    jobs: &Arc<Semaphore>,
+) -> Result<JsonInput, Box<Response<Body>>> {
     let encodings = headers.get_all(CONTENT_ENCODING).iter().collect::<Vec<_>>();
     let encoding = match encodings.as_slice() {
         [] => "identity".to_string(),
@@ -97,52 +246,58 @@ pub(super) async fn read_json_object(
             error_codes::REQUEST_ENCODING_UNSUPPORTED,
         )));
     }
-    let encoded_request_body = axum::body::to_bytes(request_body, usize::MAX)
-        .await
-        .map_err(|_| Box::new(unread_body()))?;
     let compressed = encoding != "identity";
-    let parsed = if !compressed && encoded_request_body.len() <= MAX_INLINE_JSON_BYTES {
-        parse_json_object(&encoded_request_body)
+    let limit = if compressed {
+        limits.wire
     } else {
-        let permit = JSON_READ_JOBS
-            .acquire()
-            .await
-            .map_err(|_| Box::new(unread_body()))?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if compressed {
-                let decoded = decode(&encoded_request_body, &encoding)?;
-                parse_json_object(&decoded)
-            } else {
-                parse_json_object(&encoded_request_body)
-            }
-        })
-        .await
-        .map_err(|_| {
-            Box::new(if compressed {
-                invalid_encoding()
-            } else {
-                unread_body()
-            })
-        })?
+        limits.wire.min(limits.expanded)
     };
-    parsed.map_err(|error| {
-        Box::new(match error {
-            ReadError::InvalidEncoding => invalid_encoding(),
-            ReadError::InvalidJson => api_error(
-                StatusCode::BAD_REQUEST,
-                "request body must be a JSON object",
-                error_codes::INVALID_REQUEST,
-            ),
-        })
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > limit as u64) {
+        return Err(BufferError::TooLarge.rejection());
+    }
+    let known_large = declared.is_some_and(|length| length > MAX_INLINE_JSON_BYTES as u64);
+    let buffered = buffer_with_limit(
+        request_body,
+        compressed || known_large,
+        jobs,
+        &limits,
+        limit,
+    )
+    .await?;
+    let parsed = if !compressed && buffered.bytes.len() <= MAX_INLINE_JSON_BYTES {
+        limits.parse(buffered, &encoding, codex_page_context)
+    } else {
+        tokio::task::spawn_blocking(move || limits.parse(buffered, &encoding, codex_page_context))
+            .await
+            .map_err(|_| BufferError::Unavailable.rejection())?
+    };
+    parsed.map_err(|error| match error {
+        ReadError::InvalidEncoding => Box::new(invalid_encoding()),
+        ReadError::Json(error) => Box::new(invalid_json_body(error)),
+        ReadError::Buffer(error) => error.rejection(),
     })
 }
 
-fn parse_json_object(request_bytes: &[u8]) -> Result<Map<String, Value>, ReadError> {
-    match serde_json::from_slice(request_bytes) {
-        Ok(Value::Object(request_fields)) => Ok(request_fields),
-        _ => Err(ReadError::InvalidJson),
+pub(super) fn parse_json_object(request_bytes: &[u8]) -> Result<Map<String, Value>, ParseError> {
+    match strict_json::parse_slice(request_bytes)? {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(ParseError::Invalid),
     }
+}
+
+pub(super) fn invalid_json_body(error: ParseError) -> Response<Body> {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        match error {
+            ParseError::DuplicateField => DUPLICATE_JSON_FIELDS,
+            ParseError::Invalid => "request body must be a JSON object",
+        },
+        error_codes::INVALID_REQUEST,
+    )
 }
 
 fn unread_body() -> Response<Body> {
@@ -150,6 +305,14 @@ fn unread_body() -> Response<Body> {
         StatusCode::BAD_REQUEST,
         "request body could not be read",
         error_codes::INVALID_REQUEST,
+    )
+}
+
+fn body_read_timeout() -> Response<Body> {
+    api_error(
+        StatusCode::REQUEST_TIMEOUT,
+        "request body upload timed out waiting for data",
+        error_codes::REQUEST_TIMEOUT,
     )
 }
 
@@ -162,168 +325,4 @@ fn invalid_encoding() -> Response<Body> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[tokio::test]
-    async fn native_json_roundtrip_preserves_order_and_exact_numbers() {
-        use crate::{AdapterRequestContext, MessagesReasoningMode, SourceAdapter, WireApi};
-
-        let body = r#"{"model":"alias","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"zeta":{"type":"number"},"alpha":{"type":"integer"}}}}],"extension":{"z":123456789012345678901234567890123456789,"a":0.12345678901234567890123456789,"exponent":1e+30}}"#;
-        let fields = read_json_object(&HeaderMap::new(), Body::from(body))
-            .await
-            .unwrap();
-        let request = Value::Object(fields);
-        for client_wire_api in [
-            WireApi::Responses,
-            WireApi::ChatCompletions,
-            WireApi::Messages,
-            WireApi::Gemini,
-        ] {
-            let prepared = SourceAdapter::Native
-                .prepare_request(AdapterRequestContext {
-                    client_wire_api,
-                    request: &request,
-                    model: "resolved-model",
-                    stream: false,
-                    reasoning_mode: MessagesReasoningMode::Disabled,
-                    cache_write_ttl: Default::default(),
-                    previous: None,
-                    response_scope: "synthetic-native-route",
-                    response_id_seed: "synthetic-request",
-                })
-                .unwrap();
-            let expected = if client_wire_api == WireApi::Gemini {
-                body.replacen("\"model\":\"alias\",", "", 1)
-            } else {
-                body.replacen("\"alias\"", "\"resolved-model\"", 1)
-            };
-            assert_eq!(
-                serde_json::to_string(prepared.upstream_body()).unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn large_json_waits_for_a_worker_without_blocking_small_requests() {
-        use std::{future::Future, pin::pin, sync::mpsc, task::Poll};
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let worker = runtime.spawn_blocking(move || {
-            started_tx.send(()).unwrap();
-            let _ = release_rx.recv();
-        });
-        started_rx.recv().unwrap();
-        runtime.block_on(async {
-            let headers = HeaderMap::new();
-            let large = format!("{{\"input\":\"{}\"}}", "x".repeat(MAX_INLINE_JSON_BYTES));
-            let mut large_read = pin!(read_json_object(&headers, Body::from(large)));
-            let pending_large =
-                std::future::poll_fn(|context| Poll::Ready(large_read.as_mut().poll(context)))
-                    .await;
-            let mut small_read = pin!(read_json_object(
-                &headers,
-                Body::from(r#"{"input":"small"}"#)
-            ));
-            let ready_small =
-                std::future::poll_fn(|context| Poll::Ready(small_read.as_mut().poll(context)))
-                    .await;
-            // Always release the occupied worker before asserting, so a failure
-            // cannot strand runtime shutdown behind this synthetic job.
-            release_tx.send(()).unwrap();
-            assert!(pending_large.is_pending());
-            assert!(matches!(ready_small, Poll::Ready(Ok(fields)) if fields["input"] == "small"));
-            let fields = large_read.await.unwrap();
-            assert_eq!(
-                fields["input"].as_str().unwrap().len(),
-                MAX_INLINE_JSON_BYTES
-            );
-            worker.await.unwrap();
-        });
-    }
-
-    #[tokio::test]
-    async fn encoding_paths_preserve_json_and_distinguish_parse_errors() {
-        let json = r#"{"z":123456789012345678901234567890,"a":"Unicode: привет","fraction":0.12345678901234567890123456789}"#;
-        for encoding in ["identity", "gzip", "zstd"] {
-            for padding in [0, MAX_INLINE_JSON_BYTES] {
-                for (raw, valid) in [(json, true), ("[]", false), ("{invalid", false)] {
-                    let input = format!("{}{raw}", " ".repeat(padding));
-                    let body = match encoding {
-                        "gzip" => {
-                            let mut gzip = flate2::write::GzEncoder::new(
-                                Vec::new(),
-                                flate2::Compression::fast(),
-                            );
-                            gzip.write_all(input.as_bytes()).unwrap();
-                            gzip.finish().unwrap()
-                        }
-                        "zstd" => zstd::stream::encode_all(input.as_bytes(), 1).unwrap(),
-                        _ => input.into_bytes(),
-                    };
-                    let mut headers = HeaderMap::new();
-                    headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
-                    let result = read_json_object(&headers, Body::from(body)).await;
-                    if valid {
-                        assert_eq!(serde_json::to_string(&result.unwrap()).unwrap(), json);
-                    } else {
-                        let response = result.unwrap_err();
-                        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-                        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                            .await
-                            .unwrap();
-                        let error: Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(error["error"]["code"], error_codes::INVALID_REQUEST);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn retained_bytes_include_arbitrary_precision_number_storage() {
-        let digits = "7".repeat(4096);
-        let number: Value = serde_json::from_str(&digits).unwrap();
-        assert!(retained_request_bytes(&number) >= 3 * digits.len() + 16 * 1024);
-    }
-
-    #[test]
-    fn truncated_compressed_streams_are_rejected() {
-        let input = br#"{"model":"synthetic","input":"hello"}"#;
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gzip.write_all(input).unwrap();
-        for (encoding, bytes) in [
-            ("gzip", gzip.finish().unwrap()),
-            (
-                "zstd",
-                zstd::stream::encode_all(input.as_slice(), 1).unwrap(),
-            ),
-        ] {
-            assert_eq!(decode(&bytes, encoding).unwrap(), input);
-            assert_eq!(
-                decode(&bytes[..bytes.len() - 2], encoding),
-                Err(ReadError::InvalidEncoding)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rejects_stacked_encoding_before_parsing() {
-        let mut headers = HeaderMap::new();
-        headers.append(CONTENT_ENCODING, "gzip".parse().unwrap());
-        headers.append(CONTENT_ENCODING, "zstd".parse().unwrap());
-        assert_eq!(
-            read_json_object(&headers, Body::empty())
-                .await
-                .unwrap_err()
-                .status(),
-            StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
-    }
-}
+mod tests;

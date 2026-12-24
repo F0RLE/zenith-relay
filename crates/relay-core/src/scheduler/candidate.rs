@@ -1,10 +1,10 @@
 use super::capacity::CandidateQuota;
-use super::cooldown::active_retry_at;
-use crate::error_codes;
+use super::cooldown::cooldown_applies;
 use crate::{
     ModelRules, WireApi,
-    accounts::{AccountAuthState, AccountHealthState},
-    quota::SubscriptionStatus,
+    quota::{
+        AccountQuotaEvidence, FULL_QUOTA_BASIS_POINTS, QuotaSnapshot, confirmed_observation_until,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum CandidateKind {
     ApiSource,
     OAuthAccount,
+}
+
+/// Billing is independent of how a credential reaches the upstream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SupplyClass {
+    Subscription,
+    Metered,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -29,11 +36,19 @@ pub enum CandidateHealth {
     Captcha,
     Blocked,
     Expired,
+    /// The account's bound proxy failed. The account stays paused until a
+    /// successful proxy observation clears this state; traffic never falls
+    /// back to a direct route.
+    ProxyPaused,
 }
 
 impl CandidateHealth {
     pub fn is_eligible(self) -> bool {
         matches!(self, Self::Unknown | Self::Healthy | Self::Degraded)
+    }
+
+    pub fn is_proxy_paused(self) -> bool {
+        self == Self::ProxyPaused
     }
 }
 
@@ -44,6 +59,7 @@ impl CandidateHealth {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CandidateQuotaState {
     pub quota: CandidateQuota,
+    pub quota_limit_evidence: AccountQuotaEvidence,
     pub updated_at_ms: Option<u64>,
     pub reset_at_ms: Option<u64>,
     pub provider_credits_micro_units: Option<u64>,
@@ -52,80 +68,89 @@ pub struct CandidateQuotaState {
 }
 
 impl CandidateQuotaState {
-    pub fn from_snapshot(
-        snapshot: &crate::quota::QuotaSnapshot,
+    pub fn from_snapshot(snapshot: &QuotaSnapshot, now_ms: u64, stale_after_ms: u64) -> Self {
+        Self::from_classified_snapshot(
+            snapshot,
+            CandidateQuota::from_snapshot(snapshot, now_ms, stale_after_ms),
+            now_ms,
+            stale_after_ms,
+        )
+    }
+
+    pub(crate) fn from_classified_snapshot(
+        snapshot: &QuotaSnapshot,
+        quota: CandidateQuota,
         now_ms: u64,
         stale_after_ms: u64,
     ) -> Self {
+        let credits_available = snapshot.has_usable_provider_credits();
+        // A stale sibling must neither extend nor hide the retry deadline.
+        // Timing is only a hint; it cannot reopen a blocked grant.
+        let (updated_at_ms, reset_at_ms) = match quota {
+            CandidateQuota::Exhausted | CandidateQuota::CreditFallback => snapshot
+                .exhaustion_timing(|at| {
+                    crate::quota::observation_is_fresh(Some(at), now_ms, stale_after_ms)
+                })
+                .map_or_else(
+                    || (snapshot.quota_observed_at_ms(), None),
+                    |(at, reset)| (Some(at), reset),
+                ),
+            _ => (
+                snapshot.quota_observed_at_ms(),
+                snapshot.limiting_reset_at_ms(),
+            ),
+        };
         Self {
-            quota: CandidateQuota::from_snapshot(snapshot, now_ms, stale_after_ms),
-            updated_at_ms: snapshot.quota_observed_at_ms(),
-            reset_at_ms: snapshot.limiting_reset_at_ms(),
+            quota,
+            quota_limit_evidence: AccountQuotaEvidence::from_snapshot(snapshot),
+            updated_at_ms,
+            reset_at_ms,
             provider_credits_micro_units: snapshot
                 .available_credits_micro_units
-                .filter(|_| snapshot.has_usable_provider_credits()),
-            provider_credits_unlimited: snapshot.has_usable_provider_credits()
-                && snapshot.provider_credits_unlimited,
+                .filter(|_| credits_available),
+            provider_credits_unlimited: credits_available && snapshot.provider_credits_unlimited,
             provider_credits_observed_at_ms: snapshot.provider_credits_observed_at_ms,
         }
     }
 }
 
-/// A linked connection's observation ranks work; it never grants capacity.
+/// A linked observation can rank work or defer it at confirmed exhaustion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateQuotaReference {
     pub source_account_id: String,
     pub remaining_basis_points: u64,
     pub observed_at_ms: u64,
     pub valid_until_ms: Option<u64>,
+    pub block_when_exhausted: bool,
+    /// Provider reset of the blocking windows, independent of observation expiry.
+    pub expected_reset_at_ms: Option<u64>,
 }
 
 impl CandidateQuotaReference {
-    pub(crate) fn fresh_remaining(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
-        (!self.source_account_id.is_empty()
-            && (1..=10_000).contains(&self.remaining_basis_points)
-            && crate::quota::observation_is_fresh(
-                Some(self.observed_at_ms),
-                now_ms,
-                stale_after_ms,
-            )
-            && self.valid_until_ms.is_none_or(|deadline| now_ms < deadline))
-        .then_some(self.remaining_basis_points)
+    pub(crate) fn fresh_observation(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        self.confirmed_until(now_ms, stale_after_ms)
+            .map(|_| self.remaining_basis_points)
     }
-}
 
-pub fn account_candidate_health(
-    auth_state: AccountAuthState,
-    health: AccountHealthState,
-    subscription_status: SubscriptionStatus,
-    last_error_code: Option<&str>,
-) -> CandidateHealth {
-    if auth_state.requires_fresh_login() {
-        return CandidateHealth::ReauthRequired;
-    }
-    if matches!(auth_state, AccountAuthState::Error) {
-        return CandidateHealth::Unhealthy;
-    }
-    match last_error_code {
-        Some("checkpoint" | error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED) => {
-            return CandidateHealth::Checkpoint;
+    pub(crate) fn exhaustion_wait_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        if !self.block_when_exhausted || self.remaining_basis_points != 0 {
+            return None;
         }
-        Some("captcha") => return CandidateHealth::Captcha,
-        _ => {}
+        self.confirmed_until(now_ms, stale_after_ms)
     }
-    // An expired entitlement is informational until the Codex path confirms
-    // that access is actually denied. ChatGPT Team/Business can keep serving
-    // Codex after the UI entitlement date becomes stale, while a forbidden
-    // subscription is an explicit upstream block and remains terminal.
-    if matches!(subscription_status, SubscriptionStatus::Forbidden) {
-        return CandidateHealth::Blocked;
-    }
-    match health {
-        AccountHealthState::Unknown => CandidateHealth::Unknown,
-        AccountHealthState::Healthy => CandidateHealth::Healthy,
-        AccountHealthState::Degraded => CandidateHealth::Degraded,
-        AccountHealthState::Unhealthy => CandidateHealth::Unhealthy,
-        AccountHealthState::Blocked => CandidateHealth::Blocked,
+
+    fn confirmed_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        if self.source_account_id.is_empty()
+            || self.remaining_basis_points > u64::from(FULL_QUOTA_BASIS_POINTS)
+        {
+            return None;
+        }
+        confirmed_observation_until(
+            self.observed_at_ms,
+            now_ms,
+            stale_after_ms,
+            self.valid_until_ms.unwrap_or(u64::MAX),
+        )
     }
 }
 
@@ -158,8 +183,17 @@ impl CandidateScope {
 pub struct RuntimeCandidate {
     pub id: String,
     pub kind: CandidateKind,
+    // Only the validated runtime builder can classify source credentials.
+    #[serde(skip)]
+    pub(crate) key_access: Option<crate::providers::keys::KeyAccess>,
+    #[serde(skip)]
+    pub(crate) provider_quota: crate::quota::ProviderQuota,
     pub source_id: String,
     pub account_id: Option<String>,
+    /// Provider/configuration cohort. Accounts in one cohort share upstream
+    /// configuration but keep independent identities and proxies.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cohort: String,
     /// Legacy default, retained for older serialized candidates.
     pub protocol: WireApi,
     /// Exact model/client contracts of one physical member. Empty keeps the
@@ -171,9 +205,15 @@ pub struct RuntimeCandidate {
     pub priority: i32,
     pub weight: u32,
     pub models: BTreeSet<String>,
+    /// Direct account Images transport accepts explicit image IDs independently
+    /// of the advertised catalog. This is not model entitlement evidence.
+    #[serde(default)]
+    pub native_images: bool,
     pub model_rules: ModelRules,
     pub health: CandidateHealth,
     pub quota: CandidateQuota,
+    #[serde(default, skip_serializing_if = "AccountQuotaEvidence::is_empty")]
+    pub quota_limit_evidence: AccountQuotaEvidence,
     /// Fresh provider-reported credits are a secondary routing signal. They
     /// remain separate from percentage quota so diagnostics describe the
     /// actual rate-limit window.
@@ -187,11 +227,82 @@ pub struct RuntimeCandidate {
     pub last_used_at: Option<u64>,
 
     pub secret_available: bool,
+    #[serde(skip)]
+    pub(crate) behavior: Option<crate::providers::client_profile::BehaviorProfile>,
 }
 
 impl RuntimeCandidate {
+    pub(crate) fn supply_class(&self) -> SupplyClass {
+        if self.kind == CandidateKind::OAuthAccount
+            || self
+                .key_access
+                .is_some_and(|access| access.connector.subscription())
+        {
+            SupplyClass::Subscription
+        } else {
+            SupplyClass::Metered
+        }
+    }
+
+    pub(crate) fn configured(
+        kind: CandidateKind,
+        id: String,
+        source_id: String,
+        protocol: WireApi,
+    ) -> Self {
+        let account_id = (kind == CandidateKind::OAuthAccount).then(|| id.clone());
+        Self {
+            id,
+            kind,
+            key_access: None,
+            provider_quota: Default::default(),
+            source_id,
+            account_id,
+            cohort: String::new(),
+            protocol,
+            model_protocols: BTreeMap::new(),
+            enabled: true,
+            draining: false,
+            priority: 0,
+            weight: 1,
+            models: BTreeSet::new(),
+            native_images: false,
+            model_rules: ModelRules::default(),
+            health: CandidateHealth::Healthy,
+            quota: CandidateQuota::Unknown,
+            quota_limit_evidence: Default::default(),
+            provider_credits_micro_units: None,
+            provider_credits_unlimited: false,
+            provider_credits_observed_at_ms: None,
+            quota_updated_at_ms: None,
+            quota_reset_at_ms: None,
+            cooldowns: BTreeMap::new(),
+            last_used_at: None,
+            secret_available: true,
+            behavior: None,
+        }
+    }
+
+    /// Cohorts group accounts that share the same provider configuration.
+    /// Per-account identity, device, proxy and secret are deliberately absent.
+    pub(crate) fn account_cohort(source_id: &str, transport: &str, endpoint: &str) -> String {
+        format!(
+            "account:{}:{}:{}",
+            source_id.trim(),
+            transport.trim(),
+            endpoint.trim()
+        )
+    }
+
+    /// Cohorts group API sources pointing at the same normalized base URL and
+    /// wire protocol. Source id, secret and proxy are deliberately absent.
+    pub(crate) fn source_cohort(base_url: &str, wire_api: WireApi) -> String {
+        format!("source:{}:{}", base_url.trim(), wire_api.as_str())
+    }
+
     pub(crate) fn set_quota_state(&mut self, state: CandidateQuotaState) {
         self.quota = state.quota;
+        self.quota_limit_evidence = state.quota_limit_evidence;
         self.quota_updated_at_ms = state.updated_at_ms;
         self.quota_reset_at_ms = state.reset_at_ms;
         self.provider_credits_micro_units = state.provider_credits_micro_units;
@@ -207,7 +318,25 @@ impl RuntimeCandidate {
         now_ms: u64,
     ) -> bool {
         self.is_visible(model, allowed_protocols, scope)
-            && active_retry_at(&self.cooldowns, model, now_ms).is_none()
+            && self.active_cooldowns(model, now_ms).next().is_none()
+    }
+
+    pub(super) fn cooldowns_for_model<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        self.cooldowns.iter().filter_map(move |(scope, &at)| {
+            cooldown_applies(scope, model).then_some((scope.as_str(), at))
+        })
+    }
+
+    pub(super) fn active_cooldowns<'a>(
+        &'a self,
+        model: &'a str,
+        now_ms: u64,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        self.cooldowns_for_model(model)
+            .filter(move |&(_, at)| at > now_ms)
     }
 
     pub fn is_visible(
@@ -216,10 +345,7 @@ impl RuntimeCandidate {
         allowed_protocols: &[WireApi],
         scope: &CandidateScope,
     ) -> bool {
-        self.is_catalog_visible(model, allowed_protocols, scope)
-            && (self.quota.is_eligible()
-                || (self.kind == CandidateKind::OAuthAccount
-                    && self.quota == CandidateQuota::Stale))
+        self.is_catalog_visible(model, allowed_protocols, scope) && self.quota.is_eligible()
     }
 
     pub(crate) fn is_catalog_visible(
@@ -245,20 +371,82 @@ impl RuntimeCandidate {
         allowed_protocols: &[WireApi],
         scope: &CandidateScope,
     ) -> bool {
-        self.enabled
-            && !self.draining
-            && self.secret_available
-            && self.supports_protocol(model, allowed_protocols)
-            && self.supports_model(model)
-            && self.model_rules.allows(model)
-            && scope.includes(self)
-            && scope.model_rules.allows(model)
+        self.configuration_block(model, allowed_protocols, scope)
+            .is_none()
+    }
+
+    pub(crate) fn configuration_block(
+        &self,
+        model: &str,
+        allowed_protocols: &[WireApi],
+        scope: &CandidateScope,
+    ) -> Option<super::rotation::RotationConfigurationBlock> {
+        use super::rotation::RotationConfigurationBlock as Block;
+        if !self.enabled {
+            return Some(Block::Disabled);
+        }
+        if self.draining {
+            return Some(Block::Draining);
+        }
+        if !self.secret_available {
+            return Some(Block::SecretMissing);
+        }
+        self.model_scope_block(model, allowed_protocols, scope)
+    }
+
+    /// A missing credential must not remove a matching account from the
+    /// evidence required to spend money on its backup.
+    pub(super) fn model_scope_block(
+        &self,
+        model: &str,
+        allowed_protocols: &[WireApi],
+        scope: &CandidateScope,
+    ) -> Option<super::rotation::RotationConfigurationBlock> {
+        use super::rotation::RotationConfigurationBlock as Block;
+        if let Some(block) = self.model_configuration_block(model, allowed_protocols) {
+            return Some(block);
+        }
+        if !scope.includes(self) {
+            return Some(Block::Scope);
+        }
+        if !scope.model_rules.allows(model) {
+            return Some(Block::ScopeModelRule);
+        }
+        None
+    }
+
+    pub(super) fn model_configuration_block(
+        &self,
+        model: &str,
+        allowed_protocols: &[WireApi],
+    ) -> Option<super::rotation::RotationConfigurationBlock> {
+        use super::rotation::RotationConfigurationBlock as Block;
+        if !self.supports_protocol(model, allowed_protocols) {
+            return Some(Block::ProtocolUnsupported);
+        }
+        if !self.supports_model(model) {
+            return Some(Block::ModelUnsupported);
+        }
+        if !self.model_rules.allows(model) {
+            return Some(Block::ModelRule);
+        }
+        None
     }
 
     pub(crate) fn supports_model(&self, model: &str) -> bool {
+        if self
+            .key_access
+            .is_some_and(|access| !access.connector.allows_model(model))
+        {
+            return false;
+        }
         // Catalog/snapshot callers already have the exact saved spelling.
         // Use the set index before the compatibility case-insensitive scan.
         self.models.contains(model)
+            || (self.kind == CandidateKind::OAuthAccount
+                && self.native_images
+                && crate::is_valid_model_id(model)
+                && crate::runtime::is_image_model_id(model))
             || self
                 .models
                 .iter()
@@ -277,61 +465,8 @@ impl RuntimeCandidate {
         allowed.contains(&self.protocol)
             || (self.kind == CandidateKind::OAuthAccount
                 && self.protocol == WireApi::Responses
-                && !allowed.is_empty())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::accounts::ReauthReason;
-
-    #[test]
-    fn account_health_has_one_precedence_for_all_runtimes() {
-        assert_eq!(
-            account_candidate_health(
-                AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant),
-                AccountHealthState::Healthy,
-                SubscriptionStatus::Active,
-                None,
-            ),
-            CandidateHealth::ReauthRequired
-        );
-        assert_eq!(
-            account_candidate_health(
-                AccountAuthState::RequiresReauth(ReauthReason::ReusedRefreshToken),
-                AccountHealthState::Healthy,
-                SubscriptionStatus::Active,
-                None,
-            ),
-            CandidateHealth::Healthy
-        );
-        assert_eq!(
-            account_candidate_health(
-                AccountAuthState::Active,
-                AccountHealthState::Healthy,
-                SubscriptionStatus::Active,
-                Some("checkpoint"),
-            ),
-            CandidateHealth::Checkpoint
-        );
-        assert_eq!(
-            account_candidate_health(
-                AccountAuthState::Active,
-                AccountHealthState::Healthy,
-                SubscriptionStatus::Expired,
-                None,
-            ),
-            CandidateHealth::Healthy
-        );
-        assert_eq!(
-            account_candidate_health(
-                AccountAuthState::Active,
-                AccountHealthState::Healthy,
-                SubscriptionStatus::Forbidden,
-                None,
-            ),
-            CandidateHealth::Blocked
-        );
+                && allowed
+                    .iter()
+                    .any(|client| crate::SourceAdapter::between(*client, self.protocol).is_some()))
     }
 }

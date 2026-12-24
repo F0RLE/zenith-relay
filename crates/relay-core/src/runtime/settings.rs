@@ -1,6 +1,18 @@
 //! Operator controls for one running gateway: tools, routing, tiers, and account transport.
 
 use super::*;
+use crate::scheduler::ValidatedPoolRoutingPolicy;
+use crate::usage::workload::CodexUsageTask;
+use std::borrow::Cow;
+
+pub(super) fn validate_max_retry_candidates(count: usize) -> Result<()> {
+    if !u8::try_from(count).is_ok_and(crate::protocol::max_retry_candidates_in_range) {
+        return Err(Error::Validation(
+            "max retry candidates must be between 1 and 8".into(),
+        ));
+    }
+    Ok(())
+}
 
 impl GatewayRuntime {
     pub(crate) fn diagnostics_enabled(&self) -> bool {
@@ -14,7 +26,7 @@ impl GatewayRuntime {
     }
 
     pub(crate) fn request_timezone(&self, candidate_id: &str) -> Option<String> {
-        let account = self.chatgpt_accounts.get(candidate_id)?;
+        let account = self.account_state.executors.get(candidate_id)?;
         let proxy_timezone = crate::poison::read(&account.proxy_timezone);
         proxy_timezone
             .as_ref()
@@ -36,10 +48,37 @@ impl GatewayRuntime {
         {
             return Err(Error::Validation("invalid proxy timezone".into()));
         }
-        if let Some(account) = self.chatgpt_accounts.get(account_id) {
+        if let Some(account) = self.account_state.executors.get(account_id) {
             *crate::poison::write(&account.proxy_timezone) = timezone;
         }
         Ok(())
+    }
+
+    /// Whether this account's transport is bound to a proxy. A bound proxy
+    /// never falls back to a direct route, so connect failures pause the
+    /// account instead of being counted as provider instability.
+    pub(crate) fn account_uses_proxy(&self, candidate_id: &str) -> bool {
+        self.account_state
+            .executors
+            .get(candidate_id)
+            .is_some_and(|account| account.clients.proxy.is_some())
+    }
+
+    /// Pause or resume one account after a proxy observation. Returns whether
+    /// the scheduler health state changed.
+    pub fn set_account_proxy_availability(&self, account_id: &str, usable: bool) -> bool {
+        let changed = {
+            let mut scheduler = self.lock_scheduler();
+            if usable {
+                scheduler.resume_from_proxy_pause(account_id)
+            } else {
+                scheduler.pause_for_proxy_failure(account_id)
+            }
+        };
+        if changed {
+            self.candidate_availability.notify_waiters();
+        }
+        changed
     }
 
     /// Installs a lightweight observer for request start/end activity.
@@ -54,6 +93,17 @@ impl GatewayRuntime {
         }
     }
 
+    /// A current SIWC refusal is a hint to check linked readers, not a quota
+    /// observation. Hosts resolve the candidate or physical member in their own scope.
+    pub fn set_siwc_quota_callback(&self, callback: impl Fn(&str, &str) + Send + Sync + 'static) {
+        *crate::poison::mutex(&self.siwc_quota_callback) = Arc::new(callback);
+    }
+
+    pub(crate) fn notify_siwc_quota_refusal(&self, lease: &CandidateLease) {
+        let callback = crate::poison::mutex(&self.siwc_quota_callback).clone();
+        callback(lease.candidate_id(), &lease.member_key);
+    }
+
     /// Installs the host-specific persistence hook for Team breaker siblings.
     /// The callback receives only candidate ids; local and server pools keep
     /// their own account stores and may persist the block independently.
@@ -61,19 +111,8 @@ impl GatewayRuntime {
         &self,
         callback: impl Fn(Vec<String>) + Send + Sync + 'static,
     ) {
-        if let Ok(mut callback_slot) = self.chatgpt_team_breaker_callback.lock() {
+        if let Ok(mut callback_slot) = self.account_state.team_breaker_callback.lock() {
             *callback_slot = Arc::new(callback);
-        }
-    }
-
-    pub(crate) fn emit_activity_changed(&self, activity: RuntimeActivitySnapshot) {
-        let callback = self
-            .activity_callback
-            .lock()
-            .ok()
-            .map(|callback| callback.clone());
-        if let Some(callback) = callback {
-            callback(activity);
         }
     }
 
@@ -95,16 +134,12 @@ impl GatewayRuntime {
         self.control.set_codex_background_tasks_enabled(enabled);
     }
 
-    pub fn codex_background_request_enabled(&self, kind: &str) -> bool {
-        self.control.codex_background_request_enabled(kind)
+    pub fn codex_memory_enabled(&self, stage: CodexMemoryStage) -> bool {
+        self.control.codex_memory_enabled(stage)
     }
 
-    pub fn set_codex_memory_extraction_enabled(&self, enabled: bool) {
-        self.control.set_codex_memory_extraction_enabled(enabled);
-    }
-
-    pub fn set_codex_memory_consolidation_enabled(&self, enabled: bool) {
-        self.control.set_codex_memory_consolidation_enabled(enabled);
+    pub fn set_codex_memory_enabled(&self, stage: CodexMemoryStage, enabled: bool) {
+        self.control.set_codex_memory_enabled(stage, enabled);
     }
 
     pub fn codex_websockets_enabled(&self) -> bool {
@@ -158,32 +193,30 @@ impl GatewayRuntime {
         self.candidate_availability.notify_waiters();
     }
 
-    pub(crate) fn mark_request_origin(&self, request_id: &str, origin: &'static str) {
+    pub(crate) fn mark_request_origin(&self, request_id: &str, origin: &'static CodexUsageTask) {
         self.control.mark_request_origin(request_id, origin);
     }
 
-    pub(crate) fn request_origin(&self, request_id: &str) -> Option<&'static str> {
+    pub(crate) fn request_origin(&self, request_id: &str) -> Option<&'static CodexUsageTask> {
         self.control.request_origin(request_id)
     }
 
-    pub(crate) fn blocked_codex_background_event(
+    pub(crate) fn block_codex_background_if_disabled(
         &self,
         request_id: &str,
         local_key_id: &str,
         requested_model: &str,
-        wire_api: WireApi,
         transport: crate::UsageTransport,
-        origin: &'static str,
-    ) {
-        self.control.blocked_codex_background_event(
+        kind: CodexBackgroundTask,
+    ) -> bool {
+        self.control.block_codex_background_if_disabled(
             &self.usage,
             request_id,
             local_key_id,
             requested_model,
-            wire_api,
             transport,
-            origin,
-        );
+            kind,
+        )
     }
 
     pub fn set_pool_routing_policy(
@@ -206,14 +239,9 @@ impl GatewayRuntime {
         max_retry_candidates: u8,
         key_scopes: &[(String, CandidateScope)],
     ) -> Result<bool> {
-        policy
-            .validate_activation()
-            .map_err(|message| Error::Validation(message.into()))?;
-        if !crate::protocol::max_retry_candidates_in_range(max_retry_candidates) {
-            return Err(Error::Validation(
-                "max retry candidates must be between 1 and 8".into(),
-            ));
-        }
+        let policy = ValidatedPoolRoutingPolicy::try_from(policy)?;
+        let max_retry_candidates = usize::from(max_retry_candidates);
+        validate_max_retry_candidates(max_retry_candidates)?;
         let mut sorted_scope_updates = key_scopes.iter().collect::<Vec<_>>();
         sorted_scope_updates
             .sort_by(|(left_key_id, _), (right_key_id, _)| left_key_id.cmp(right_key_id));
@@ -225,38 +253,41 @@ impl GatewayRuntime {
                     "duplicate gateway key scope update".into(),
                 ));
             }
-            let Some(key) = self
-                .keys
-                .iter()
-                .find(|key| key.enabled && key.id == *key_id)
-            else {
+            let Some(key) = self.enabled_key(key_id) else {
                 return Ok(false);
             };
             keys_to_update.push((key, requested_scope));
         }
-        let mut locked_key_scopes = Vec::with_capacity(keys_to_update.len());
-        for (key, requested_scope) in keys_to_update {
-            locked_key_scopes.push((key, requested_scope, crate::poison::write(&key.scope)));
-        }
+        let mut locked_key_scopes = keys_to_update
+            .into_iter()
+            .map(|(key, scope)| (key.access.scope_write(), scope))
+            .collect::<Vec<_>>();
         let mut scheduler = self.lock_scheduler();
-        scheduler.set_pool_routing(policy)?;
+        scheduler.apply_pool_routing(policy);
         self.max_retry_candidates
-            .store(usize::from(max_retry_candidates), Ordering::Relaxed);
-        for (key, requested_scope, mut existing_scope) in locked_key_scopes {
-            if *existing_scope != *requested_scope {
-                *existing_scope = requested_scope.clone();
-                key.scope_revision.fetch_add(1, Ordering::AcqRel);
-            }
+            .store(max_retry_candidates, Ordering::Relaxed);
+        for (existing_scope, requested_scope) in &mut locked_key_scopes {
+            existing_scope.update(Cow::Borrowed(requested_scope));
         }
         drop(scheduler);
+        drop(locked_key_scopes);
         self.candidate_availability.notify_waiters();
         Ok(true)
     }
 
     pub(crate) fn source_recovery_delay_ms(&self, candidate_id: &str) -> Option<u64> {
-        crate::poison::mutex(&self.source_recovery_delays_ms)
+        crate::poison::mutex(&self.source_state.recovery_delays_ms)
             .get(candidate_id)
             .copied()
+    }
+
+    pub(crate) fn candidate_behavior(
+        &self,
+        candidate_id: &str,
+    ) -> Option<crate::providers::client_profile::BehaviorProfile> {
+        self.lock_scheduler()
+            .candidate(candidate_id)
+            .and_then(|candidate| candidate.behavior)
     }
 
     pub fn set_default_service_tier(&self, tier: DefaultServiceTier) {
@@ -270,18 +301,6 @@ impl GatewayRuntime {
         )
     }
 
-    /// Applies the operator-selected speed policy. Client-owned API requests
-    /// retain an explicit tier at the gateway boundary.
-    pub fn set_model_service_tier_overrides(
-        &self,
-        overrides: BTreeMap<String, DefaultServiceTier>,
-    ) -> Result<()> {
-        let overrides = normalize_model_service_tier_overrides(overrides)
-            .map_err(|message| Error::Validation(message.to_string()))?;
-        *crate::poison::mutex(&self.model_state.service_tier_overrides) = overrides;
-        Ok(())
-    }
-
     pub(crate) fn model_effective_service_tier(&self, model: &str) -> DefaultServiceTier {
         let requested = crate::poison::mutex(&self.model_state.service_tier_overrides)
             .get(&crate::model_id_key(model))
@@ -290,16 +309,70 @@ impl GatewayRuntime {
         self.project_service_tier_for_model(model, requested)
     }
 
-    pub fn set_model_display_order(&self, models: Vec<String>) {
-        *crate::poison::mutex(&self.model_state.display_order) = crate::normalize_model_ids(models);
-    }
-
     /// A host replaces this runtime's routing graph without waiting for
     /// already-served streams to finish. Serialize retirement with final rotation
     /// dispatch, then wake admissions so they do not wait on dead capacity.
     pub fn retire_for_replacement(&self) {
         self.lock_scheduler().retire_for_replacement();
+        self.session_state.retired.notify_waiters();
         self.candidate_availability.notify_waiters();
-        self.admission_changed.notify_waiters();
+    }
+
+    /// Same-listener replacement only. The host serializes publication and
+    /// keeps the new router private until the handoff finishes.
+    pub fn retire_into_replacement(&self, next: &Self) {
+        let incidents = {
+            let mut scheduler = self.lock_scheduler();
+            if scheduler.is_retired() {
+                return;
+            }
+            scheduler.retire_for_replacement();
+            scheduler.siwc_incidents(runtime_now_ms())
+        };
+        if self.diagnostics_enabled() {
+            self.session_state
+                .siwc_sockets
+                .observe_replacement(&self.continuation_state.socket_observations);
+        }
+        self.session_state.retired.notify_waiters();
+        self.candidate_availability.notify_waiters();
+        for incident in incidents {
+            let id = &incident.id;
+            let (Some(old), Some(new)) = (
+                self.account_state.executors.get(id),
+                next.account_state.executors.get(id),
+            ) else {
+                continue;
+            };
+            if old.transport != AccountTransport::Siwc
+                || new.transport != old.transport
+                || !Arc::ptr_eq(&old.token_authority, &new.token_authority)
+                || old.source_id != new.source_id
+                || old.chatgpt_account_id != new.chatgpt_account_id
+                || old.chatgpt_user_id != new.chatgpt_user_id
+                || old.responses_url != new.responses_url
+                || self.request_proxy(id).map(ProxyConfig::transport_url)
+                    != next.request_proxy(id).map(ProxyConfig::transport_url)
+            {
+                continue;
+            }
+            // Never acquire an authorization guard under the scheduler lock.
+            let revision = incident.revision.clone();
+            if let Some(_guard) = revision.guard() {
+                next.lock_scheduler().restore_siwc_incident(incident);
+            }
+        }
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.lock_scheduler().is_retired()
+    }
+
+    pub(crate) async fn wait_for_retirement(&self) {
+        // Subscribe first: replacement can race the transition to idle.
+        let retired = self.session_state.retired.notified();
+        if !self.is_retired() {
+            retired.await;
+        }
     }
 }

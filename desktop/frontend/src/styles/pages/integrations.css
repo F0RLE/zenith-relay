@@ -1,0 +1,374 @@
+.relay-page.integrations-page {
+  --access-inset: clamp(12px, 2.6cqi, 32px);
+  --access-top: 64px;
+  --access-field: light-dark(var(--relay-surface), color-mix(in srgb, var(--relay-surface), var(--relay-text) 3%));
+  --access-hover: color-mix(in srgb, var(--relay-text) 7%, transparent);
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  padding: 0;
+}
+
+.relay-shell .relay-page.integrations-page > .relay-page-header {
+  gap: var(--space-2) 18px;
+  padding: 14px var(--access-inset);
+  min-height: var(--access-top);
+  margin: 0;
+  border-bottom: 0;
+}
+
+.integrations-page .relay-page-header .relay-page-title { font-size: 22px; line-height: 28px; }
+.integrations-page .relay-page-controls { flex: 1 1 0; }
+
+.application-workspace {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.integrations-category:not([hidden]) {
+  display: grid;
+  grid-template-columns: clamp(207px, 24.5%, 279px) minmax(0, 1fr);
+  flex: 1;
+}
+
+.integrations-category:not(.compact)::before {
+  content: "";
+  grid-area: 1 / 1;
+  background: var(--relay-surface);
+  border-inline-end: 1px solid var(--relay-border);
+}
+
+.application-workspace :is(h2, h3, h4) {
+  color: var(--relay-text);
+  font-weight: 600;
+  font-size: 13px;
+  margin: 0;
+}
+
+.integrations-navigation {
+  grid-area: 1 / 1;
+  min-width: 0;
+  align-self: start;
+  position: sticky;
+  top: var(--access-top);
+  padding: 21px 13px;
+}
+
+/* Only a modal needs to cover the toolbar and the sidebar resize handle. */
+.integrations-navigation:has([role="dialog"]) { z-index: 100; }
+
+.integrations-settings,
+.application-directory {
+  container: applications / inline-size;
+  min-width: 0;
+  width: 100%;
+  margin-inline: auto;
+  max-width: 1000px;
+  padding: 21px clamp(22px, 3.2cqi, 40px) var(--space-5);
+}
+
+.application-workspace img {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+:root[data-theme="dark"] .application-workspace img[src="/icons/chatgpt.svg"] {
+  filter: brightness(0) invert(1);
+}
+
+.integrations-navigation h2 {
+  color: var(--relay-muted);
+  font-weight: 500;
+  padding: 0 11px var(--space-2);
+}
+
+.gateway-menu {
+  display: grid;
+  gap: 3px;
+  margin-top: 18px;
+}
+
+.gateway-menu h2 {
+  padding: 16px 0 4px;
+  margin-inline: 11px;
+  border-top: 1px solid var(--relay-border);
+}
+
+.gateway-menu .relay-button {
+  text-align: start;
+  min-height: 37px;
+  justify-content: flex-start;
+  gap: 11px;
+  padding: 6px 10px;
+}
+
+.gateway-menu .relay-button > svg { color: var(--relay-muted); }
+
+@media (max-height: 480px) {
+  .integrations-navigation { position: relative; top: 0; }
+}
+
+.integration-picker .relay-tabs {
+  min-width: 0;
+  height: auto;
+  border: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  overflow: visible;
+}
+
+.integration-picker .relay-tabs button {
+  display: flex;
+  align-items: center;
+  color: var(--relay-secondary);
+  border: 0;
+  border-radius: var(--radius-control);
+  font-weight: 500;
+  height: auto;
+  min-height: 42px;
+  padding-inline: 11px;
+  gap: 11px;
+  font-size: 13.5px;
+}
+
+.integration-picker .relay-tabs button.active {
+  background: color-mix(in srgb, var(--relay-accent) 10%, var(--relay-accent-soft));
+  color: light-dark(var(--relay-accent-hover), color-mix(in srgb, var(--relay-accent-hover), var(--relay-text) 55%));
+  font-weight: 600;
+}
+
+.integrations-category:not(.compact) .relay-tabs button.active::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  margin-inline: auto 6px;
+  border-block-start: 1.5px solid;
+  border-inline-end: 1.5px solid;
+  transform: rotate(45deg);
+}
+
+.integration-picker .relay-tabs button:not(.active):hover {
+  background: var(--access-hover);
+  color: var(--relay-text);
+}
+
+.application-launch-settings > header {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  justify-content: space-between;
+  margin-bottom: 15px;
+}
+
+.application-launch-settings h2 { font-size: 19px; }
+
+.application-path-trigger {
+  max-width: min(50%, 260px);
+  min-height: 30px;
+  padding-inline: 6px;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.application-path-trigger svg { color: var(--relay-muted); flex: none; }
+.application-path-trigger[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+
+.application-launch-path:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  padding-bottom: var(--space-4);
+}
+
+.application-launch-path :is(.relay-field, input) { min-width: 0; width: 100%; }
+
+.application-launch-path .inline-actions { flex-wrap: wrap; gap: 6px; }
+
+.application-launch-path > small,
+.client-setup > p,
+.application-protocol-options > small {
+  margin: 0;
+  grid-column: 1 / -1;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--relay-muted);
+}
+
+.application-launch-path > .relay-problem { grid-column: 1 / -1; }
+.application-launch-path [role="status"] { color: var(--relay-accent-hover); }
+.client-setup { display: grid; gap: 6px; }
+
+.oauth-binding-settings,
+.gateway-setting-row.codex-feature-control,
+.codex-memory-model-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.oauth-binding-settings { gap: 10px; }
+.oauth-binding-switch { min-height: 38px; padding-inline: var(--space-4); }
+.client-setup .relay-option-trigger {
+  min-height: 38px;
+  padding: 6px 11px;
+  border: 1px solid color-mix(in srgb, var(--relay-border-strong) 44%, var(--relay-border));
+  background: var(--access-field);
+  font-size: 13px;
+}
+.client-setup .relay-option-trigger:hover { border-color: var(--relay-border-strong); }
+.integration-chatgpt-settings { display: grid; gap: 20px; }
+.application-settings-group { min-width: 0; }
+.application-settings-group > h3 { font-size: 14px; margin-bottom: 9px; }
+.application-setting-rows {
+  background: var(--access-field);
+  padding-inline: 15px;
+  border-radius: 10px;
+}
+
+.gateway-setting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, clamp(175px, 48%, 300px));
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 43px;
+  padding-block: 4px;
+}
+
+.gateway-setting-row + .gateway-setting-row { border-top: 1px solid var(--relay-border); }
+.gateway-setting-row h4 { font-size: 13.5px; font-weight: 400; }
+
+.codex-feature-heading { display: flex; align-items: center; min-width: 0; gap: 6px; }
+.codex-feature-heading[data-relay-tooltip] { cursor: help; }
+.application-connection-status { flex-shrink: 0; width: 28px; min-height: 28px; background: transparent; }
+
+.codex-memory-model-options,
+.application-protocol-options { min-width: 0; display: grid; gap: 7px; }
+
+.gateway-setting-row .relay-option-trigger {
+  min-height: 32px;
+  padding-inline: 8px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--relay-secondary);
+  font-size: 13px;
+  text-align: end;
+  gap: 6px;
+}
+
+.gateway-setting-row .relay-option-trigger:is(:hover, :focus-visible, [aria-expanded="true"]):enabled {
+  background: var(--access-hover);
+  color: var(--relay-text);
+}
+
+.application-path-trigger span,
+.application-name span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.codex-feature-toggle {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  cursor: pointer;
+}
+
+.application-directory header, .application-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.application-directory header > button,
+.application-directory h3 + span { margin-left: auto; }
+.application-directory h2 { font-size: 17px; }
+.application-directory :is(section header, .inline-actions) { margin-block: var(--space-3); }
+
+.application-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px var(--space-3);
+}
+
+.application-option [aria-current="true"] { background: var(--relay-accent-soft); }
+.application-option [aria-pressed="true"] svg { fill: currentColor; }
+.application-option :is([aria-pressed="true"], [aria-current="true"]) { color: var(--relay-accent-hover); }
+.application-name { flex: 1; min-width: 0; min-height: 42px; justify-content: flex-start; }
+
+.integrations-category.compact {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+}
+
+.compact .integrations-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px var(--access-inset);
+  top: 0;
+  background: var(--relay-surface);
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.compact :is(.integration-picker, .gateway-menu) > h2 { display: none; }
+.compact .integration-picker,
+.compact .integration-picker .relay-tabs,
+.compact .gateway-menu { display: flex; flex-flow: row wrap; margin: 0; align-items: center; }
+.compact .integration-picker .relay-tabs button { gap: 6px; padding-inline: 8px; }
+.compact .integrations-settings { padding: var(--space-4) var(--access-inset); }
+
+@container relay-page (width < 680px) {
+  .relay-shell .relay-page.integrations-page > .relay-page-header {
+    position: relative;
+    gap: var(--space-2);
+    padding-block: 10px var(--space-1);
+  }
+  .relay-shell .integrations-page .relay-page-header.relay-workspace-header > .relay-page-title { font-size: 19px; flex-basis: auto; }
+  .integrations-page .relay-page-controls { flex-basis: 100%; order: 1; }
+  .gateway-menu .relay-button { padding: 6px 8px; }
+  .gateway-menu .relay-button > span { display: none; }
+  .gateway-menu .relay-button > svg { color: var(--relay-secondary); }
+}
+
+@container relay-page (width < 520px) {
+  .compact .integration-picker .relay-tabs button { font-size: 0; gap: 0; padding: 8px 10px; }
+  .application-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container applications (width < 505px) {
+  .application-launch-path:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+  .application-setting-rows { padding-inline: var(--space-3); }
+}
+
+@container applications (width < 395px) {
+  .application-launch-settings h2 { font-size: 17px; }
+  .gateway-setting-row { grid-template-columns: minmax(0, 1fr) 50%; gap: 4px; }
+  .codex-memory-model-actions { gap: 4px; }
+  .oauth-binding-settings { gap: 8px; }
+  .oauth-binding-switch { padding-inline: 10px; }
+  .oauth-binding-switch > svg { display: none; }
+}
+
+@container applications (width < 275px) {
+  .gateway-setting-row:not(.codex-feature-control) { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .gateway-setting-row .relay-option-trigger { text-align: start; padding-inline-start: 0; }
+  .application-launch-settings > header { flex-direction: column; align-items: start; gap: 0; }
+  .application-path-trigger { max-width: 100%; }
+  .oauth-binding-settings { grid-template-columns: minmax(0, 1fr); }
+  .application-launch-path .relay-button { padding-inline: 6px; }
+  .codex-feature-heading { flex-wrap: wrap; }
+}

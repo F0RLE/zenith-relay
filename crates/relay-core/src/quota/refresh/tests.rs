@@ -178,4 +178,21 @@ fn quota_http_failure_keeps_safe_provider_codes() {
         "quota_unauthorized"
     );
     assert!(classify_quota_http_failure(503, b"").retryable);
+
+    let validation = classify_quota_http_failure(
+        403,
+        br#"{"error":{"code":"VALIDATION_REQUIRED","details":[{"metadata":{"validation_url":"https://accounts.google.com/verify"}}]}}"#,
+    );
+    assert_eq!(
+        validation.code,
+        crate::error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED
+    );
+    assert_eq!(
+        validation.validation_url(),
+        Some("https://accounts.google.com/verify")
+    );
+    assert!(!validation.retryable);
+    let plain = classify_quota_http_failure(403, b"{}");
+    assert_eq!(plain.code, "quota_forbidden");
+    assert_eq!(plain.validation_url(), None);
 }

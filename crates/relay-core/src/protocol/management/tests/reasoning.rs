@@ -31,9 +31,7 @@ fn model_reasoning_summary_does_not_invent_unsupported_manual_levels() {
         catalog_input_modalities: Vec::new(),
         catalog_output_modalities: Vec::new(),
         catalog_context_limit: None,
-        context_windows: None,
-        context_policy: crate::ModelContextPolicy::Short,
-        context_configurable: false,
+        context: None,
         catalog_input_limit: None,
         catalog_output_limit: None,
         catalog_capabilities: None,
@@ -41,6 +39,8 @@ fn model_reasoning_summary_does_not_invent_unsupported_manual_levels() {
         cached_input_micro_usd_per_million: None,
         cache_write_5m_micro_usd_per_million: None,
         cache_write_1h_micro_usd_per_million: None,
+        cache_write_30m_micro_usd_per_million: None,
+        cache_write_12h_micro_usd_per_million: None,
         cache_write_micro_usd_per_million: None,
         output_micro_usd_per_million: None,
         token_price: None,
@@ -50,7 +50,6 @@ fn model_reasoning_summary_does_not_invent_unsupported_manual_levels() {
         reasoning_supported_levels: Vec::new(),
         reasoning_allowed_levels: Vec::new(),
         reasoning_configurable: false,
-        reasoning_manual_fallback: false,
         speed_supported: false,
         speed_tiers: Vec::new(),
         speed_tier: DefaultServiceTier::Standard,
@@ -67,46 +66,39 @@ fn model_reasoning_summary_does_not_invent_unsupported_manual_levels() {
     assert_eq!(model.reasoning_supported_levels, ["high"]);
     assert!(model.reasoning_allowed_levels.is_empty());
     assert!(!model.reasoning_configurable);
-    assert!(!model.reasoning_manual_fallback);
 
     apply_model_reasoning_summary(&mut model, None, None, false);
     assert!(model.reasoning_levels.is_empty());
     assert!(model.reasoning_supported_levels.is_empty());
     assert!(model.reasoning_allowed_levels.is_empty());
     assert!(!model.reasoning_configurable);
-    assert!(!model.reasoning_manual_fallback);
 
     apply_model_reasoning_summary(&mut model, Some(vec!["high".into()]), None, true);
     assert_eq!(model.reasoning_levels, ["high"]);
     assert_eq!(model.reasoning_supported_levels, ["high"]);
     assert_eq!(model.reasoning_allowed_levels, ["high"]);
     assert!(model.reasoning_configurable);
-    assert!(!model.reasoning_manual_fallback);
 
     apply_model_reasoning_summary(&mut model, Some(Vec::new()), Some(&["max".into()]), true);
     assert!(model.reasoning_levels.is_empty());
     assert!(model.reasoning_supported_levels.is_empty());
     assert!(model.reasoning_allowed_levels.is_empty());
     assert!(!model.reasoning_configurable);
-    assert!(!model.reasoning_manual_fallback);
 
     model.id = "gpt-5.6-terra".into();
     apply_model_reasoning_summary(&mut model, Some(Vec::new()), None, true);
     assert!(model.reasoning_supported_levels.is_empty());
     assert!(model.reasoning_allowed_levels.is_empty());
-    assert!(!model.reasoning_manual_fallback);
 
     apply_model_reasoning_summary(&mut model, Some(vec!["ultra".into()]), None, true);
     assert_eq!(model.reasoning_supported_levels, ["ultra"]);
     assert_eq!(model.reasoning_allowed_levels, ["ultra"]);
-    assert!(!model.reasoning_manual_fallback);
 
     model.id = "claude-fable-5-1".into();
     apply_model_reasoning_summary(&mut model, None, None, true);
     assert!(model.reasoning_supported_levels.is_empty());
     assert!(model.reasoning_allowed_levels.is_empty());
     assert!(!model.reasoning_configurable);
-    assert!(!model.reasoning_manual_fallback);
 }
 #[test]
 fn anthropic_modes_are_limited_to_provider_reported_levels() {
@@ -139,9 +131,7 @@ fn anthropic_modes_are_limited_to_provider_reported_levels() {
         catalog_input_modalities: Vec::new(),
         catalog_output_modalities: Vec::new(),
         catalog_context_limit: None,
-        context_windows: None,
-        context_policy: crate::ModelContextPolicy::Short,
-        context_configurable: false,
+        context: None,
         catalog_input_limit: None,
         catalog_output_limit: None,
         catalog_capabilities: None,
@@ -149,6 +139,8 @@ fn anthropic_modes_are_limited_to_provider_reported_levels() {
         cached_input_micro_usd_per_million: None,
         cache_write_5m_micro_usd_per_million: None,
         cache_write_1h_micro_usd_per_million: None,
+        cache_write_30m_micro_usd_per_million: None,
+        cache_write_12h_micro_usd_per_million: None,
         cache_write_micro_usd_per_million: None,
         output_micro_usd_per_million: None,
         token_price: None,
@@ -158,7 +150,6 @@ fn anthropic_modes_are_limited_to_provider_reported_levels() {
         reasoning_supported_levels: Vec::new(),
         reasoning_allowed_levels: Vec::new(),
         reasoning_configurable: false,
-        reasoning_manual_fallback: false,
         speed_supported: false,
         speed_tiers: Vec::new(),
         speed_tier: DefaultServiceTier::Standard,
@@ -199,10 +190,13 @@ fn api_source_reasoning_route_requires_an_active_responses_source() {
         model_price_overrides: BTreeMap::new(),
         detected_model_prices: BTreeMap::new(),
         resolved_model_prices: BTreeMap::new(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         api_equivalent: ApiEquivalentSummary::default(),
         secret_available: true,
         last_error_code: None,
         refresh_revision: None,
+        catalog_issue: None,
         refresh_state: SourceRefreshState::default(),
         provider_stats: None,
     };

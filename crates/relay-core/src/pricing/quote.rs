@@ -1,21 +1,27 @@
+use super::context_band::{CONTEXT_BAND_COUNT, UsageContextBand};
 use super::{CatalogStatus, MAX_MODEL_PRICE_MICRO_USD_PER_MILLION, PricingCatalog};
+use crate::{WireApi, usage::UsagePriceClass};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct TokenRateSet {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_5m: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_1h: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
 }
 
@@ -25,6 +31,8 @@ impl TokenRateSet {
         cache_read: None,
         cache_write_5m: None,
         cache_write_1h: None,
+        cache_write_30m: None,
+        cache_write_12h: None,
         cache_write: None,
         output: None,
     };
@@ -34,6 +42,8 @@ impl TokenRateSet {
             && self.cache_read.is_none()
             && self.cache_write_5m.is_none()
             && self.cache_write_1h.is_none()
+            && self.cache_write_30m.is_none()
+            && self.cache_write_12h.is_none()
             && self.cache_write.is_none()
             && self.output.is_none()
     }
@@ -47,6 +57,8 @@ impl TokenRateSet {
             && option_is_valid(self.cache_read)
             && option_is_valid(self.cache_write_5m)
             && option_is_valid(self.cache_write_1h)
+            && option_is_valid(self.cache_write_30m)
+            && option_is_valid(self.cache_write_12h)
             && option_is_valid(self.cache_write)
             && option_is_valid(self.output)
     }
@@ -57,6 +69,8 @@ impl TokenRateSet {
             cache_read: or_rate(above.cache_read, self.cache_read),
             cache_write_5m: or_rate(above.cache_write_5m, self.cache_write_5m),
             cache_write_1h: or_rate(above.cache_write_1h, self.cache_write_1h),
+            cache_write_30m: or_rate(above.cache_write_30m, self.cache_write_30m),
+            cache_write_12h: or_rate(above.cache_write_12h, self.cache_write_12h),
             cache_write: or_rate(above.cache_write, self.cache_write),
             output: or_rate(above.output, self.output),
         }
@@ -69,11 +83,53 @@ impl TokenRateSet {
             ..self
         }
     }
+
+    pub(crate) fn write_windows_mut(
+        &mut self,
+        wire: WireApi,
+    ) -> Option<[(&'static str, &mut Option<u64>); 2]> {
+        let (short, long) = match wire {
+            WireApi::Responses => (&mut self.cache_write_30m, &mut self.cache_write_12h),
+            WireApi::Messages => (&mut self.cache_write_5m, &mut self.cache_write_1h),
+            _ => return None,
+        };
+        Some([("short", short), ("long", long)])
+    }
+
+    /// Protocol-specific catalog terms. An untimed write price never supplies
+    /// a missing window, and a published zero is distinct from a missing rate.
+    pub fn write_windows(mut self, wire: WireApi) -> Option<[(&'static str, Option<u64>); 2]> {
+        Some(
+            self.write_windows_mut(wire)?
+                .map(|(key, rate)| (key, *rate)),
+        )
+    }
+
+    pub fn components_mut(&mut self) -> [&mut Option<u64>; 8] {
+        [
+            &mut self.input,
+            &mut self.output,
+            &mut self.cache_read,
+            &mut self.cache_write,
+            &mut self.cache_write_5m,
+            &mut self.cache_write_1h,
+            &mut self.cache_write_30m,
+            &mut self.cache_write_12h,
+        ]
+    }
+
+    pub fn components(mut self) -> [Option<u64>; 8] {
+        self.components_mut().map(|value| *value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LongContextRates {
+    /// False is the original strict `>` convention. An inclusive schedule
+    /// also applies to an input exactly equal to the named threshold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inclusive: bool,
     #[serde(default, skip_serializing_if = "TokenRateSet::is_empty_ref")]
     pub standard: TokenRateSet,
     #[serde(default, skip_serializing_if = "TokenRateSet::is_empty_ref")]
@@ -86,6 +142,7 @@ pub struct LongContextRates {
 
 impl LongContextRates {
     pub const EMPTY: Self = Self {
+        inclusive: false,
         standard: TokenRateSet::EMPTY,
         flex: TokenRateSet::EMPTY,
         priority: TokenRateSet::EMPTY,
@@ -104,19 +161,40 @@ impl LongContextRates {
     }
 
     pub const fn is_valid(self) -> bool {
-        self.standard.is_valid()
+        (!self.inclusive || !self.is_empty())
+            && self.standard.is_valid()
             && self.flex.is_valid()
             && self.priority.is_valid()
             && self.ultrafast.is_valid()
     }
 
+    pub fn rates_for(&self, class: UsagePriceClass) -> TokenRateSet {
+        match class {
+            UsagePriceClass::Standard => self.standard,
+            UsagePriceClass::Flex => self.flex,
+            UsagePriceClass::Priority => self.priority,
+            UsagePriceClass::Ultrafast => self.ultrafast,
+            UsagePriceClass::Unknown => TokenRateSet::EMPTY,
+        }
+    }
+
     const fn clear_messages_cache_writes(self) -> Self {
-        Self {
+        let cleared = Self {
+            inclusive: self.inclusive,
             standard: self.standard.clear_messages_cache_writes(),
             flex: self.flex.clear_messages_cache_writes(),
             priority: self.priority.clear_messages_cache_writes(),
             ultrafast: self.ultrafast.clear_messages_cache_writes(),
+        };
+        if cleared.is_empty() {
+            Self::EMPTY
+        } else {
+            cleared
         }
+    }
+
+    const fn after(&self, band: UsageContextBand) -> u64 {
+        band.threshold() - self.inclusive as u64
     }
 }
 
@@ -130,6 +208,10 @@ pub struct TokenPrice {
     pub cache_write_5m: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<u64>,
     pub output: u64,
@@ -155,50 +237,88 @@ pub struct TokenPrice {
 }
 
 impl TokenPrice {
+    pub(crate) const fn standard_rates(&self) -> TokenRateSet {
+        TokenRateSet {
+            input: Some(self.input),
+            cache_read: self.cache_read,
+            cache_write_5m: self.cache_write_5m,
+            cache_write_1h: self.cache_write_1h,
+            cache_write_30m: self.cache_write_30m,
+            cache_write_12h: self.cache_write_12h,
+            cache_write: self.cache_write,
+            output: Some(self.output),
+        }
+    }
+
     /// Price thresholds, in ascending order. They are independent of a model's
     /// maximum context window and are applied to each request's input tokens.
-    pub const fn context_rates(self) -> [(u64, LongContextRates); 5] {
-        [
-            (100_000, self.above_100k),
-            (128_000, self.above_128k),
-            (200_000, self.above_200k),
-            (272_000, self.above_272k),
-            (512_000, self.above_512k),
-        ]
+    pub const fn context_rates(self) -> [(u64, LongContextRates); CONTEXT_BAND_COUNT] {
+        let schedules = self.context_schedules();
+        let mut rates = [(0, LongContextRates::EMPTY); CONTEXT_BAND_COUNT];
+        let mut index = 0;
+        while index < rates.len() {
+            let (band, schedule) = schedules[rates.len() - index - 1];
+            rates[index] = (schedule.after(band), *schedule);
+            index += 1;
+        }
+        rates
+    }
+
+    /// The highest published threshold overlays the same tier's base rates.
+    /// Missing rates stay unknown, including when no price exists for a tier.
+    pub fn rates_for(&self, class: UsagePriceClass, band: UsageContextBand) -> TokenRateSet {
+        let base = match class {
+            UsagePriceClass::Standard => self.standard_rates(),
+            UsagePriceClass::Flex => self.flex,
+            UsagePriceClass::Priority => self.priority,
+            UsagePriceClass::Ultrafast => self.ultrafast,
+            UsagePriceClass::Unknown => return TokenRateSet::EMPTY,
+        };
+        self.context_schedules()
+            .into_iter()
+            .filter(|(candidate, rates)| rates.after(*candidate) <= band.threshold())
+            .map(|(_, rates)| rates.rates_for(class))
+            .find(|rates| !rates.is_empty())
+            .map_or(base, |above| base.overlay(above))
     }
 
     pub const fn is_valid(self) -> bool {
-        self.input <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION
-            && self.output <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION
-            && option_is_valid(self.cache_read)
-            && option_is_valid(self.cache_write_5m)
-            && option_is_valid(self.cache_write_1h)
-            && option_is_valid(self.cache_write)
+        if !(self.standard_rates().is_valid()
             && self.flex.is_valid()
             && self.priority.is_valid()
-            && self.ultrafast.is_valid()
-            && self.above_100k.is_valid()
-            && self.above_128k.is_valid()
-            && self.above_200k.is_valid()
-            && self.above_272k.is_valid()
-            && self.above_512k.is_valid()
+            && self.ultrafast.is_valid())
+        {
+            return false;
+        }
+        let schedules = self.context_schedules();
+        let mut index = 0;
+        while index < schedules.len() {
+            if !schedules[index].1.is_valid() {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
 
     /// Messages-only settings must not erase a provider's generic write tariff.
-    pub const fn clear_messages_cache_writes(self) -> Self {
-        Self {
-            cache_write_5m: None,
-            cache_write_1h: None,
-            flex: self.flex.clear_messages_cache_writes(),
-            priority: self.priority.clear_messages_cache_writes(),
-            ultrafast: self.ultrafast.clear_messages_cache_writes(),
-            above_100k: self.above_100k.clear_messages_cache_writes(),
-            above_128k: self.above_128k.clear_messages_cache_writes(),
-            above_200k: self.above_200k.clear_messages_cache_writes(),
-            above_272k: self.above_272k.clear_messages_cache_writes(),
-            above_512k: self.above_512k.clear_messages_cache_writes(),
-            ..self
+    pub const fn clear_messages_cache_writes(mut self) -> Self {
+        self.cache_write_5m = None;
+        self.cache_write_1h = None;
+        let schedules = self.extra_schedules_mut();
+        let mut index = 0;
+        while index < schedules.tiers.len() {
+            let rates = &mut *schedules.tiers[index].1;
+            *rates = rates.clear_messages_cache_writes();
+            index += 1;
         }
+        let mut index = 0;
+        while index < schedules.contexts.len() {
+            let rates = &mut *schedules.contexts[index].rates;
+            *rates = rates.clear_messages_cache_writes();
+            index += 1;
+        }
+        self
     }
 }
 
@@ -216,12 +336,23 @@ const fn or_rate(preferred_rate: Option<u64>, fallback_rate: Option<u64>) -> Opt
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageModelPrice {
     pub input_micro_usd_per_image: Option<u64>,
     pub output_micro_usd_per_image: Option<u64>,
+    /// Token rates, including image-token rates, are microUSD per million.
     pub input_micro_usd_per_image_token: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_micro_usd_per_image_token: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_image_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_text_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_text_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text_micro_usd_per_million: Option<u64>,
 }
 
 /// A request-level image quote. Image operations are intentionally kept out
@@ -274,28 +405,33 @@ pub enum PricingSourceSummary {
 }
 
 impl PricingSourceSummary {
+    pub fn observe(&mut self, source: PriceSource) {
+        let observed = match source {
+            PriceSource::Provider => Self::Provider,
+            PriceSource::LiteLlmExact => Self::LiteLlmExact,
+            PriceSource::LiteLlmCanonical => Self::LiteLlmCanonical,
+            PriceSource::Manual => Self::Manual,
+            PriceSource::Unpriced => return,
+        };
+        match *self {
+            Self::Unpriced => *self = observed,
+            current if current != observed => *self = Self::Mixed,
+            _ => {}
+        }
+    }
+
     pub fn from_sources<I>(sources: I) -> Self
     where
         I: IntoIterator<Item = PriceSource>,
     {
-        let mut resolved_source = None;
+        let mut summary = Self::default();
         for source in sources {
-            if source == PriceSource::Unpriced {
-                continue;
+            summary.observe(source);
+            if summary == Self::Mixed {
+                break;
             }
-            resolved_source = Some(match resolved_source {
-                None => source,
-                Some(previous_source) if previous_source == source => previous_source,
-                Some(_) => return Self::Mixed,
-            });
         }
-        match resolved_source {
-            Some(PriceSource::Provider) => Self::Provider,
-            Some(PriceSource::LiteLlmExact) => Self::LiteLlmExact,
-            Some(PriceSource::LiteLlmCanonical) => Self::LiteLlmCanonical,
-            Some(PriceSource::Manual) => Self::Manual,
-            Some(PriceSource::Unpriced) | None => Self::Unpriced,
-        }
+        summary
     }
 }
 

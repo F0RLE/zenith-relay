@@ -1,0 +1,215 @@
+.account-login-notes {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.account-login-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.oauth-workspace .account-login-fields .secret-field > input {
+  min-height: var(--account-login-input-height, clamp(34px, 6vh, 38px));
+  padding-block: 6px;
+  scroll-margin-block: 4px;
+}
+
+.account-login-dialog {
+  --account-notes-width: 440px;
+  --account-notes-inset: 20px;
+  --account-notes-header: 58px;
+}
+
+.relay-dialog.account-login-dialog {
+  width: min(var(--account-notes-width), 100%);
+  border-radius: 16px;
+}
+
+.relay-dialog.account-login-dialog > header {
+  min-height: var(--account-notes-header);
+  padding: 12px 56px 10px var(--account-notes-inset);
+}
+
+.relay-dialog.account-login-dialog > header > .relay-icon-button {
+  right: var(--account-notes-inset);
+}
+
+:is(.relay-dialog, .request-dialog).account-login-dialog > :is(.relay-dialog-body, .dialog-body) {
+  padding: 4px var(--account-notes-inset) 16px;
+  scrollbar-gutter: auto;
+}
+
+.account-login-fields > .relay-field {
+  gap: 4px;
+}
+
+.account-login-codes strong[dir="ltr"] {
+  font-family: var(--relay-mono);
+}
+
+.account-login-fields:empty { display: none; }
+
+.account-login-fields:has([readonly]) > .relay-field {
+  gap: 0;
+  color: var(--relay-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.account-login-notes .account-login-fields:has([readonly]) .secret-field > input {
+  min-height: 34px;
+  color: var(--relay-text);
+  padding-block: 0;
+  font-size: 14px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+
+.account-login-notes .account-login-fields .secret-field > input[readonly] {
+  background: transparent;
+  padding-inline-start: 0;
+  border-color: transparent;
+}
+
+.relay-dialog .account-login-fields .secret-field:has(.secret-field-actions > :only-child) > input {
+  padding-inline-end: 44px;
+}
+
+.account-login-dialog, .account-login-codes {
+  --code-action-size: 32px;
+}
+
+/* Center the compact Desktop dialog with room for both codes. Keep unused
+   room outside the surface so loading a code doesn't move the inputs. */
+.relay-dialog:not(.oauth-with-page):has(.account-login-notes) {
+  align-self: safe center;
+  margin-block-end: 84px;
+}
+
+.relay-dialog:not(.oauth-with-page):has(.account-login-codes) {
+  margin-block-end: 0;
+}
+
+.relay-dialog:not(.oauth-with-page):has(.account-login-codes > :only-child) {
+  margin-block-end: 30px;
+}
+
+/* Grow down by one compact row (label, input and gap) when adding a bookmark. */
+.relay-dialog.account-login-dialog:has(.account-login-fields[data-bookmark]) {
+  margin-block-start: 62px;
+}
+
+.account-login-codes {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  padding-block: var(--space-1);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--relay-subtle) 55%, var(--relay-surface));
+  font-size: 12px;
+}
+
+.account-login-codes > div {
+  display: grid;
+  grid-template:
+    "label extra" var(--code-action-size)
+    "code  copy" minmax(var(--code-action-size), auto) / minmax(0, 1fr) var(--code-action-size);
+  align-items: center;
+  padding-inline: 10px 4px;
+}
+
+.account-login-codes > div:only-child {
+  grid-template: "label code extra copy" minmax(34px, auto) / auto minmax(0, 1fr) auto auto;
+  column-gap: 8px;
+  padding-inline: 12px 5px;
+}
+
+.account-login-code + div {
+  border-inline-start: 1px solid var(--relay-border);
+}
+
+.account-email-start button {
+  grid-area: code / code / code / -1;
+  min-height: var(--code-action-size);
+  justify-self: start;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--relay-accent-hover);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.account-email-start:only-child button {
+  justify-self: end;
+}
+
+.account-email-start button:hover {
+  text-decoration: underline;
+}
+
+.account-code-label {
+  grid-area: label;
+  color: var(--relay-muted);
+}
+
+.account-code-extra {
+  grid-area: extra;
+  justify-self: center;
+}
+
+.account-login-code small {
+  color: var(--relay-muted);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.account-login-codes strong {
+  grid-area: code;
+  overflow-wrap: anywhere;
+}
+
+.account-login-codes strong[dir="ltr"] {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.account-link-error,
+.account-email-code strong[role="status"] {
+  color: var(--relay-error);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.account-login-copy {
+  grid-area: copy;
+}
+
+.account-login-dialog .account-login-edit,
+.account-login-notes .account-login-codes .relay-icon-button {
+  width: var(--code-action-size);
+  height: var(--code-action-size);
+  min-height: var(--code-action-size);
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+}
+
+.account-login-codes svg {
+  width: 16px;
+  height: 16px;
+}
+
+@media (max-width: 639px) {
+  .account-login-dialog { --account-notes-inset: 16px; }
+}
+
+.account-login-feedback {
+  min-height: 18px;
+  margin: 0;
+}

@@ -5,7 +5,12 @@ fn usage_total_columns_keep_the_local_speed_guard() {
     let desktop_at = desktop.find(marker).unwrap() + marker.len();
     assert_eq!(
         &desktop[desktop_at..],
-        ", COALESCE(SUM(CASE WHEN success != 0 AND COALESCE(output_tokens, 0) > 0 AND latency_ms > 0 AND COALESCE(output_tokens, 0) <= latency_ms THEN MAX(COALESCE(output_tokens, 0), 0) ELSE 0 END), 0), COALESCE(SUM(CASE WHEN success != 0 AND COALESCE(output_tokens, 0) > 0 AND latency_ms > 0 AND COALESCE(output_tokens, 0) <= latency_ms THEN latency_ms ELSE 0 END), 0)"
+        concat!(
+            ", COALESCE(SUM(CASE WHEN is_image_usage = 0 AND success != 0 AND COALESCE(output_tokens, 0) > 0 AND latency_ms > 0 AND COALESCE(output_tokens, 0) <= latency_ms THEN MAX(COALESCE(output_tokens, 0), 0) ELSE 0 END), 0), ",
+            "COALESCE(SUM(CASE WHEN is_image_usage = 0 AND success != 0 AND COALESCE(output_tokens, 0) > 0 AND latency_ms > 0 AND COALESCE(output_tokens, 0) <= latency_ms THEN latency_ms ELSE 0 END), 0), ",
+            "COALESCE(SUM(CASE WHEN input_tokens > 0 AND cached_input_tokens BETWEEN 0 AND input_tokens THEN input_tokens ELSE 0 END), 0), ",
+            "COALESCE(SUM(CASE WHEN input_tokens > 0 AND cached_input_tokens BETWEEN 0 AND input_tokens THEN cached_input_tokens ELSE 0 END), 0)"
+        )
     );
 }
 
@@ -22,6 +27,8 @@ fn priced_aggregate_reader_keeps_nulls_and_skips_the_combined_write_column() {
                 5 => Some(1),
                 6 => Some(7),
                 7 => Some(8),
+                13 => Some(0),
+                14 => Some(2),
                 _ => panic!("unexpected token offset {offset}"),
             })
         },
@@ -41,6 +48,8 @@ fn priced_aggregate_reader_keeps_nulls_and_skips_the_combined_write_column() {
     assert_eq!(sums.cached_input_tokens, None);
     assert_eq!(sums.cache_write_5m_tokens, Some(5));
     assert_eq!(sums.cache_write_1h_tokens, None);
+    assert_eq!(sums.cache_write_30m_tokens, Some(0));
+    assert_eq!(sums.cache_write_12h_tokens, Some(2));
     assert_eq!(sums.unknown_cache_write_tokens, Some(1));
     assert_eq!(sums.output_tokens, Some(7));
     assert_eq!(sums.total_tokens, Some(8));

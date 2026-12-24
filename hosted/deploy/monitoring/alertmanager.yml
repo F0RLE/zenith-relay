@@ -1,0 +1,24 @@
+route:
+  receiver: relay-operator
+  group_by: [relay_monitor, alertname, instance]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 30m
+  routes:
+    - matchers: ['alertname="RelayHostedMonitorHeartbeat"']
+      group_wait: 1s
+      group_interval: 15s
+      repeat_interval: 1m
+
+receivers:
+  - name: relay-operator
+    webhook_configs:
+      - url_file: receiver-url
+        send_resolved: true
+        max_alerts: 1
+        timeout: 5s
+        http_config:
+          follow_redirects: false
+          authorization:
+            type: Bearer
+            credentials_file: receiver-token

@@ -4,8 +4,10 @@ use super::presentation::{
     LOOKUP_TOOL, diagnostics, loaded_names, loaded_schema_bytes, uses_discovery,
 };
 use super::response::{invalid_tool_output, parse_transport_envelope, validate_tool_completion};
+use crate::json_size::serialized_bytes;
 use crate::protocol::AdapterError;
-use crate::usage::ToolUseDiagnostics;
+use crate::runtime::siwc_socket::{CatalogReplay, NativeCatalog};
+use crate::usage::{CatalogLookupIssue, RequestContextSize, ToolUseDiagnostics};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +18,7 @@ pub(in crate::gateway::execution) use execution::{DiscoveryExecution, resolve};
 const MAX_LOOKUP_ROUNDS: u8 = 8;
 const MAX_LOOKUP_TOOLS: usize = 8;
 const MAX_CONTINUATION_BYTES: usize = 4 * 1024 * 1024;
+pub(in crate::gateway) const MAX_DISCOVERY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 fn local_lookup_envelope(item: &Value) -> Option<Map<String, Value>> {
     let fields = item.as_object()?;
@@ -63,11 +66,17 @@ pub(in crate::gateway::execution) fn capture_prepared_context(
     upstream: &Value,
     tool_use: &mut ToolUseDiagnostics,
 ) {
-    tool_use.capture_upstream_context(upstream);
+    capture_bps_context(upstream, tool_use);
     if let Some(catalog) = tool_use.basis_points_catalog.as_mut() {
         catalog.relay_tool_instruction_bytes =
             super::prepare::prepared_tool_instructions(original, upstream)
-                .map(|text| crate::tool_policy::serialized_bytes(&text));
+                .map(|text| serialized_bytes(&text));
+    }
+}
+
+fn capture_bps_context(upstream: &Value, tool_use: &mut ToolUseDiagnostics) {
+    if tool_use.client_context.is_some() {
+        tool_use.upstream_context = Some(RequestContextSize::capture_bps_upstream(upstream));
     }
 }
 
@@ -117,19 +126,25 @@ impl DiscoverySession {
         // Catalog presentation is stable across turn-local restrictions. Keep
         // lookup/preload authority restricted without switching presentation
         // modes merely because the current turn permits fewer tools.
-        let tools = selected_tools(request, &tools);
-        if tools.is_empty() {
+        let root_preloads = super::presentation::root_preload_names(&tools, request);
+        let permitted = selected_tools(request, &tools);
+        if permitted.is_empty() {
             return Ok(None);
         }
-        let loaded = loaded_names(&tools.iter().collect::<Vec<_>>(), request);
-        let rendered_schema_bytes =
-            diagnostics_enabled.then(|| loaded_schema_bytes(&tools, &loaded));
+        let loaded = super::presentation::permitted_loaded_names(
+            &permitted,
+            request,
+            root_preloads.as_ref(),
+        );
+        let rendered_schema_bytes = diagnostics_enabled.then(|| {
+            super::presentation::visible_schema_bytes(&tools, &loaded, root_preloads.as_ref())
+        });
         let call_ids = super::history::replay_call_ids(request)
             .map(|id| id.into_owned())
             .collect();
         Ok(Some(Self {
             model: request["model"].as_str().unwrap_or_default().to_string(),
-            tools,
+            tools: permitted,
             loaded,
             rendered_schema_bytes,
             lookup_contracts: BTreeMap::new(),
@@ -175,7 +190,10 @@ impl DiscoverySession {
                 ));
             self.loaded.extend(tools.iter().map(|tool| tool.key()));
             if let Some(bytes) = self.rendered_schema_bytes.as_mut() {
-                *bytes = loaded_schema_bytes(&self.tools, &self.loaded);
+                *bytes += tools
+                    .iter()
+                    .map(|tool| tool.schema_bytes(false))
+                    .sum::<u64>();
             }
         }
         Ok(())
@@ -190,7 +208,7 @@ impl DiscoverySession {
         if self.is_native() {
             return;
         }
-        runtime.basis_points_catalog_store.remember(
+        runtime.basis_points_catalog().remember(
             local_key_id,
             &self.model,
             response,
@@ -310,7 +328,7 @@ impl DiscoverySession {
                     continue;
                 }
                 if self.loaded.contains(&name) {
-                    // These current contracts are already rendered after history.
+                    // These permitted contracts are already visible.
                     // Reuse that visible source, not a fabricated lookup call ID.
                     reused.push(json!({"name":name,"source":"loaded_tool_contracts"}));
                     continue;
@@ -318,7 +336,7 @@ impl DiscoverySession {
                 lookup_contracts.insert(name.clone(), call_id.to_string());
                 if let Some(bytes) = rendered_schema_bytes.as_mut() {
                     *bytes += super::schema::parameter_schema(tool)
-                        .map(crate::tool_policy::serialized_bytes)
+                        .map(serialized_bytes)
                         .unwrap_or(0);
                 }
                 let mut contract = Value::Object((*tool.spec).clone());
@@ -399,13 +417,33 @@ impl DiscoverySession {
         Ok(true)
     }
 
-    pub(in crate::gateway) fn finish(&self, response: &mut Value) {
+    #[cfg(test)]
+    fn finish(&self, response: &mut Value) {
+        self.finish_preserving_native_call(response, None);
+    }
+
+    pub(in crate::gateway) fn finish_preserving_native_call(
+        &self,
+        response: &mut Value,
+        released_index: Option<usize>,
+    ) -> bool {
         let completed = response["status"] == "completed";
+        let reusable = completed
+            && response["output"]
+                .as_array()
+                .is_some_and(|items| !items.iter().any(native::is_lookup));
+        if reusable && let Some(native) = self.native.as_ref() {
+            native.replay.confirm(response, &self.prior_messages);
+        }
         if let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) {
+            let mut index = 0;
             items.retain(|item| {
+                let released = released_index == Some(index);
+                index += 1;
                 if self.is_native() {
                     return !native::is_lookup(item)
                         && (completed
+                            || released
                             || !matches!(
                                 item["type"].as_str(),
                                 Some("function_call" | "custom_tool_call")
@@ -415,16 +453,38 @@ impl DiscoverySession {
             });
             items.splice(0..0, self.prior_messages.iter().cloned());
         }
+        reusable
     }
 
     pub(in crate::gateway) fn is_native(&self) -> bool {
         self.native.is_some()
     }
 
+    pub(in crate::gateway) fn capture_continuation_context(
+        &self,
+        upstream: &Value,
+        tool_use: &mut ToolUseDiagnostics,
+    ) {
+        if self.is_native() {
+            tool_use.capture_forwarded_catalog(upstream);
+        } else {
+            capture_bps_context(upstream, tool_use);
+        }
+    }
+
+    pub(in crate::gateway) fn siwc_catalog(&self) -> Option<&dyn NativeCatalog> {
+        self.native.as_ref().map(|_| self as &dyn NativeCatalog)
+    }
+
+    pub(in crate::gateway) fn retained_native_prefix_len(&self) -> usize {
+        self.prior_messages.len()
+    }
+
     pub(in crate::gateway) fn record(&self, tool_use: &mut ToolUseDiagnostics) {
         if let Some(catalog) = tool_use.basis_points_catalog.as_mut() {
             catalog.discovery_rounds = self.rounds;
-            catalog.loaded_tool_count = self.loaded.len().min(u16::MAX as usize) as u16;
+            catalog.loaded_tool_count =
+                (self.loaded.len() + native::inherited_count(self)).min(u16::MAX as usize) as u16;
             if let Some(bytes) = self.rendered_schema_bytes {
                 catalog.rendered_schema_bytes = bytes;
             }
@@ -436,23 +496,40 @@ fn lookup<'a>(
     tools: &'a [ClientTool],
     arguments: &Value,
 ) -> Result<Vec<&'a ClientTool>, AdapterError> {
-    let invalid = || invalid_tool_output("output.relay.catalog.arguments");
-    let arguments = arguments.as_object().ok_or_else(invalid)?;
+    checked_lookup(tools, arguments)
+        .map_err(|_| invalid_tool_output("output.relay.catalog.arguments"))
+}
+
+fn checked_lookup<'a>(
+    tools: &'a [ClientTool],
+    arguments: &Value,
+) -> Result<Vec<&'a ClientTool>, CatalogLookupIssue> {
+    use CatalogLookupIssue::*;
+    let arguments = arguments.as_object().ok_or(NotObject)?;
+    if arguments
+        .keys()
+        .any(|key| !matches!(key.as_str(), "names" | "query" | "limit"))
+    {
+        return Err(UnknownField);
+    }
     if let Some(names) = arguments.get("names") {
         if arguments.len() != 1 {
-            return Err(invalid());
+            return Err(MixedForms);
         }
         let names = names
             .as_array()
             .filter(|names| !names.is_empty() && names.len() <= MAX_LOOKUP_TOOLS)
-            .ok_or_else(invalid)?;
+            .ok_or(InvalidNames)?;
         let mut selected = Vec::new();
         for name in names {
-            let name = name.as_str().ok_or_else(invalid)?;
+            let name = name
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(InvalidNames)?;
             let tool = tools
                 .iter()
                 .find(|tool| tool.matches_key(name))
-                .ok_or_else(invalid)?;
+                .ok_or(UnknownName)?;
             if !selected
                 .iter()
                 .any(|selected: &&ClientTool| selected.matches_key(name))
@@ -462,22 +539,17 @@ fn lookup<'a>(
         }
         return Ok(selected);
     }
-    if arguments
-        .keys()
-        .any(|key| !matches!(key.as_str(), "query" | "limit"))
-    {
-        return Err(invalid());
-    }
     let query = arguments
         .get("query")
-        .and_then(Value::as_str)
+        .ok_or(MissingSelector)?
+        .as_str()
         .filter(|query| !query.trim().is_empty() && query.len() <= 500)
-        .ok_or_else(invalid)?;
+        .ok_or(InvalidQuery)?;
     let limit = match arguments.get("limit") {
         Some(value) => value
             .as_u64()
             .filter(|limit| (1..=MAX_LOOKUP_TOOLS as u64).contains(limit))
-            .ok_or_else(invalid)? as usize,
+            .ok_or(InvalidLimit)? as usize,
         None => 5,
     };
     let terms = query

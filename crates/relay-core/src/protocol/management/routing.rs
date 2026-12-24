@@ -1,38 +1,15 @@
-use crate::error_codes;
+pub use crate::accounts::routing::AccountRoutingBlockReason;
 use crate::{
-    CandidateHealth, CandidateQuota, account_candidate_health,
-    accounts::{AccountAuthState, AccountHealthState},
-    quota::{QuotaSnapshot, Subscription, SubscriptionStatus},
+    CandidateHealth, CandidateQuota,
+    accounts::{AccountAuthState, AccountHealthState, routing::AccountRoutingHealth},
+    quota::{QuotaSnapshot, Subscription},
 };
 use serde::{Deserialize, Serialize};
 
-pub fn pool_routing_summary(
-    saved: Option<&crate::PoolRoutingPolicy>,
-    sources: &[super::SourceSummary],
-    accounts: &[super::AccountSummary],
-) -> crate::PoolRoutingPolicy {
-    let members = sources
-        .iter()
-        .filter(|m| m.in_pool)
-        .map(|m| {
-            (
-                crate::PoolMemberKind::Source,
-                m.id.clone(),
-                m.priority,
-                m.weight,
-            )
-        })
-        .chain(accounts.iter().filter(|m| m.in_pool).map(|m| {
-            (
-                crate::PoolMemberKind::Account,
-                m.id.clone(),
-                m.priority,
-                m.weight,
-            )
-        }))
-        .collect();
-    crate::resolve_pool_routing(saved, members)
-}
+mod display;
+mod runtime_members;
+pub use display::{PoolRotationProjection, PoolRotationView};
+pub use runtime_members::{AccountRuntimeAvailability, RuntimeMemberIndex};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,24 +18,6 @@ pub enum ProxyMode {
     Direct,
     Common,
     Account,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountRoutingBlockReason {
-    Disabled,
-    NotInPool,
-    Draining,
-    SecretUnavailable,
-    ProxyUnavailable,
-    ReauthRequired,
-    AuthError,
-    Checkpoint,
-    Captcha,
-    SubscriptionForbidden,
-    SubscriptionExpired,
-    AccountUnhealthy,
-    QuotaExhausted,
 }
 
 pub struct AccountOperationalInput<'a> {
@@ -254,7 +213,9 @@ pub fn operational_status(
 pub fn account_operational_state(
     operational_input: AccountOperationalInput<'_>,
 ) -> AccountOperationalState {
-    let health = account_candidate_health(
+    use AccountRoutingBlockReason as Block;
+
+    let account_health = AccountRoutingHealth::assess(
         operational_input.auth_state,
         operational_input.health,
         operational_input.subscription.status,
@@ -265,80 +226,91 @@ pub fn account_operational_state(
         operational_input.now_ms,
         operational_input.quota_stale_after_ms,
     );
-    let configured_available = !operational_input.draining
-        && operational_input.secret_available
-        && operational_input.proxy_available
-        && health.is_eligible();
+    let unavailable = if operational_input.draining {
+        Some(Block::Draining)
+    } else if !operational_input.secret_available {
+        Some(Block::SecretUnavailable)
+    } else if !operational_input.proxy_available {
+        Some(Block::ProxyUnavailable)
+    } else {
+        account_health.block_reason
+    };
+    let exhausted = quota == CandidateQuota::Exhausted;
     let status = operational_status(
         operational_input.enabled,
-        quota == CandidateQuota::Exhausted,
-        configured_available,
+        exhausted,
+        unavailable.is_none(),
         None,
     );
-    let routing_block_reason = account_routing_block_reason(&operational_input, health, quota);
+    let routing_block_reason = if !operational_input.enabled {
+        Some(Block::Disabled)
+    } else if !operational_input.in_pool {
+        Some(Block::NotInPool)
+    } else {
+        unavailable.or(exhausted.then_some(Block::QuotaExhausted))
+    };
     AccountOperationalState {
         status,
-        health,
+        health: account_health.health,
         quota,
         routing_eligible: routing_block_reason.is_none(),
         routing_block_reason,
     }
 }
 
-fn account_routing_block_reason(
-    input: &AccountOperationalInput<'_>,
-    health: CandidateHealth,
-    quota: CandidateQuota,
-) -> Option<AccountRoutingBlockReason> {
-    if !input.enabled {
-        return Some(AccountRoutingBlockReason::Disabled);
-    }
-    if !input.in_pool {
-        return Some(AccountRoutingBlockReason::NotInPool);
-    }
-    if input.draining {
-        return Some(AccountRoutingBlockReason::Draining);
-    }
-    if !input.secret_available {
-        return Some(AccountRoutingBlockReason::SecretUnavailable);
-    }
-    if !input.proxy_available {
-        return Some(AccountRoutingBlockReason::ProxyUnavailable);
-    }
-    if input.auth_state.requires_fresh_login() {
-        return Some(AccountRoutingBlockReason::ReauthRequired);
-    }
-    if input.auth_state == AccountAuthState::Error {
-        return Some(AccountRoutingBlockReason::AuthError);
-    }
-    match input.last_error_code {
-        Some("checkpoint" | error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED) => {
-            return Some(AccountRoutingBlockReason::Checkpoint);
-        }
-        Some("captcha") => return Some(AccountRoutingBlockReason::Captcha),
-        _ => {}
-    }
-    match input.subscription.status {
-        SubscriptionStatus::Forbidden => {
-            return Some(AccountRoutingBlockReason::SubscriptionForbidden);
-        }
-        // ChatGPT Team/Business may continue serving Codex after the
-        // entitlement date exposed by the auxiliary subscription endpoint has
-        // gone stale. Only an explicit forbidden signal blocks routing;
-        // successful /wham/usage and Responses results remain authoritative.
-        SubscriptionStatus::Expired => {}
-        _ => {}
-    }
-    if !health.is_eligible() {
-        return Some(AccountRoutingBlockReason::AccountUnhealthy);
-    }
-    (quota == CandidateQuota::Exhausted).then_some(AccountRoutingBlockReason::QuotaExhausted)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::accounts::ReauthReason;
+
+    #[test]
+    fn configuration_and_health_blocks_precede_exhausted_quota() {
+        use AccountRoutingBlockReason as Block;
+        use OperationalStatus as Status;
+
+        let quota = QuotaSnapshot {
+            limit_reached: true,
+            ..Default::default()
+        };
+        let subscription = Subscription::default();
+        let mut input = AccountOperationalInput {
+            enabled: false,
+            in_pool: false,
+            draining: true,
+            secret_available: false,
+            proxy_available: false,
+            auth_state: AccountAuthState::Active,
+            health: AccountHealthState::Healthy,
+            subscription: &subscription,
+            quota: &quota,
+            last_error_code: Some("checkpoint"),
+            now_ms: 1_000,
+            quota_stale_after_ms: 60_000,
+        };
+        for (reason, status) in [
+            (Block::Disabled, Status::Disabled),
+            (Block::NotInPool, Status::Unavailable),
+            (Block::Draining, Status::Unavailable),
+            (Block::SecretUnavailable, Status::Unavailable),
+            (Block::ProxyUnavailable, Status::Unavailable),
+            (Block::Checkpoint, Status::Unavailable),
+            (Block::QuotaExhausted, Status::QuotaWait),
+        ] {
+            let state = account_operational_state(AccountOperationalInput { ..input });
+            assert_eq!(state.routing_block_reason, Some(reason));
+            assert_eq!(state.status, status);
+            assert!(!state.routing_eligible);
+            match reason {
+                Block::Disabled => input.enabled = true,
+                Block::NotInPool => input.in_pool = true,
+                Block::Draining => input.draining = false,
+                Block::SecretUnavailable => input.secret_available = true,
+                Block::ProxyUnavailable => input.proxy_available = true,
+                Block::Checkpoint => input.last_error_code = None,
+                _ => {}
+            }
+        }
+    }
 
     #[test]
     fn legacy_reused_refresh_token_does_not_request_login_or_block_routing() {

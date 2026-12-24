@@ -1,0 +1,191 @@
+.relay-dialog .relay-field {
+  min-width: 0;
+}
+
+.relay-dialog .relay-field > input:where(:not([type="checkbox"]):not([type="radio"])),
+.relay-dialog .secret-field > input,
+.relay-dialog .search-field > input,
+.relay-dialog textarea {
+  min-width: 0;
+  width: 100%;
+  min-height: 42px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--relay-dialog-field-background);
+  transition: background-color 120ms ease;
+}
+
+.relay-dialog .secret-field > input {
+  padding-inline-end: 82px;
+}
+
+.relay-dialog .source-proxy-field {
+  display: grid;
+  gap: 6px;
+}
+
+.source-proxy-read-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  min-height: 42px;
+  gap: 6px 12px;
+}
+
+.source-proxy-read-state :is(.proxy-dialog-notice, .relay-problem) {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.relay-dialog .source-proxy-field .relay-option-trigger {
+  min-height: 42px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: var(--relay-dialog-field-background);
+  font-size: inherit;
+  transition: background-color 120ms ease;
+}
+
+.relay-dialog .source-proxy-field .relay-option-trigger:hover,
+.relay-dialog .source-proxy-field .relay-option-trigger[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--relay-border) 18%, var(--relay-dialog-field-background));
+}
+
+.relay-dialog .source-proxy-field .relay-option-trigger:focus-visible {
+  background: var(--relay-field-focus-background);
+}
+
+.relay-dialog .relay-field > input:hover,
+.relay-dialog .secret-field > input:hover,
+.relay-dialog .search-field > input:hover,
+.relay-dialog textarea:hover {
+  background: color-mix(in srgb, var(--relay-border) 18%, var(--relay-dialog-field-background));
+}
+
+.relay-dialog .relay-field > input:focus,
+.relay-dialog .secret-field > input:focus,
+.relay-dialog .search-field > input:focus,
+.relay-dialog textarea:focus {
+  background: var(--relay-field-focus-background);
+}
+
+.relay-dialog .relay-dialog-body .relay-tabs {
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+  padding: 4px;
+  border: 0;
+  border-radius: 11px;
+  background: var(--relay-subtle);
+}
+
+.relay-dialog .relay-dialog-body .relay-tabs button {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12px;
+}
+
+.relay-dialog .relay-dialog-body .relay-tabs button.active {
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+}
+
+.relay-dialog .relay-dialog-body .relay-tabs button:hover:not(.active) {
+  background: color-mix(in srgb, var(--relay-border) 22%, transparent);
+}
+
+.relay-dialog .relay-button {
+  border-color: transparent;
+  border-radius: 9px;
+}
+
+.relay-dialog .relay-button.secondary {
+  background: var(--relay-subtle);
+}
+
+.relay-dialog .source-price-group {
+  border: 0;
+  border-radius: 12px;
+  background: var(--relay-subtle);
+}
+
+.relay-dialog .source-price-group[open] > summary {
+  border: 0;
+}
+
+.relay-dialog .source-price-input {
+  border: 0;
+  background: var(--relay-surface);
+}
+
+.relay-dialog .source-price-currency {
+  border: 0;
+}
+
+.relay-dialog > footer .relay-button {
+  min-height: 40px;
+  white-space: normal;
+}
+
+@media (max-height: 800px) {
+  .relay-modal-backdrop {
+    padding-block: 16px;
+  }
+
+  .relay-dialog {
+    max-height: calc(100dvh - 68px);
+  }
+}
+
+@media (max-height: 620px) {
+  .relay-modal-backdrop {
+    padding-block: 12px;
+  }
+
+  .relay-dialog {
+    max-height: calc(100dvh - 60px);
+  }
+}
+
+@media (max-width: 620px) {
+  .relay-modal-backdrop {
+    padding: 12px;
+  }
+
+  .relay-dialog {
+    width: 100%;
+    max-height: calc(100dvh - 60px);
+    border-radius: 14px;
+  }
+
+  .relay-dialog > header,
+  .relay-dialog > footer {
+    padding-inline: 16px;
+  }
+
+  .relay-dialog > header {
+    padding-right: 56px;
+  }
+
+  .relay-dialog > header > .relay-icon-button {
+    right: 12px;
+  }
+
+  .relay-dialog-body {
+    padding: 16px;
+  }
+
+  .relay-dialog > footer > .relay-button {
+    flex: 1 1 auto;
+  }
+}

@@ -1,69 +1,66 @@
-use crate::protocol::AdapterError;
+use crate::protocol::{AdapterError, response_events};
 use serde_json::{Map, Value};
 
 /// Basis Points may return a completed JSON response even when a caller asked
 /// for SSE. Emit the standard terminal Responses events so clients keep their
 /// normal stream contract without exposing the internal transport.
-pub(in crate::gateway) fn synthetic_stream(response_body: &[u8]) -> Result<Vec<u8>, AdapterError> {
-    let completed_response: Value = serde_json::from_slice(response_body)
-        .map_err(|_| AdapterError::upstream_stream_invalid())?;
+pub(in crate::gateway) fn synthetic_stream(
+    completed_response: &Value,
+) -> Result<Vec<u8>, AdapterError> {
+    let mut wire = Vec::new();
+    emit_completed_events(completed_response, |event| {
+        response_events::append_sse(&mut wire, &event);
+    })?;
+    wire.extend_from_slice(b"data: [DONE]\n\n");
+    Ok(wire)
+}
+
+pub(in crate::gateway) fn emit_completed_events(
+    completed_response: &Value,
+    mut emit: impl FnMut(Value),
+) -> Result<(), AdapterError> {
     let terminal_event = match completed_response.get("status").and_then(Value::as_str) {
         Some("completed") => "response.completed",
         Some("incomplete") => "response.incomplete",
         _ => return Err(AdapterError::upstream_stream_invalid()),
     };
-    if completed_response
+    let output_items = completed_response
         .get("output")
         .and_then(Value::as_array)
-        .is_none()
-    {
-        return Err(AdapterError::upstream_stream_invalid());
+        .ok_or_else(AdapterError::upstream_stream_invalid)?;
+    let response_object = completed_response
+        .as_object()
+        .ok_or_else(AdapterError::upstream_stream_invalid)?;
+    let mut created: Map<String, Value> = response_object
+        .iter()
+        .filter(|(key, _)| key.as_str() != "output")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    created.insert("status".into(), Value::String("in_progress".into()));
+    created.insert("output".into(), Value::Array(Vec::new()));
+    let created_response = Value::Object(created);
+    let mut cursor = EventCursor::new(&mut emit);
+    cursor.emit(
+        "response.created",
+        Map::from_iter([(String::from("response"), created_response.clone())]),
+    );
+    cursor.emit(
+        "response.in_progress",
+        Map::from_iter([(String::from("response"), created_response)]),
+    );
+    for (index, output_item) in output_items.iter().enumerate() {
+        emit_output_item(&mut cursor, index, output_item);
     }
-    let mut created_response = completed_response.clone();
-    if let Some(response_object) = created_response.as_object_mut() {
-        response_object.insert(
-            "status".to_string(),
-            Value::String("in_progress".to_string()),
-        );
-        response_object.insert("output".to_string(), Value::Array(Vec::new()));
-    }
-    let mut sequence = 0_u64;
-    let mut sse_body = String::new();
-    {
-        let mut cursor = EventCursor {
-            sink: EventSink::Wire(&mut sse_body),
-            sequence: &mut sequence,
-        };
-        cursor.emit(
-            "response.created",
-            Map::from_iter([(String::from("response"), created_response.clone())]),
-        );
-        cursor.emit(
-            "response.in_progress",
-            Map::from_iter([(String::from("response"), created_response)]),
-        );
-        if let Some(output_items) = completed_response.get("output").and_then(Value::as_array) {
-            for (index, output_item) in output_items.iter().enumerate() {
-                emit_output_item(&mut cursor, index, output_item);
-            }
-        }
-        cursor.emit(
-            terminal_event,
-            Map::from_iter([(String::from("response"), completed_response)]),
-        );
-    }
-    sse_body.push_str("data: [DONE]\n\n");
-    Ok(sse_body.into_bytes())
+    cursor.emit(
+        terminal_event,
+        Map::from_iter([(String::from("response"), completed_response.clone())]),
+    );
+    Ok(())
 }
 
 struct EventCursor<'a> {
-    sink: EventSink<'a>,
-    sequence: &'a mut u64,
-}
-
-enum EventSink<'a> {
-    Wire(&'a mut String),
-    Parsed(&'a mut dyn FnMut(Value)),
+    sink: &'a mut dyn FnMut(Value),
+    sequence: u64,
 }
 
 /// Emit withheld tools and any output that did not have incremental events.
@@ -71,20 +68,26 @@ enum EventSink<'a> {
 pub(in crate::gateway) fn emit_unseen_output(
     response: &Value,
     seen: &std::collections::HashSet<usize>,
+    emit: impl FnMut(Value),
+) {
+    emit_unseen_output_except(response, seen, None, emit);
+}
+
+pub(in crate::gateway) fn emit_unseen_output_except(
+    response: &Value,
+    seen: &std::collections::HashSet<usize>,
+    already_released: Option<usize>,
     mut emit: impl FnMut(Value),
 ) {
-    let mut sequence = 0;
-    let mut cursor = EventCursor {
-        sink: EventSink::Parsed(&mut emit),
-        sequence: &mut sequence,
-    };
+    let mut cursor = EventCursor::new(&mut emit);
     if let Some(items) = response["output"].as_array() {
         for (index, item) in items.iter().enumerate() {
-            if !seen.contains(&index)
-                || matches!(
-                    item["type"].as_str(),
-                    Some("function_call" | "custom_tool_call")
-                )
+            if Some(index) != already_released
+                && (!seen.contains(&index)
+                    || matches!(
+                        item["type"].as_str(),
+                        Some("function_call" | "custom_tool_call")
+                    ))
             {
                 emit_output_item(&mut cursor, index, item);
             }
@@ -92,25 +95,27 @@ pub(in crate::gateway) fn emit_unseen_output(
     }
 }
 
-impl EventCursor<'_> {
+pub(in crate::gateway) fn emit_completed_item(
+    index: usize,
+    item: &Value,
+    mut emit: impl FnMut(Value),
+) {
+    emit_output_item(&mut EventCursor::new(&mut emit), index, item);
+}
+
+impl<'a> EventCursor<'a> {
+    fn new(sink: &'a mut dyn FnMut(Value)) -> Self {
+        Self { sink, sequence: 0 }
+    }
+
     fn emit(&mut self, event: &str, mut event_fields: Map<String, Value>) {
         event_fields.insert("type".to_string(), Value::String(event.to_string()));
         event_fields.insert(
             "sequence_number".to_string(),
-            Value::Number((*self.sequence).into()),
+            Value::Number(self.sequence.into()),
         );
-        *self.sequence += 1;
-        let value = Value::Object(event_fields);
-        match &mut self.sink {
-            EventSink::Parsed(emit) => emit(value),
-            EventSink::Wire(sse_body) => {
-                sse_body.push_str("event: ");
-                sse_body.push_str(event);
-                sse_body.push_str("\ndata: ");
-                sse_body.push_str(&value.to_string());
-                sse_body.push_str("\n\n");
-            }
-        }
+        self.sequence += 1;
+        (self.sink)(Value::Object(event_fields));
     }
 }
 

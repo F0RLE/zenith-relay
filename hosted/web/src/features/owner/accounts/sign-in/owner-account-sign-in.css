@@ -1,0 +1,233 @@
+.hosted-app .request-dialog.owner-connection-sign-in {
+  inline-size: min(960px, calc(100% - 32px));
+  background: var(--surface);
+}
+.hosted-app .owner-connection-sign-in > .dialog-header {
+  border: 0;
+  background: transparent;
+  min-block-size: 64px;
+  padding: var(--space-3) var(--space-4);
+}
+.hosted-app .owner-connection-sign-in > .dialog-body {
+  padding: var(--space-2) var(--space-4) var(--space-4);
+}
+.hosted-app .request-dialog.owner-connection-sign-in.oauth-with-page {
+  block-size: min(760px, calc(100dvh - 32px));
+  overflow: hidden;
+}
+.owner-connection-sign-in.oauth-with-page[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.hosted-app .owner-connection-sign-in.oauth-with-page > .dialog-header {
+  padding-inline: 20px;
+  border-block-end: 1px solid var(--border);
+}
+.hosted-app .owner-connection-sign-in.oauth-with-page > .dialog-body {
+  min-block-size: 0;
+  padding: var(--space-4);
+  overflow: hidden;
+}
+.owner-connection-sign-in .oauth-workspace {
+  height: auto;
+  gap: var(--space-5);
+}
+.owner-connection-sign-in.oauth-with-page .oauth-workspace { height: 100%; gap: var(--space-4); }
+.hosted-app .owner-connection-sign-in .oauth-waiting {
+  display: grid;
+  gap: var(--space-3);
+  overflow: visible;
+  padding: 0;
+}
+.hosted-app .owner-connection-sign-in.oauth-with-page .oauth-waiting {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden auto;
+  padding: 2px;
+}
+.owner-connection-sign-in .oauth-client-option {
+  display: grid;
+  place-items: center;
+  min-block-size: 40px;
+  padding: var(--space-2) var(--space-1);
+  line-height: 1.2;
+}
+.owner-connection-sign-in .oauth-client-option:has(:disabled):not(:has(:checked)) { color: var(--muted); }
+.owner-connection-sign-in .oauth-expiry { padding-inline: var(--space-1); }
+.local-sign-in-progress { display: flex; align-items: center; gap: var(--space-2); }
+.local-sign-in-progress .oauth-expiry { flex: 1; min-inline-size: 0; }
+.local-sign-in-progress .icon-button { flex: none; }
+.owner-connection-sign-in .oauth-link-actions { align-items: start; }
+.hosted-app .owner-connection-sign-in .oauth-link-actions > .relay-button {
+  justify-content: center;
+  white-space: normal;
+  text-decoration: none;
+}
+.owner-connection-sign-in .oauth-link-actions .copy-control { display: contents; }
+.hosted-app .owner-connection-sign-in .oauth-link-actions :is(.copy-icon-button, .oauth-open-browser) {
+  min-block-size: 40px;
+  inline-size: 40px;
+  border-color: transparent;
+  background: var(--subtle);
+}
+.owner-connection-sign-in.oauth-with-page .oauth-link-actions { grid-template-columns: minmax(0, 1fr) auto auto; }
+.owner-connection-sign-in .oauth-open-browser { display: grid; place-items: center; align-self: stretch; }
+.owner-connection-sign-in .oauth-page-state { font-size: 13px; line-height: 1.5; }
+.oauth-page-slot > .relay-problem { margin: 12px; }
+.owner-connection-sign-in .oauth-link-actions :is(.copy-fallback, .form-note) { grid-column: 1 / -1; }
+.owner-connection-sign-in .oauth-link-actions .copy-fallback textarea { min-block-size: 64px; }
+.hosted-app .request-dialog:is(.local-account-sign-in, .owner-sign-in-help) { max-inline-size: 440px; }
+.hosted-app[data-desktop-pane] .request-dialog.local-account-sign-in { max-inline-size: 480px; }
+.owner-sign-in-methods { display: grid; gap: var(--space-4); margin: 0; }
+.owner-sign-in-methods dt { font-weight: 650; color: var(--text); }
+.owner-sign-in-methods dd { margin: var(--space-1) 0 0; color: var(--secondary); line-height: 1.5; }
+.excel-callback-form { display: grid; gap: var(--space-2); min-inline-size: 0; }
+.excel-callback-form > .relay-button { justify-self: start; min-block-size: 44px; }
+.hosted-app .owner-connection-sign-in .oauth-link-actions > :is(.relay-button, .oauth-open-browser):focus-visible {
+  text-decoration: none;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.hosted-app .account-sign-in-status {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.hosted-app .account-sign-in-status[role="alert"] { color: var(--error); }
+.local-account-sign-in .oauth-network-hint > dl {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.local-account-sign-in .oauth-network-hint dd {
+  max-inline-size: 100%;
+  margin: 0;
+  color: var(--secondary);
+  font-weight: 550;
+  text-align: end;
+}
+.hosted-app .request-dialog.account-login-dialog { inline-size: min(var(--account-notes-width), calc(100% - 24px)); }
+.hosted-app .request-dialog.account-login-dialog > .dialog-header {
+  min-block-size: var(--account-notes-header);
+  padding: 10px var(--account-notes-inset);
+  border: 0;
+  background: transparent;
+}
+.hosted-app .account-login-dialog .dialog-header .icon-button {
+  inline-size: 32px;
+  block-size: 32px;
+  min-block-size: 32px;
+}
+.hosted-app .account-notes-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.hosted-app .account-notes-hint[role="alert"] { padding: 0 var(--space-3) var(--space-3); color: var(--error); }
+.hosted-app .owner-connection-sign-in .account-notes-hint[role="alert"] { padding-inline: 0; }
+.hosted-app .account-login-fields { --account-login-input-height: 40px; }
+.hosted-app .account-login-dialog .account-login-fields { --account-login-input-height: 42px; }
+:is(.account-login-fields, .excel-callback-form) > .relay-field {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.hosted-app .account-login-notes .account-login-fields input,
+.hosted-app .excel-callback-form input {
+  min-inline-size: 0;
+  min-block-size: var(--account-login-input-height, 40px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  padding: var(--space-2);
+  color: var(--text);
+  font-size: inherit;
+  caret-color: var(--accent);
+}
+.hosted-app .account-login-fields input { inline-size: 100%; box-sizing: border-box; }
+.hosted-app .owner-connection-sign-in.oauth-with-page .account-login-fields input,
+.hosted-app .account-login-dialog .account-login-fields input {
+  border-color: transparent;
+  background: var(--subtle);
+}
+.hosted-app .account-login-dialog .account-login-fields input { padding-inline-start: 12px; }
+.hosted-app .account-login-fields .secret-field {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+.hosted-app .account-login-fields .secret-field > input { grid-column: 1 / -1; padding-inline-end: 44px; }
+.hosted-app .account-login-fields .secret-field:has(.copy-control + button) > input { padding-inline-end: 80px; }
+.account-login-fields .secret-field-actions, .account-login-fields .copy-control { display: contents; }
+.account-login-fields .copy-icon-button { grid-area: 1 / 2; }
+.account-login-fields .secret-field .relay-icon-button { grid-area: 1 / 3; }
+.account-login-fields .secret-field .form-note { grid-area: 2 / 1 / auto / -1; margin: var(--space-1) 0 0; }
+.hosted-app .account-login-fields .secret-field :is(.relay-icon-button, .copy-icon-button) {
+  inline-size: 34px;
+  block-size: 34px;
+  min-block-size: 34px;
+  margin-inline-end: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+}
+.account-login-fields .secret-field-actions svg, .owner-connection-sign-in .oauth-link-actions .copy-icon-button svg { inline-size: 16px; block-size: 16px; }
+.hosted-app .account-login-fields input:focus-visible,
+.hosted-app .owner-connection-sign-in.oauth-with-page .account-login-fields input:focus-visible,
+.hosted-app .account-login-dialog .account-login-fields input:focus-visible,
+.hosted-app .excel-callback-form input:focus-visible { border-color: var(--accent); }
+.relay-app.hosted-app .owner-connection-sign-in .oauth-notes-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.relay-app.hosted-app .account-login-fields .relay-icon-button:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+@media (hover: hover) {
+  .owner-connection-sign-in .oauth-client-option:hover:not(:has(:disabled, :checked)) { background: var(--subtle); }
+}
+@media (max-width: 700px) {
+  .hosted-app .request-dialog.owner-connection-sign-in { inline-size: calc(100% - 16px); }
+  .owner-connection-sign-in:not(.oauth-with-page) .oauth-workspace {
+    grid-template-rows: auto auto;
+    gap: var(--space-3);
+  }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .owner-connection-sign-in .oauth-client-option,
+  .hosted-app .owner-connection-sign-in .oauth-link-actions > .relay-button,
+  .hosted-app .owner-connection-sign-in .oauth-link-actions :is(.copy-icon-button, .oauth-open-browser) { min-block-size: 44px; }
+  .hosted-app .local-sign-in-progress .icon-button { inline-size: 44px; min-block-size: 44px; }
+  .hosted-app .owner-connection-sign-in .oauth-link-actions :is(.copy-icon-button, .oauth-open-browser) { inline-size: 44px; }
+  .hosted-app .account-login-fields,
+  .hosted-app .account-login-dialog .account-login-fields { --account-login-input-height: 44px; }
+  .hosted-app :is(.account-login-dialog, .account-login-codes) { --code-action-size: 44px; }
+  .hosted-app .account-login-dialog .dialog-header .icon-button {
+    inline-size: 44px;
+    block-size: 44px;
+    min-block-size: 44px;
+  }
+  .hosted-app .excel-callback-form input,
+  .hosted-app .account-login-notes .account-login-fields input { min-block-size: var(--account-login-input-height, 44px); font-size: 16px; }
+  .hosted-app .account-login-fields .secret-field :is(.relay-icon-button, .copy-icon-button) { inline-size: 44px; min-block-size: 44px; }
+  .hosted-app .account-login-fields .secret-field > input { padding-inline-end: 48px; }
+  .hosted-app .account-login-fields .secret-field:has(.copy-control + button) > input { padding-inline-end: 96px; }
+}
+@media (forced-colors: active) {
+  .owner-connection-sign-in .oauth-client-option:has(:checked) { border: 1px solid Highlight; }
+  .owner-connection-sign-in .oauth-client-option:has(:focus-visible),
+  .relay-app.hosted-app .owner-connection-sign-in .oauth-notes-toggle:focus-visible { outline: 1px solid Highlight; }
+}

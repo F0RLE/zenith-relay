@@ -1,0 +1,5 @@
+.site-mark-image { flex: none; object-fit: contain; }
+
+/* The web sidebar stays pine in both themes; Desktop uses a themed surface. */
+.hosted-app:not([data-desktop-workspace]) .hosted-mode .relay-mark-ink { display: none; }
+.hosted-app:not([data-desktop-workspace]) .hosted-mode .relay-mark-mint { display: inline; }

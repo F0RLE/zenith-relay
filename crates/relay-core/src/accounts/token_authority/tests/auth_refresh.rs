@@ -3,6 +3,90 @@ use std::sync::atomic::Ordering;
 
 struct InvalidGrant;
 
+#[derive(Default)]
+struct ObservedInvalidGrant(AtomicUsize);
+
+impl TokenRefreshAdapter for ObservedInvalidGrant {
+    fn refresh<'a>(
+        &'a self,
+        account_id: &'a str,
+        refresh_token: &'a str,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<TokenRefresh, TokenRefreshFailure>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            InvalidGrant
+                .refresh(account_id, refresh_token, now_ms)
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn rejected_refresh_is_not_retried_until_a_new_login_is_registered() {
+    for expires_at_ms in [1, 60_000] {
+        let authority = TokenAuthority::new(1).unwrap();
+        let tokens = TokenSet::new(
+            "synthetic-access",
+            Some("synthetic-refresh".into()),
+            None,
+            Some(expires_at_ms),
+            0,
+            0,
+        )
+        .unwrap();
+        authority
+            .register("account", tokens.clone(), AccountAuthState::Active)
+            .await
+            .unwrap();
+        let refresh = ObservedInvalidGrant::default();
+        let persistence = CapturePersistence::default();
+        assert!(matches!(
+            authority
+                .prepare_and_persist("account", 2, 60_000, &refresh, &persistence)
+                .await,
+            Err(TokenAuthorityError::RequiresReauth(
+                ReauthReason::InvalidGrant
+            ))
+        ));
+        let results = futures_util::future::join_all(
+            (0..32).map(|_| authority.prepare_and_persist("account", 3, 0, &refresh, &persistence)),
+        )
+        .await;
+        assert!(results.into_iter().all(|result| matches!(
+            result,
+            Err(TokenAuthorityError::RequiresReauth(
+                ReauthReason::InvalidGrant
+            ))
+        )));
+        assert_eq!(refresh.0.load(Ordering::SeqCst), 1);
+        assert_eq!(authority.tokens("account").await, Some(tokens));
+        assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(persistence.auth_states.lock().unwrap().len(), 1);
+
+        let fresh = TokenSet::new(
+            "synthetic-new-access",
+            Some("synthetic-new-refresh".into()),
+            None,
+            Some(120_000),
+            4,
+            1,
+        )
+        .unwrap();
+        authority
+            .register("account", fresh.clone(), AccountAuthState::Active)
+            .await
+            .unwrap();
+        let prepared = authority
+            .prepare_and_persist("account", 5, 0, &refresh, &persistence)
+            .await
+            .unwrap();
+        assert_eq!(prepared.status, PrepareStatus::Ready);
+        assert_eq!(prepared.tokens, fresh);
+        assert_eq!(refresh.0.load(Ordering::SeqCst), 1);
+    }
+}
+
 struct RotationRecoveryFailure(std::sync::atomic::AtomicUsize);
 
 impl TokenRefreshAdapter for RotationRecoveryFailure {
@@ -199,7 +283,7 @@ async fn active_authority_with_refreshable_expired_token() -> TokenAuthority {
             "local-account",
             TokenSet::new(
                 "access",
-                Some("refresh".into()),
+                Some("refresh-secret".into()),
                 Some("identity".into()),
                 Some(1),
                 0,
@@ -231,20 +315,45 @@ async fn transient_refresh_failure_preserves_auth_state_and_tokens() {
             .unwrap_err(),
         TokenAuthorityError::RefreshFailed("transport".into())
     );
-    assert_eq!(
-        authority.auth_state("local-account").await,
-        Some(AccountAuthState::Active)
-    );
+    let auth_state = authority.auth_state("local-account").await.unwrap();
+    assert_eq!(auth_state, AccountAuthState::Active);
     assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 0);
     assert!(persistence.auth_states.lock().unwrap().is_empty());
 
     let tokens = authority.tokens("local-account").await.unwrap();
     assert_eq!(tokens.access_token(), "access");
-    assert_eq!(tokens.refresh_token(), Some("refresh"));
+    assert_eq!(tokens.refresh_token(), Some("refresh-secret"));
     assert_eq!(tokens.id_token(), Some("identity"));
     assert_eq!(tokens.expires_at_ms(), Some(1));
     assert_eq!(tokens.issued_at_ms(), 0);
     assert_eq!(tokens.generation(), 7);
+
+    let restarted = TokenAuthority::new(1).unwrap();
+    restarted
+        .register("local-account", tokens, auth_state)
+        .await
+        .unwrap();
+    let online = RefreshOnce {
+        calls: AtomicUsize::new(0),
+    };
+    for (now, status) in [
+        (30_000, PrepareStatus::Refreshed),
+        (30_001, PrepareStatus::Ready),
+    ] {
+        let prepared = restarted
+            .prepare_and_persist("local-account", now, 0, &online, &persistence)
+            .await
+            .unwrap();
+        assert_eq!(prepared.status, status);
+        assert_eq!(prepared.tokens.generation(), 8);
+        assert_eq!(prepared.tokens.refresh_token(), Some("refresh-secret"));
+    }
+    assert_eq!(online.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        restarted.auth_state("local-account").await,
+        Some(AccountAuthState::Active)
+    );
 }
 
 #[tokio::test]
@@ -333,6 +442,7 @@ async fn invalidated_access_is_expired_and_persisted_once() {
         Some(AccountAuthState::Active)
     );
     assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 1);
+    assert!(persistence.auth_states.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -511,8 +621,12 @@ async fn expired_access_only_token_never_attempts_refresh() {
         .await
         .unwrap();
 
-    assert!(matches!(
-        authority.prepare("account", 2, 0, &MustNotRefresh).await,
-        Err(TokenAuthorityError::AccessTokenExpired)
-    ));
+    for now_ms in [2, 3, 10, 60_000] {
+        assert!(matches!(
+            authority
+                .prepare("account", now_ms, 0, &MustNotRefresh)
+                .await,
+            Err(TokenAuthorityError::AccessTokenExpired)
+        ));
+    }
 }

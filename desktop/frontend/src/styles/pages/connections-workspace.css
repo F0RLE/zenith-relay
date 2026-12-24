@@ -1,0 +1,182 @@
+@import "../../../../../shared/frontend/proxies/proxy-card.css";
+
+:is(.account-card, .pool-member-card[data-member-kind="account"]) .connection-card-identity > strong {
+  font-size: 14px;
+}
+
+.compact-quota-layout .reset-credits-control:not(:hover, :focus-visible) { color: var(--relay-muted); }
+
+.automation-list { container: automation-rules / inline-size; width: min(100%, 1120px); }
+.automation-list > .relay-table-wrap { border-radius: 10px; box-shadow: none; }
+.automation-table { table-layout: fixed; white-space: normal; }
+.automation-table :is(th, td) { padding-inline: 16px; }
+.automation-table th:nth-child(2) { width: 23%; }
+.automation-table th:nth-child(3) { width: 22%; }
+.automation-table th:last-child { width: 138px; }
+.automation-table td { padding-block: 12px; }
+.automation-identity { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px; }
+.automation-identity:focus-visible { border-radius: 8px; outline: 2px solid var(--relay-accent); outline-offset: 3px; }
+.automation-identity strong { display: block; line-height: 1.4; overflow-wrap: anywhere; }
+.automation-table .automation-rule-warning { margin-top: 3px; color: var(--relay-error); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.automation-rule-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: var(--relay-accent-hover); background: var(--relay-accent-soft); }
+.automation-rule-icon[data-status="disabled"] { color: var(--relay-muted); background: var(--relay-subtle); }
+.automation-rule-icon[data-status="warning"] { color: var(--relay-warning); background: var(--relay-warning-soft); }
+.automation-rule-icon[data-status="error"] { color: var(--relay-error); background: var(--relay-error-soft); }
+.automation-rule-icon svg { width: 16px; height: 16px; flex: none; }
+.automation-scope-cell { overflow-wrap: anywhere; }
+.automation-time-cell { color: var(--relay-muted); font-variant-numeric: tabular-nums; }
+.automation-controls-cell .row-actions { align-items: center; gap: 4px; }
+.automation-controls-cell .relay-switch { flex: none; margin-inline-end: 5px; }
+.automation-controls-cell :is(.relay-icon-button, .relay-action-menu > summary) { width: 30px; height: 30px; min-height: 30px; border-color: transparent; background: transparent; }
+.automation-controls-cell :is(.relay-icon-button:hover, .relay-action-menu > summary:hover, .relay-action-menu[open] > summary) { background: var(--relay-bg); }
+
+@container automation-rules (max-width: 630px) {
+  .automation-table, .automation-table tbody { display: block; }
+  .automation-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .automation-table tr.automation-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(112px, auto);
+    grid-template-areas: "rule controls" "scope time";
+    align-items: start;
+    gap: 8px 12px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--relay-border);
+  }
+  .automation-table tr.automation-row:last-child { border: 0; }
+  .automation-table tr.automation-row td { min-width: 0; padding: 0; border: 0; }
+  .automation-rule-cell { grid-area: rule; }
+  .automation-scope-cell { grid-area: scope; margin-inline-start: 46px; color: var(--relay-secondary); font-size: 12px; }
+  .automation-controls-cell { grid-area: controls; }
+  .automation-table .automation-time-cell { grid-area: time; justify-self: end; max-width: 150px; text-align: end; font-size: 12px; }
+}
+
+.dialog-selection-count { margin-inline-end: auto; color: var(--relay-secondary); font-size: 12px; }
+
+.proxy-storage { display: grid; gap: 16px; }
+:where(.proxy-card-details) > button { border: 0; }
+.proxy-storage .proxy-card-details > button {
+  flex-direction: column;
+  gap: 2px;
+  min-height: 58px;
+  padding: 7px 6px;
+  border-radius: 0;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 550;
+}
+.proxy-storage .proxy-card-details > button:hover { background: var(--relay-subtle); }
+.proxy-storage .proxy-card-details > button:focus-visible { outline-offset: -3px; }
+.proxy-storage .proxy-card-details small { color: var(--relay-muted); font-size: 11px; font-weight: 400; }
+.proxy-storage .proxy-card-details small[data-warn="true"] { color: var(--relay-warning); }
+.proxy-storage .proxy-card-accounts { display: grid; grid-template-columns: auto auto; align-content: center; gap: 2px 5px; }
+.proxy-storage .proxy-card-accounts::after {
+  content: attr(data-relay-tooltip);
+  grid-column: 1 / -1;
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+.proxy-card-location[data-state="failed"] { color: var(--relay-error); }
+.proxy-card-endpoint { min-width: 0; display: block; color: var(--relay-muted); font-size: 11px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proxy-rename-form { display: grid; gap: 16px; }
+.relay-dialog.proxy-export-dialog { width: min(460px, 100%); }
+.proxy-export-dialog > header h2 { display: flex; align-items: center; gap: 8px; }
+.proxy-export-dialog > header h2 > svg { flex: none; width: 18px; height: 18px; }
+.proxy-speed-test[data-state="pending"] { color: var(--relay-accent); opacity: 1; }
+.proxy-speed-test[data-state="error"], .proxy-speed-value[data-state="error"] { color: var(--relay-error); }
+.proxy-speed-test[data-state="success"], .proxy-speed-value[data-state="success"] { color: var(--relay-accent); }
+.proxy-region { color: var(--relay-text); overflow-wrap: anywhere; }
+.proxy-diagnostic { min-width: 0; display: grid; gap: 4px; }
+.proxy-diagnostic-status, .proxy-diagnostic-details { min-width: 0; display: flex; align-items: center; gap: 6px; }
+.proxy-diagnostic svg { width: 15px; height: 15px; flex: 0 0 auto; }
+.proxy-diagnostic strong { font-size: 11px; font-weight: 550; }
+.proxy-diagnostic code { color: var(--relay-text); font-size: 12px; overflow-wrap: anywhere; }
+.proxy-diagnostic small, .proxy-diagnostic time { color: var(--relay-muted); font-size: 11px; line-height: 1.4; }
+.proxy-diagnostic-error { margin-left: 21px; }
+.proxy-diagnostic[data-state="unknown"] { color: var(--relay-muted); }
+.proxy-diagnostic[data-state="success"] .proxy-diagnostic-status { color: var(--relay-accent-hover); }
+.proxy-diagnostic[data-state="failed"] .proxy-diagnostic-status { color: var(--relay-error); }
+.proxy-diagnostic[data-state="pending"] .proxy-diagnostic-status { color: var(--relay-accent-hover); }
+.proxy-import-results { margin: 0; padding: 0; list-style: none; }
+.proxy-import-results > li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  padding-block: 10px; border-block-start: 1px solid var(--relay-border);
+}
+.proxy-import-entry { display: grid; min-width: 0; gap: 4px; }
+.proxy-import-entry > strong { font-size: 13px; overflow-wrap: anywhere; }
+.proxy-import-entry .proxy-diagnostic { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.relay-dialog:is(.account-proxy-dialog, .sign-in-proxy-dialog, .proxy-bulk-dialog) { width: min(492px, 100%); }
+.proxy-dialog-subject { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--relay-secondary); font-size: 12px; }
+.proxy-dialog-notice { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; line-height: 1.5; }
+.proxy-dialog-notice > svg { flex: none; width: 16px; height: 16px; }
+.proxy-route-form { min-width: 0; }
+.proxy-route-choices { display: grid; min-width: 0; margin: 0; padding: 0; border: 0; }
+.proxy-route-choice {
+  display: grid; grid-template-columns: auto 16px minmax(0, 1fr); align-items: center; gap: 10px;
+  min-height: 40px; padding: 6px 8px; border-radius: 8px; cursor: pointer;
+}
+.proxy-route-choice:hover:not(:has(:disabled)) { background: var(--relay-subtle); }
+.proxy-route-choice:has(:checked) { background: var(--relay-accent-soft); }
+.proxy-route-choice > input { --desktop-focus-outline: none; }
+.proxy-route-choice:has(> input:focus-visible) { outline: var(--desktop-focus-outline); outline-offset: -2px; }
+.proxy-route-choice:has(:disabled) { color: var(--relay-secondary); cursor: not-allowed; }
+.proxy-route-choice > svg { width: 16px; height: 16px; color: var(--relay-secondary); }
+.proxy-route-choice:has(:checked) > svg { color: var(--relay-accent-hover); }
+.proxy-route-choice > span { min-width: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere; }
+.proxy-route-choice strong { font-size: 13px; font-weight: 550; }
+.proxy-route-choice small { color: var(--relay-secondary); font-size: 12px; }
+.proxy-route-control { min-width: 0; margin-block-start: 12px; }
+.proxy-route-control .relay-option-trigger { width: 100%; background: var(--relay-subtle); }
+.proxy-route-form > .form-note { margin-block: 8px 0; }
+.proxy-saved-route { overflow-wrap: anywhere; }
+
+.sign-in-dialog .oauth-expiry { padding: 2px 4px; }
+
+/* The notice supplies the heading, and the footer stays reachable when details scroll. */
+.relay-dialog.oauth-failure { max-width: 440px; grid-template-rows: minmax(0, 1fr) auto; }
+.oauth-failure > header { display: none; }
+.oauth-failure > .relay-dialog-body { padding-block: 20px 8px; }
+.oauth-failure .relay-problem { gap: 4px; }
+.oauth-failure .relay-problem .relay-problem-copy[role] { gap: 2px 12px; }
+.oauth-failure .relay-problem-copy > svg {
+  width: 42px; height: 42px; padding: 9px; border-radius: var(--radius-panel);
+}
+.oauth-failure .relay-problem-copy:has(bdi) > svg { grid-row: span 2; }
+.oauth-failure .relay-problem-copy > div { display: contents; }
+.oauth-failure .relay-problem :is(span, summary) { color: var(--relay-muted); font-size: 13px; font-weight: 400; }
+.oauth-failure .relay-problem-copy p { grid-column: 1 / -1; margin: 12px 0 0; }
+.oauth-failure .danger { margin-inline-end: auto; background: var(--relay-error-soft); }
+.oauth-failure .primary { min-width: 100px; }
+
+.relay-dialog.proxy-manager-dialog { width: min(600px, 100%); }
+.proxy-manager-search > svg { width: 16px; height: 16px; flex: none; }
+.proxy-account-manager { display: grid; gap: 8px; }
+.proxy-manager-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; }
+.proxy-manager-select, .proxy-manager-search { display: flex; align-items: center; gap: 8px; min-height: 38px; }
+.proxy-manager-select { padding-inline: 8px; font-size: 13px; cursor: pointer; }
+.proxy-manager-search { flex: 1 1 140px; max-width: 220px; min-width: 0; padding-inline: 10px; border-radius: 8px; background: var(--relay-subtle); color: var(--relay-secondary); }
+.proxy-manager-search > input { width: 100%; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--relay-text); font: inherit; }
+.proxy-manager-search:has(input:focus-visible) { outline: var(--desktop-focus-outline); outline-offset: -2px; }
+.proxy-manager-search > input:focus-visible { outline: 0; }
+.proxy-account-grid { display: grid; min-width: 0; gap: 2px; padding-block-start: 6px; border-block-start: 1px solid var(--relay-border); }
+.proxy-account-grid > label {
+  min-height: 42px; min-width: 0; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer;
+}
+.proxy-account-grid > label:hover { background: var(--relay-subtle); }
+.proxy-account-grid > label:has(:checked) { background: var(--relay-accent-soft); }
+.proxy-account-identity { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proxy-account-identity strong { font-size: 13px; font-weight: 550; }
+.proxy-assignment-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; }
+.proxy-assignment-summary > div { min-width: 0; display: grid; grid-template-rows: 1fr auto; gap: 4px; padding-inline: 12px; }
+.proxy-assignment-summary > div:first-child { padding-inline-start: 0; }
+.proxy-assignment-summary > div + div { border-inline-start: 1px solid var(--relay-border); }
+.proxy-assignment-summary dt { color: var(--relay-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.proxy-assignment-summary dd { margin: 0; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 480px) {
+  .proxy-manager-search { max-width: none; }
+}
+
+@media (pointer: coarse) {
+  .proxy-route-choice, .proxy-account-grid > label { min-height: 44px; }
+}

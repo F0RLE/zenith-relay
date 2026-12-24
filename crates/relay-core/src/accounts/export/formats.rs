@@ -1,5 +1,5 @@
-use super::super::{MAX_ACCOUNT_TAG_BYTES, MAX_ACCOUNT_TAG_CHARS, MAX_ACCOUNT_TAGS};
-use super::build::{object, optional_timestamp, strip_nulls, timestamp};
+use super::super::transfer_tags::collect_transfer_tags;
+use super::build::{object, optional_timestamp, strip_nulls, timestamp, validation};
 use super::{AccountExportCredential, AccountExportFormat};
 use crate::Result;
 use crate::error_codes;
@@ -65,7 +65,7 @@ pub(super) fn build_account_export(
     let context = AccountExportContext::new(account, exported_at_ms, exported_at)?;
     let mut export_payload = match format {
         AccountExportFormat::Zenith => build_zenith_export(&context),
-        AccountExportFormat::Cpa => build_cpa_export(&context),
+        AccountExportFormat::Cpa => build_cpa_export(&context, exported_at_ms)?,
         AccountExportFormat::Sub2api => build_sub2api_export(&context),
         AccountExportFormat::Cockpit => build_cockpit_export(&context),
         AccountExportFormat::NineRouter => build_nine_router_export(&context),
@@ -104,7 +104,7 @@ pub(super) fn build_account_export(
             }
         }
     }
-    attach_login_notes(&mut export_payload, account);
+    attach_login_notes(format, &mut export_payload, account);
     Ok(if format == AccountExportFormat::Codex {
         export_payload
     } else {
@@ -112,13 +112,27 @@ pub(super) fn build_account_export(
     })
 }
 
-fn attach_login_notes(export_payload: &mut Value, account: &AccountExportCredential) {
+fn attach_login_notes(
+    format: AccountExportFormat,
+    export_payload: &mut Value,
+    account: &AccountExportCredential,
+) {
     let Some(export_object) = export_payload.as_object_mut() else {
         return;
     };
-    insert_login_note(export_object, "phone", account.phone.as_deref());
-    insert_login_note(export_object, "password", account.password.as_deref());
-    insert_login_note(export_object, "2fa", account.totp_secret.as_deref());
+    if !matches!(
+        format,
+        AccountExportFormat::Zenith | AccountExportFormat::Sub2api
+    ) {
+        insert_login_note(export_object, "email", account.email.as_deref());
+    }
+    let (phone, password, totp) = match format {
+        AccountExportFormat::Cockpit => ("phone_number", "account_password", "two_factor_secret"),
+        _ => ("phone", "password", "2fa"),
+    };
+    insert_login_note(export_object, phone, account.phone.as_deref());
+    insert_login_note(export_object, password, account.password.as_deref());
+    insert_login_note(export_object, totp, account.totp_secret.as_deref());
 }
 
 fn insert_login_note(
@@ -138,7 +152,7 @@ fn build_zenith_export(context: &AccountExportContext<'_>) -> Value {
         "provider": "openai",
         "auth": {
             "type": "oauth",
-            "accessToken": account.access_token,
+            "accessToken": (!account.access_token.is_empty()).then_some(&account.access_token),
             "refreshToken": account.refresh_token,
             "idToken": account.id_token,
             "issuedAt": context.issued_at,
@@ -157,23 +171,50 @@ fn build_zenith_export(context: &AccountExportContext<'_>) -> Value {
     })
 }
 
-fn build_cpa_export(context: &AccountExportContext<'_>) -> Value {
+fn build_cpa_export(context: &AccountExportContext<'_>, exported_at_ms: u64) -> Result<Value> {
     let account = context.account;
-    json!({
+    let proxy_url = account
+        .transfer_proxy_url
+        .as_deref()
+        .map(crate::normalize_proxy_url)
+        .transpose()
+        .map_err(validation)?;
+    Ok(json!({
         "type": "codex",
         "account_id": account.account_id,
         "chatgpt_account_id": account.account_id,
-        "email": account.email,
         "name": account.label,
         "plan_type": account.plan_type,
         "chatgpt_plan_type": account.plan_type,
         "id_token": account.id_token,
         "access_token": account.access_token,
         "refresh_token": account.refresh_token.as_deref().unwrap_or(""),
-        "last_refresh": context.exported_at,
+        "last_refresh": cpa_token_issued_at(account, exported_at_ms),
         error_codes::EXPIRED: context.expires_at,
         "disabled": (!account.enabled).then_some(true),
-    })
+        "proxy_url": proxy_url,
+    }))
+}
+
+fn cpa_token_issued_at(account: &AccountExportCredential, exported_at_ms: u64) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct AccessTokenClaims {
+        iat: u64,
+    }
+
+    let claims =
+        crate::accounts::decode_unverified_jwt_payload::<AccessTokenClaims>(&account.access_token)?;
+    let issued_at_ms = claims.iat.checked_mul(1_000)?;
+    if issued_at_ms == 0
+        || issued_at_ms > exported_at_ms
+        || account
+            .expires_at_ms
+            .is_some_and(|expires_at| issued_at_ms >= expires_at)
+    {
+        return None;
+    }
+    // Local import time is not the issuance time of the current access token.
+    timestamp(issued_at_ms).ok()
 }
 
 fn build_sub2api_export(context: &AccountExportContext<'_>) -> Value {
@@ -208,7 +249,6 @@ fn build_cockpit_export(context: &AccountExportContext<'_>) -> Value {
         "refresh_token": account.refresh_token.as_deref().unwrap_or(""),
         "account_id": account.account_id,
         "last_refresh": context.exported_at,
-        "email": account.email,
         error_codes::EXPIRED: context.expires_at,
     });
     if let Value::Object(cockpit_object) = &mut cockpit_payload {
@@ -224,7 +264,7 @@ fn build_cockpit_export(context: &AccountExportContext<'_>) -> Value {
     cockpit_payload
 }
 
-fn safe_cockpit_tags(account: &AccountExportCredential) -> Vec<String> {
+fn safe_cockpit_tags(account: &AccountExportCredential) -> Vec<&str> {
     let sensitive_values = [
         Some(account.access_token.as_str()),
         account.refresh_token.as_deref(),
@@ -234,26 +274,10 @@ fn safe_cockpit_tags(account: &AccountExportCredential) -> Vec<String> {
         account.user_id.as_deref(),
         account.organization_id.as_deref(),
     ];
-    let mut tags = Vec::new();
-    let mut total_bytes = 0usize;
-    for raw in account.tags.iter().take(MAX_ACCOUNT_TAGS) {
-        let tag = raw.trim();
-        if tag.is_empty()
-            || tag.chars().count() > MAX_ACCOUNT_TAG_CHARS
-            || tag.chars().any(char::is_control)
-            || sensitive_values
-                .iter()
-                .flatten()
-                .filter(|sensitive| sensitive.len() >= 4)
-                .any(|sensitive| tag.contains(sensitive))
-            || tags.iter().any(|existing| existing == tag)
-            || total_bytes.saturating_add(tag.len()) > MAX_ACCOUNT_TAG_BYTES
-        {
-            continue;
-        }
-        total_bytes = total_bytes.saturating_add(tag.len());
-        tags.push(tag.to_string());
-    }
+    let (tags, _) = collect_transfer_tags(
+        account.tags.iter().map(|tag| Some(tag.as_str())),
+        &sensitive_values,
+    );
     tags
 }
 
@@ -274,7 +298,6 @@ fn build_nine_router_export(context: &AccountExportContext<'_>) -> Value {
         "provider": "codex",
         "authType": "oauth",
         "name": account.label,
-        "email": account.email,
         "priority": account.priority,
         "isActive": account.enabled,
         "createdAt": context.created_at,

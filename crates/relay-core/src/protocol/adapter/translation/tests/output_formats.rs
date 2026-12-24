@@ -176,3 +176,62 @@ fn converted_gemini_output_formats_reject_invalid_mime_types() {
         );
     }
 }
+
+#[test]
+fn gemini_nested_text_format_keeps_json_schema_across_adapters() {
+    let schema = json!({
+        "type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},
+        "required":["answer"],"additionalProperties":false
+    });
+    let mut request = input(WireApi::Gemini);
+    request["generationConfig"] =
+        json!({"responseFormat":{"text":{"mimeType":"APPLICATION_JSON","schema":schema}}});
+    let paths = [
+        (WireApi::Responses, "/text/format/schema"),
+        (
+            WireApi::ChatCompletions,
+            "/response_format/json_schema/schema",
+        ),
+        (WireApi::Messages, "/output_config/format/schema"),
+        (WireApi::GeminiInteractions, "/response_format/schema"),
+    ];
+    for (upstream, path) in paths {
+        for stream in [false, true] {
+            let prepared = prepare(WireApi::Gemini, upstream, &request, stream);
+            assert_eq!(prepared.upstream_body().pointer(path), Some(&schema));
+        }
+    }
+}
+
+#[test]
+fn gemini_nested_format_does_not_discard_conflicting_or_nontext_constraints() {
+    for (config, parameter) in [
+        (
+            json!({"responseFormat":{"text":{"mimeType":"APPLICATION_JSON"}},
+                "responseMimeType":"text/plain"}),
+            "generationConfig.responseFormat",
+        ),
+        (
+            json!({"responseFormat":{"audio":{"mimeType":"AUDIO_MP3"}}}),
+            "generationConfig.responseFormat",
+        ),
+        (
+            json!({"responseFormat":{"text":{"mimeType":"TEXT_PLAIN","schema":{}}}}),
+            "generationConfig.responseFormat.text.mimeType",
+        ),
+        (
+            json!({"responseFormat":{"text":{"mimeType":"APPLICATION_JSON","schema":[]}}}),
+            "generationConfig.responseFormat.text.schema",
+        ),
+    ] {
+        let mut request = input(WireApi::Gemini);
+        request["generationConfig"] = config;
+        assert_eq!(
+            try_convert(WireApi::Gemini, WireApi::Responses, &request, false)
+                .unwrap_err()
+                .parameter(),
+            Some(parameter)
+        );
+        assert!(prepare(WireApi::Gemini, WireApi::Gemini, &request, false).is_passthrough());
+    }
+}

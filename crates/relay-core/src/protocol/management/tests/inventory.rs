@@ -31,10 +31,13 @@ fn model_summaries_keep_member_exclusions_and_apply_pool_hidden_state() {
         model_price_overrides: BTreeMap::new(),
         detected_model_prices: BTreeMap::new(),
         resolved_model_prices: BTreeMap::new(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         api_equivalent: ApiEquivalentSummary::default(),
         secret_available: true,
         last_error_code: None,
         refresh_revision: None,
+        catalog_issue: None,
         refresh_state: SourceRefreshState::default(),
         provider_stats: None,
     };
@@ -231,10 +234,67 @@ fn member_model_order_uses_complete_inventory_independently_of_rules() {
     );
     assert_eq!(accounts[0].models, sources[0].models);
 }
+
+#[test]
+fn member_inventory_and_pool_share_binding_ids_but_not_rule_or_price_ids() {
+    let mut source = source_summary("source", &["advertised", " Shared "]);
+    source.protocol_bindings.push(SourceProtocolBinding {
+        wire_api: WireApi::Messages,
+        adapter: SourceAdapter::Native,
+        reasoning_mode: MessagesReasoningMode::Disabled,
+        cache_write_ttl: Default::default(),
+        model_ids: vec!["binding-only".into(), "shared".into()],
+    });
+    source.allowed_models = vec!["source-allowed".into(), "vendor/*".into()];
+    source.excluded_models = vec!["source-excluded".into()];
+    source
+        .model_price_overrides
+        .insert("manual-price".into(), ApiModelPriceOverride::default());
+    source
+        .detected_model_prices
+        .insert("detected-price".into(), ApiModelPriceOverride::default());
+    let mut account = account_summary(false, &["outside-account"]);
+    account.allowed_models = vec!["account-allowed".into()];
+    account.excluded_models = vec!["account-excluded".into(), "*".into()];
+    let mut sources = [source];
+    let mut accounts = [account];
+    let catalog = ModelMetadataCatalog::empty();
+    let saved_order = ["binding-only".into(), "advertised".into(), "SHARED".into()];
+
+    let pool = pool_model_summaries(&sources, &accounts, &[]);
+    assert_eq!(
+        pool.iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["advertised", "Shared", "binding-only"]
+    );
+
+    let identities = member_model_catalog(&sources, &accounts, &saved_order, &catalog);
+    assert_eq!(
+        identities.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "account-allowed",
+            "account-excluded",
+            "advertised",
+            "binding-only",
+            "detected-price",
+            "manual-price",
+            "outside-account",
+            "shared",
+            "source-allowed",
+            "source-excluded",
+        ]
+    );
+
+    apply_member_model_display_order(&mut sources, &mut accounts, &saved_order, &catalog);
+    assert_eq!(sources[0].models, ["binding-only", "advertised", "Shared"]);
+    assert_eq!(accounts[0].models, ["outside-account"]);
+}
+
 #[test]
 fn advisory_metadata_changes_only_presentation_fields_and_order() {
-    let source = source_summary("source", &["older", "newer"]);
-    let mut models = pool_model_summaries(std::slice::from_ref(&source), &[], &[]);
+    let mut sources = [source_summary("source", &["older", "newer"])];
+    let mut models = pool_model_summaries(&sources, &[], &[]);
     let original_state = models
         .iter()
         .map(|model| {
@@ -274,8 +334,15 @@ fn advisory_metadata_changes_only_presentation_fields_and_order() {
     )
     .unwrap();
 
-    apply_model_metadata(&mut models, &metadata);
-    apply_model_display_order_with_catalog(&mut models, &[], &metadata);
+    let mut display = ModelDisplayProjection::new(&metadata);
+    display.apply_metadata(&mut models);
+    display.apply_model_order(&mut models, &[]);
+    display.apply_member_order(&mut sources, &mut [], &[]);
+
+    assert_eq!(sources[0].models, ["newer", "older"]);
+    let identities = display.member_catalog(&sources, &[], &[]);
+    assert_eq!(identities["newer"].catalog_order, Some(0));
+    assert_eq!(identities["newer"].protocol_group.as_deref(), Some("test"));
 
     assert_eq!(
         models
@@ -372,10 +439,13 @@ fn source_summary_projects_every_catalog_model_to_all_client_protocols() {
         model_price_overrides: BTreeMap::new(),
         detected_model_prices: BTreeMap::new(),
         resolved_model_prices: BTreeMap::new(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         api_equivalent: ApiEquivalentSummary::default(),
         secret_available: true,
         last_error_code: None,
         refresh_revision: None,
+        catalog_issue: None,
         refresh_state: SourceRefreshState::default(),
         provider_stats: None,
     };

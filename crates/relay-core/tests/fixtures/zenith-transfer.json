@@ -1,0 +1,59 @@
+{
+  "legacy": {
+    "format": "zenith", "version": 1,
+    "accounts": [{ "name": "Legacy fixture", "provider": "openai", "auth": { "type": "oauth", "accessToken": "synthetic-legacy-access" } }]
+  },
+  "group": {
+    "format": "zenith", "version": 2,
+    "proxies": ["http://fixture:synthetic-proxy@proxy.example.test:8123/"],
+    "routes": [{ "members": [0, 1], "selected": 1 }],
+    "accounts": [
+      {
+        "name": "Work", "provider": "openai", "oauth_client_kind": "excel_bps", "client_id": "app_fnr0pYvVwwFDocDumLG3H2Bp",
+        "auth": { "type": "oauth", "accessToken": "synthetic-excel-access", "refreshToken": "synthetic-excel-refresh" },
+        "identity": { "userId": "fixture-user", "accountId": "fixture-workspace", "email": "fixture@example.test" },
+        "password": "synthetic-note", "proxyIndex": 0
+      },
+      {
+        "name": "Chat", "provider": "openai", "oauth_client_kind": "siwc", "client_id": "oaiapp_fixture",
+        "auth": { "type": "oauth", "idToken": "synthetic-identity-only" },
+        "siwc": { "issuer": "https://auth.openai.com", "clientId": "oaiapp_fixture", "subject": "fixture-subject", "hostId": "urn:uuid:fixture-host", "scopes": ["openid", "profile", "email"] }
+      }
+    ]
+  },
+  "proxySpellings": ["proxy.example.test:8123", "user:pass@proxy.example.test:8123", "proxy.example.test:8123:user:pass", "proxy.example.test:8123@user:pass", "user:pass:proxy.example.test:8123", "https://user:pass@proxy.example.test:8443/"],
+  "invalidSiwcRows": [
+    { "auth": { "type": "oauth" } },
+    { "auth": { "type": "oauth", "refreshToken": "synthetic-only" } },
+    { "auth": { "type": "oauth", "idToken": "synthetic-identity", "oauth": { "client_id": "other-client" } } },
+    { "auth": { "type": "oauth", "idToken": "synthetic-identity", "siwc": { "issuer": "https://auth.openai.com", "clientId": "oaiapp_fixture", "hostId": "other-host", "subject": "fixture-subject", "scopes": ["openid", "profile", "email"] } } },
+    { "siwc": { "issuer": "https://auth.openai.com", "clientId": "oaiapp_fixture", "subject": "fixture-subject", "hostId": 3, "scopes": [] } },
+    { "siwc": { "issuer": "https://auth.openai.com", "clientId": "oaiapp_fixture", "subject": "fixture-subject", "hostId": "fixture-host", "scopes": ["invalid scope"] } },
+    { "siwc": { "issuer": "https://auth.openai.com", "clientId": "oaiapp_fixture", "subject": "fixture-subject", "hostId": "fixture-host", "scopes": ["offline_access"] } }
+  ],
+  "invalidBindings": [
+    { "version": 1 },
+    { "proxies": null },
+    { "proxies": [] },
+    { "proxies": [null] },
+    { "proxies": ["http://proxy.example.test/"] },
+    { "proxies": ["socks5://proxy.example.test:1080/"] },
+    { "proxies": ["http://proxy.example.test:8123/path"] },
+    { "proxies": ["http://proxy.example.test:8123/#"] },
+    { "proxies": ["a.test:8123", "b.test:8123", "c.test:8123"] },
+    { "routes": null },
+    { "routes": [{ "members": [1], "selected": 1 }] },
+    { "routes": [{ "members": [1, 1], "selected": 1 }] },
+    { "routes": [{ "members": [0, 1], "selected": 2 }] },
+    { "routes": [{ "members": [0, 2], "selected": 0 }] },
+    { "routes": [{ "members": [0, 1], "selected": 0 }, { "members": [1, 0], "selected": 1 }] },
+    { "routes": [{ "members": [0, 1], "selected": 1, "extra": true }] },
+    { "description": ["not text"] },
+    { "description": "invalid\u0007description" }
+  ],
+  "invalidProxyIndices": [null, "0", -1, 1, 0.2, false],
+  "invalidRaw": [
+    "{\"format\":\"zenith\",\"version\":1,\"accounts\":[{\"name\":\"Alpha\",\"provider\":\"openai\",\"auth\":{\"type\":\"oauth\",\"accessToken\":\"synthetic\",\"access\\u0054oken\":\"synthetic\"}}]}",
+    "{\"format\":\"zenith\",\"version\":2,\"proxies\":[\"proxy.example.test:8123\"],\"accounts\":[{\"name\":\"Alpha\",\"provider\":\"openai\",\"auth\":{\"type\":\"oauth\",\"accessToken\":\"synthetic\"},\"proxyIndex\":0.0}]}"
+  ]
+}

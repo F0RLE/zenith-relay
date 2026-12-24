@@ -29,6 +29,23 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    pub fn is_expired_or_forbidden(&self, now_ms: u64) -> bool {
+        matches!(
+            self.status,
+            SubscriptionStatus::Expired | SubscriptionStatus::Forbidden
+        ) || self.active_until_ms.is_some_and(|expiry| expiry <= now_ms)
+    }
+
+    /// A fresh entitlement deadline, separate from OAuth-token expiry.
+    pub fn active_deadline_ms(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        (self.status == SubscriptionStatus::Active
+            && !self.is_free_plan()
+            && crate::quota::observation_is_fresh(self.updated_at_ms, now_ms, stale_after_ms))
+        .then_some(self.active_until_ms)
+        .flatten()
+        .filter(|deadline| *deadline > now_ms)
+    }
+
     pub fn normalize(subscription_input: SubscriptionInput) -> Self {
         let plan_type = subscription_input
             .plan_type
@@ -61,6 +78,12 @@ impl Subscription {
     }
 }
 
+/// An observed plan label, without an empty or unknown placeholder.
+pub fn reported_subscription_plan(plan: &str) -> Option<&str> {
+    let plan = plan.trim();
+    (!plan.is_empty() && !plan.eq_ignore_ascii_case("unknown")).then_some(plan)
+}
+
 pub(crate) fn normalize_subscription_plan(plan_name: &str) -> String {
     let normalized_plan = plan_name.trim().to_ascii_lowercase();
     let compact = normalized_plan
@@ -85,5 +108,20 @@ pub(crate) fn normalize_subscription_plan(plan_name: &str) -> String {
             "enterprise".to_string()
         }
         _ => normalized_plan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reported_subscription_plan;
+
+    #[test]
+    fn reported_plan_removes_placeholders_but_keeps_provider_labels() {
+        for plan in ["", " \t ", " UnKnOwN "] {
+            assert_eq!(reported_subscription_plan(plan), None);
+        }
+        for (plan, label) in [(" plus ", "plus"), ("free", "free"), (" Custom ", "Custom")] {
+            assert_eq!(reported_subscription_plan(plan), Some(label));
+        }
     }
 }

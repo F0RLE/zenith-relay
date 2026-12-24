@@ -40,7 +40,7 @@ impl std::error::Error for ModelPolicyError {}
 /// runtime health or protocol eligibility. The first matching ID owns casing;
 /// callers provide their existing inventory precedence without cloning it.
 pub fn canonical_pool_model_id<'a>(
-    model_ids: impl IntoIterator<Item = &'a String>,
+    model_ids: impl IntoIterator<Item = &'a str>,
     requested: &str,
 ) -> Result<&'a str, ModelPolicyError> {
     let requested = requested.trim();
@@ -49,8 +49,7 @@ pub fn canonical_pool_model_id<'a>(
     }
     model_ids
         .into_iter()
-        .find(|model_id| model_id_key(model_id) == model_id_key(requested))
-        .map(String::as_str)
+        .find(|model_id| model_id.trim().eq_ignore_ascii_case(requested))
         .ok_or(ModelPolicyError::NotFound)
 }
 
@@ -59,10 +58,11 @@ pub fn canonical_pool_model_id<'a>(
 pub fn configured_source_model_ids<'a>(
     models: &'a [String],
     bindings: &'a [crate::SourceProtocolBinding],
-) -> impl Iterator<Item = &'a String> + 'a {
+) -> impl Iterator<Item = &'a str> + 'a {
     models
         .iter()
         .chain(bindings.iter().flat_map(|binding| binding.model_ids.iter()))
+        .map(String::as_str)
 }
 
 /// Complete a partial display order without losing inventory absent from a
@@ -70,7 +70,7 @@ pub fn configured_source_model_ids<'a>(
 /// New IDs follow the configured inventory sequence, preserving canonical
 /// casing instead of introducing a second alphabetical order.
 pub fn complete_model_display_order<'a>(
-    model_ids: impl IntoIterator<Item = &'a String>,
+    model_ids: impl IntoIterator<Item = &'a str>,
     requested_ids: &[String],
     saved_order: &[String],
 ) -> Result<Vec<String>, ModelPolicyError> {
@@ -95,16 +95,16 @@ pub fn complete_model_display_order<'a>(
             return Err(ModelPolicyError::DuplicateOrderEntry);
         }
         let canonical = remaining.remove(&key).ok_or(ModelPolicyError::NotFound)?;
-        order.push(canonical.clone());
+        order.push(canonical.to_owned());
     }
     for saved_model_id in saved_order {
         if let Some(canonical) = remaining.remove(&model_id_key(saved_model_id)) {
-            order.push(canonical.clone());
+            order.push(canonical.to_owned());
         }
     }
     for key in inventory_order {
         if let Some(canonical) = remaining.remove(&key) {
-            order.push(canonical.clone());
+            order.push(canonical.to_owned());
         }
     }
     Ok(order)
@@ -140,40 +140,40 @@ mod tests {
 
     #[test]
     fn canonical_id_preserves_first_configured_spelling_and_qualified_identity() {
-        let inventory = model_ids(&["Model-A", "model-a", "provider/Model-A"]);
+        let inventory = ["Model-A", "model-a", "provider/Model-A"];
         assert_eq!(
-            canonical_pool_model_id(&inventory, " MODEL-A "),
+            canonical_pool_model_id(inventory, " MODEL-A "),
             Ok("Model-A")
         );
         assert_eq!(
-            canonical_pool_model_id(&inventory, "PROVIDER/model-a"),
+            canonical_pool_model_id(inventory, "PROVIDER/model-a"),
             Ok("provider/Model-A")
         );
         assert_eq!(
-            canonical_pool_model_id(&inventory, "other/Model-A"),
+            canonical_pool_model_id(inventory, "other/Model-A"),
             Err(ModelPolicyError::NotFound)
         );
     }
 
     #[test]
     fn canonical_id_distinguishes_invalid_input_from_missing_inventory() {
-        let inventory = model_ids(&["model-a"]);
+        let inventory = ["model-a"];
         for invalid in ["", "  ", "model\nname", "model\0name"] {
             assert_eq!(
-                canonical_pool_model_id(&inventory, invalid),
+                canonical_pool_model_id(inventory, invalid),
                 Err(ModelPolicyError::InvalidId)
             );
         }
         assert_eq!(
-            canonical_pool_model_id(&inventory, "missing"),
+            canonical_pool_model_id(inventory, "missing"),
             Err(ModelPolicyError::NotFound)
         );
         assert_eq!(
-            canonical_pool_model_id(&inventory, &"x".repeat(257)),
+            canonical_pool_model_id(inventory, &"x".repeat(257)),
             Err(ModelPolicyError::InvalidId)
         );
         assert_eq!(
-            canonical_pool_model_id(&[], "model-a"),
+            canonical_pool_model_id([], "model-a"),
             Err(ModelPolicyError::NotFound)
         );
     }
@@ -181,9 +181,9 @@ mod tests {
     #[test]
     fn empty_order_resets_override_even_with_stale_saved_inventory() {
         let saved = model_ids(&["missing", "model-a"]);
-        for inventory in [vec![], model_ids(&["model-a"])] {
+        for inventory in [vec![], vec!["model-a"]] {
             assert_eq!(
-                complete_model_display_order(&inventory, &[], &saved),
+                complete_model_display_order(inventory, &[], &saved),
                 Ok(vec![])
             );
         }
@@ -191,11 +191,11 @@ mod tests {
 
     #[test]
     fn partial_order_preserves_omitted_models_and_appends_new_inventory() {
-        let inventory = model_ids(&["new-z", "model-a", "new-c", "model-b", "hidden"]);
+        let inventory = ["new-z", "model-a", "new-c", "model-b", "hidden"];
         let requested = model_ids(&[" MODEL-B ", "model-a"]);
         let saved = model_ids(&["stale", "hidden", "HIDDEN", "model-a"]);
         assert_eq!(
-            complete_model_display_order(&inventory, &requested, &saved),
+            complete_model_display_order(inventory, &requested, &saved),
             Ok(model_ids(&[
                 "model-b", "model-a", "hidden", "new-z", "new-c"
             ]))
@@ -204,26 +204,26 @@ mod tests {
 
     #[test]
     fn repeated_member_models_share_one_position_without_merging_qualified_ids() {
-        let inventory = model_ids(&["Model-A", "model-a", "provider/model-a", "Model-B"]);
+        let inventory = ["Model-A", "model-a", "provider/model-a", "Model-B"];
         let requested = model_ids(&["model-b"]);
         let saved = model_ids(&["MODEL-A", "provider/model-a"]);
         assert_eq!(
-            complete_model_display_order(&inventory, &requested, &saved),
+            complete_model_display_order(inventory, &requested, &saved),
             Ok(model_ids(&["Model-B", "Model-A", "provider/model-a"]))
         );
     }
 
     #[test]
     fn unknown_or_duplicate_requested_ids_are_rejected() {
-        let inventory = model_ids(&["model-a", "model-b"]);
+        let inventory = ["model-a", "model-b"];
         for requested in [model_ids(&["missing"]), model_ids(&["model-b", "missing"])] {
             assert_eq!(
-                complete_model_display_order(&inventory, &requested, &[]),
+                complete_model_display_order(inventory, &requested, &[]),
                 Err(ModelPolicyError::NotFound)
             );
         }
         assert_eq!(
-            complete_model_display_order(&inventory, &model_ids(&["model-a", " MODEL-A "]), &[]),
+            complete_model_display_order(inventory, &model_ids(&["model-a", " MODEL-A "]), &[]),
             Err(ModelPolicyError::DuplicateOrderEntry)
         );
     }

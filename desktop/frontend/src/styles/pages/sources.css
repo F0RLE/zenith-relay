@@ -1,0 +1,51 @@
+.sources-workspace {
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+}
+
+.source-card[data-in-pool="false"] .account-kind-icon[data-status="ready"] {
+  background: transparent;
+  color: var(--relay-muted);
+}
+
+.source-card > .source-stats-panel {
+  flex: 1;
+  display: grid;
+}
+
+.source-card .pool-source-stats {
+  grid-auto-rows: 1fr;
+
+  > div {
+    align-content: center;
+    padding-block: 10px;
+  }
+
+  dt {
+    font-size: 11px;
+    line-height: 16px;
+  }
+
+  dd:not([data-muted="true"]) { font-size: 14px; }
+}
+
+.source-card[data-in-pool="true"] .source-membership-button { color: var(--relay-accent-hover); }
+
+.source-card-host {
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+
+.source-card-host > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-dialog.source-add-dialog {
+  width: min(820px, 100%);
+}
+
+.source-add-dialog .source-form { width: 100%; margin-inline: auto; }

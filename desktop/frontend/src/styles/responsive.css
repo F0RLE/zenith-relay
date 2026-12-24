@@ -1,0 +1,21 @@
+@media (max-width: 1023px) {
+  .relay-page { padding: 0 16px 24px; }
+}
+
+@media (max-width: 560px) {
+  .model-rules > header {
+    padding-bottom: 10px;
+  }
+}
+
+@media (max-width: 700px) {
+  .relay-page-actions .relay-button span {
+    white-space: normal;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pool-speed-control button {
+    transition: none;
+  }
+}

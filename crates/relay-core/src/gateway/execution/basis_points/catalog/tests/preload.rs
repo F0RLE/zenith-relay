@@ -1,9 +1,10 @@
 use super::*;
 use crate::gateway::execution::basis_points::prepare::describe_tools;
+use crate::gateway::execution::basis_points::prepare_request;
 use crate::gateway::execution::basis_points::presentation::{PRELOAD_MAX_BYTES, loaded_names};
 use std::collections::BTreeSet;
 
-// Test-only reference of eager selection before the rendering/sorting shortcut.
+// Eager selection without the production rendering/sorting shortcuts.
 fn original_loaded_names(tools: &[&ClientTool], request: &Value) -> BTreeSet<String> {
     let available: BTreeSet<_> = tools.iter().map(|tool| tool.key()).collect();
     let mut loaded: BTreeSet<_> = request
@@ -37,7 +38,10 @@ fn original_loaded_names(tools: &[&ClientTool], request: &Value) -> BTreeSet<Str
     let mut bytes = 0;
     for tool in ordered {
         let deferred = tool.spec.get("defer_loading").and_then(Value::as_bool);
-        if deferred == Some(true) || !(deferred == Some(false) || core(tool) || explicit) {
+        if loaded.contains(&tool.key())
+            || deferred == Some(true)
+            || !(deferred == Some(false) || core(tool) || explicit)
+        {
             continue;
         }
         let size = describe_tools(&[tool], false).len();
@@ -150,6 +154,52 @@ fn preload_leaves_candidates_beyond_the_count_limit_unrendered() {
             "{}",
             tool.key()
         );
+    }
+}
+
+#[test]
+fn preload_does_not_charge_already_loaded_tools_to_the_eager_budget() {
+    for (count, fill_byte_budget) in [(10, false), (2, true)] {
+        let mut request = eager_request(count);
+        let history = "a_eager_0000";
+        request["relay_bps_tool_catalog"] = json!("discovery");
+        request["input"] = json!([
+            {"role":"user","content":"Read the first synthetic record."},
+            {"type":"function_call","name":history,"call_id":"call_already_loaded",
+                "arguments":"{\"field_0\":\"first\"}"},
+            {"type":"function_call_output","call_id":"call_already_loaded","output":"first record"},
+            {"role":"user","content":"Continue with the next record."}
+        ]);
+        if fill_byte_budget {
+            let tool = &mut request["tools"][count - 1];
+            tool["description"] = json!("x");
+            let size = client_tools(&json!({"tools":[tool.clone()]})).unwrap()[0]
+                .description(false)
+                .len();
+            tool["description"] = json!("x".repeat(PRELOAD_MAX_BYTES - size + 1));
+        }
+        let tools = client_tools(&request).unwrap();
+        let loaded = loaded_names(&tools.iter().collect::<Vec<_>>(), &request);
+        let expected = (0..count.min(9))
+            .map(|index| format!("a_eager_{index:04}"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(loaded, expected, "fill_byte_budget={fill_byte_budget}");
+        let upstream = prepare_request(&request).unwrap();
+        let contracts = upstream["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.pointer("/content/0/text").and_then(Value::as_str))
+            .filter(|text| text.contains("Loaded tool contracts"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for name in expected {
+            assert_eq!(
+                contracts.matches(&format!("- {name} (function)")).count(),
+                1
+            );
+        }
+        assert!(!contracts.contains("- a_eager_0009 (function)"));
     }
 }
 

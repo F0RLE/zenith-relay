@@ -1,0 +1,127 @@
+@import "../../../../../../../shared/frontend/pool/rotation-editor.css";
+
+.owner-pool-rotation { container: pool-rotation / inline-size; min-width: 0; }
+.hosted-app .request-dialog.owner-rotation-dialog {
+  width: min(940px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: hidden;
+}
+.owner-rotation-dialog[open] { display: flex; flex-direction: column; }
+.owner-rotation-dialog > .dialog-header { flex: none; }
+.hosted-app .request-dialog.owner-rotation-dialog > .dialog-body {
+  display: flex; flex-direction: column; min-height: 0; padding: 0; gap: 0; overflow: hidden;
+}
+.owner-rotation-pane { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.pool-model-routing { container: model-routing / inline-size; }
+.pool-model-routing > :not(form), .pool-model-primary, .pool-model-backups { padding: 16px 20px; }
+.pool-model-routing > label { border-bottom: 1px solid var(--border); }
+.pool-model-routing .catalog-select { width: min(100%, 26rem); }
+.pool-model-policy { display: grid; grid-template-columns: minmax(0, 1fr); }
+.pool-model-primary { display: grid; align-content: start; gap: 12px; min-width: 0; }
+.pool-model-routing p { margin: 0; }
+.pool-model-backups { min-width: 0; margin: 0; border: 0; }
+.pool-model-backups legend { padding: 0; font-weight: 550; }
+.pool-model-backups p { margin-bottom: 12px; }
+.pool-model-backups label {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px;
+  min-height: 44px; padding-block: 8px; border-block-start: 1px solid var(--border); overflow-wrap: anywhere;
+}
+.pool-model-backups small { display: block; color: var(--secondary); }
+.pool-model-backups input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.pool-model-risk { display: grid; gap: 3px; overflow-wrap: anywhere; color: var(--secondary); font-size: 13px; }
+.pool-model-risk strong { color: var(--warning); font-weight: 550; }
+@container model-routing (min-width: 740px) {
+  .pool-model-policy:has(.pool-model-backups) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pool-model-backups { margin-top: 16px; }
+  .pool-model-policy .live-rotation-footer { grid-column: 1 / -1; }
+}
+.pool-routing-editor {
+  --rotation-share-width: 72px; --rotation-limit-width: 132px; --rotation-order-width: calc(2 * 44px + 1px);
+  grid-template-columns: 196px minmax(0, 1fr);
+}
+.pool-routing-strategy { position: sticky; top: 0; align-self: start; gap: 10px; }
+.pool-routing-modes button { min-height: 38px; padding: 8px; border: 0; border-radius: 8px; }
+.pool-routing-modes button[aria-checked="true"] { color: var(--accent); }
+.pool-routing-shares { gap: 8px; padding: 4px 8px; cursor: pointer; }
+.owner-pool-rotation .pool-routing-shares input[type="checkbox"] {
+  appearance: none; display: block; position: relative; flex: none; width: 36px; min-width: 36px; height: 22px;
+  padding: 0; margin: 0; border: 1px solid var(--control-border); border-radius: 12px; background: var(--subtle); cursor: pointer;
+}
+.owner-pool-rotation .pool-routing-shares input[type="checkbox"]::before { content: none; display: none; }
+.pool-routing-shares input::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px;
+  border-radius: 50%; background: var(--muted); transition: transform 160ms ease-out;
+}
+.owner-pool-rotation .pool-routing-shares input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.pool-routing-shares input:checked::after { transform: translateX(14px); background: var(--accent-ink); }
+.pool-routing-content { border-inline-start: 1px solid var(--border); }
+.pool-routing-columns { min-height: 28px; padding-bottom: 8px; }
+.pool-routing-load { margin-bottom: 12px; color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pool-routing-members-heading > span { border-radius: 6px; color: var(--secondary); }
+.pool-routing-member { min-height: 46px; }
+.pool-routing-avatar {
+  justify-items: center; align-content: start; padding-top: 14px;
+  border-start-start-radius: 8px; border-end-start-radius: 8px;
+}
+.pool-routing-identity { min-height: 44px; padding-inline: 8px; }
+.pool-routing-handle { width: 24px; height: 34px; border-radius: 6px; color: var(--secondary); }
+.pool-routing-rank { color: var(--secondary); }
+.hosted-app .owner-pool-rotation .pool-routing-number input[type="number"] {
+  width: 100%; min-width: 0; min-height: 44px; padding: 4px; border: 0; border-radius: 0; background: transparent;
+  color: var(--text); font: inherit; font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; appearance: textfield;
+}
+.pool-routing-number input::placeholder { color: var(--secondary); opacity: 1; }
+.pool-routing-order-actions { display: flex; justify-content: flex-end; }
+.pool-routing-order-actions button {
+  display: grid; place-items: center; width: 50%; min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--secondary);
+}
+.pool-routing-order-actions button:disabled, .pool-routing-handle:disabled { opacity: .45; cursor: not-allowed; }
+.hosted-app .owner-pool-rotation .pool-routing-number:last-child input,
+.pool-routing-order-actions button:last-child { border-start-end-radius: 8px; border-end-end-radius: 8px; }
+.hosted-app .owner-pool-rotation :is(button, input, .pool-routing-avatar):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) {
+  .pool-routing-order-actions button:hover:not(:disabled), .pool-routing-handle:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+  .hosted-app .owner-pool-rotation .pool-routing-number input:hover:not(:disabled) { background: var(--surface); }
+}
+@container pool-rotation (max-width: 720px) {
+  .pool-routing-editor { grid-template-columns: minmax(0, 1fr); }
+  .pool-routing-strategy { position: static; gap: 8px; padding: 16px; }
+  .pool-routing-strategy > h3, .pool-routing-shares { padding-inline: 0; }
+  .pool-routing-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  .pool-routing-modes button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .pool-routing-content { padding: 16px; border-inline-start: 0; border-block-start: 1px solid var(--border); }
+}
+@container pool-rotation (max-width: 540px) {
+  .pool-routing-columns { display: flex; }
+  .pool-routing-columns > span { display: none; }
+  .pool-routing-modes button, .pool-routing-shares { min-height: 44px; }
+  .pool-routing-editor { --rotation-share-width: minmax(0, 1fr); --rotation-limit-width: minmax(0, 1.3fr); }
+  .pool-routing-editor[data-minute-limits] { --rotation-minute-column: minmax(0, 1fr); }
+  .pool-routing-editor[data-member-limits] .pool-routing-member {
+    grid-template-columns: 44px var(--rotation-share-column,) var(--rotation-limit-column,) var(--rotation-minute-column,);
+  }
+  .pool-routing-editor[data-member-limits] .pool-routing-avatar { grid-row: span 2; }
+  .pool-routing-editor[data-member-limits] .pool-routing-identity { grid-column: 2 / -1; }
+  .pool-routing-editor[data-manual-order][data-member-limits] .pool-routing-avatar { grid-row: span 3; }
+  .pool-routing-editor[data-manual-order][data-member-limits] .pool-routing-order-actions { grid-column: 2 / -1; }
+  .pool-routing-number, .pool-routing-editor[data-member-limits] .pool-routing-order-actions { border-block-start: 1px solid var(--border); }
+  .pool-routing-number { grid-template-rows: 1fr auto; }
+  .pool-routing-number > span { display: block; padding: 4px 4px 0; color: var(--secondary); font-size: 11px; line-height: 1.3; overflow-wrap: anywhere; }
+  .hosted-app .owner-pool-rotation .pool-routing-number input[type="number"] { font-size: 16px; }
+  .pool-routing-order-actions button { width: 44px; }
+  .pool-routing-handle { width: 44px; height: 44px; }
+}
+@container pool-rotation (max-width: 400px) {
+  .pool-routing-modes { grid-template-columns: minmax(0, 1fr); }
+  .pool-routing-editor[data-manual-order]:not([data-member-limits]) .pool-routing-member { grid-template-columns: 44px minmax(0, 1fr); }
+  .pool-routing-editor[data-manual-order]:not([data-member-limits]) .pool-routing-avatar { grid-row: span 2; }
+  .pool-routing-editor[data-manual-order]:not([data-member-limits]) .pool-routing-order-actions { border-block-start: 1px solid var(--border); }
+}
+@media (pointer: coarse) {
+  .pool-routing-handle { width: 44px; height: 44px; }
+  .pool-routing-modes button, .pool-routing-shares { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) { .pool-routing-shares input::after { transition: none; } }
+@media (forced-colors: active) {
+  .pool-routing-avatar[data-enabled] { color: LinkText; }
+}

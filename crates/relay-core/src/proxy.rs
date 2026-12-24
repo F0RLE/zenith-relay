@@ -1,5 +1,4 @@
 use reqwest::ClientBuilder;
-use sha2::{Digest, Sha256};
 use std::fmt;
 use url::Url;
 
@@ -10,17 +9,27 @@ const MAX_PROXY_URL_BYTES: usize = 2_048;
 #[derive(Clone)]
 pub struct ProxyConfig {
     proxy: reqwest::Proxy,
+    url: Url,
 }
 
 impl ProxyConfig {
     pub fn parse(proxy_url: &str) -> Result<Self, &'static str> {
-        let normalized = normalize_proxy_url(proxy_url)?;
-        let proxy = reqwest::Proxy::all(&normalized).map_err(|_| "proxy URL is invalid")?;
-        Ok(Self { proxy })
+        parse_proxy(proxy_url)
+    }
+
+    /// Returns the canonical URL and the transport validated from that URL.
+    pub fn parse_with_normalized_url(proxy_url: &str) -> Result<(String, Self), &'static str> {
+        let config = parse_proxy(proxy_url)?;
+        Ok((config.transport_url().to_owned(), config))
     }
 
     pub fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
         builder.proxy(self.proxy.clone())
+    }
+
+    /// Includes credentials. Pass only to the transport, never to diagnostics.
+    pub fn transport_url(&self) -> &str {
+        self.url.as_str()
     }
 }
 
@@ -31,6 +40,21 @@ impl fmt::Debug for ProxyConfig {
 }
 
 pub fn normalize_proxy_url(proxy_url: &str) -> Result<String, &'static str> {
+    parse_proxy_url(proxy_url).map(Into::into)
+}
+
+/// Returns the canonical, transport-validated URL, including any credentials.
+pub fn parse_proxy_url(proxy_url: &str) -> Result<Url, &'static str> {
+    parse_proxy(proxy_url).map(|config| config.url)
+}
+
+/// Formats the scheme, host and explicit port without credentials.
+pub fn proxy_endpoint(url: &Url) -> Option<String> {
+    let (host, port) = (url.host_str()?, url.port()?);
+    Some(format!("{}://{host}:{port}", url.scheme()))
+}
+
+fn parse_proxy(proxy_url: &str) -> Result<ProxyConfig, &'static str> {
     let proxy_url = proxy_url.trim();
     if proxy_url.is_empty()
         || proxy_url.len() > MAX_PROXY_URL_BYTES
@@ -41,25 +65,11 @@ pub fn normalize_proxy_url(proxy_url: &str) -> Result<String, &'static str> {
     let (scheme, authority) = proxy_url.split_once("://").unwrap_or(("http", proxy_url));
     let candidate = format!("{scheme}://{}", normalize_proxy_authority(authority));
     let url = Url::parse(&candidate).map_err(|_| "proxy URL is invalid")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || url.port().is_none()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    if !matches!(url.scheme(), "http" | "https") || !has_proxy_endpoint(&url) {
         return Err("proxy URL must use HTTP or HTTPS with an explicit host and port");
     }
-    reqwest::Proxy::all(url.as_str()).map_err(|_| "proxy URL is invalid")?;
-    Ok(url.to_string())
-}
-
-pub fn proxy_reference_id(proxy_url: &str) -> Result<String, &'static str> {
-    let normalized_proxy_url = normalize_proxy_url(proxy_url)?;
-    Ok(format!(
-        "proxy_{}",
-        hex::encode(Sha256::digest(normalized_proxy_url.as_bytes()))
-    ))
+    let proxy = reqwest::Proxy::all(url.as_str()).map_err(|_| "proxy URL is invalid")?;
+    Ok(ProxyConfig { proxy, url })
 }
 
 fn normalize_proxy_authority(authority: &str) -> String {
@@ -98,14 +108,16 @@ fn normalize_proxy_authority(authority: &str) -> String {
 }
 
 fn is_proxy_endpoint(endpoint: &str) -> bool {
-    Url::parse(&format!("http://{endpoint}")).is_ok_and(|url| {
-        !url_has_userinfo(&url)
-            && url.host_str().is_some()
-            && url.port().is_some()
-            && matches!(url.path(), "" | "/")
-            && url.query().is_none()
-            && url.fragment().is_none()
-    })
+    Url::parse(&format!("http://{endpoint}"))
+        .is_ok_and(|url| !url_has_userinfo(&url) && has_proxy_endpoint(&url))
+}
+
+fn has_proxy_endpoint(url: &Url) -> bool {
+    url.host_str().is_some()
+        && url.port().is_some()
+        && matches!(url.path(), "" | "/")
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 fn has_proxy_credentials(credentials: &str) -> bool {
@@ -152,17 +164,41 @@ mod tests {
         let rendered = format!("{proxy:?}");
         assert!(!rendered.contains("user"));
         assert!(!rendered.contains("pass"));
-        assert!(normalize_proxy_url("socks5://proxy.example:1080").is_err());
-        assert!(normalize_proxy_url("http://proxy.example/path").is_err());
+        for invalid in [
+            "socks5://proxy.example:1080",
+            "http://proxy.example",
+            "http://proxy.example:8080/path",
+            "http://proxy.example:8080/?query",
+            "http://proxy.example:8080/#fragment",
+        ] {
+            let expected = normalize_proxy_url(invalid).unwrap_err();
+            assert_eq!(parse_proxy_url(invalid).unwrap_err(), expected);
+            assert_eq!(ProxyConfig::parse(invalid).unwrap_err(), expected);
+            assert_eq!(
+                ProxyConfig::parse_with_normalized_url(invalid).unwrap_err(),
+                expected
+            );
+        }
     }
 
     #[test]
-    fn proxy_reference_is_stable_across_supported_input_shapes() {
-        let expected = proxy_reference_id("http://user:pass@proxy.example:8080").unwrap();
-        assert_eq!(
-            proxy_reference_id("proxy.example:8080:user:pass").unwrap(),
-            expected
-        );
+    fn proxy_endpoint_redacts_credentials_and_preserves_ip_authority() {
+        for (input, canonical, endpoint) in [
+            (
+                "192.0.2.1:8080:user:pass",
+                "http://user:pass@192.0.2.1:8080/",
+                "http://192.0.2.1:8080",
+            ),
+            (
+                "https://user:pass@[2001:0db8::1]:8443",
+                "https://user:pass@[2001:db8::1]:8443/",
+                "https://[2001:db8::1]:8443",
+            ),
+        ] {
+            let url = parse_proxy_url(input).unwrap();
+            assert_eq!(url.as_str(), canonical);
+            assert_eq!(proxy_endpoint(&url).as_deref(), Some(endpoint));
+        }
     }
 
     #[tokio::test]
@@ -194,7 +230,9 @@ mod tests {
             .await
             .unwrap();
         });
-        let proxy = ProxyConfig::parse(&format!("http://user:pass@{address}")).unwrap();
+        let (url, proxy) =
+            ProxyConfig::parse_with_normalized_url(&format!("{address}:user:pass")).unwrap();
+        assert_eq!(url, format!("http://user:pass@{address}/"));
         let client = proxy.apply(reqwest::Client::builder()).build().unwrap();
         let response = client
             .get("http://direct-target.invalid/proxy-check")

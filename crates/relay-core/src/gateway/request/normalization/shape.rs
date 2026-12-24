@@ -1,3 +1,4 @@
+use super::super::responses_items::remove_reasoning_ciphertext;
 use super::CODEX_TOOL_CONST_UNION_THRESHOLD;
 use serde_json::{Map, Number, Value, json};
 
@@ -5,7 +6,6 @@ pub(super) fn normalize_account_request_common(
     request_fields: &mut Map<String, Value>,
     responses_lite: bool,
 ) {
-    request_fields.remove("max_output_tokens");
     normalize_empty_context_management(request_fields);
     normalize_codex_tool_schemas(request_fields);
     sanitize_unstored_reasoning_items(request_fields);
@@ -248,12 +248,17 @@ pub(super) fn same_codex_scalar_set(left: &[String], right: &[String]) -> bool {
         && left.iter().all(|scalar_key| right.contains(scalar_key))
 }
 
-pub(in crate::gateway) fn responses_lite_parallel_tool_calls_valid(
-    request_fields: &Map<String, Value>,
-) -> bool {
-    request_fields
-        .get("parallel_tool_calls")
-        .is_none_or(Value::is_boolean)
+pub(in crate::gateway) fn validate_responses_lite_parallel_tool_calls(
+    parallel_tool_calls: Option<&Value>,
+    serial_only: bool,
+) -> Result<(), &'static str> {
+    match parallel_tool_calls {
+        Some(Value::Bool(true)) if serial_only => {
+            Err("selected Responses Lite transport does not support parallel_tool_calls: true")
+        }
+        None | Some(Value::Bool(_)) => Ok(()),
+        Some(_) => Err("responses Lite requires parallel_tool_calls to be a boolean"),
+    }
 }
 
 pub(super) fn sanitize_unstored_reasoning_items(request_fields: &mut Map<String, Value>) {
@@ -275,8 +280,7 @@ pub(super) fn sanitize_unstored_reasoning_items(request_fields: &mut Map<String,
             .and_then(Value::as_str)
             .is_some_and(|encrypted_content| !encrypted_content.trim().is_empty());
         if !has_encrypted_content {
-            reasoning_item.remove("id");
-            reasoning_item.remove("encrypted_content");
+            remove_reasoning_ciphertext(reasoning_item);
         }
     }
 }

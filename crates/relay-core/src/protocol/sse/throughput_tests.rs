@@ -7,19 +7,18 @@ fn measure_buffered_response_frame_scan() {
     fn scan(input: &[u8], chunk_size: usize, resume: bool) -> (Vec<u8>, usize) {
         let mut bytes = Vec::new();
         let mut inspected = 0;
+        let mut cursor = super::EventCursor::default();
         for chunk in input.chunks(chunk_size) {
-            let mut from = if resume {
-                bytes.len().saturating_sub(inspected).saturating_sub(1)
-            } else {
-                0
-            };
             bytes.extend_from_slice(chunk);
-            while let Some(end) = super::event_end_from(&bytes[inspected..], from) {
-                inspected += end;
-                from = 0;
+            if resume {
+                while cursor.next(&bytes).is_some() {}
+            } else {
+                while let Some(end) = super::event_end(&bytes[inspected..]) {
+                    inspected += end;
+                }
             }
         }
-        (bytes, inspected)
+        (bytes, if resume { cursor.consumed() } else { inspected })
     }
 
     for payload_bytes in [64 * 1024, 1024 * 1024] {

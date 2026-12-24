@@ -165,6 +165,14 @@ macro_rules! impl_stored_source_record {
             fn summary_proxy_id(&self) -> Option<&str> {
                 self.proxy_id.as_deref()
             }
+            fn summary_key_access(&self) -> Option<$crate::providers::keys::KeyAccess> {
+                self.key_access
+            }
+            fn summary_purchase_cost_micro_usd(&self) -> Option<u64> {
+                self.key_access
+                    .filter(|access| access.connector.subscription())
+                    .and(self.purchase_cost_micro_usd)
+            }
             fn summary_priority(&self) -> i32 {
                 self.priority
             }

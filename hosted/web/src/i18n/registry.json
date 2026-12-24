@@ -1,0 +1,5 @@
+{
+  "ru": { "label": "Русский", "direction": "ltr", "weekStart": 1, "shared": true },
+  "en": { "label": "English", "direction": "ltr", "weekStart": 0 },
+  "zh-CN": { "label": "简体中文", "direction": "ltr", "weekStart": 1, "shared": true }
+}

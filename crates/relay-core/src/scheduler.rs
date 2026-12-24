@@ -1,28 +1,43 @@
 mod activity;
 mod policy;
+mod principal_order;
 pub mod refresh;
 pub mod rotation;
 pub use policy::{
-    PoolMemberKind, PoolRoutingMember, PoolRoutingMode, PoolRoutingPolicy, resolve_pool_routing,
+    PoolMemberKind, PoolRoutingEdit, PoolRoutingMember, PoolRoutingMode, PoolRoutingPolicy,
+    PoolSupply, RotationPreset, resolve_pool_routing,
 };
+pub use principal_order::PrincipalOrder;
 mod affinity;
 mod candidate;
 mod capacity;
 mod cooldown;
 mod selection;
 
+#[cfg(test)]
+fn measurement_size(size: usize) -> bool {
+    std::env::var("RELAY_TEST_POOL_SIZE").map_or(true, |v| {
+        size == v.parse::<usize>().expect("invalid RELAY_TEST_POOL_SIZE")
+    })
+}
+
+pub use crate::accounts::routing::account_candidate_health;
 pub use affinity::AffinityCache;
 pub use candidate::{
     CandidateHealth, CandidateKind, CandidateQuotaReference, CandidateQuotaState, CandidateScope,
-    RuntimeCandidate, account_candidate_health,
+    RuntimeCandidate,
 };
 pub use capacity::{CandidateQuota, QUOTA_STALE_AFTER_MS};
-pub(crate) use cooldown::CooldownReason;
-pub(crate) use selection::CooldownRequest;
-pub(crate) use selection::ReservationId;
+pub use cooldown::ProviderBackoff;
+pub(crate) use cooldown::{CooldownReason, OrganizationMinuteLimit, ProviderClock};
 pub use selection::{
-    ActiveModelRuntime, AttemptOutcome, CandidateResourceHeadroom, CandidateRuntimeSnapshot,
+    AccountSchedulingResources, ActiveModelRuntime, AttemptOutcome, AttemptTransition,
+    CandidateResourceHeadroom, CandidateRuntimeSnapshot, ConnectionMethod, ModelReadiness,
     ModelRetryRuntime, PROMPT_AFFINITY_TTL_MS, PoolScheduler, RESPONSE_AFFINITY_TTL_MS,
-    RequestTiming, RoutingDiagnostics, Selection, SelectionReason, SelectionRequest,
-    account_member_key, source_member_key,
+    RecoveryProbe, RequestTiming, RequestTimingPhases, RotationDebugCapture, RotationDebugSink,
+    RoutingDiagnostics, Selection, SelectionReason, SelectionRequest, account_member_key,
+    source_member_key,
+};
+pub(crate) use selection::{
+    AdmissionMiss, CooldownRequest, ReservationId, SelectionQuery, ValidatedPoolRoutingPolicy,
 };

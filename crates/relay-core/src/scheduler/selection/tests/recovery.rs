@@ -26,13 +26,16 @@ fn start(
             id,
             "gpt-5",
             now,
-            false,
             RotationOperation::Text,
             Some(budget.request_id()),
             None,
         )
         .unwrap();
-    budget.with_budget(|b| scheduler.begin_rotation_dispatch(slot, b).unwrap());
+    budget.with_budget(|b| {
+        scheduler
+            .begin_rotation_dispatch(slot, b, now, GenerationOnly)
+            .unwrap()
+    });
     (slot, budget)
 }
 
@@ -89,6 +92,7 @@ fn last_member_obeys_pacing_and_opens_after_three_distinct_requests() {
         let snapshot = scheduler.runtime_order(next - 1).remove(0);
         assert!(!snapshot.available);
         assert_eq!(snapshot.next_retry_at_ms, Some(next));
+        assert_eq!(snapshot.recovery_at_ms, Some(next));
     }
     assert_eq!(circuit(&scheduler, "only").state, CircuitState::Open);
 }
@@ -103,10 +107,123 @@ fn recovery_success_closes_the_circuit_without_a_refresh_or_restart() {
     let recovered = at(&mut scheduler, 250).unwrap();
     assert_eq!(recovered.candidate_id, "api-a");
     assert!(recovered.half_open_probe);
+    assert_eq!(recovered.diagnostics.reason, SelectionReason::RecoveryProbe);
+    assert_eq!(
+        recovered.diagnostics.recovery_probe,
+        Some(RecoveryProbe::Circuit)
+    );
     let attempt = start(&mut scheduler, "api-a", 250);
     finish(&mut scheduler, attempt, HealthObservation::Success, 251);
     assert_eq!(circuit(&scheduler, "api-a").state, CircuitState::Closed);
     assert_eq!(circuit(&scheduler, "api-a").failure_streak, 0);
+}
+
+#[test]
+fn internal_close_probe_is_not_a_fallback_after_tried_members_are_projected_out() {
+    let mut scheduler = PoolScheduler::new();
+    for id in ["rejected", "incident", "healthy"] {
+        scheduler.upsert(oauth_candidate(id));
+    }
+    for now in [0, 2_000] {
+        let (slot, budget) = start(&mut scheduler, "incident", now);
+        budget.with_budget(|b| {
+            scheduler
+                .settle_rotation(
+                    slot,
+                    AttemptObservation {
+                        execution: ExecutionObservation::unknown(),
+                        health: HealthObservation::SiwcInternalClose,
+                    },
+                    b,
+                    now,
+                )
+                .unwrap()
+        });
+        assert!(scheduler.release_reservation(slot));
+    }
+    let due = circuit(&scheduler, "incident").not_before_ms.unwrap();
+    assert!(!at(&mut scheduler, due).unwrap().half_open_probe);
+    let wake_scope = CandidateScope {
+        source_ids: Some(BTreeSet::new()),
+        account_ids: Some(BTreeSet::from(["incident".into()])),
+        ..Default::default()
+    };
+    let wake = |scheduler: &mut PoolScheduler, now_ms| {
+        scheduler.select(SelectionRequest {
+            model: "gpt-5",
+            allowed_protocols: &[WireApi::Responses],
+            scope: &wake_scope,
+            tried: &HashSet::new(),
+            response_affinity_key: None,
+            prompt_affinity_key: None,
+            now_ms,
+        })
+    };
+    assert!(wake(&mut scheduler, due - 1).is_none());
+    scheduler.candidates.get_mut("incident").unwrap().quota = CandidateQuota::Exhausted;
+    assert!(wake(&mut scheduler, due).is_none());
+    scheduler.candidates.get_mut("incident").unwrap().quota = CandidateQuota::Unknown;
+    let probe = wake(&mut scheduler, due).unwrap();
+    assert_eq!(probe.candidate_id, "incident");
+    assert_eq!(probe.diagnostics.reason, SelectionReason::RecoveryProbe);
+    assert_eq!(
+        probe.diagnostics.recovery_probe,
+        Some(RecoveryProbe::SiwcInternalClose)
+    );
+    assert_eq!(probe.diagnostics.attempt_transition, None);
+    let tried = HashSet::new();
+    let scope = CandidateScope::default();
+    assert!(scheduler.bind_response_affinity("response", "incident", due));
+    let owner = scheduler
+        .select(SelectionRequest {
+            model: "gpt-5",
+            allowed_protocols: &[WireApi::Responses],
+            scope: &scope,
+            tried: &tried,
+            response_affinity_key: Some("response"),
+            prompt_affinity_key: None,
+            now_ms: due,
+        })
+        .unwrap();
+    assert_eq!(owner.candidate_id, "incident");
+    assert_eq!(owner.diagnostics.reason, SelectionReason::ResponseAffinity);
+    assert_eq!(
+        owner.diagnostics.recovery_probe,
+        Some(RecoveryProbe::SiwcInternalClose)
+    );
+    let visited = BTreeSet::from([account_member_key("rejected")]);
+    let mut query: SelectionQuery<'_> = SelectionRequest {
+        model: "gpt-5",
+        allowed_protocols: &[WireApi::Responses],
+        scope: &scope,
+        tried: &tried,
+        response_affinity_key: None,
+        prompt_affinity_key: None,
+        now_ms: due,
+    }
+    .into();
+    query.attempted_members = Some(&visited);
+    let mut capture = None;
+    let (choice, slot) = scheduler
+        .reserve_for_admission(
+            &query,
+            RotationOperation::Text,
+            RotationRequestId(100),
+            Some(&mut capture),
+            true,
+        )
+        .unwrap();
+    assert_eq!(choice.candidate_id, "healthy");
+    assert!(!choice.half_open_probe);
+    let trace = capture.unwrap().into_trace();
+    assert_eq!(trace.selected_candidate_id.as_deref(), Some("healthy"));
+    let incident = trace
+        .candidates
+        .iter()
+        .find(|c| c.candidate_id == "incident")
+        .unwrap();
+    assert_eq!(incident.fallback_rank, None);
+    assert!(scheduler.release_reservation(slot));
 }
 
 #[test]
@@ -187,7 +304,7 @@ fn recovery_trial_is_busy_but_auth_and_quota_blocks_are_not_capacity_waits() {
     fail(&mut scheduler, "only", 0);
     let probe = start(&mut scheduler, "only", 250);
     let busy = |scheduler: &mut PoolScheduler, tried: &HashSet<String>| {
-        scheduler.capacity_blocked_for(
+        scheduler.capacity_wait_for(
             SelectionRequest {
                 model: "gpt-5",
                 allowed_protocols: &[WireApi::Responses],
@@ -196,17 +313,31 @@ fn recovery_trial_is_busy_but_auth_and_quota_blocks_are_not_capacity_waits() {
                 response_affinity_key: None,
                 prompt_affinity_key: None,
                 now_ms: 250,
-            },
+            }
+            .into(),
             RotationOperation::Text,
+            false,
         )
     };
-    assert!(busy(&mut scheduler, &HashSet::new()));
-    assert!(!busy(&mut scheduler, &HashSet::from(["only".into()])));
+    assert_eq!(
+        busy(&mut scheduler, &HashSet::new()),
+        AdmissionMiss::Capacity { retry_at_ms: None }
+    );
+    assert_eq!(
+        busy(&mut scheduler, &HashSet::from(["only".into()])),
+        AdmissionMiss::Unavailable
+    );
     scheduler.candidates.get_mut("only").unwrap().quota = CandidateQuota::Exhausted;
-    assert!(!busy(&mut scheduler, &HashSet::new()));
+    assert_eq!(
+        busy(&mut scheduler, &HashSet::new()),
+        AdmissionMiss::Unavailable
+    );
     scheduler.candidates.get_mut("only").unwrap().quota = CandidateQuota::Unknown;
     scheduler.set_candidate_health("only", CandidateHealth::ReauthRequired);
-    assert!(!busy(&mut scheduler, &HashSet::new()));
+    assert_eq!(
+        busy(&mut scheduler, &HashSet::new()),
+        AdmissionMiss::Unavailable
+    );
     finish(&mut scheduler, probe, HealthObservation::Unknown, 251);
 }
 
@@ -225,6 +356,33 @@ fn rate_expiry_is_not_a_circuit_and_does_not_create_an_exclusive_probe() {
         .unwrap();
     assert!(scheduler.release_reservation(first));
     assert!(scheduler.release_reservation(second));
+}
+
+#[test]
+fn proxy_failure_pauses_account_until_proxy_recovers_without_direct_fallback() {
+    let mut scheduler = PoolScheduler::new();
+    scheduler.upsert(candidate("proxied"));
+    assert!(at(&mut scheduler, 100).is_some());
+    assert!(scheduler.pause_for_proxy_failure("proxied"));
+    assert_eq!(
+        scheduler.candidate("proxied").unwrap().health,
+        CandidateHealth::ProxyPaused
+    );
+    assert!(at(&mut scheduler, 100).is_none());
+    assert!(!scheduler.pause_for_proxy_failure("proxied"));
+    assert!(scheduler.resume_from_proxy_pause("proxied"));
+    assert_eq!(
+        scheduler.candidate("proxied").unwrap().health,
+        CandidateHealth::Healthy
+    );
+    assert!(at(&mut scheduler, 100).is_some());
+    scheduler.set_candidate_health("proxied", CandidateHealth::ReauthRequired);
+    assert!(!scheduler.pause_for_proxy_failure("proxied"));
+    assert!(!scheduler.resume_from_proxy_pause("proxied"));
+    assert_eq!(
+        scheduler.candidate("proxied").unwrap().health,
+        CandidateHealth::ReauthRequired
+    );
 }
 
 #[test]
@@ -252,13 +410,16 @@ fn compaction_waits_only_on_its_own_route_not_a_ready_text_api() {
             "account",
             "gpt-5",
             0,
-            false,
             RotationOperation::Compaction,
             Some(budget.request_id()),
             None,
         )
         .unwrap();
-    budget.with_budget(|b| scheduler.begin_rotation_dispatch(slot, b).unwrap());
+    budget.with_budget(|b| {
+        scheduler
+            .begin_rotation_dispatch(slot, b, 0, GenerationOnly)
+            .unwrap()
+    });
     finish(
         &mut scheduler,
         (slot, budget),
@@ -281,14 +442,17 @@ fn compaction_waits_only_on_its_own_route_not_a_ready_text_api() {
     assert!(scheduler.select(request()).is_some());
     assert!(scheduler.select_compaction(request()).is_none());
     assert_eq!(
-        scheduler.recovery_retry_at_for(request(), RotationOperation::Compaction),
+        scheduler.recovery_retry_at_for(request().into(), RotationOperation::Compaction),
         Some(250)
     );
     assert_eq!(
-        scheduler.all_applicable_cooldown_for(request(), RotationOperation::Compaction),
+        scheduler.all_applicable_cooldown_for(request().into(), RotationOperation::Compaction),
         Some((250, CooldownReason::Transient))
     );
-    assert!(!scheduler.capacity_blocked_for(request(), RotationOperation::Compaction));
+    assert_eq!(
+        scheduler.capacity_wait_for(request().into(), RotationOperation::Compaction, false),
+        AdmissionMiss::Unavailable
+    );
 }
 
 #[test]

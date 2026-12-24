@@ -1,0 +1,4 @@
+:root {
+  /* Relay controls draw their own feedback instead of the browser's tap overlay. */
+  -webkit-tap-highlight-color: transparent;
+}

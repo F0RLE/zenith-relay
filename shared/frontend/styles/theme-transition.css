@@ -1,0 +1,23 @@
+/* One whole-page reveal; individual controls must not capture half-changed colors. */
+html[data-theme-transition] :is(.relay-app, .app),
+html[data-theme-transition] :is(.relay-app, .app) *,
+html[data-theme-transition] :is(.relay-app, .app) *::before,
+html[data-theme-transition] :is(.relay-app, .app) *::after { transition: none !important; }
+html[data-theme-transition="reveal"] { view-transition-name: none; }
+html[data-theme-transition]::view-transition { pointer-events: none; }
+html[data-theme-transition]::view-transition-group(root),
+html[data-theme-transition]::view-transition-old(root),
+html[data-theme-transition]::view-transition-new(root) { animation: none; }
+
+/* Animate the live palette on touch landing pages and without View Transitions. */
+html[data-theme-fade="touch-landing"] { --theme-fade-duration: 320ms; }
+html[data-theme-fade] :is(.relay-app, .app),
+html[data-theme-fade] :is(.relay-app, .app) *,
+html[data-theme-fade] :is(.relay-app, .app) *::before,
+html[data-theme-fade] :is(.relay-app, .app) *::after { transition-property: background-color, color, border-color, fill, stroke !important; transition-duration: var(--theme-fade-duration, 180ms) !important; transition-timing-function: ease !important; transition-delay: 0s !important; }
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme-fade] :is(.relay-app, .app),
+  html[data-theme-fade] :is(.relay-app, .app) *,
+  html[data-theme-fade] :is(.relay-app, .app) *::before,
+  html[data-theme-fade] :is(.relay-app, .app) *::after { transition: none !important; }
+}

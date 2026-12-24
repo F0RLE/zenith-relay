@@ -1,6 +1,13 @@
+use chrono::{DateTime, Offset, Utc};
 use serde_json::Value;
 
 pub const PROXY_TIMEZONE_MAX_AGE_MS: u64 = 15 * 60_000;
+
+pub fn proxy_timezone_is_current(observed_at_ms: u64, now_ms: u64) -> bool {
+    now_ms
+        .checked_sub(observed_at_ms)
+        .is_some_and(|age| age < PROXY_TIMEZONE_MAX_AGE_MS)
+}
 
 /// Validated timezone observed at the proxy's egress IP.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -11,10 +18,17 @@ pub struct ProxyTimezone {
 
 impl ProxyTimezone {
     pub fn current(&self, now_ms: u64) -> Option<&str> {
-        now_ms
-            .checked_sub(self.observed_at_ms)
-            .filter(|age| *age < PROXY_TIMEZONE_MAX_AGE_MS)
-            .map(|_| self.timezone.as_str())
+        proxy_timezone_is_current(self.observed_at_ms, now_ms).then_some(self.timezone.as_str())
+    }
+
+    /// Account checks use minutes west of UTC, including the current DST offset.
+    pub(crate) fn offset_minutes_west(&self, now: DateTime<Utc>) -> Option<i32> {
+        let timezone = self
+            .current(now.timestamp_millis().try_into().ok()?)?
+            .parse::<chrono_tz::Tz>()
+            .ok()?;
+        let offset = now.with_timezone(&timezone).offset().fix();
+        Some(offset.utc_minus_local() / 60)
     }
 }
 
@@ -117,6 +131,28 @@ fn rewrite_environment(text: &mut String, timezone: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn account_check_offset_tracks_dst_and_rejects_expired_or_future_evidence() {
+        for (instant, expected) in [("2026-01-15T00:00:00Z", 300), ("2026-07-15T00:00:00Z", 240)] {
+            let now = instant.parse::<DateTime<Utc>>().unwrap();
+            let mut zone = ProxyTimezone {
+                timezone: "America/New_York".into(),
+                observed_at_ms: now.timestamp_millis() as u64,
+            };
+            assert_eq!(zone.offset_minutes_west(now), Some(expected));
+            assert_eq!(
+                zone.offset_minutes_west(now - chrono::Duration::seconds(1)),
+                None
+            );
+            assert_eq!(
+                zone.offset_minutes_west(now + chrono::Duration::minutes(15)),
+                None
+            );
+            zone.timezone = "Invalid/Zone".into();
+            assert_eq!(zone.offset_minutes_west(now), None);
+        }
+    }
 
     #[test]
     fn only_current_observed_proxy_timezones_are_available() {

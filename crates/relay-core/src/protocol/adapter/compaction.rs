@@ -46,10 +46,32 @@ pub(crate) fn ensure_compaction_trigger(input_items: &mut Vec<Value>) {
     }
 }
 
+/// Check supplied opaque history without cloning the request during admission.
+pub(crate) fn reject_foreign_compaction(request: &Value) -> AdapterResult<()> {
+    if compaction_items(request.get("input"))
+        .into_iter()
+        .flatten()
+        .any(|item| foreign_compaction_payload(item).is_some())
+    {
+        return Err(AdapterError::foreign_compaction_unsupported());
+    }
+    Ok(())
+}
+
 /// Turns Codex auto-compact into an ordinary text request for every non-native
 /// route. A Relay checkpoint becomes normal text. Another provider's encrypted
 /// checkpoint stays an explicit incompatibility.
 pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<BridgedCompaction> {
+    prepare_compaction(request_body, false)
+}
+
+pub(crate) fn prepare_compaction_with_tool_declarations(
+    request_body: &Value,
+) -> AdapterResult<BridgedCompaction> {
+    prepare_compaction(request_body, true)
+}
+
+fn prepare_compaction(request_body: &Value, keep_tools: bool) -> AdapterResult<BridgedCompaction> {
     let Some(input_items) = compaction_items(request_body.get("input")) else {
         return Ok(BridgedCompaction::Unchanged);
     };
@@ -62,13 +84,11 @@ pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<
         match input_item.get("type").and_then(Value::as_str) {
             Some("compaction_trigger") => summarize = true,
             Some("compaction" | "compaction_summary") => {
-                let encrypted = input_item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
+                let encrypted = checkpoint_payload(input_item)
                     .ok_or_else(AdapterError::compaction_unsupported)?;
                 match decode_summary(encrypted)? {
                     Some(summary) => rewritten_input.push(summary_message(&summary)),
-                    None => return Err(AdapterError::compaction_unsupported()),
+                    None => return Err(AdapterError::foreign_compaction_unsupported()),
                 }
             }
             _ => rewritten_input.push(input_item.clone()),
@@ -81,32 +101,25 @@ pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<
             "content": [{"type": "input_text", "text": SUMMARY_INSTRUCTION}]
         }));
     }
-    let mut rewritten_request = request_body.clone();
-    let request_object = rewritten_request
-        .as_object_mut()
-        .ok_or_else(AdapterError::invalid_request)?;
-    request_object.insert("input".into(), Value::Array(rewritten_input));
-    // Server-side context management has no equivalent on a bridged route.
-    // Removing it does not invent a provider checkpoint.
-    request_object.remove("context_management");
-    if summarize {
-        request_object.remove("tools");
-        request_object.remove("tool_choice");
-        request_object.remove("parallel_tool_calls");
-    }
+    let rewritten_request = request_body
+        .as_object()
+        .ok_or_else(AdapterError::invalid_request)?
+        .iter()
+        .filter_map(|(name, value)| match name.as_str() {
+            "input" => Some((
+                name.clone(),
+                Value::Array(std::mem::take(&mut rewritten_input)),
+            )),
+            // Server-side context management cannot cross protocols.
+            "context_management" => None,
+            "tools" | "tool_choice" | "parallel_tool_calls" if summarize && !keep_tools => None,
+            _ => Some((name.clone(), value.clone())),
+        })
+        .collect();
     Ok(BridgedCompaction::Rewritten {
-        rewritten_request,
+        rewritten_request: Value::Object(rewritten_request),
         summarize,
     })
-}
-
-pub(crate) fn wrap_compaction_response_bytes(bytes: &mut Vec<u8>) -> AdapterResult<()> {
-    let mut upstream_response: Value =
-        serde_json::from_slice(bytes).map_err(|_| AdapterError::upstream_response_invalid())?;
-    wrap_compaction_response(&mut upstream_response)?;
-    *bytes = serde_json::to_vec(&upstream_response)
-        .map_err(|_| AdapterError::upstream_response_invalid())?;
-    Ok(())
 }
 
 pub(crate) fn wrap_compaction_response(upstream_response: &mut Value) -> AdapterResult<()> {
@@ -127,8 +140,10 @@ pub(crate) fn wrap_compaction_response(upstream_response: &mut Value) -> Adapter
         .ok_or_else(AdapterError::upstream_response_invalid)?;
     let mut summary_text = String::new();
     for output_item in response_items.iter() {
-        if output_item.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
+        match output_item.get("type").and_then(Value::as_str) {
+            Some("message") => {}
+            Some("reasoning") => continue,
+            _ => return Err(AdapterError::upstream_response_invalid()),
         }
         let Some(content_blocks) = output_item.get("content").and_then(Value::as_array) else {
             continue;
@@ -154,12 +169,23 @@ pub(crate) fn wrap_compaction_response(upstream_response: &mut Value) -> Adapter
     Ok(())
 }
 
-fn compaction_items(input_value: Option<&Value>) -> Option<Vec<Value>> {
+fn compaction_items(input_value: Option<&Value>) -> Option<&[Value]> {
     match input_value? {
-        Value::Array(items) => Some(items.clone()),
-        Value::Object(_) => Some(vec![input_value?.clone()]),
+        Value::Array(items) => Some(items),
+        object @ Value::Object(_) => Some(std::slice::from_ref(object)),
         _ => None,
     }
+}
+
+fn checkpoint_payload(item: &Value) -> Option<&str> {
+    item.get("encrypted_content").and_then(Value::as_str)
+}
+
+pub(crate) fn foreign_compaction_payload(item: &Value) -> Option<&str> {
+    if !is_compaction_checkpoint_type(item.get("type")?.as_str()?) {
+        return None;
+    }
+    checkpoint_payload(item).filter(|payload| !payload.starts_with(PREFIX))
 }
 
 /// Checkpoint items are provider state. A trigger only asks for a new summary.
@@ -322,10 +348,39 @@ mod tests {
 
     #[test]
     fn ordinary_requests_are_not_copied() {
-        let request = json!({"input": "hello", "tools": []});
-        assert!(matches!(
-            prepare_bridged_compaction(&request).unwrap(),
-            BridgedCompaction::Unchanged
-        ));
+        for input in [
+            json!("hello"),
+            json!({"role":"user", "content":"hello"}),
+            json!([{"role":"user", "content":"synthetic prefix ".repeat(10_000)}]),
+        ] {
+            let request = json!({"input":input, "tools":[]});
+            let prepared = prepare_bridged_compaction(&request).unwrap();
+            assert!(matches!(prepared, BridgedCompaction::Unchanged));
+            assert!(std::ptr::eq(prepared.request(&request), &request));
+        }
+    }
+
+    #[test]
+    fn handles_object_input_without_reordering_unrelated_fields() {
+        let request = json!({
+            "model":"vendor/model",
+            "input":{"type":"compaction_summary","encrypted_content":encode_summary("Prior turn")},
+            "tools":[],
+            "context_management":[{"type":"compaction"}],
+            "metadata":{"key":"value"}
+        });
+        let prepared = prepare_bridged_compaction(&request).unwrap();
+        let native = prepared.request(&request);
+        assert_eq!(native["input"], json!([summary_message("Prior turn")]));
+        assert_eq!(
+            native
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["model", "input", "tools", "metadata"]
+        );
+        assert!(!prepared.summarize());
     }
 }

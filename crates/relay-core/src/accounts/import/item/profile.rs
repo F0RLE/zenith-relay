@@ -18,10 +18,12 @@ pub(super) struct ImportFieldSources<'a> {
     pub(super) user: Option<&'a Map<String, Value>>,
     pub(super) session_profile: Option<&'a Map<String, Value>>,
     pub(super) header_account_id: Option<&'a str>,
+    pub(super) token_account_id: Option<&'a str>,
 }
 
 pub(super) struct ImportProfile {
     pub(super) email: Option<String>,
+    pub(super) email_in_document: bool,
     pub(super) phone: Option<String>,
     pub(super) password: Option<String>,
     pub(super) totp_secret: Option<String>,
@@ -43,7 +45,7 @@ pub(super) struct ImportProfile {
 pub(super) fn read_import_profile(
     sources: ImportFieldSources<'_>,
     jwt: ImportedJwtMetadata,
-) -> ImportProfile {
+) -> Result<ImportProfile, ImportIssue> {
     let ImportFieldSources {
         import_object,
         credentials,
@@ -56,20 +58,21 @@ pub(super) fn read_import_profile(
         user,
         session_profile,
         header_account_id,
+        token_account_id,
     } = sources;
-    let email = credential_string(import_object, credentials, None, EMAIL_FIELDS)
-        .or_else(|| {
-            first_string_field(&[
-                (agent_identity_object, EMAIL_FIELDS),
-                (account, EMAIL_FIELDS),
-                (user, EMAIL_FIELDS),
-                (session_profile, EMAIL_FIELDS),
-                (provider_object, EMAIL_FIELDS),
-                (identity, EMAIL_FIELDS),
-            ])
-            .map(str::to_string)
-        })
-        .or(jwt.email);
+    let email = credential_string(import_object, credentials, None, EMAIL_FIELDS).or_else(|| {
+        first_string_field(&[
+            (agent_identity_object, EMAIL_FIELDS),
+            (account, EMAIL_FIELDS),
+            (user, EMAIL_FIELDS),
+            (session_profile, EMAIL_FIELDS),
+            (provider_object, EMAIL_FIELDS),
+            (identity, EMAIL_FIELDS),
+        ])
+        .map(str::to_string)
+    });
+    let email_in_document = email.is_some();
+    let email = email.or(jwt.email);
     let note_sources = [
         agent_identity_object,
         account,
@@ -111,9 +114,20 @@ pub(super) fn read_import_profile(
                 (identity, ACCOUNT_ID_FIELDS),
             ])
         });
-    let account_id = safe_identifier(account_id_value)
-        .or_else(|| safe_identifier(header_account_id))
-        .or(jwt.account_id);
+    let token_account_id = safe_identifier(token_account_id);
+    let account_id =
+        safe_identifier(account_id_value).or_else(|| safe_identifier(header_account_id));
+    if let Some(token_account_id) = &token_account_id
+        && account_id
+            .as_ref()
+            .is_some_and(|account_id| !account_id.eq_ignore_ascii_case(token_account_id))
+    {
+        return Err(ImportIssue::new(
+            ImportIssueCode::AmbiguousCredentials,
+            "imported account identity claims do not agree",
+        ));
+    }
+    let account_id = account_id.or(token_account_id).or(jwt.account_id);
     let profile_sources = [
         (agent_identity_object, USER_ID_FIELDS),
         (account, USER_ID_FIELDS),
@@ -224,8 +238,9 @@ pub(super) fn read_import_profile(
         plan_value,
         plan.as_deref(),
     );
-    ImportProfile {
+    Ok(ImportProfile {
         email,
+        email_in_document,
         phone,
         password,
         totp_secret,
@@ -242,7 +257,7 @@ pub(super) fn read_import_profile(
         priority,
         account_is_fedramp,
         metadata_rejected,
-    }
+    })
 }
 
 fn login_note(

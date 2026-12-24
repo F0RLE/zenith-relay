@@ -1,0 +1,63 @@
+.owner-referrals { min-inline-size: 0; }
+.owner-payout-queue { display: grid; gap: var(--space-3); margin-block-start: var(--space-4); min-inline-size: 0; }
+.hosted-app .owner-resource-grid.owner-payout-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.owner-payout-card { overflow-wrap: anywhere; }
+.owner-payout-heading, .owner-payout-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  align-items: start;
+  padding: var(--space-3);
+}
+.owner-payout-heading { border-block-end: 1px solid var(--border); }
+.owner-payout-body { flex: 1; }
+.owner-payout-person, .owner-payout-state, .owner-payout-amount, .owner-payout-confirm-summary {
+  display: grid; gap: var(--space-1); min-inline-size: 0;
+}
+.owner-payout-person :is(a, strong) { font-weight: 600; }
+.owner-payout-person a { justify-self: start; }
+.owner-payout-amount { font-variant-numeric: tabular-nums; }
+.owner-payout-amount strong, .owner-payout-confirm-summary strong { font-size: 16px; font-weight: 600; }
+.owner-payout-state { text-align: end; }
+.owner-payout-state > span { font-weight: 550; }
+.owner-payout-state > span[data-state="processing"] { color: var(--warning); }
+.owner-payout-state > span[data-state="paid"] { color: var(--accent); }
+.owner-payout-state > span:is([data-state="failed"], [data-state="declined"]) { color: var(--secondary); }
+.owner-payout-card :is(small, time, code), .owner-payout-route > span {
+  color: var(--secondary); font-size: 13px;
+}
+.owner-payout-route {
+  display: flex; justify-content: flex-end; align-items: center; gap: var(--space-1);
+  text-align: end; min-inline-size: 0; overflow-wrap: anywhere;
+}
+.owner-payout-route .copy-control { flex: none; justify-content: flex-end; }
+.owner-payout-route:has(.copy-fallback) { flex-wrap: wrap; }
+.owner-payout-route .copy-control:has(.copy-fallback) { flex-basis: 100%; }
+.owner-payout-route .copy-icon-button { inline-size: 32px; min-block-size: 32px; }
+.owner-payout-reference { grid-column: 1 / -1; }
+.hosted-app .owner-resource-footer.owner-payout-actions {
+  grid-template-columns: minmax(0, 1fr) 44px;
+}
+.hosted-app .owner-payout-actions > .button {
+  min-block-size: 44px;
+  border: 0;
+  border-inline-end: 1px solid var(--border);
+  border-radius: 0;
+  border-end-start-radius: calc(var(--table-radius, 12px) - 1px);
+  background: transparent;
+  padding-inline: var(--space-3);
+  justify-content: center;
+  white-space: normal;
+}
+.owner-payout-confirm-summary {
+  border-block-end: 1px solid var(--border);
+  padding-block-end: var(--space-3);
+}
+.owner-payout-confirm-summary .owner-payout-route { justify-content: flex-start; text-align: start; }
+@media (any-pointer: coarse), (max-width: 760px) {
+  .owner-payout-route .copy-icon-button { inline-size: 44px; min-block-size: 44px; }
+}

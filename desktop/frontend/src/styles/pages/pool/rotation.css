@@ -1,0 +1,67 @@
+.relay-dialog.wide.pool-routing-dialog { width: min(940px, 100%); grid-template-rows: auto minmax(0, 1fr); }
+.pool-routing-dialog > header,
+.pool-add-dialog > header { padding-bottom: 20px; border-bottom: 1px solid var(--relay-border); }
+.pool-routing-dialog .relay-dialog-body { display: flex; min-height: 0; padding: 0; overflow: hidden; }
+.pool-routing-editor {
+  --rotation-share-width: 64px; --rotation-limit-width: 112px; --rotation-order-width: 72px;
+  grid-template-columns: 208px minmax(0, 1fr); width: 100%; min-height: 0;
+}
+.pool-routing-content { display: grid; align-content: start; gap: 20px; min-height: 0; overflow: auto; }
+.pool-routing-strategy { align-content: start; gap: 12px; border-inline-end: 1px solid var(--relay-border); overflow-y: auto; }
+.pool-routing-shares { gap: 12px; padding: 6px 0 0; }
+.pool-routing-strategy .relay-option-trigger { width: 100%; font-size: 12px; }
+.pool-routing-modes button { min-height: 36px; padding: 7px 8px; border: 1px solid transparent; border-radius: 6px; }
+.pool-routing-modes button[aria-checked="true"] { color: var(--relay-text); }
+.pool-routing-modes button[aria-checked="true"] svg { color: var(--relay-accent-hover); }
+.pool-routing-modes button:focus-visible { outline: 2px solid var(--relay-accent); outline-offset: -2px; }
+.pool-routing-members-heading > span { border-radius: 5px; color: var(--relay-muted); }
+.pool-routing-columns { min-height: 30px; padding-bottom: 10px; }
+.pool-routing-member { min-height: 44px; border: 1px solid transparent; }
+.pool-picker-option { min-width: 0; border: 1px solid transparent; }
+.pool-routing-member:focus-within { border-color: var(--relay-border); }
+.pool-routing-member[data-drop-target] { outline: none; }
+.pool-routing-identity { padding: 5px 10px; }
+.pool-routing-avatar { place-items: center; border-start-start-radius: 7px; border-end-start-radius: 7px; }
+.pool-routing-handle { width: 18px; height: 32px; color: var(--relay-muted); }
+.pool-routing-handle svg { width: 16px; height: 16px; }
+.pool-routing-rank { color: var(--relay-muted); }
+.pool-routing-number input { box-sizing: border-box; width: 100%; min-height: 40px; padding: 6px; border: 0; border-radius: 0; background: transparent; color: var(--relay-text); font: inherit; font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; appearance: textfield; }
+.pool-routing-number:last-child input { border-start-end-radius: 7px; border-end-end-radius: 7px; }
+.pool-routing-number input:hover:not(:disabled) { background: var(--relay-surface); }
+.pool-routing-number input:focus-visible { outline: 2px solid var(--relay-accent); outline-offset: -2px; }
+.pool-routing-number input::placeholder { color: var(--relay-muted); opacity: 1; }
+.pool-routing-member .inline-actions { align-self: stretch; gap: 0; }
+.pool-routing-member .inline-actions button { width: 36px; height: 100%; min-height: 40px; border: 0; border-radius: 0; background: transparent; }
+.pool-routing-member .inline-actions button:last-child { border-start-end-radius: 7px; border-end-end-radius: 7px; }
+@media (max-width: 800px) {
+  .pool-routing-editor { grid-template-columns: 160px minmax(0, 1fr); }
+  .pool-routing-content { padding: 16px; }
+}
+@media (max-width: 700px) {
+  .pool-routing-editor { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+  .pool-routing-strategy { gap: 8px; padding: 16px; border-inline-end: 0; border-bottom: 1px solid var(--relay-border); overflow: visible; }
+  .pool-routing-strategy > h3 { padding-inline: 0; }
+  .pool-routing-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pool-routing-content { gap: 20px; padding: 16px; overflow: visible; }
+  .pool-routing-columns { display: flex; padding-inline: 0; }
+  .pool-routing-columns > span { display: none; }
+  .pool-routing-editor {
+    --rotation-share-width: minmax(0, 1fr); --rotation-limit-width: minmax(0, 1.3fr);
+  }
+  .pool-routing-editor[data-minute-limits] { --rotation-minute-column: minmax(0, 1fr); }
+  .pool-routing-member { grid-template-columns: 40px var(--rotation-share-column,) var(--rotation-limit-column,) var(--rotation-minute-column,); }
+  .pool-routing-editor[data-manual-order] .pool-routing-avatar { grid-row: span 3; }
+  .pool-routing-order-actions { grid-column: 2 / -1; justify-content: flex-end; }
+  .pool-routing-avatar { grid-row: 1 / 3; }
+  .pool-routing-identity { grid-column: 2 / -1; min-height: 40px; }
+  .pool-routing-number { border-top: 1px solid var(--relay-border); }
+  .pool-routing-number > span { display: grid; place-items: center; min-height: 24px; padding: 4px 6px; font-size: 11px; color: var(--relay-muted); }
+  .pool-routing-number input { min-height: 36px; }
+  .pool-routing-member .inline-actions { border-top: 1px solid var(--relay-border); }
+}
+
+@media (pointer: coarse) {
+  .pool-routing-modes button,
+  .pool-routing-number input,
+  .pool-routing-member .inline-actions button { min-height: 44px; }
+}

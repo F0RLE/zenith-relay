@@ -1,22 +1,27 @@
 //! Request identity, dispatch budget and replay evidence.
 
 use super::*;
+use std::time::Duration;
+use tokio::time::Instant;
 
 mod evidence;
+mod recovery;
 mod shared;
 mod waiting;
 
 pub use evidence::{ExecutionEvidence, IdempotencyContract, RetryEvidence};
+pub(crate) use recovery::RetryCandidate;
 pub(crate) use shared::SharedRequestBudget;
 
 #[cfg(test)]
 mod regression;
 #[cfg(test)]
 mod tests;
+use waiting::QueueWaitBudget;
 pub use waiting::{AdmissionStopReason, RequestWaitDiagnostics, WaitSummary};
-pub(crate) use waiting::{QueueWaitBudget, RequestWaitKind};
+pub(crate) use waiting::{RequestWaitDeadlines, RequestWaitKind};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RequestId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -25,25 +30,45 @@ pub struct AttemptId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LeaseId(pub u64);
 
-/// The one budget shared by every upstream dispatch belonging to a request.
-///
-/// A failed connection attempt still consumes a dispatch slot.  This prevents
-/// nested adapter/executor retries from multiplying the request's real work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryWindow {
+    Unconfigured,
+    Bounded(u64),
+    Persistent,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum DispatchCharge {
+    GenerationOnly,
+    GenerationAndWire,
+}
+
+/// One request's budget bounds connections and generations independently.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestBudget {
     request_id: RequestId,
     max_dispatches: u8,
+    /// Owned text starts with one dispatch. Only a proven subscription
+    /// rejection can unlock the next one, without refunding a sent attempt.
+    quota_dispatch_ceiling: Option<u8>,
+    siwc_only: bool,
     dispatches: u8,
     max_wire_attempts: u16,
     wire_attempts: u16,
     replay_stopped: bool,
-    admission_stopped: bool,
-    retry_started_at: Option<tokio::time::Instant>,
-    retry_deadline: Option<tokio::time::Instant>,
-    persistent_retry: bool,
-    rate_limit_deadline: Option<tokio::time::Instant>,
-    http_headers_deadline: Option<tokio::time::Instant>,
-    retry_window_ms: Option<u64>,
+    admission_stop: Option<AdmissionStopReason>,
+    /// One clock per response.create, including selection before executor handoff.
+    websocket_ingress: Option<Instant>,
+    retry_started_at: Option<Instant>,
+    retry_window: RetryWindow,
+    rate_limit_deadline: Option<Instant>,
+    siwc_quota_deadline: Option<Instant>,
+    repeated_tpm_not_before: Option<Instant>,
+    http_headers_deadline: Option<Instant>,
+    image_generation: bool,
+    /// Automatic admission found a configured account. A queue, recovery
+    /// pass or transport change cannot expand that request to paid supply.
+    pub(crate) account_only: bool,
 }
 
 impl RequestBudget {
@@ -76,17 +101,22 @@ impl RequestBudget {
         (max_dispatches > 0).then_some(Self {
             request_id,
             max_dispatches,
+            quota_dispatch_ceiling: None,
+            siwc_only: false,
             dispatches: 0,
             max_wire_attempts: max_wire_attempts.max(1),
             wire_attempts: 0,
             replay_stopped: false,
-            admission_stopped: false,
+            admission_stop: None,
+            websocket_ingress: None,
             retry_started_at: None,
-            retry_deadline: None,
-            persistent_retry: false,
+            retry_window: RetryWindow::Unconfigured,
             rate_limit_deadline: None,
+            siwc_quota_deadline: None,
+            repeated_tpm_not_before: None,
             http_headers_deadline: None,
-            retry_window_ms: None,
+            image_generation: false,
+            account_only: false,
         })
     }
 
@@ -117,10 +147,11 @@ impl RequestBudget {
     }
 
     pub fn can_start_wire(self) -> bool {
-        !self.replay_stopped
-            && !self.admission_stopped
-            && self.retry_window_open()
-            && self.wire_attempts < self.max_wire_attempts
+        self.has_wire_capacity() && self.transmission_open()
+    }
+
+    fn has_wire_capacity(self) -> bool {
+        self.wire_attempts < self.max_wire_attempts
     }
 
     /// Counts a transport/handshake attempt. It is independent from the work
@@ -130,7 +161,7 @@ impl RequestBudget {
         if !self.can_start_wire() {
             return None;
         }
-        self.wire_attempts = self.wire_attempts.saturating_add(1);
+        self.wire_attempts += 1;
         Some(self.wire_attempts)
     }
 
@@ -138,56 +169,134 @@ impl RequestBudget {
         self.max_dispatches.saturating_sub(self.dispatches)
     }
 
+    pub(crate) fn siwc_handoff(self) -> bool {
+        self.siwc_only
+    }
+
+    pub(crate) fn quota_handoff(self) -> bool {
+        self.quota_dispatch_ceiling.is_some() && self.max_dispatches > 1
+    }
+
+    pub(crate) fn allow_quota_handoff(&mut self, siwc: bool) {
+        if self
+            .quota_dispatch_ceiling
+            .is_some_and(|limit| self.dispatches < limit)
+            && (siwc || self.retry_is_persistent())
+            && self.dispatches == self.max_dispatches
+            && !self.image_generation
+            && self.execution_open_at(Instant::now())
+        {
+            self.account_only = true;
+            self.siwc_only |= siwc;
+            self.max_dispatches += 1;
+            self.max_wire_attempts += 2;
+        }
+    }
+
     pub fn can_dispatch(self) -> bool {
-        !self.replay_stopped
-            && !self.admission_stopped
-            && self.retry_window_open()
-            && self.dispatches < self.max_dispatches
+        self.remaining() > 0 && self.execution_open_at(Instant::now())
     }
 
     /// Once remote execution is accepted or uncertain, no adapter may restart
     /// this request through another transport or compatibility branch.
     pub fn observe_execution(&mut self, observation: ExecutionObservation) {
-        self.replay_stopped |= observation.certainty != ExecutionCertainty::NotSent
-            || observation.commit_stage == CommitStage::ResponseCommitted;
+        self.replay_stopped |= !observation.is_pre_execution();
         if !self.replay_stopped {
-            let started = *self
-                .retry_started_at
-                .get_or_insert_with(tokio::time::Instant::now);
-            self.retry_deadline = self
-                .retry_window_ms
-                .map(|window_ms| started + std::time::Duration::from_millis(window_ms));
+            self.start_retry_clock();
         }
     }
 
-    fn retry_window_open(self) -> bool {
-        self.retry_deadline
-            .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
-            && (self.persistent_retry
-                || self
-                    .rate_limit_deadline
-                    .is_none_or(|deadline| tokio::time::Instant::now() < deadline))
+    fn start_retry_clock(&mut self) -> Instant {
+        *self.retry_started_at.get_or_insert_with(Instant::now)
+    }
+
+    fn execution_open_at(self, now: Instant) -> bool {
+        if self.replay_stopped || self.admission_stop.is_some() {
+            return false;
+        }
+        self.retry_deadline().is_none_or(|deadline| now < deadline)
+            && self
+                .recovery_deadline()
+                .is_none_or(|deadline| now < deadline)
+    }
+
+    fn transmission_open(self) -> bool {
+        let now = Instant::now();
+        self.execution_open_at(now) && self.repeated_tpm_not_before(now).is_none()
+    }
+
+    fn retry_deadline(self) -> Option<Instant> {
+        match self.retry_window {
+            RetryWindow::Bounded(window_ms) => self
+                .retry_started_at
+                .map(|started| started + Duration::from_millis(window_ms)),
+            RetryWindow::Unconfigured | RetryWindow::Persistent => None,
+        }
+    }
+
+    fn recovery_deadline(self) -> Option<Instant> {
+        self.rate_limit_deadline
+            .filter(|_| !self.retry_is_persistent())
+            .into_iter()
+            .chain(self.siwc_quota_recovery_deadline())
+            .min()
+    }
+
+    fn siwc_quota_recovery_deadline(self) -> Option<Instant> {
+        self.siwc_quota_deadline
+            .filter(|_| self.websocket_ingress.is_some() || !self.retry_is_persistent())
+    }
+
+    fn retry_is_persistent(self) -> bool {
+        self.retry_window == RetryWindow::Persistent
     }
 
     /// Window policy can change explicitly while waiting; its monotonic start
     /// cannot change when a driver, protocol, owner or compatibility path does.
     fn configure_retry_window(&mut self, window_ms: u64, persistent: bool) {
-        self.persistent_retry = persistent;
-        self.retry_window_ms = (!persistent).then_some(window_ms);
-        self.retry_deadline = self
-            .retry_started_at
-            .filter(|_| !persistent)
-            .map(|started| started + std::time::Duration::from_millis(window_ms));
+        self.retry_window = if persistent {
+            RetryWindow::Persistent
+        } else {
+            RetryWindow::Bounded(window_ms)
+        };
     }
 
     /// Counts one actual upstream dispatch start.  Reservation and preview do
     /// not consume the budget.
     pub fn start_dispatch(&mut self) -> Option<AttemptId> {
-        if !self.can_dispatch() {
+        self.start_dispatch_with_charge(DispatchCharge::GenerationOnly)
+    }
+
+    /// HTTP charges both counters at one deadline check. WebSocket can
+    /// spend a wire attempt separately before the request frame is sent.
+    pub(crate) fn start_dispatch_with_charge(
+        &mut self,
+        charge: DispatchCharge,
+    ) -> Option<AttemptId> {
+        let charge_wire = charge == DispatchCharge::GenerationAndWire;
+        if self.remaining() == 0
+            || (charge_wire && !self.has_wire_capacity())
+            || !self.transmission_open()
+        {
             return None;
         }
-        self.dispatches = self.dispatches.saturating_add(1);
+        if charge_wire {
+            self.wire_attempts += 1;
+        }
+        self.dispatches += 1;
         Some(AttemptId(u64::from(self.dispatches)))
+    }
+
+    fn repeated_tpm_not_before(self, now: Instant) -> Option<Instant> {
+        self.repeated_tpm_not_before.filter(|due| *due > now)
+    }
+
+    /// A handoff to another account or transport cannot shed this request's pause.
+    pub(crate) fn defer_repeated_tpm(&mut self, retry_at_ms: u64) {
+        let remaining = retry_at_ms.saturating_sub(crate::unix_time_ms());
+        let due = Instant::now() + Duration::from_millis(remaining);
+        self.repeated_tpm_not_before =
+            Some(self.repeated_tpm_not_before.map_or(due, |at| at.max(due)));
     }
 
     pub fn retry_decision(&self, observation: ExecutionObservation) -> RetryDecision {
@@ -199,8 +308,7 @@ impl RequestBudget {
         }
         // Repeatable bytes alone do not prove rejection or portable ownership.
         // The ordinary path permits only a proven pre-execution outcome.
-        let replay_safe = observation.certainty == ExecutionCertainty::NotSent;
-        if !replay_safe {
+        if !observation.is_pre_execution() {
             return RetryDecision::Stop(RetryStopReason::ReplayUnavailable);
         }
         if !self.can_dispatch() {
@@ -271,6 +379,12 @@ pub struct ExecutionObservation {
 }
 
 impl ExecutionObservation {
+    /// Necessary for ordinary retry or repair, not sufficient: the route,
+    /// request body, continuation owner and budget must also allow it.
+    pub(crate) fn is_pre_execution(self) -> bool {
+        self == Self::not_sent()
+    }
+
     pub const fn not_sent() -> Self {
         Self {
             certainty: ExecutionCertainty::NotSent,

@@ -1,4 +1,4 @@
-use super::has_item_ciphertext;
+use crate::gateway::request::responses_item_has_ciphertext;
 use crate::protocol::AdapterError;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -77,7 +77,7 @@ pub(in crate::gateway::execution::basis_points) fn limit_responses_identifiers(
             continue;
         };
         shrink_field(input_object, "call_id", "");
-        if has_item_ciphertext(input_object.get("encrypted_content")) {
+        if responses_item_has_ciphertext(input_object.get("encrypted_content")) {
             continue;
         }
         let kind = input_object

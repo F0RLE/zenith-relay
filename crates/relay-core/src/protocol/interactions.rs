@@ -1,14 +1,59 @@
-//! Native Gemini Interactions model requests. Contract reference:
-//! googleapis/python-genai, google/genai/_gaos/types/interactions (2026-10-24).
-//! Generate Content support does not imply Interactions support. No conversion,
-//! background agents, remote retrieval or automatic regeneration is provided.
+//! Gemini Interactions model requests and lifecycle (steps and legacy content).
 use super::completion::ResponseCompletion;
 use serde_json::Value;
+
+pub(crate) fn error_status(code: &str) -> Option<u16> {
+    Some(match code {
+        "invalid_request" | "failed_precondition" | "parameter_unknown" => 400,
+        "authentication" => 401,
+        "payment_required" => 402,
+        "permission_denied" => 403,
+        "not_found" | "model_not_found" => 404,
+        "already_exists" | "aborted" => 409,
+        "out_of_range" => 416,
+        "rate_limit_exceeded" | "quota_exceeded" | "too_many_requests" => 429,
+        "cancelled" => 499,
+        "api_error" => 500,
+        "unimplemented" => 501,
+        "bad_gateway" => 502,
+        "service_unavailable" => 503,
+        "deadline_exceeded" | "gateway_timeout" => 504,
+        _ => return None,
+    })
+}
+
+pub(crate) fn supports_thinking_level(level: &str) -> bool {
+    matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh")
+}
 
 pub(crate) fn reference(local_key: &str, id: &str) -> Result<String, ()> {
     crate::json_fingerprint::sha256(&("gemini-interactions", local_key, id))
         .map(|digest| format!("interactions:{}", hex::encode(digest)))
         .map_err(|_| ())
+}
+
+pub(crate) fn resume_reference(local_key: &str, request: &Value) -> Result<Option<String>, ()> {
+    let token = opaque_field(request, "continuation_token", 64 * 1024)?;
+    token
+        .map(|token| {
+            crate::json_fingerprint::sha256(&("gemini-interactions-resume", local_key, token))
+                .map(|digest| format!("interactions-resume:{}", hex::encode(digest)))
+                .map_err(|_| ())
+        })
+        .transpose()
+}
+
+pub(crate) fn resumable_checkpoint_id(event: &Value) -> Option<&str> {
+    if event["event_type"] != "interaction.status_update"
+        || !matches!(
+            event["status"].as_str(),
+            Some("in_progress" | "requires_continuation" | "incomplete")
+        )
+    {
+        return None;
+    }
+    opaque_field(event, "continuation_token", 64 * 1024).ok()??;
+    opaque_field(event, "interaction_id", 4096).ok()?
 }
 
 pub(crate) fn validate_request(request: &Value) -> Result<(), &'static str> {
@@ -20,7 +65,7 @@ pub(crate) fn validate_request(request: &Value) -> Result<(), &'static str> {
     }
     if fields
         .get("background")
-        .is_some_and(|value| !value.is_boolean())
+        .is_some_and(|value| !value.is_null() && !value.is_boolean())
     {
         return Err("background must be a boolean");
     }
@@ -31,32 +76,49 @@ pub(crate) fn validate_request(request: &Value) -> Result<(), &'static str> {
     {
         return Err("interactions require a model");
     }
-    if fields
-        .get("input")
-        .is_some_and(|value| !value.is_string() && !value.is_array())
-    {
-        return Err("interactions input must be text or an array");
+    if fields.get("input").is_some_and(|value| {
+        !value.is_null() && !value.is_string() && !value.is_array() && !value.is_object()
+    }) {
+        return Err("interactions input must be text, content, or an array");
     }
+    opaque_field(request, "continuation_token", 64 * 1024)
+        .map_err(|_| "continuation_token must be a nonempty opaque token")?;
     previous_id(request).map(|_| ())
 }
 
 pub(crate) fn previous_id(request: &Value) -> Result<Option<&str>, &'static str> {
-    match request.get("previous_interaction_id") {
+    opaque_field(request, "previous_interaction_id", 4096)
+        .map_err(|_| "previous_interaction_id must be a nonempty opaque identifier")
+}
+
+fn opaque_field<'a>(
+    value: &'a Value,
+    field: &str,
+    max_bytes: usize,
+) -> Result<Option<&'a str>, ()> {
+    match value.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(id))
             if !id.is_empty()
-                && id.len() <= 4096
+                && id.len() <= max_bytes
                 && !id.chars().any(char::is_control)
                 && id.trim() == id =>
         {
             Ok(Some(id))
         }
-        _ => Err("previous_interaction_id must be a nonempty opaque identifier"),
+        _ => Err(()),
     }
 }
 
 pub(crate) fn resource(response: &Value) -> &Value {
     response.get("interaction").unwrap_or(response)
+}
+
+pub(crate) fn output(resource: &Value) -> Option<&Value> {
+    resource
+        .get("steps")
+        .filter(|steps| !steps.is_null())
+        .or_else(|| resource.get("outputs").filter(|outputs| !outputs.is_null()))
 }
 
 pub(crate) fn completion(response: &Value) -> ResponseCompletion {
@@ -73,22 +135,27 @@ pub(crate) fn completion(response: &Value) -> ResponseCompletion {
     }
     let streamed = matches!(
         response.get("event_type").and_then(Value::as_str),
-        Some("interaction.completed" | "interaction.status_update")
+        Some("interaction.completed" | "interaction.complete" | "interaction.status_update")
     );
     match interaction.get("status").and_then(Value::as_str) {
         Some("requires_action")
-            if interaction
-                .get("outputs")
-                .is_some_and(|outputs| !valid_tool_outputs(outputs)) =>
+            if output(interaction).is_some_and(|outputs| !valid_tool_outputs(outputs)) =>
         {
             ResponseCompletion::Invalid
         }
         Some("completed" | "requires_action")
-            if streamed || interaction.get("outputs").is_some_and(Value::is_array) =>
+            if streamed || output(interaction).is_some_and(Value::is_array) =>
         {
             ResponseCompletion::Completed
         }
         Some("cancelled" | "incomplete") => ResponseCompletion::Incomplete,
+        Some("requires_continuation")
+            if streamed
+                || opaque_field(interaction, "continuation_token", 64 * 1024)
+                    .is_ok_and(|token| token.is_some()) =>
+        {
+            ResponseCompletion::Incomplete
+        }
         _ => ResponseCompletion::Invalid,
     }
 }
@@ -115,18 +182,21 @@ pub(crate) struct InteractionsStreamCompletion {
 
 impl InteractionsStreamCompletion {
     pub(crate) fn observe(&mut self, event: &Value) -> Option<ResponseCompletion> {
-        if event.get("event_type").and_then(Value::as_str) == Some("content.start")
-            && let Some(content) = event.get("content")
-        {
-            self.saw_function_call |= valid_function_call(content);
+        match event.get("event_type").and_then(Value::as_str) {
+            Some("step.start") => self.saw_function_call |= valid_function_call(&event["step"]),
+            Some("content.start") => {
+                self.saw_function_call |= valid_function_call(&event["content"]);
+            }
+            Some("content.delta") => {
+                self.saw_function_call |= valid_function_call(&event["delta"]);
+            }
+            _ => {}
         }
         terminal_event(event).map(|completion| {
             if completion == ResponseCompletion::Completed
                 && resource(event).get("status").and_then(Value::as_str) == Some("requires_action")
                 && !self.saw_function_call
-                && !resource(event)
-                    .get("outputs")
-                    .is_some_and(valid_tool_outputs)
+                && !output(resource(event)).is_some_and(valid_tool_outputs)
             {
                 ResponseCompletion::Invalid
             } else {
@@ -138,15 +208,19 @@ impl InteractionsStreamCompletion {
 
 pub(crate) fn terminal_event(event: &Value) -> Option<ResponseCompletion> {
     match event.get("event_type").and_then(Value::as_str) {
-        Some("interaction.completed") => Some(completion(event)),
+        Some("interaction.completed" | "interaction.complete") => Some(completion(event)),
         Some("error") => Some(ResponseCompletion::Invalid),
-        Some("interaction.status_update")
-            if matches!(
-                resource(event).get("status").and_then(Value::as_str),
-                Some("failed" | "cancelled" | "requires_action")
-            ) =>
-        {
-            Some(completion(event))
+        Some("interaction.status_update") => {
+            match resource(event).get("status").and_then(Value::as_str) {
+                Some("failed") => Some(ResponseCompletion::Invalid),
+                Some("cancelled") => Some(ResponseCompletion::Incomplete),
+                // The legacy event had an interaction resource. Modern requires_action
+                // is followed by the terminal event with final usage.
+                Some("requires_action") if event.get("interaction").is_some() => {
+                    Some(completion(event))
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -168,10 +242,28 @@ mod tests {
             json!({"model":"test","background":true}),
             json!({"agent":"test"}),
             json!({"model":"test","previous_interaction_id":[]}),
-            json!({"model":"test","input":{}}),
+            json!({"model":"test","continuation_token":" \t"}),
+            json!({"model":"test","input":123}),
         ] {
             assert!(validate_request(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn long_decode_checkpoints_are_incomplete_not_success() {
+        let mut partial = json!({"id":"i","status":"requires_continuation","steps":[]});
+        assert_eq!(completion(&partial), ResponseCompletion::Invalid);
+        partial["continuation_token"] = "opaque-token".into();
+        assert_eq!(completion(&partial), ResponseCompletion::Incomplete);
+        let checkpoint = json!({"event_type":"interaction.status_update","interaction_id":"i",
+            "status":"requires_continuation","continuation_token":"opaque-token"});
+        assert_eq!(terminal_event(&checkpoint), None);
+        let terminal = json!({"event_type":"interaction.completed","interaction":
+            {"id":"i","status":"requires_continuation","usage":{"total_input_tokens":3}}});
+        assert_eq!(
+            terminal_event(&terminal),
+            Some(ResponseCompletion::Incomplete)
+        );
     }
 
     #[test]

@@ -14,19 +14,14 @@ fn websocket_restores_agent_messages_before_native_payload_preparation() {
     let mut body = json!({"type":"response.create","model":"relay/upstream-model","input":[{
         "type":"agent_message","author":"/root","recipient":"/root/worker","encrypted_content":sealed
     }]});
-    let request = ClientRequest::parse(
+    let mut request = ClientRequest::parse(
         &runtime,
         &key,
         &HeaderMap::new(),
         &serde_json::to_vec(&body).unwrap(),
     )
     .unwrap_or_else(|failure| panic!("{}", failure.message));
-    let forwarded: Value = serde_json::from_slice(
-        &request
-            .http_payload()
-            .unwrap_or_else(|failure| panic!("{}", failure.message)),
-    )
-    .unwrap();
+    let forwarded = request.take_http_body();
     assert_eq!(forwarded["input"][0]["role"], "user");
     assert_eq!(
         forwarded["input"][0]["content"][1]["text"],

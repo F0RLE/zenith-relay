@@ -1,0 +1,13 @@
+.relay-problem.relay-problem-floating {
+  position: fixed;
+  inset-block-end: 16px;
+  inset-inline: 16px;
+  z-index: 10000;
+  max-width: 480px;
+  margin-inline: auto;
+  padding: 12px 16px;
+  box-shadow: var(--relay-shadow);
+}
+.relay-problem-floating button { color: var(--relay-accent); background: transparent; border: 0; min-height: 44px; min-width: 44px; cursor: pointer; font: inherit; }
+.relay-problem-floating button:last-child { margin-inline-start: auto; font-size: 20px; }
+.relay-problem-floating button:focus-visible { text-decoration: underline; text-underline-offset: 3px; }

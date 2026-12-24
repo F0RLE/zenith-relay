@@ -1,14 +1,34 @@
-use super::{AccountSelector, WakeModelPolicy, WakeTask};
-use crate::ModelRules;
-use crate::providers::chatgpt::OAuthClientKind;
+use super::{AccountSelector, WakeModelInventory, WakeModelPolicy, WakeTask};
+use crate::accounts::AccountRouteMethod;
+use std::collections::BTreeSet;
+
+/// Revise each changed explicit selector once, including rules that lose all targets.
+pub fn prune_automation_accounts(
+    tasks: &mut Vec<WakeTask>,
+    removed: &BTreeSet<&str>,
+    mut revise: impl FnMut(&WakeTask) -> u64,
+) {
+    tasks.retain_mut(|task| {
+        let AccountSelector::AccountIds(ids) = &mut task.account_selector else {
+            return true;
+        };
+        let previous_len = ids.len();
+        ids.retain(|id| !removed.contains(id.as_str()));
+        if ids.len() == previous_len {
+            return true;
+        }
+        let keep = !ids.is_empty();
+        task.updated_at_ms = revise(task);
+        keep
+    });
+}
 
 pub fn select_automation_route(
     tasks: &mut [WakeTask],
     route_ids: &[String],
     destination_id: &str,
-    destination_models: &[String],
-    destination_rules: &ModelRules,
-    next_kind: OAuthClientKind,
+    destination_models: &WakeModelInventory<'_>,
+    next_kind: impl AccountRouteMethod,
     now_ms: u64,
 ) -> Result<(), &'static str> {
     let affected = |task: &WakeTask| match &task.account_selector {
@@ -19,16 +39,13 @@ pub fn select_automation_route(
     };
     // Validate the full batch before mutating any task.
     for task in tasks.iter().filter(|task| task.enabled && affected(task)) {
-        if next_kind == OAuthClientKind::Codex {
+        if !next_kind.inherits_membership() {
             return Err(
-                "Codex is not a pool connection; edit or disable this account's automations before switching",
+                "This connection cannot inherit pool membership; edit or disable this account's automations before switching",
             );
         }
         if let WakeModelPolicy::Explicit(model) = &task.model_policy
-            && (!destination_models
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(model))
-                || !destination_rules.allows(model))
+            && !destination_models.supports(model)
         {
             return Err(
                 "The selected route does not support an enabled automation model; edit or disable the automation first",

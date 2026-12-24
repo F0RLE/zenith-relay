@@ -11,6 +11,152 @@ fn member(id: &str) -> RotationCandidate {
 }
 
 #[test]
+fn provisional_turns_never_erase_newer_confirmed_claims() {
+    for mode in [RotationMode::WeightedRoundRobin, RotationMode::RoundRobin] {
+        let mut engine = RotationEngine::default();
+        engine.set_mode(mode);
+        for id in ["a", "b", "c"] {
+            engine.upsert(member(id)).unwrap();
+        }
+        let reserve = |e: &mut RotationEngine, id| {
+            e.reserve(
+                &RotationRequest::new(RequestId(id), "text", "text-model"),
+                0,
+            )
+            .unwrap()
+        };
+        let first = reserve(&mut engine, 1);
+        let second = reserve(&mut engine, 2);
+        let third = reserve(&mut engine, 3);
+        assert_eq!(
+            [
+                first.candidate_id.as_str(),
+                second.candidate_id.as_str(),
+                third.candidate_id.as_str()
+            ],
+            ["a", "b", "c"]
+        );
+        for lease in [&third, &first] {
+            engine.confirm_external_claim(lease.lease_id);
+            assert!(!engine.release_unstarted(lease.lease_id));
+            assert_eq!(
+                engine.begin_dispatch_at(
+                    lease.lease_id,
+                    &mut RequestBudget::default_for(lease.request_id),
+                    0
+                ),
+                Err(DispatchStartError::AlreadyStarted)
+            );
+        }
+        assert!(engine.release_unstarted(second.lease_id));
+        for id in [first.lease_id, third.lease_id] {
+            assert!(engine.finish_external_reservation(id, ExternalOutcome::Unscored, 1));
+        }
+        let next = reserve(&mut engine, 4);
+        let expected = if mode == RotationMode::RoundRobin {
+            "a"
+        } else {
+            "b"
+        };
+        assert_eq!(next.candidate_id, expected);
+        assert!(engine.release_unstarted(next.lease_id));
+        assert!(
+            engine
+                .round_robin_cursor
+                .values()
+                .all(|r| r.pending.is_empty())
+        );
+        assert!(engine.credits().all(|c| c.pending == 0));
+        assert_eq!(engine.active_leases(), 0);
+    }
+}
+
+#[test]
+#[ignore = "synthetic claim churn; no provider or storage I/O"]
+fn weighted_dispatches_under_asymmetric_claim_loss() {
+    let mut engine = RotationEngine::default();
+    engine.set_mode(RotationMode::WeightedRoundRobin);
+    for (id, weight) in [("a", 1), ("b", 3)] {
+        let mut route = member(id);
+        route.weight = weight;
+        engine.upsert(route).unwrap();
+    }
+    let mut dispatched = [0; 2];
+    let mut refused = 0;
+    for id in 1..=100_000 {
+        let request = RotationRequest::new(RequestId(id), "text", "text-model");
+        let lease = engine.reserve(&request, id).unwrap();
+        let b = lease.candidate_id == "b";
+        if !b && id % 3 != 0 {
+            assert!(engine.release_unstarted(lease.lease_id));
+            refused += 1;
+        } else {
+            engine.confirm_external_claim(lease.lease_id);
+            dispatched[usize::from(b)] += 1_i32;
+            assert!(engine.finish_external_reservation(
+                lease.lease_id,
+                ExternalOutcome::Unscored,
+                id
+            ));
+        }
+    }
+    assert!(refused > 0);
+    assert!((dispatched[0] * 3 - dispatched[1]).abs() <= 2);
+    assert_eq!(engine.active_leases(), 0);
+    eprintln!("dispatched={dispatched:?} pre_claim_refused={refused}");
+}
+
+#[test]
+#[ignore = "local comparison; fixed synthetic traffic, no provider I/O"]
+fn automatic_pool_comparison() {
+    for size in [10, 100, 500, 1_000, 10_000] {
+        if !crate::scheduler::measurement_size(size as usize) {
+            continue;
+        }
+        let mut engine = RotationEngine::default();
+        for index in 0..size {
+            let mut candidate = member(&format!("member-{index:04}"));
+            candidate.quota = QuotaState::Available;
+            candidate.quota_remaining_basis_points = Some(8_000 + index % 400);
+            candidate.quota_observed_at_ms = Some(0);
+            engine.upsert(candidate).unwrap();
+        }
+        let mut warm = 0;
+        let mut pending = std::collections::VecDeque::new();
+        let mut samples = Vec::new();
+        let mut members = BTreeSet::new();
+        for turn in 0..600 {
+            let mut request = RotationRequest::new(RequestId(turn), "text", "text-model");
+            if turn % 3 != 0 {
+                request.preferred = Some(format!("member-{:04}", (turn / 3) % size));
+            }
+            let start = Instant::now();
+            let expected = engine.select(&request, turn).unwrap();
+            let lease = engine.reserve(&request, turn).unwrap();
+            samples.push(start.elapsed().as_micros());
+            assert_eq!(expected.candidate_id, lease.candidate_id);
+            warm += usize::from(request.preferred.as_ref() == Some(&lease.candidate_id));
+            members.insert(lease.candidate_id);
+            pending.push_back(lease.lease_id);
+            if pending.len() > 12 {
+                assert!(engine.release_unstarted(pending.pop_front().unwrap()));
+            }
+        }
+        for id in pending {
+            assert!(engine.release_unstarted(id));
+        }
+        assert_eq!(engine.active_leases(), 0);
+        samples.sort_unstable();
+        eprintln!(
+            "members={size} warm={warm}/400 used={} preview+reserve p50={}us p95={}us",
+            members.len(),
+            samples[300],
+            samples[570]
+        );
+    }
+}
+
+#[test]
 fn mixed_operations_and_lifecycle_churn_release_all_state() {
     let mut engine = RotationEngine::default();
     let ids = ["a", "b", "c", "d"];
@@ -109,7 +255,7 @@ fn mixed_operations_and_lifecycle_churn_release_all_state() {
         }
         assert!(engine.circuits.len() <= 12);
         assert!(engine.health.len() <= 12);
-        assert!(engine.rotation_credit.len() <= 12);
+        assert!(engine.credits().count() <= 12);
         assert!(engine.round_robin_cursor.len() <= 3);
     }
     for (_, lease, budget) in pending {
@@ -128,6 +274,7 @@ fn mixed_operations_and_lifecycle_churn_release_all_state() {
     assert!(engine.circuits.is_empty());
     assert!(engine.health.is_empty());
     assert!(engine.rotation_credit.is_empty());
+    assert!(engine.physical.is_empty());
     assert!(engine.round_robin_cursor.is_empty());
 }
 

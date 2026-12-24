@@ -10,8 +10,11 @@ Record live qualification separately from synthetic results.
 | Case | Required observation |
 | --- | --- |
 | New login | Saved outside the pool; explicit membership follows the connector's policy. |
-| Native ChatGPT versus Excel/BPS | Separate issuing-client refresh and generation paths. Plan names do not block admission; actual provider access and quota checks still apply. |
+| Codex, SIWC and Excel/BPS | Distinct refresh and generation paths; each connection follows its own admission, provider access and quota policy. |
+| Switch the selected method in a linked card | At most one route in the pool; eligible settings and automation selectors follow the selected route. Active dispatch or an incompatible enabled automation rejects the switch without changing either record. |
 | Unknown/missing plan, balance, quota, or reset | Retain unknown state; do not fabricate paid access, zero usage, or a reset window. |
+| Quota cap crosses a threshold after reservation, or evidence expires | Dispatch rechecks the durable cap against fresh window evidence; a missing or detached reader cannot bypass it. Returning to 100% removes the cap without changing provider quota or moving a pinned continuation. |
+| Edit a linked quota bar with SIWC selected | Use the displayed reader's fresh window. Save the cap on SIWC without switching methods or changing the reader. |
 | Discovery without access evidence | Inventory remains visible without making unsupported account/model routes executable. |
 | Same ledger through two login clients | One credit total, separate auth connections and routing ownership. |
 | Account disabled, draining, or remotely owned | Automatic recovery cannot re-enable it, change membership, or admit remote-owned secrets to the local pool. |
@@ -44,8 +47,9 @@ Record live qualification separately from synthetic results.
 | Trash during monitoring or dispatch preparation | Routing/monitoring eligibility ends and pending work is fenced; credentials remain recoverable in trash. |
 | Restore/permanent delete | Restore follows the existing disabled/outside-pool contract; permanent delete removes owned secrets and late work cannot recreate them. |
 
-Existing coverage starts in `accounts/token_authority/tests/`, desktop
-`accounts/authority/tests.rs`, `accounts/operation_tests/`, import persistence,
-`runtime/tests/` and scheduler ownership tests.
+Start at [token authority tests](../../../../crates/relay-core/src/accounts/token_authority/tests/),
+[Desktop route switch tests](../../../../desktop/src-tauri/src/local_pool/commands/account_routes/tests.rs)
+and [quota mutation](../../../../desktop/src-tauri/src/local_pool/accounts/mutations/quota_limits/tests.rs)
+or [dispatch cap tests](../../../../crates/relay-core/src/scheduler/selection/tests/quota_limits.rs).
 For account routes requiring conversion, also use the protocol skill's
 text/tool/result/continuation acceptance.

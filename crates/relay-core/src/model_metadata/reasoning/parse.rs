@@ -1,60 +1,44 @@
 use super::super::ReasoningMethod;
 use super::super::order::normalize;
 use super::ReasoningRecord;
+use crate::catalog::canonicalize_known_reasoning_levels as normalize_external_levels;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-pub(in crate::model_metadata) fn normalize_external_levels<I, S>(levels: I) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    crate::canonicalize_reasoning_levels(levels.into_iter().filter_map(|level| {
-        let normalized_level = crate::catalog::canonical_reasoning_level(level.as_ref());
-        matches!(
-            normalized_level.as_str(),
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-        )
-        .then_some(normalized_level)
-    }))
-}
-
-fn level_values(level_definition: &Value) -> Vec<String> {
-    let level_values = level_definition
-        .get("values")
-        .or_else(|| level_definition.get("enum"))
-        .unwrap_or(level_definition);
-    if let Some(values) = level_values.as_array() {
-        normalize_external_levels(values.iter().filter_map(Value::as_str))
-    } else {
-        normalize_external_levels(level_values.as_str())
-    }
-}
-
-fn is_level_enum(level_definition: &Value) -> bool {
+fn level_definition_values(level_definition: &Value) -> &Value {
     level_definition
         .get("values")
         .or_else(|| level_definition.get("enum"))
         .unwrap_or(level_definition)
-        .is_array()
+}
+
+fn level_values(level_definition: &Value) -> impl Iterator<Item = &str> {
+    let values = level_definition_values(level_definition);
+    values
+        .as_array()
+        .map_or(std::slice::from_ref(values), Vec::as_slice)
+        .iter()
+        .filter_map(Value::as_str)
+}
+
+fn is_level_enum(level_definition: &Value) -> bool {
+    level_definition_values(level_definition).is_array()
 }
 
 fn merge_levels(record: &mut ReasoningRecord, levels: Vec<String>, explicit: bool) {
     if record.levels_explicit && !explicit {
         return;
     }
-    if explicit && !record.levels_explicit {
+    if record.levels.is_empty() || explicit && !record.levels_explicit {
         record.levels = levels;
-    } else {
+    } else if !levels.is_empty() {
         record.levels.extend(levels);
+        record.levels = normalize_external_levels(std::mem::take(&mut record.levels));
     }
     record.levels_explicit |= explicit;
-    record.levels = normalize_external_levels(std::mem::take(&mut record.levels));
 }
 
-pub(in crate::model_metadata) fn parse_effort_flags(
-    model_object: &Map<String, Value>,
-) -> Vec<String> {
+fn parse_effort_flags(model_object: &Map<String, Value>) -> Vec<String> {
     normalize_external_levels(model_object.iter().filter_map(|(key, flag_value)| {
         if flag_value.as_bool() != Some(true) {
             return None;
@@ -157,9 +141,7 @@ pub(in crate::model_metadata) fn parse_reasoning_object(
             } else if budget_object.is_some() || reasoning_record.budget.iter().any(Option::is_some)
             {
                 Some(ReasoningMethod::BudgetTokens)
-            } else if reasoning_object.contains_key("enabled")
-                || reasoning_object.contains_key("default_enabled")
-            {
+            } else if reasoning_object.contains_key("enabled") {
                 Some(ReasoningMethod::Toggle)
             } else {
                 None
@@ -186,14 +168,27 @@ pub(in crate::model_metadata) fn parse_reasoning_options(
     for option in options {
         let parsed = parse_reasoning_object(Some(option));
         reasoning_record.supported = parsed.supported.or(reasoning_record.supported);
-        reasoning_record.method = reasoning_record.method.or(parsed.method);
+        if let Some(method) = parsed.method
+            && !reasoning_record.methods.contains(&method)
+        {
+            reasoning_record.methods.push(method);
+        }
         merge_levels(&mut reasoning_record, parsed.levels, parsed.levels_explicit);
         reasoning_record.default = reasoning_record.default.or(parsed.default);
         for (index, budget) in parsed.budget.into_iter().enumerate() {
             reasoning_record.budget[index] = reasoning_record.budget[index].or(budget);
         }
     }
-    reasoning_record.levels = normalize_external_levels(reasoning_record.levels);
+    // Keep the legacy scalar deterministic even if the source lists the
+    // toggle first. A bridge selects from the whole set, not this preference.
+    reasoning_record.methods.sort_by_key(|method| match method {
+        ReasoningMethod::Adaptive => 0,
+        ReasoningMethod::Effort => 1,
+        ReasoningMethod::BudgetTokens => 2,
+        ReasoningMethod::Toggle => 3,
+        ReasoningMethod::Unknown => 4,
+    });
+    reasoning_record.method = reasoning_record.methods.first().copied();
     if reasoning_record.supported != Some(false)
         && (!reasoning_record.levels.is_empty() || reasoning_record.method.is_some())
     {
@@ -248,6 +243,7 @@ pub(in crate::model_metadata) fn parse_model_reasoning(model_record: &Value) -> 
         );
         reasoning_record.supported = reasoning_record.supported.or(options.supported);
         reasoning_record.method = options.method.or(reasoning_record.method);
+        reasoning_record.methods = options.methods;
         merge_levels(
             &mut reasoning_record,
             options.levels,
@@ -261,12 +257,11 @@ pub(in crate::model_metadata) fn parse_model_reasoning(model_record: &Value) -> 
             .get("reasoning_effort_levels")
             .or_else(|| model_object.get("reasoningEffortLevels"))
         {
-            let levels = level_values(definition);
-            if !levels.is_empty()
-                && (is_level_enum(definition) || !reasoning_record.levels_explicit)
-            {
+            let explicit = is_level_enum(definition);
+            let levels = normalize_external_levels(level_values(definition));
+            if !levels.is_empty() && (explicit || !reasoning_record.levels_explicit) {
                 reasoning_record.levels = levels;
-                reasoning_record.levels_explicit = is_level_enum(definition);
+                reasoning_record.levels_explicit = explicit;
             }
         }
         reasoning_record.method = model_object
@@ -295,6 +290,11 @@ pub(in crate::model_metadata) fn parse_model_reasoning(model_record: &Value) -> 
             reasoning_record
                 .method
                 .get_or_insert(ReasoningMethod::Effort);
+        }
+        if let Some(method) = reasoning_record.method
+            && !reasoning_record.methods.contains(&method)
+        {
+            reasoning_record.methods.insert(0, method);
         }
     }
     reasoning_record

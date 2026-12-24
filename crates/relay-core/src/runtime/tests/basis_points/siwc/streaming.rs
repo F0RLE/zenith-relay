@@ -1,14 +1,29 @@
 use super::*;
 
+mod tool_first;
+
 #[tokio::test]
 async fn siwc_streams_native_and_converted_output_before_upstream_completion() {
+    incremental_stream(Some("text/event-stream")).await;
+}
+
+#[tokio::test]
+async fn siwc_websocket_frames_are_independent_of_http_content_type() {
+    for content_type in [None, Some("application/json"), Some("text/plain")] {
+        incremental_stream(content_type).await;
+    }
+}
+
+async fn incremental_stream(content_type: Option<&str>) {
     for (chat, debug) in [(false, false), (true, false), (false, true), (true, true)] {
         let siwc = AccessServer::start(json!([]), false).await;
         let native = AccessServer::start(json!([]), false).await;
         siwc.state.stream_generations.store(true, Ordering::SeqCst);
+        *crate::poison::mutex(&siwc.state.stream_content_type) = content_type.map(str::to_owned);
         *crate::poison::mutex(&siwc.state.generation_body) = json!({
             "id":"resp_synthetic_stream","model":"gpt-test","status":"completed",
-            "output":[{"id":"msg_synthetic_stream","type":"message","role":"assistant",
+            "output":[{"id":"rs_synthetic_stream","type":"reasoning","status":"completed","summary":[]},
+                {"id":"msg_synthetic_stream","type":"message","role":"assistant",
                 "status":"completed","content":[{"type":"output_text",
                     "text":"Synthetic incremental answer","annotations":[]}]}],
             "usage":{"input_tokens":41,"output_tokens":7,"total_tokens":48}
@@ -93,9 +108,41 @@ async fn siwc_streams_native_and_converted_output_before_upstream_completion() {
         assert_eq!(attempts.len(), 1);
         let event = attempts[0];
         assert!(event.success);
-        let first = event.ttft_ms.expect("observed upstream output has TTFT");
-        assert!(first <= event.latency_ms);
-        assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+        let first = crate::gateway::test_support::assert_output_timing(event);
+        let transport = event
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.transport.as_ref());
+        if debug {
+            let transport = transport.unwrap();
+            let reads = transport.websocket_reads.as_ref().unwrap();
+            assert!(reads.event_count > reads.text_delta_count);
+            assert_eq!(reads.text_delta_count, 1);
+            assert_eq!(
+                reads.text_delta_bytes,
+                "Synthetic incremental answer".len() as u64
+            );
+            assert_eq!(reads.largest_text_delta_bytes, reads.text_delta_bytes);
+            assert!(reads.first_event_ms.unwrap() <= reads.first_text_ms.unwrap());
+            assert_eq!(reads.first_text_ms, reads.last_text_ms);
+            assert_eq!(reads.max_text_gap_ms, None);
+            assert!(
+                reads.last_text_ms.unwrap() <= transport.websocket_send_to_terminal_ms.unwrap()
+            );
+            assert!(transport.pending_socket_timer.is_none());
+            let reasoning = transport
+                .stream_response
+                .as_ref()
+                .unwrap()
+                .upstream_reasoning_first_ms
+                .expect("typed empty reasoning establishes activity");
+            assert!(reasoning <= first);
+        } else {
+            assert!(
+                transport.is_none(),
+                "disabled diagnostics must not collect reasoning timing"
+            );
+        }
         assert_eq!(event.input_tokens, Some(41));
         assert_eq!(event.output_tokens, Some(7));
         assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 1);

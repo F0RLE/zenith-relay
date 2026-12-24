@@ -1,0 +1,99 @@
+@media (max-width: 690px) {
+  .relay-dialog.request-details-dialog > header { padding-left: 18px; }
+  .request-details-dialog .relay-dialog-body { padding: 16px 18px 4px; }
+  .request-details-dialog .request-details-export { min-height: 44px; }
+  .request-receipt { gap: 16px; }
+}
+
+@container usage (max-width: 760px) {
+  .usage-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-view-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .usage-scope-controls,
+  .usage-scope-controls:has(> .usage-clear-filters) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-account-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-scope-controls > .relay-icon-button { justify-self: end; }
+}
+
+@container usage (max-width: 580px) {
+  .relay-page.usage-page > .relay-workspace-header { grid-template-columns: minmax(0, 1fr) auto; }
+  .relay-page.usage-page > .relay-workspace-header .relay-page-actions { width: auto; }
+  .usage-view-toolbar { margin-bottom: 12px; }
+  .usage-account-metrics .usage-metric { gap: 8px; }
+  .usage-metric > svg { width: 26px; height: 26px; flex-basis: 26px; padding: 6px; }
+  .usage-account-metrics .usage-metric-copy > strong { font-size: 20px; line-height: 26px; }
+  .usage-filter-panel { padding: 12px; }
+}
+
+@container usage (max-width: 720px) {
+  .usage-page > .relay-table-wrap:has(> .usage-sortable-table) {
+    overflow: visible;
+    border: 0;
+    background: transparent;
+  }
+
+  .usage-sortable-table,
+  .usage-sortable-table tbody { display: block; }
+  .usage-sortable-table colgroup,
+  .usage-sortable-table thead { display: none; }
+  .usage-sortable-table tbody { display: grid; gap: 10px; }
+
+  .usage-sortable-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px 16px;
+    padding: 16px;
+    border: 1px solid var(--relay-border);
+    border-radius: 10px;
+    background: var(--relay-surface);
+  }
+
+  .usage-sortable-table td {
+    min-width: 0;
+    min-height: 0;
+    height: auto;
+    display: grid;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+
+  .usage-sortable-table td::before {
+    content: attr(data-label);
+    color: var(--relay-muted);
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 16px;
+  }
+
+  .usage-sortable-table td[data-column="model"] { grid-column: 1 / -1; font-size: 14px; }
+  .usage-sortable-table td[data-column="time"] { color: var(--relay-muted); font-size: 11px; }
+  .usage-sortable-table td[data-column="status"] { justify-items: end; }
+  .usage-sortable-table td[data-column="model"]::before,
+  .usage-sortable-table td[data-column="time"]::before,
+  .usage-sortable-table td[data-column="status"]::before { display: none; }
+  .usage-request-table td[data-column="request"]::before { display: none; }
+  .usage-request-result .request-status-glyph { width: 16px; height: 16px; }
+
+  .usage-request-table td[data-column="time"] { order: 0; }
+  .usage-request-table td[data-column="status"] { order: 1; }
+  .usage-request-table td[data-column="model"] { order: 2; }
+  .usage-request-table td[data-column="reasoning"] { order: 3; }
+  .usage-request-table td[data-column="request"] { order: 4; align-self: center; justify-self: end; padding: 0; }
+  .usage-request-table td[data-column="connection"] { order: 5; display: grid; grid-column: 1 / -1; }
+  .usage-request-table td[data-column="timing"] { order: 6; }
+  .usage-request-table td[data-column="speed"] { order: 7; }
+  .usage-request-table td[data-column="tokens"] { order: 8; display: grid; }
+  .usage-request-table td[data-column="equivalent"] { order: 9; }
+
+  .usage-request-model { white-space: normal; overflow-wrap: anywhere; }
+}
+
+@container usage (max-width: 380px) {
+  .usage-metric { flex-direction: column; }
+  .usage-metric-copy { width: 100%; }
+  .usage-account-value > header { align-items: flex-start; flex-direction: column; }
+  .usage-account-value details p { right: auto; left: 0; }
+}

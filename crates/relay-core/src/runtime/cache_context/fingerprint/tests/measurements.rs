@@ -5,7 +5,7 @@ use super::*;
 fn measure_cache_context_fingerprinting() {
     use std::{hint::black_box, time::Instant};
 
-    let salt = [7; 32];
+    let salt = random_bytes();
     for items in [16, 256] {
         let request = json!({
             "model":"synthetic-model",

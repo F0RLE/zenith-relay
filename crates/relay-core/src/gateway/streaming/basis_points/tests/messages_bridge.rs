@@ -1,25 +1,62 @@
 use super::*;
-use crate::{AdapterRequestContext, CacheWriteTtl, MessagesReasoningMode, SourceAdapter, WireApi};
+use crate::{
+    AdapterRequestContext, CacheWriteTtl, MessagesReasoningMode, PreparedAdapterRequest,
+    SourceAdapter, TranslatedResponse, WireApi,
+};
 
-#[test]
-fn search_progress_without_item_events_still_completes_the_messages_tool_turn() {
-    let request = json!({"max_tokens":4096,"messages":[{"role":"user","content":"Inspect a synthetic file."}],
-        "tools":[{"name":"inspect","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}]});
-    let prepared = SourceAdapter::MessagesToResponses
+fn prepare_messages_stream(request: &Value, response_id_seed: &str) -> PreparedAdapterRequest {
+    SourceAdapter::MessagesToResponses
         .prepare_request(AdapterRequestContext {
             client_wire_api: WireApi::Messages,
-            request: &request,
+            request,
             model: "test",
             stream: true,
             reasoning_mode: MessagesReasoningMode::Adaptive,
             cache_write_ttl: CacheWriteTtl::Provider,
             previous: None,
             response_scope: "synthetic-bps",
-            response_id_seed: "synthetic-search",
+            response_id_seed,
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn bridge_normalized_output(
+    prepared: PreparedAdapterRequest,
+    normalizer: Translator,
+    fragment_size: usize,
+) -> (String, TranslatedResponse) {
+    let mut wire = prepared.clone().into_stream_bridge().unwrap();
+    let mut parsed = prepared.into_stream_bridge().unwrap();
+    for event in normalizer.output {
+        for chunk in encode_responses_event(event.clone()).chunks(fragment_size) {
+            wire.push(chunk);
+        }
+        parsed.push_responses_event(event);
+    }
+    wire.finish();
+    parsed.finish();
+    let frames: Vec<_> = std::iter::from_fn(|| parsed.pop_output()).collect();
+    assert_eq!(
+        frames,
+        std::iter::from_fn(|| wire.pop_output()).collect::<Vec<_>>()
+    );
+    let output = String::from_utf8(frames.into_iter().flatten().collect()).unwrap();
+    let actual = parsed
+        .take_completed()
+        .unwrap_or_else(|| panic!("parsed event stream did not complete: {output}"));
+    let expected = wire.take_completed().unwrap();
+    assert_eq!(actual.response_id, expected.response_id);
+    assert_eq!(actual.response_body, expected.response_body);
+    assert_eq!(actual.continuation, expected.continuation);
+    (output, actual)
+}
+
+#[test]
+fn search_progress_without_item_events_still_completes_the_messages_tool_turn() {
+    let request = json!({"max_tokens":4096,"messages":[{"role":"user","content":"Inspect a synthetic file."}],
+        "tools":[{"name":"inspect","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}]});
+    let prepared = prepare_messages_stream(&request, "synthetic-search");
     let mut normalizer = Translator::new(prepared.upstream_body().clone());
-    let mut bridge = prepared.into_stream_bridge().unwrap();
     for kind in [
         "response.web_search_call.in_progress",
         "response.web_search_call.searching",
@@ -34,25 +71,11 @@ fn search_progress_without_item_events_still_completes_the_messages_tool_turn() 
         {"type":"message","id":"msg_synthetic","role":"assistant","content":[{"type":"output_text","text":"Inspecting the file.","annotations":[]}]},
         call("inspect")
     ]))));
-    while let Some(bytes) = normalizer.output.pop_front() {
-        for chunk in bytes.chunks(7) {
-            bridge.push(chunk);
-        }
-    }
-    bridge.finish();
-    let wire = String::from_utf8(
-        std::iter::from_fn(|| bridge.pop_output())
-            .flatten()
-            .collect(),
-    )
-    .unwrap();
+    let (wire, completed) = bridge_normalized_output(prepared, normalizer, 7);
     assert!(!wire.contains("event: error"), "{wire}");
     assert_eq!(wire.matches("event: message_stop").count(), 1);
     assert_eq!(wire.matches("\"type\":\"tool_use\"").count(), 1);
-    assert_eq!(
-        bridge.completed().unwrap().response_body["stop_reason"],
-        "tool_use"
-    );
+    assert_eq!(completed.response_body["stop_reason"], "tool_use");
 }
 
 #[test]
@@ -62,21 +85,8 @@ fn messages_write_svg_and_empty_signature_tool_result_preserve_the_conversation(
         "tools":[{"name":"Write","input_schema":{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}},"required":["file_path","content"],"additionalProperties":false}}]});
     let arguments = json!({"file_path":"synthetic.svg","content":"<svg xmlns=\"http://www.w3.org/2000/svg\">\n<text>test \\ &amp; value</text>\n</svg>"});
     for incremental in [false, true] {
-        let prepared = SourceAdapter::MessagesToResponses
-            .prepare_request(AdapterRequestContext {
-                client_wire_api: WireApi::Messages,
-                request: &request,
-                model: "test",
-                stream: true,
-                reasoning_mode: MessagesReasoningMode::Adaptive,
-                cache_write_ttl: CacheWriteTtl::Provider,
-                previous: None,
-                response_scope: "synthetic-bps",
-                response_id_seed: "synthetic-write",
-            })
-            .unwrap();
+        let prepared = prepare_messages_stream(&request, "synthetic-write");
         let mut normalizer = Translator::new(prepared.upstream_body().clone());
-        let mut bridge = prepared.into_stream_bridge().unwrap();
         let mut write = call("Write");
         write["arguments"] = json!({"references":["Write"],"code":arguments.to_string()})
             .to_string()
@@ -92,24 +102,10 @@ fn messages_write_svg_and_empty_signature_tool_result_preserve_the_conversation(
             });
         }
         normalizer.push(&frame(native.clone()));
-        while let Some(bytes) = normalizer.output.pop_front() {
-            for chunk in bytes.chunks(7) {
-                bridge.push(chunk);
-            }
-        }
-        bridge.finish();
-        let wire = String::from_utf8(
-            std::iter::from_fn(|| bridge.pop_output())
-                .flatten()
-                .collect(),
-        )
-        .unwrap();
+        let (wire, completed) = bridge_normalized_output(prepared, normalizer, 7);
         assert!(!wire.contains("event: error"), "{wire}");
         assert_eq!(wire.matches("event: message_stop").count(), 1);
         assert_eq!(wire.matches("\"type\":\"tool_use\"").count(), 1);
-        let completed = bridge
-            .completed()
-            .expect("Write must complete the first turn");
         assert_eq!(completed.response_body["content"][3]["input"], arguments);
         let mut content = completed.response_body["content"].clone();
         for part in content.as_array_mut().unwrap() {
@@ -130,7 +126,7 @@ fn messages_write_svg_and_empty_signature_tool_result_preserve_the_conversation(
                 stream: false,
                 reasoning_mode: MessagesReasoningMode::Adaptive,
                 cache_write_ttl: CacheWriteTtl::Provider,
-                previous: Some(completed.continuation.clone()),
+                previous: Some(completed.continuation),
                 response_scope: "synthetic-bps",
                 response_id_seed: "synthetic-write-next",
             })
@@ -166,21 +162,8 @@ fn reasoning_text_and_atomic_tool_complete_through_messages_bridge() {
         "thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
         "tools":[{"name":"inspect","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}]});
     for incremental in [false, true] {
-        let prepared = SourceAdapter::MessagesToResponses
-            .prepare_request(AdapterRequestContext {
-                client_wire_api: WireApi::Messages,
-                request: &request,
-                model: "test",
-                stream: true,
-                reasoning_mode: MessagesReasoningMode::Adaptive,
-                cache_write_ttl: CacheWriteTtl::Provider,
-                previous: None,
-                response_scope: "synthetic-bps",
-                response_id_seed: "synthetic-request",
-            })
-            .unwrap();
+        let prepared = prepare_messages_stream(&request, "synthetic-request");
         let mut normalizer = Translator::new(prepared.upstream_body().clone());
-        let mut bridge = prepared.into_stream_bridge().unwrap();
         let native = completed(json!([
             {"type":"reasoning","id":"rs_synthetic","summary":[{"type":"summary_text","text":"Plan the inspection."}],"encrypted_content":"synthetic-opaque-state"},
             {"type":"message","id":"msg_synthetic","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Inspecting.","annotations":[]}]},
@@ -192,23 +175,9 @@ fn reasoning_text_and_atomic_tool_complete_through_messages_bridge() {
             });
         }
         normalizer.push(&frame(native.clone()));
-        while let Some(bytes) = normalizer.output.pop_front() {
-            for chunk in bytes.chunks(13) {
-                bridge.push(chunk);
-            }
-        }
-        bridge.finish();
-        let wire = String::from_utf8(
-            std::iter::from_fn(|| bridge.pop_output())
-                .flatten()
-                .collect(),
-        )
-        .unwrap();
+        let (wire, completed) = bridge_normalized_output(prepared, normalizer, 13);
         assert!(!wire.contains("event: error"), "{wire}");
         assert_eq!(wire.matches("event: message_stop").count(), 1);
-        let completed = bridge
-            .completed()
-            .expect("native terminal must complete the Messages turn");
         assert_eq!(completed.response_body["stop_reason"], "tool_use");
         assert_eq!(completed.response_body["content"][2]["id"], "call_1");
         let mut next = request.clone();
@@ -225,7 +194,7 @@ fn reasoning_text_and_atomic_tool_complete_through_messages_bridge() {
                 stream: false,
                 reasoning_mode: MessagesReasoningMode::Adaptive,
                 cache_write_ttl: CacheWriteTtl::Provider,
-                previous: Some(completed.continuation.clone()),
+                previous: Some(completed.continuation),
                 response_scope: "synthetic-bps",
                 response_id_seed: "synthetic-next",
             })

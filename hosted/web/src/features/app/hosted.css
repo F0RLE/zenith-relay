@@ -1,0 +1,14 @@
+.button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.hosted-app main { scroll-margin-top: 12px; }
+@media (max-width: 639px) {
+  .drawer-backdrop { position: fixed; inset: 0; z-index: 80; background: #0006; }
+  .drawer-close { position: absolute; top: 12px; right: 12px; }
+}
+@media (max-width: 639px) and (prefers-reduced-motion: no-preference) {
+  .hosted-app .relay-sidebar[data-open="true"] {
+    animation: hosted-drawer-in var(--motion-arrive) var(--ease-arrive);
+  }
+}
+@keyframes hosted-drawer-in {
+  from { translate: -100% 0; }
+}

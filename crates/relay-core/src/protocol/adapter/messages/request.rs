@@ -20,7 +20,7 @@ pub fn prepare_responses_to_messages(
     prepare_responses_to_messages_scoped(request, model, stream, reasoning_mode, previous, "")
 }
 
-/// This convenience API delegates to the same dispatcher as all twelve routes.
+/// This convenience API delegates to the shared adapter dispatcher.
 pub fn prepare_responses_to_messages_scoped(
     request: &Value,
     model: &str,
@@ -77,10 +77,15 @@ pub(crate) fn apply_cache_write_ttl(
     let Some(ttl) = cache_write_ttl.anthropic_ttl() else {
         return Ok(());
     };
+    if !request["thread"].is_null() {
+        return Ok(());
+    }
     let fields = request
         .as_object_mut()
         .ok_or_else(AdapterError::invalid_request)?;
-    let mut updated = false;
+    // An existing automatic policy or explicit marker owns its position.
+    // Override only the TTL, not the scope or provider-specific extensions.
+    let mut marked = update_cache_marker(fields, ttl);
     for key in ["system", "tools"] {
         for block in fields
             .get_mut(key)
@@ -88,8 +93,8 @@ pub(crate) fn apply_cache_write_ttl(
             .into_iter()
             .flatten()
         {
-            if block.get("cache_control").is_some() {
-                updated |= set_cache_control(block, ttl);
+            if let Some(block) = cacheable_block(block) {
+                marked |= update_cache_marker(block, ttl);
             }
         }
     }
@@ -105,12 +110,12 @@ pub(crate) fn apply_cache_write_ttl(
             .into_iter()
             .flatten()
         {
-            if block.get("cache_control").is_some() {
-                updated |= set_cache_control(block, ttl);
+            if let Some(block) = cacheable_block(block) {
+                marked |= update_cache_marker(block, ttl);
             }
         }
     }
-    if updated {
+    if marked {
         return Ok(());
     }
     let prefix_marked = fields
@@ -119,27 +124,53 @@ pub(crate) fn apply_cache_write_ttl(
     if !prefix_marked && let Some(tools) = fields.get_mut("tools") {
         set_last_cache_control(tools, ttl);
     }
-    if let Some(content) = fields
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .and_then(|messages| {
-            messages
-                .iter_mut()
-                .rev()
-                .find_map(|message| message.get_mut("content"))
-        })
-    {
-        set_last_cache_control(content, ttl);
+    if let Some(messages) = fields.get_mut("messages").and_then(Value::as_array_mut) {
+        // Never put a breakpoint on thinking-only tails. For long tool
+        // transcripts keep one earlier user boundary within the same prefix.
+        let mut marked_latest = false;
+        let mut blocks = 0;
+        for message in messages.iter_mut().rev() {
+            let user = message["role"] == "user";
+            let Some(content) = message.get_mut("content") else {
+                continue;
+            };
+            if (!marked_latest || (user && blocks >= 20)) && set_last_cache_control(content, ttl) {
+                if marked_latest {
+                    break;
+                }
+                marked_latest = true;
+            }
+            if marked_latest {
+                blocks += content.as_array().map_or(1, Vec::len);
+            }
+        }
     }
     Ok(())
 }
 
+fn update_cache_marker(fields: &mut Map<String, Value>, ttl: &str) -> bool {
+    let Some(marker) = fields
+        .get_mut("cache_control")
+        .filter(|value| !value.is_null())
+    else {
+        return false;
+    };
+    if marker["type"] == "ephemeral" {
+        marker["ttl"] = ttl.into();
+    }
+    true
+}
+
 fn set_last_cache_control(content: &mut Value, ttl: &str) -> bool {
     if let Some(blocks) = content.as_array_mut() {
-        return blocks
-            .iter_mut()
-            .rev()
-            .any(|block| set_cache_control(block, ttl));
+        let Some(block) = blocks.iter_mut().rev().find_map(cacheable_block) else {
+            return false;
+        };
+        block.insert(
+            "cache_control".into(),
+            json!({"type":"ephemeral","ttl":ttl}),
+        );
+        return true;
     }
     let Some(text) = content
         .as_str()
@@ -152,10 +183,12 @@ fn set_last_cache_control(content: &mut Value, ttl: &str) -> bool {
     true
 }
 
-fn set_cache_control(block: &mut Value, ttl: &str) -> bool {
-    let Some(block) = block.as_object_mut() else {
-        return false;
-    };
+fn cacheable_block(block: &mut Value) -> Option<&mut Map<String, Value>> {
+    // Messages rejects cache breakpoints on deferred tool definitions.
+    if block["defer_loading"] == true {
+        return None;
+    }
+    let block = block.as_object_mut()?;
     if matches!(
         block.get("type").and_then(Value::as_str),
         Some("thinking" | "redacted_thinking")
@@ -165,13 +198,9 @@ fn set_cache_control(block: &mut Value, ttl: &str) -> bool {
             .and_then(Value::as_str)
             .is_none_or(str::is_empty))
     {
-        return false;
+        return None;
     }
-    block.insert(
-        "cache_control".into(),
-        json!({"type":"ephemeral","ttl":ttl}),
-    );
-    true
+    Some(block)
 }
 
 pub(in crate::protocol::adapter) fn custom_tool_input_schema(

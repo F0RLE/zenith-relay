@@ -1,6 +1,145 @@
 use super::*;
 
 #[test]
+fn payment_refusals_keep_their_cause_in_http_and_stream_errors() {
+    let category = error_codes::UPSTREAM_INSUFFICIENT_BALANCE;
+    for (status, body) in [
+        (
+            StatusCode::PAYMENT_REQUIRED,
+            serde_json::json!({"error":{"code":"admission_insufficient_balance"}}),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error":{"message":"Your credit balance is too low"}}),
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({"error":{"code":"insufficient_balance"}}),
+        ),
+    ] {
+        let failure =
+            AttemptFailure::status_with_body(status, Some(&serde_json::to_vec(&body).unwrap()));
+        assert_eq!(failure.category, category, "{body}");
+        assert_eq!(failure.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(failure.downstream_retry_advice(), Some(false));
+        assert!(retryable_failure(failure.status, category, false));
+        assert!(retryable_failure(status, category, false));
+        assert!(!retryable_recovery_wait(failure.status, category, false));
+        assert_eq!(
+            AttemptFailure::after_exhausted_attempts(true, Some(failure)).category,
+            category
+        );
+    }
+    let payload = serde_json::json!({"type":"response.failed","response":{"status":"failed","error":{"code":"insufficient_balance"}}});
+    let frame = format!("data: {payload}\n\n");
+    let terminal = crate::gateway::streaming::parse_sse_event(frame.as_bytes());
+    assert_eq!(terminal.error_category, Some(category));
+    assert_eq!(terminal.error_status, Some(StatusCode::PAYMENT_REQUIRED));
+    assert!(!terminal.semantic_output());
+    let failure = AttemptFailure::status_with_body(
+        StatusCode::TOO_MANY_REQUESTS,
+        Some(br#"{"error":{"code":"rate_limit_exceeded"}}"#),
+    );
+    assert_eq!(failure.category, error_codes::UPSTREAM_RATE_LIMITED);
+    assert_eq!(failure.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[test]
+fn a_billing_refusal_does_not_prove_the_balance_is_empty() {
+    let category = error_codes::UPSTREAM_BILLING_ERROR;
+    for body in [
+        None,
+        Some(br#"{"error":{"message":"Synthetic payment refusal"}}"#.as_slice()),
+        Some(br#"{"type":"error","error":{"type":"billing_error","message":"Check payment details"}}"#.as_slice()),
+        Some(br#"{"type":"error","error":{"type":"billing_error","details":{"error_code":"linked_organization_billing_unavailable"}}}"#.as_slice()),
+        Some(br#"{"error":{"type":"invalid_request_error","code":"billing_error","message":"account_disabled"}}"#.as_slice()),
+        Some(b"gateway: insufficient_balance"),
+        Some(br#"{"error":{"code":"billing_error","message":"not insufficient_balance"}}"#.as_slice()),
+    ] {
+        let failure = AttemptFailure::status_with_body(StatusCode::PAYMENT_REQUIRED, body);
+        assert_eq!(failure.category, category);
+        assert_eq!(failure.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(failure.downstream_retry_advice(), Some(false));
+        assert!(!failure.execution.is_pre_execution());
+        assert!(!retryable_failure(failure.status, category, false));
+        assert!(!retryable_recovery_wait(failure.status, category, false));
+    }
+    let frame = br#"data: {"type":"error","error":{"type":"billing_error","message":"Check payment details"}}
+
+"#;
+    let terminal = crate::gateway::streaming::parse_sse_event(frame);
+    assert_eq!(terminal.error_category, Some(category));
+    assert_eq!(terminal.error_status, Some(StatusCode::PAYMENT_REQUIRED));
+    let ambiguous = AttemptFailure::status_with_body(
+        StatusCode::BAD_GATEWAY,
+        Some(br#"{"error":{"type":"billing_error"}}"#),
+    );
+    assert_eq!(ambiguous.category, error_codes::UPSTREAM_BAD_GATEWAY);
+    assert!(!ambiguous.execution.is_pre_execution());
+}
+
+#[test]
+fn session_budget_is_structured_request_terminal_without_account_penalty() {
+    let category = error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED;
+    for body in [
+        serde_json::json!({"code":"budget_reached"}),
+        serde_json::json!({"error":{"code":"budget_reached","retry_after":1}}),
+        serde_json::json!({"body":{"error":{"code":"budget_reached"}}}),
+        serde_json::json!({"response":{"status":"failed","error":{"code":"budget_reached"}}}),
+    ] {
+        let failure = AttemptFailure::status_with_body(
+            StatusCode::BAD_REQUEST,
+            Some(&serde_json::to_vec(&body).unwrap()),
+        );
+        assert_eq!(failure.category, category);
+        assert_eq!(failure.status, StatusCode::BAD_REQUEST);
+        assert!(!retryable_failure(failure.status, category, false));
+        assert!(!retryable_failure(failure.status, category, true));
+        assert!(!failure_category_requires_cooldown(category));
+        assert!(!failure_category_affects_account_state(category));
+        assert_eq!(
+            upstream_event_failure_category(Some("error"), &body),
+            Some(category)
+        );
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert_ne!(
+                classify_upstream_error_value(status, &body).category,
+                category
+            );
+            let mut event = body.clone();
+            event["status"] = serde_json::json!(status.as_u16());
+            assert_ne!(
+                upstream_event_failure_category(Some("error"), &event),
+                Some(category)
+            );
+        }
+    }
+    for body in [
+        serde_json::json!({"error":{"message":"budget_reached"}}),
+        serde_json::json!({"input":{"code":"budget_reached"}}),
+        serde_json::json!({"code":"other_error","error":{"code":"budget_reached"}}),
+    ] {
+        assert_ne!(
+            classify_upstream_error_value(StatusCode::BAD_REQUEST, &body).category,
+            category
+        );
+        assert_ne!(
+            upstream_event_failure_category(Some("error"), &body),
+            Some(category)
+        );
+    }
+}
+
+#[test]
 fn siwc_eligibility_is_terminal_without_cooling_or_penalizing_the_account() {
     for (status, body) in [
         (
@@ -71,7 +210,7 @@ fn capacity_exhaustion_is_model_scoped_in_json_and_stream_terminals() {
         Some(error_codes::UPSTREAM_MODEL_CAPACITY)
     );
     assert_eq!(terminal.error_status, Some(StatusCode::SERVICE_UNAVAILABLE));
-    assert!(!terminal.semantic_output);
+    assert!(!terminal.semantic_output());
     let quota = AttemptFailure::status_with_body(
         StatusCode::TOO_MANY_REQUESTS,
         Some(br#"{"error":{"code":"insufficient_quota","message":"model_capacity_exhausted"}}"#),
@@ -178,6 +317,32 @@ fn typed_adapter_stream_errors_keep_their_category_without_authorizing_replay() 
 }
 
 #[test]
+fn typed_stream_validation_keeps_its_category_and_does_not_authorize_replay() {
+    for body in [
+        serde_json::json!({"type":"error","code":"stream_invalid","param":"response.output_item.content"}),
+        serde_json::json!({"error":{"type":"stream_error","code":"stream_invalid"}}),
+        serde_json::json!({"type":"error","error":{"type":"stream_error","code":"stream_invalid"}}),
+        serde_json::json!({"type":"response.failed","response":{"error":{"type":"stream_error","code":"stream_invalid"}}}),
+    ] {
+        let classified = classify_upstream_error_value(StatusCode::BAD_GATEWAY, &body);
+        assert_eq!(classified.category, error_codes::STREAM_INVALID);
+        let failure = AttemptFailure::classified_with_hint(
+            StatusCode::BAD_GATEWAY,
+            classified.category,
+            Default::default(),
+        );
+        assert_eq!(
+            failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Unknown
+        );
+        assert_eq!(
+            classify_upstream_error_value(StatusCode::UNAUTHORIZED, &body).category,
+            error_codes::UPSTREAM_UNAUTHORIZED
+        );
+    }
+}
+
+#[test]
 fn basis_points_access_and_policy_refusals_are_not_quota_errors() {
     for (body, category) in [
         (br#"{"error":{"code":"basispoints_model_access_changed"}}"#.as_slice(), error_codes::UPSTREAM_MODEL_UNAVAILABLE),
@@ -231,6 +396,32 @@ fn typed_stream_size_errors_keep_their_category_without_authorizing_replay() {
             )
             .category,
             error_codes::UPSTREAM_BAD_GATEWAY
+        );
+    }
+}
+
+#[test]
+fn responses_failed_keeps_stream_codes_without_requiring_a_nested_error_type() {
+    for code in [
+        error_codes::STREAM_INVALID,
+        error_codes::STREAM_EVENT_TOO_LARGE,
+        error_codes::STREAM_INCOMPLETE,
+        error_codes::ADAPTER_UPSTREAM_STREAM_INVALID,
+    ] {
+        let body = serde_json::json!({"type":"response.failed","response":{
+            "status":"failed","error":{"code":code,"message":"Synthetic stream failure"}
+        }});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let failure = AttemptFailure::status_with_body(StatusCode::BAD_GATEWAY, Some(&bytes));
+        assert_eq!(failure.category, code);
+        assert_eq!(
+            failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Unknown
+        );
+        assert!(!retryable_failure(failure.status, code, false));
+        assert_eq!(
+            classify_upstream_error_value(StatusCode::UNAUTHORIZED, &body).category,
+            error_codes::UPSTREAM_UNAUTHORIZED
         );
     }
 }
@@ -524,4 +715,13 @@ fn preserved_upstream_error_keeps_only_safe_structured_messages() {
     .unwrap();
     assert_eq!(unknown.code, "provider_error");
     assert_eq!(unknown.message, "upstream diagnostic");
+}
+
+#[test]
+fn absent_verified_model_is_distinct_from_an_account_authentication_failure() {
+    let failure = AttemptFailure::authorized_request(AuthorizedRequestError::ModelUnavailable);
+    assert_eq!(failure.status, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(failure.category, error_codes::UPSTREAM_MODEL_UNSUPPORTED);
+    assert!(failure.message.contains("verified Basis Points catalog"));
+    assert!(!failure_category_affects_account_state(failure.category));
 }

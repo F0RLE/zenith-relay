@@ -6,6 +6,20 @@ fn catalog(raw: &str) -> ModelMetadataCatalog {
 }
 
 #[test]
+fn models_dev_json_enforces_the_import_byte_limit() {
+    let mut raw = String::with_capacity(MAX_MODELS_DEV_JSON_BYTES + 1);
+    raw.push_str(r#"{"vendor/model":{}}"#);
+    let padding = MAX_MODELS_DEV_JSON_BYTES - raw.len();
+    raw.extend(std::iter::repeat_n(' ', padding));
+    assert!(ModelMetadataCatalog::from_models_dev_json(&raw).is_ok());
+    raw.push(' ');
+    assert!(matches!(
+        ModelMetadataCatalog::from_models_dev_json(&raw),
+        Err(ModelMetadataError::InvalidCatalog)
+    ));
+}
+
+#[test]
 fn resolves_exact_and_unique_leaf_ids() {
     let catalog = catalog(
         r#"{
@@ -28,10 +42,49 @@ fn resolves_exact_and_unique_leaf_ids() {
 }
 
 #[test]
+fn named_scope_miss_never_borrows_a_unique_leaf_or_subscription_alias() {
+    let catalog = catalog(
+        r#"{
+            "maker/future":{"aliases":["maker/old"],"limit":{"context":8000}},
+            "openai-codex/only":{"aliases":["openai-codex/old-sub","shortcut"]},
+            "xai/region/model":{"tool_call":true},
+            "google/model":{"tool_call":false}
+        }"#,
+    );
+    for id in ["future", "maker/old", "relay/future", "relay/maker/future"] {
+        assert_eq!(
+            catalog.capabilities_for(id).context_limit,
+            Some(8000),
+            "{id}"
+        );
+    }
+    for id in [
+        "different/future",
+        "different/old",
+        "maker/region/future",
+        "relay/different/future",
+        "only",
+        "old-sub",
+        "shortcut",
+        "x-ai/model",
+        "google-ai-studio/model",
+    ] {
+        assert!(catalog.resolve(id).is_none(), "{id}");
+    }
+    assert!(catalog.resolve("openai-codex/shortcut").is_some());
+    assert_eq!(
+        catalog.capabilities_for("x-ai/region/model").tool_call,
+        Some(true)
+    );
+}
+
+#[test]
 fn codex_labels_use_catalog_names_without_guessing_ambiguous_models() {
     let catalog = catalog(
         r#"{
         "openai/new-family": {"name": "Future Native Name"},
+        "openai/gpt-6.3-astra": {"name": "GPT-6.3 Astra"},
+        "openai/gpt-6-custom": {"name": "GPT-6 Custom Preview"},
         "alpha/shared": {"name": "Alpha Name"},
         "beta/shared": {"name": "Beta Name"},
         "openai/invalid-name": {"name": "Bad\nName"},
@@ -40,6 +93,8 @@ fn codex_labels_use_catalog_names_without_guessing_ambiguous_models() {
     );
     for (id, name) in [
         ("openai/new-family", "Future Native Name"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6-custom", "GPT-6 Custom Preview"),
         ("new-family", "Future Native Name"),
         ("relay/new-family", "Future Native Name"),
         ("alpha/shared", "Alpha Name"),
@@ -48,7 +103,7 @@ fn codex_labels_use_catalog_names_without_guessing_ambiguous_models() {
         ("unrelated/shared", "Shared"),
         ("invalid-name", "Invalid Name"),
         ("unnamed", "Unnamed"),
-        ("gpt-123-future", "123 Future"),
+        ("gpt-123-future", "GPT-123 Future"),
     ] {
         assert_eq!(catalog.codex_display_name(id), name, "{id}");
     }
@@ -177,6 +232,71 @@ fn inferred_provider_blocks_match_native_model_ids() {
             "mystery-model",
         ]
     );
+}
+
+#[test]
+fn new_generations_sort_numerically_within_each_line_without_saved_positions() {
+    let catalog = ModelMetadataCatalog::empty();
+    let expected = [
+        "gpt-6.10.2-astra",
+        "GPT-6.10-Astra",
+        "gpt-6.9-astra",
+        "gpt-6-astra",
+        "gpt-7-sol",
+        "gpt-6.10-sol",
+        "gpt-8-terra",
+        "gpt-9-luna",
+    ];
+    let mut inventory = expected;
+    inventory.reverse();
+    for _ in 0..inventory.len() {
+        inventory.rotate_left(1);
+        assert_eq!(catalog.order_model_ids(inventory), expected);
+    }
+}
+
+#[test]
+fn unlisted_lines_keep_their_variants_and_snapshots_together() {
+    let catalog = ModelMetadataCatalog::empty();
+    let expected = [
+        "gpt-6-astra",
+        "gpt-7",
+        "gpt-7-codex-spark-preview",
+        "gpt-7-mini",
+        "gpt-7-blue-star",
+        "gpt-7-blue-star-codex-spark-preview",
+        "gpt-7-blue-star-mini",
+        "gpt-7-blue-star-mini-2026-01-01:batch",
+        "gpt-6.9-blue-star",
+        "gpt-8-orbit",
+    ];
+    assert_eq!(
+        catalog.order_model_ids(expected.into_iter().rev()),
+        expected
+    );
+    let identity = catalog.display_identity_for("gpt-7-blue-star-mini-2026-01-01:batch");
+    assert_eq!(identity.class, "blue-star");
+    assert_eq!(identity.version, [7]);
+    assert_eq!(identity.variant, "mini-batch");
+    assert_eq!(identity.snapshot, Some(20260101));
+    assert_eq!(catalog.protocol_group_for("gpt-7-blue-star-mini"), None);
+}
+
+#[test]
+fn canonical_ids_sort_new_lines_without_rewriting_source_ids() {
+    let catalog = catalog(
+        r#"{
+          "host/first":{"canonical_model_id":"anthropic/claude-orbit-6-9"},
+          "host/second":{"canonical_model_id":"anthropic/claude-orbit-6-10-preview"},
+          "host/third":{"canonical_model_id":"anthropic/claude-orbit-6-10"}
+        }"#,
+    );
+    let ids = ["host/first", "host/second", "host/third"];
+    let expected = ["host/third", "host/second", "host/first"];
+    assert_eq!(catalog.order_model_ids(ids), expected);
+    let exported = catalog.export_reference_catalog();
+    let exported_ids = exported.models.iter().map(|row| row.id.as_str());
+    assert_eq!(exported_ids.collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -343,12 +463,4 @@ fn preferred_protocol_is_unknown_for_unresolved_or_ambiguous_models() {
         catalog.preferred_protocol_for("gpt-capabilities-only"),
         None
     );
-}
-
-#[test]
-fn cache_hash_rejects_modified_payload() {
-    let payload = serde_json::json!({"openai/test":{"name":"Test","family":"gpt"}});
-    let mut envelope = MetadataCacheEnvelope::new(payload, 1).unwrap();
-    envelope.payload = serde_json::json!({"openai/other":{"name":"Other","family":"gpt"}});
-    assert_eq!(envelope.validate(), Err(ModelMetadataError::InvalidCache));
 }

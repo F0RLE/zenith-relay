@@ -1,0 +1,53 @@
+.hosted-app .relay-page .relay-page-header.relay-workspace-header.owner-section-wrap {
+  display: flex;
+  justify-content: start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding-inline-end: var(--hosted-tools-space);
+}
+.hosted-app .relay-page .relay-page-header.relay-workspace-header.owner-section-wrap > h1 {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  padding-inline-end: 0;
+}
+.hosted-app .owner-section-controls {
+  display: flex;
+  flex: 1 1 max-content;
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: inherit;
+  column-gap: var(--space-3);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.hosted-app .owner-section-controls > .relay-page-actions {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  max-inline-size: 100%;
+  width: auto;
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+.hosted-app .owner-section-controls .relay-page-actions > .relay-button {
+  justify-content: center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: var(--owner-heading-row);
+  white-space: normal;
+}
+.hosted-app .owner-section-controls .relay-page-actions > .owner-resource-add > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-resource-stat-label { color: var(--muted); font-size: 12px; }
+@container relay-page (max-width: 900px) {
+  .hosted-app .owner-resource-stat-label { display: none; }
+}
+@media (max-width: 639px) {
+  .hosted-app .owner-section-wrap .relay-tabs button { padding-inline: var(--space-2); }
+}

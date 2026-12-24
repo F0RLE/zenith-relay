@@ -1,0 +1,22 @@
+[Unit]
+Description=Relay Hosted temporary first owner setup
+After=relay-hosted-web@blue.service
+PartOf=relay-hosted.target
+
+[Service]
+Type=exec
+User=relay-hosted-setup
+RuntimeDirectory=relay-hosted-setup
+RuntimeDirectoryMode=0750
+Environment=ZENITH_RELAY_HOSTED_CONFIG=/etc/relay-hosted/config.toml
+Environment=ZENITH_RELAY_HOSTED_DATABASE_URL_FILE=/etc/relay-hosted/credentials/setup/db-url
+WorkingDirectory=/opt/relay-hosted/slots/blue
+ExecStartPre=/usr/bin/install -d -m 0700 /run/relay-hosted-setup/code
+ExecStart=/opt/relay-hosted/slots/blue/server/zenith-relay-hosted setup-owner --web-dist web --code-dir /run/relay-hosted-setup/code --installer-socket /run/relay-hosted-setup/owner.sock
+RuntimeMaxSec=210s
+TimeoutStopSec=10s
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

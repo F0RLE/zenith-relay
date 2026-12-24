@@ -1,11 +1,13 @@
 use super::*;
+use crate::ModelRules;
 use crate::automations::{WakeExecutionPolicy, WakeTrigger};
+use crate::providers::chatgpt::OAuthClientKind;
 use crate::quota::QuotaWindowKind;
 
 fn task(selector: AccountSelector) -> WakeTask {
     WakeTask {
+        weekly_reset_remaining_basis_points: None,
         id: "synthetic-task".into(),
-        name: "Synthetic wake".into(),
         enabled: true,
         account_selector: selector,
         window_kinds: [QuotaWindowKind::Primary].into(),
@@ -23,7 +25,7 @@ fn task(selector: AccountSelector) -> WakeTask {
 fn remap(
     tasks: &mut [WakeTask],
     models: &[String],
-    rules: &ModelRules,
+    rules: ModelRules,
     kind: OAuthClientKind,
 ) -> Result<(), &'static str> {
     let destination = match kind {
@@ -35,11 +37,45 @@ fn remap(
         tasks,
         &["codex".into(), "siwc".into(), "bps".into()],
         destination,
-        models,
-        rules,
+        &WakeModelInventory::new(models, rules),
         kind,
         42,
     )
+}
+
+#[test]
+fn bulk_pruning_revises_only_explicit_rules_with_removed_targets() {
+    let mut emptied = task(AccountSelector::AccountIds(
+        ["first".into(), "second".into()].into(),
+    ));
+    emptied.id = "emptied".into();
+    let mut shared = task(AccountSelector::AccountIds(
+        ["first".into(), "kept".into()].into(),
+    ));
+    shared.id = "shared".into();
+    shared.enabled = false;
+    let untouched = [
+        task(AccountSelector::AllEligible),
+        task(AccountSelector::Tags(["first".into()].into())),
+        task(AccountSelector::AccountIds(["other".into()].into())),
+        task(AccountSelector::AccountIds(BTreeSet::new())),
+    ];
+    let mut tasks = vec![emptied, shared];
+    tasks.extend_from_slice(&untouched);
+    let mut revised = Vec::new();
+    prune_automation_accounts(&mut tasks, &["first", "second"].into(), |task| {
+        revised.push(task.id.clone());
+        task.updated_at_ms + 1
+    });
+    assert_eq!(revised, ["emptied", "shared"]);
+    assert_eq!(tasks.len(), 1 + untouched.len());
+    assert_eq!(
+        tasks[0].account_selector,
+        AccountSelector::AccountIds(["kept".into()].into())
+    );
+    assert!(!tasks[0].enabled);
+    assert_eq!(tasks[0].updated_at_ms, 2);
+    assert_eq!(&tasks[1..], &untouched);
 }
 
 #[test]
@@ -63,7 +99,7 @@ fn route_change_preserves_unrelated_selectors_and_uses_the_supplied_clock() {
     remap(
         &mut tasks,
         &[],
-        &ModelRules::default(),
+        ModelRules::default(),
         OAuthClientKind::ExcelBps,
     )
     .unwrap();
@@ -90,16 +126,20 @@ fn explicit_models_must_be_supported_and_allowed_but_disabled_tasks_can_move() {
             vec!["model-a".into()],
             ModelRules::from_allow_deny(&["model-b".into()], &[]),
         ),
+        (
+            vec!["model-a".into()],
+            ModelRules::from_allow_deny(&["gpt-*".into()], &["model-b".into()]),
+        ),
     ] {
         let mut tasks = vec![explicit.clone()];
-        assert!(remap(&mut tasks, &models, &rules, OAuthClientKind::ExcelBps).is_err());
+        assert!(remap(&mut tasks, &models, rules, OAuthClientKind::ExcelBps).is_err());
         assert_eq!(tasks, [explicit.clone()]);
     }
     let mut tasks = vec![explicit];
     remap(
         &mut tasks,
         &["model-a".into()],
-        &ModelRules::default(),
+        ModelRules::from_allow_deny(&["preferred-model".into()], &["excluded-model".into()]),
         OAuthClientKind::Siwc,
     )
     .unwrap();
@@ -109,7 +149,7 @@ fn explicit_models_must_be_supported_and_allowed_but_disabled_tasks_can_move() {
     remap(
         &mut tasks,
         &[],
-        &ModelRules::default(),
+        ModelRules::default(),
         OAuthClientKind::ExcelBps,
     )
     .unwrap();
@@ -124,7 +164,7 @@ fn codex_rejects_enabled_pool_automations_but_keeps_disabled_targets_editable() 
         remap(
             &mut tasks,
             &[],
-            &ModelRules::default(),
+            ModelRules::default(),
             OAuthClientKind::Codex
         )
         .is_err()
@@ -134,7 +174,7 @@ fn codex_rejects_enabled_pool_automations_but_keeps_disabled_targets_editable() 
     remap(
         &mut tasks,
         &[],
-        &ModelRules::default(),
+        ModelRules::default(),
         OAuthClientKind::Codex,
     )
     .unwrap();
@@ -156,7 +196,7 @@ fn a_later_conflict_does_not_partially_retarget_the_batch() {
         remap(
             &mut tasks,
             &[],
-            &ModelRules::default(),
+            ModelRules::default(),
             OAuthClientKind::ExcelBps
         )
         .is_err()

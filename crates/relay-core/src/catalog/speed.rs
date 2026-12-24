@@ -11,14 +11,10 @@ pub fn model_service_tiers(
     if !is_valid_model_token(model.trim()) {
         return Vec::new();
     }
-    [
-        DefaultServiceTier::Standard,
-        DefaultServiceTier::Fast,
-        DefaultServiceTier::Ultrafast,
-    ]
-    .into_iter()
-    .filter(|tier| *tier == DefaultServiceTier::Standard || declared.contains(tier))
-    .collect()
+    DefaultServiceTier::ALL
+        .into_iter()
+        .filter(|tier| *tier == DefaultServiceTier::Standard || declared.contains(tier))
+        .collect()
 }
 
 pub(crate) fn reference_service_tiers(record: &Value) -> Vec<DefaultServiceTier> {
@@ -47,12 +43,7 @@ pub(crate) fn reference_service_tiers(record: &Value) -> Vec<DefaultServiceTier>
         });
     explicit_names
         .chain(modes)
-        .filter_map(|name| match name.trim().to_ascii_lowercase().as_str() {
-            "standard" | "default" => Some(DefaultServiceTier::Standard),
-            "fast" | "priority" => Some(DefaultServiceTier::Fast),
-            "ultrafast" => Some(DefaultServiceTier::Ultrafast),
-            _ => None,
-        })
+        .filter_map(DefaultServiceTier::parse_known_value)
         .fold(Vec::new(), |mut tiers, tier| {
             if !tiers.contains(&tier) {
                 tiers.push(tier);
@@ -83,6 +74,22 @@ pub(crate) fn transport_supports_service_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reference_speed_names_deduplicate_aliases_without_inventing_standard() {
+        let tiers = reference_service_tiers(&json!({
+            "service_tiers": ["  PRIORITY ", {"id": "fast"}, "auto", "flex", "ultrafast"]
+        }));
+        assert_eq!(
+            tiers,
+            [DefaultServiceTier::Fast, DefaultServiceTier::Ultrafast]
+        );
+        assert_eq!(
+            reference_service_tiers(&json!({"service_tiers": ["default", "standard"]})),
+            [DefaultServiceTier::Standard]
+        );
+    }
 
     #[test]
     fn speed_choices_require_explicit_reference_declarations() {

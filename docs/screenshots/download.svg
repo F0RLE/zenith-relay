@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="44" viewBox="0 0 288 44" role="img" aria-labelledby="title">
+  <title id="title">Download for Windows, macOS and Linux</title>
+  <rect x=".5" y=".5" width="287" height="43" rx="10" fill="#12644f" stroke="#28816b"/>
+  <path d="M24 13v12m-5-5 5 5 5-5m-13 6v3q0 2 2 2h12q2 0 2-2v-3" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <g font-family="Segoe UI,Arial,sans-serif" text-anchor="middle">
+    <text x="80" y="27" font-weight="bold" font-size="14" fill="white">Download</text>
+    <path d="M129 13v18" stroke="#62a08f"/>
+    <text x="208" y="26.5" font-size="12" fill="#edfff8">Windows · macOS · Linux</text>
+  </g>
+</svg>

@@ -1,6 +1,8 @@
 use super::*;
 use crate::quota::{QuotaSnapshot, QuotaWindow, QuotaWindowKind};
 
+mod quota_readers;
+
 fn coordinator() -> RefreshCoordinator {
     RefreshCoordinator::new(RefreshLimits {
         start_spacing_ms: 0,
@@ -13,6 +15,170 @@ fn coordinator() -> RefreshCoordinator {
 
 fn identity(revision: u64) -> RefreshIdentity {
     RefreshIdentity::new("member-a", revision, 1)
+}
+
+fn periodic_due(identity: &RefreshIdentity, kind: RefreshKind, at_ms: u64) -> u64 {
+    staggered_due(identity, kind, at_ms, false)
+}
+
+fn startup_due(identity: &RefreshIdentity, kind: RefreshKind, at_ms: u64) -> u64 {
+    staggered_due(identity, kind, at_ms, true)
+}
+
+#[test]
+fn subscription_counters_share_one_earliest_bounded_reset_verification() {
+    let mut quota: crate::quota::ProviderQuota = serde_json::from_value(serde_json::json!({
+        "observedAtMs": 100,
+        "windows": [
+            {"model":"a","unit":"tokens","limit":50,"remaining":0,"resetAtMs":10000},
+            {"model":"b","unit":"requests","limit":200,"remaining":100,"resetAtMs":900000}
+        ]
+    }))
+    .unwrap();
+    let delay = |q: &crate::quota::ProviderQuota, now| {
+        provider_quota_verification_delay("member-a", q, now)
+    };
+    assert_eq!(delay(&quota, 50), None);
+    let check = 100 + delay(&quota, 100).unwrap();
+    assert!((15_000..25_000).contains(&check));
+    assert_eq!(delay(&quota, check), Some(0));
+    quota.observed_at_ms = check;
+    assert_eq!(delay(&quota, check), Some(30_000));
+    quota.observed_at_ms = 500_000;
+    assert_eq!(delay(&quota, 500_000), Some(check + 390_000));
+    quota.windows[1].remaining = 1;
+    assert_eq!(delay(&quota, 500_000), Some(REFRESH_FAILURE_RETRY_MS));
+}
+
+#[test]
+fn spacing_is_preserved_after_last_entry_is_invalidated_and_replaced() {
+    let mut queue = RefreshCoordinator::default();
+    let register = |queue: &mut RefreshCoordinator, version| {
+        assert!(queue.register_origin(
+            identity(version),
+            RefreshKind::Quota,
+            "shared".into(),
+            100,
+            true,
+            true
+        ));
+    };
+    let due = startup_due(&identity(1), RefreshKind::Quota, 100);
+    register(&mut queue, 1);
+    let old = queue.claim_due(due).unwrap();
+    register(&mut queue, 2);
+    assert_eq!(queue.invalidate(&identity(1)), 1);
+    assert_eq!(
+        queue.complete(&old, RefreshOutcome::Success, due + 80),
+        RefreshCompletion::Stale
+    );
+    let spaced = due + 250;
+    assert_eq!(queue.next_wake(), Some(spaced));
+    assert!(queue.claim_due(spaced - 1).is_none());
+    let next = queue.claim_due(spaced).unwrap();
+    assert_eq!(next.identity, identity(2));
+    queue.complete(&next, RefreshOutcome::Success, spaced + 251);
+    assert!(queue.origin_next_start.is_empty());
+}
+
+#[test]
+#[ignore = "local synthetic management throughput and storage comparison"]
+fn refresh_pool_comparison() {
+    use std::time::Instant;
+    let classes = [
+        RefreshKind::Auth,
+        RefreshKind::Quota,
+        RefreshKind::Models,
+        RefreshKind::Balance,
+        RefreshKind::Metadata,
+        RefreshKind::Prices,
+    ];
+    for count in [1_000, 10_000] {
+        if !crate::scheduler::measurement_size(count) {
+            continue;
+        }
+        let mut queue = RefreshCoordinator::default();
+        let start = Instant::now();
+        for i in 0..count {
+            let id = RefreshIdentity::new(format!("connection-{i:05}"), 1, 1);
+            for kind in classes {
+                for _ in 0..2 {
+                    assert!(queue.register_origin(
+                        id.clone(),
+                        kind,
+                        format!("origin-{}", i % 12),
+                        100,
+                        true,
+                        true
+                    ));
+                }
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(queue.entries.len(), count * classes.len());
+        let payload = queue
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                size_of::<RefreshKey>()
+                    + size_of::<RefreshEntry>()
+                    + k.identity.member_id.capacity()
+                    + v.origin.capacity()
+            })
+            .sum::<usize>();
+        let mut latencies = Vec::new();
+        let mut reference = Vec::new();
+        let mut wakes = Vec::new();
+        let mut reference_wakes = Vec::new();
+        for step in 0..40 {
+            let now = 100 + step * 50;
+            // Retain the pre-optimization selection as an independent oracle.
+            let before = Instant::now();
+            let expected = queue
+                .entries
+                .iter()
+                .filter(|(k, e)| queue.eligible_at(k.kind, e).is_some_and(|at| at <= now))
+                .min_by_key(|(k, e)| (queue.class_distance(k.kind), e.next_due_ms, *k))
+                .map(|(k, _)| k.clone())
+                .unwrap();
+            reference.push(before.elapsed().as_micros());
+            let before = Instant::now();
+            let job = queue.claim_due(now).unwrap();
+            latencies.push(before.elapsed().as_micros());
+            assert_eq!(
+                (&job.identity, job.kind),
+                (&expected.identity, expected.kind)
+            );
+            assert!(queue.claim_due(now).is_none());
+            let before = Instant::now();
+            let expected_wake = queue
+                .entries
+                .iter()
+                .filter_map(|(k, e)| queue.eligible_at(k.kind, e))
+                .min();
+            reference_wakes.push(before.elapsed().as_nanos());
+            let before = Instant::now();
+            let wake = queue.next_wake();
+            wakes.push(before.elapsed().as_nanos());
+            assert_eq!(wake, expected_wake);
+            queue.complete(&job, RefreshOutcome::Success, now + 20);
+        }
+        reference.sort_unstable();
+        latencies.sort_unstable();
+        wakes.sort_unstable();
+        reference_wakes.sort_unstable();
+        eprintln!(
+            "members={count} jobs={} lower_bound_bytes={payload} register_twice={elapsed:?} old_scan_p50_us={} claim_p50_us={} claim_p95_us={} old_wake_p50_ns={} wake_p50_ns={} wake_p95_ns={}",
+            queue.entries.len(),
+            reference[20],
+            latencies[20],
+            latencies[38],
+            reference_wakes[20],
+            wakes[20],
+            wakes[38]
+        );
+        assert_eq!(queue.pending_jobs(), 0);
+    }
 }
 
 #[test]
@@ -70,7 +236,7 @@ fn quota_reset_delay_keeps_the_earliest_unverified_window_and_stable_jitter() {
 }
 
 #[test]
-fn quota_reset_verification_is_consumed_by_a_post_reset_observation() {
+fn quota_reset_verification_retries_an_unchanged_cycle_without_busy_polling() {
     let mut quota = QuotaSnapshot {
         primary: Some(reset_window(QuotaWindowKind::Primary, 100_000, 90_000)),
         ..QuotaSnapshot::default()
@@ -90,12 +256,20 @@ fn quota_reset_verification_is_consumed_by_a_post_reset_observation() {
     quota.primary.as_mut().unwrap().observed_at_ms = verification_at;
     assert_eq!(
         quota_reset_delay("synthetic", &quota, verification_at),
-        None
+        Some(30_000)
     );
     assert_eq!(
         quota_verification_delay("synthetic", &quota, verification_at + 60_000),
-        None
+        Some(0)
     );
+    quota.primary.as_mut().unwrap().observed_at_ms = verification_at + 60_000;
+    assert_eq!(
+        quota_verification_delay("synthetic", &quota, verification_at + 60_000),
+        Some(30_000)
+    );
+    // Stop accelerated retries after five minutes, even if the provider keeps
+    // returning the old reset. The ordinary cadence still verifies this account.
+    assert_eq!(quota_reset_delay("synthetic", &quota, 400_000), None);
     // Neither a stale deadline nor a local clock tick fabricates new capacity.
     assert_eq!(
         quota.primary.as_ref().unwrap().available_basis_points,
@@ -106,6 +280,16 @@ fn quota_reset_verification_is_consumed_by_a_post_reset_observation() {
     quota.secondary = None;
     quota.primary.as_mut().unwrap().reset_at_ms = None;
     assert_eq!(quota_verification_delay("synthetic", &quota, 200_000), None);
+}
+
+#[test]
+fn quota_reset_verification_tracks_the_new_cycle_instead_of_retrying_the_old_one() {
+    let quota = QuotaSnapshot {
+        primary: Some(reset_window(QuotaWindowKind::Primary, 500_000, 120_000)),
+        ..QuotaSnapshot::default()
+    };
+    let delay = quota_reset_delay("synthetic", &quota, 120_000).unwrap();
+    assert!((385_000..395_000).contains(&delay));
 }
 
 #[test]
@@ -145,7 +329,11 @@ fn overdue_reset_coalesces_and_respects_failure_and_provider_backoff() {
     assert_eq!(
         coordinator.complete(&retry, RefreshOutcome::Success, now_ms + 120_000),
         RefreshCompletion::Applied {
-            next_due_ms: Some(now_ms + 120_000 + 5 * 60_000)
+            next_due_ms: Some(periodic_due(
+                &member,
+                RefreshKind::Quota,
+                now_ms + 120_000 + 5 * 60_000
+            ))
         }
     );
     assert!(coordinator.claim_due(now_ms + 120_000).is_none());
@@ -274,7 +462,7 @@ fn passive_quota_defers_only_automatic_poll_and_preserves_reset_and_manual_work(
     );
     assert_eq!(
         coordinator.next_due(&member, RefreshKind::Models),
-        Some(1_000)
+        Some(startup_due(&member, RefreshKind::Models, 1_000))
     );
     assert!(!coordinator.observe_passive_quota(&member, 1_000, 0, 1_000));
     assert!(!coordinator.observe_passive_quota(&member, 1_000 + 5 * 60_000, 5 * 60_000, 1_000));
@@ -299,18 +487,21 @@ fn passive_quota_during_a_failed_read_defers_follow_up_but_not_provider_floor() 
     let mut coordinator = coordinator();
     let member = identity(1);
     coordinator.register(member.clone(), RefreshKind::Quota, 1_000, true, true);
-    let job = coordinator.claim_due(1_000).unwrap();
-    assert!(coordinator.observe_passive_quota(&member, 1_100, 0, 1_100));
+    let started = startup_due(&member, RefreshKind::Quota, 1_000);
+    let job = coordinator.claim_due(started).unwrap();
+    assert!(coordinator.observe_passive_quota(&member, started + 100, 0, started + 100));
     coordinator.defer_until(&member, RefreshKind::Quota, 400_000);
     assert_eq!(
-        coordinator.complete(&job, RefreshOutcome::FailedRetryAt(120_000), 1_200),
+        coordinator.complete(&job, RefreshOutcome::FailedRetryAt(120_000), started + 200),
         RefreshCompletion::Applied {
             next_due_ms: Some(400_000)
         }
     );
     assert_eq!(
-        coordinator.freshness(&member, RefreshKind::Quota, 1_200),
-        RefreshFreshness::Fresh { as_of_ms: 1_100 }
+        coordinator.freshness(&member, RefreshKind::Quota, started + 200),
+        RefreshFreshness::Fresh {
+            as_of_ms: started + 100
+        }
     );
     assert_eq!(coordinator.claim_due(399_999), None);
     assert!(coordinator.claim_due(400_000).is_some());
@@ -321,21 +512,28 @@ fn a_newer_passive_quota_during_successful_read_is_not_shifted_to_job_end() {
     let mut coordinator = coordinator();
     let member = identity(1);
     coordinator.register(member.clone(), RefreshKind::Quota, 1_000, true, true);
-    let job = coordinator.claim_due(1_000).unwrap();
-    assert!(coordinator.observe_passive_quota(&member, 1_100, 0, 1_700_000_000_000));
+    let started = startup_due(&member, RefreshKind::Quota, 1_000);
+    let job = coordinator.claim_due(started).unwrap();
+    let observed_at = started + 100;
+    assert!(coordinator.observe_passive_quota(&member, observed_at, 0, 1_700_000_000_000));
+    let passive_due = observed_at + ACTIVE_QUOTA_INTERVAL_MS;
     assert_eq!(
         coordinator.complete(&job, RefreshOutcome::Success, 120_000),
         RefreshCompletion::Applied {
-            next_due_ms: Some(301_100)
+            next_due_ms: Some(passive_due)
         }
     );
     assert_eq!(
-        coordinator.freshness(&member, RefreshKind::Quota, 301_099),
-        RefreshFreshness::Fresh { as_of_ms: 1_100 }
+        coordinator.freshness(&member, RefreshKind::Quota, passive_due - 1),
+        RefreshFreshness::Fresh {
+            as_of_ms: observed_at
+        }
     );
     assert_eq!(
-        coordinator.freshness(&member, RefreshKind::Quota, 301_100),
-        RefreshFreshness::Stale { as_of_ms: 1_100 }
+        coordinator.freshness(&member, RefreshKind::Quota, passive_due),
+        RefreshFreshness::Stale {
+            as_of_ms: observed_at
+        }
     );
 }
 
@@ -387,14 +585,47 @@ fn activity_changes_recalculate_a_passive_quota_cadence_from_actual_age() {
 }
 
 #[test]
+fn successful_quota_read_replaces_passive_cadence_without_reaccepting_its_sample() {
+    let mut coordinator = coordinator();
+    let member = identity(1);
+    let observed_at = 1_700_000_000_000;
+    coordinator.register(member.clone(), RefreshKind::Quota, 500, false, true);
+    assert!(coordinator.observe_passive_quota(&member, 500, 120_000, observed_at));
+    assert!(coordinator.request_now(&member, RefreshKind::Quota, 1_000));
+    let job = coordinator.claim_due(1_000).unwrap();
+    assert!(job.manual);
+    assert_eq!(
+        coordinator.complete(&job, RefreshOutcome::Success, 1_200),
+        RefreshCompletion::Applied {
+            next_due_ms: Some(periodic_due(
+                &member,
+                RefreshKind::Quota,
+                1_200 + IDLE_QUOTA_INTERVAL_MS
+            )),
+        }
+    );
+    assert!(!coordinator.observe_passive_quota(&member, 1_300, 120_800, observed_at));
+    assert!(coordinator.set_active(&member, true, 1_300));
+    assert_eq!(
+        coordinator.next_due(&member, RefreshKind::Quota),
+        Some(periodic_due(
+            &member,
+            RefreshKind::Quota,
+            1_200 + ACTIVE_QUOTA_INTERVAL_MS
+        ))
+    );
+}
+
+#[test]
 fn a_future_reset_event_survives_an_earlier_automatic_poll() {
     let mut coordinator = coordinator();
     let member = identity(1);
     coordinator.register(member.clone(), RefreshKind::Quota, 0, true, true);
+    let due = startup_due(&member, RefreshKind::Quota, 0);
     assert!(coordinator.schedule_event(&member, RefreshKind::Quota, 100_000));
-    let job = coordinator.claim_due(0).unwrap();
+    let job = coordinator.claim_due(due).unwrap();
     assert_eq!(
-        coordinator.complete(&job, RefreshOutcome::Success, 10),
+        coordinator.complete(&job, RefreshOutcome::Success, due + 10),
         RefreshCompletion::Applied {
             next_due_ms: Some(100_000)
         }
@@ -440,22 +671,49 @@ fn auth_is_expiry_driven_and_does_not_start_a_polling_loop_after_success() {
 }
 
 #[test]
+fn explicit_schedule_uses_the_same_registration_limit_and_keeps_the_origin() {
+    let mut coordinator = RefreshCoordinator::new(RefreshLimits {
+        max_entries: 1,
+        ..RefreshLimits::default()
+    })
+    .unwrap();
+    let member = identity(1);
+    assert!(coordinator.register_origin(
+        member.clone(),
+        RefreshKind::Quota,
+        "shared-origin".into(),
+        0,
+        true,
+        false,
+    ));
+    assert!(!coordinator.schedule_at(identity(2), RefreshKind::Quota, 10, true));
+    assert!(coordinator.schedule_at(member, RefreshKind::Quota, 10, true));
+    assert_eq!(coordinator.claim_due(9), None);
+    let job = coordinator.claim_due(10).unwrap();
+    assert_eq!(coordinator.jobs[&job.id].origin, "shared-origin");
+}
+
+#[test]
 fn repeated_dirty_events_join_one_in_flight_job_and_requeue_after_completion() {
     let mut coordinator = coordinator();
     let member = identity(1);
     coordinator.register(member.clone(), RefreshKind::Quota, 100, true, true);
-    let job = coordinator.claim_due(100).unwrap();
+    let due = startup_due(&member, RefreshKind::Quota, 100);
+    let job = coordinator.claim_due(due).unwrap();
     assert_eq!(coordinator.pending_jobs(), 1);
-    assert!(coordinator.mark_dirty(&member, RefreshKind::Quota, 101));
-    assert!(coordinator.mark_dirty(&member, RefreshKind::Quota, 102));
-    assert_eq!(coordinator.claim_due(102), None);
+    assert!(coordinator.mark_dirty(&member, RefreshKind::Quota, due + 1));
+    assert!(coordinator.mark_dirty(&member, RefreshKind::Quota, due + 2));
+    assert_eq!(coordinator.claim_due(due + 2), None);
     assert_eq!(
-        coordinator.complete(&job, RefreshOutcome::Success, 200),
+        coordinator.complete(&job, RefreshOutcome::Success, due + 100),
         RefreshCompletion::Applied {
-            next_due_ms: Some(200),
+            next_due_ms: Some(due + 100),
         }
     );
-    assert_eq!(coordinator.claim_due(200).unwrap().id, RefreshJobId(2));
+    assert_eq!(
+        coordinator.claim_due(due + 100).unwrap().id,
+        RefreshJobId(2)
+    );
 }
 
 #[test]
@@ -468,7 +726,11 @@ fn a_dirty_event_consumed_by_the_claim_does_not_poll_twice() {
     assert_eq!(
         coordinator.complete(&job, RefreshOutcome::Success, 200),
         RefreshCompletion::Applied {
-            next_due_ms: Some(200 + 5 * 60 * 1_000),
+            next_due_ms: Some(periodic_due(
+                &member,
+                RefreshKind::Quota,
+                200 + 5 * 60 * 1_000
+            )),
         }
     );
     assert_eq!(coordinator.claim_due(200), None);
@@ -546,7 +808,8 @@ fn old_revision_completion_cannot_publish_into_a_new_identity() {
         true,
         true,
     );
-    let job = coordinator.claim_due(0).unwrap();
+    let due = startup_due(&previous_identity, RefreshKind::Models, 0);
+    let job = coordinator.claim_due(due).unwrap();
     assert_eq!(coordinator.invalidate(&previous_identity), 1);
     coordinator.register(
         replacement_identity.clone(),
@@ -555,16 +818,17 @@ fn old_revision_completion_cannot_publish_into_a_new_identity() {
         true,
         true,
     );
+    let replacement_due = startup_due(&replacement_identity, RefreshKind::Models, 1);
     assert_eq!(
-        coordinator.complete(&job, RefreshOutcome::Success, 2),
+        coordinator.complete(&job, RefreshOutcome::Success, due + 2),
         RefreshCompletion::Stale
     );
     assert_eq!(
         coordinator.next_due(&replacement_identity, RefreshKind::Models),
-        Some(1)
+        Some(replacement_due)
     );
     assert_eq!(
-        coordinator.claim_due(1).unwrap().identity,
+        coordinator.claim_due(replacement_due).unwrap().identity,
         replacement_identity
     );
 }
@@ -612,6 +876,7 @@ fn failed_refresh_uses_provider_retry_at_but_does_not_apply_an_older_result() {
 #[test]
 fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
     let mut coordinator = coordinator();
+    let mut running = Vec::new();
     for n in 0..20 {
         assert!(coordinator.register_origin(
             RefreshIdentity::new(format!("q{n}"), 1, 1),
@@ -622,11 +887,12 @@ fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
             true
         ));
     }
-    let mut running = Vec::new();
-    while let Some(job) = coordinator.claim_due(0) {
+    let due = 30_000;
+    while let Some(job) = coordinator.claim_due(due) {
         running.push(job);
     }
     assert_eq!(running.len(), 7);
+    assert_eq!(coordinator.next_wake(), None);
     let mut by_origin = BTreeMap::new();
     for job in coordinator.jobs.values() {
         *by_origin.entry(&job.origin).or_insert(0) += 1;
@@ -636,12 +902,13 @@ fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
         RefreshIdentity::new("auth", 1, 1),
         RefreshKind::Auth,
         "origin-0".into(),
-        0,
+        due,
         true,
         true,
     );
-    assert_eq!(coordinator.claim_due(0).unwrap().kind, RefreshKind::Auth);
-    assert!(coordinator.claim_due(0).is_none());
+    assert_eq!(coordinator.next_wake(), Some(due));
+    assert_eq!(coordinator.claim_due(due).unwrap().kind, RefreshKind::Auth);
+    assert!(coordinator.claim_due(due).is_none());
 }
 
 #[test]
@@ -670,6 +937,24 @@ fn origin_and_global_start_spacing_limit_resume_bursts() {
 }
 
 #[test]
+fn shared_retry_floor_preserves_the_original_deadline_order() {
+    let mut coordinator = coordinator();
+    let earlier = RefreshIdentity::new("z", 1, 1);
+    let later = RefreshIdentity::new("a", 1, 1);
+    let kind = RefreshKind::Balance;
+    coordinator.schedule_at(earlier.clone(), kind, 10, true);
+    coordinator.schedule_at(later.clone(), kind, 20, true);
+    coordinator.defer_until(&earlier, kind, 100);
+    coordinator.defer_until(&later, kind, 100);
+
+    assert_eq!(coordinator.next_wake(), Some(100));
+    assert!(coordinator.claim_due(99).is_none());
+    let job = coordinator.claim_due(100).unwrap();
+    assert_eq!(job.identity, earlier);
+    assert_eq!(job.due_at_ms, 100);
+}
+
+#[test]
 fn continuous_high_classes_do_not_starve_lower_kinds() {
     let mut coordinator = coordinator();
     let member = identity(1);
@@ -684,12 +969,17 @@ fn continuous_high_classes_do_not_starve_lower_kinds() {
     for kind in kinds {
         coordinator.register(member.clone(), kind, 0, true, true);
     }
+    let now = kinds
+        .into_iter()
+        .map(|kind| startup_due(&member, kind, 0))
+        .max()
+        .unwrap();
     let mut seen = BTreeMap::new();
     for _ in 0..80 {
-        let job = coordinator.claim_due(0).unwrap();
+        let job = coordinator.claim_due(now).unwrap();
         *seen.entry(job.kind).or_insert(0) += 1;
-        coordinator.mark_dirty(&member, job.kind, 0);
-        coordinator.complete(&job, RefreshOutcome::Success, 0);
+        coordinator.mark_dirty(&member, job.kind, now);
+        coordinator.complete(&job, RefreshOutcome::Success, now);
     }
     for kind in kinds {
         assert!(seen[&kind] >= 10);
@@ -750,25 +1040,157 @@ fn no_progress_and_minimum_intervals_cannot_be_bypassed_by_dirty_or_manual() {
 fn bounded_registration_and_invalid_completion_do_not_lose_live_capacity() {
     let mut coordinator = RefreshCoordinator::new(RefreshLimits {
         max_entries: 1,
+        concurrent: 2,
+        per_origin: 2,
+        start_spacing_ms: 0,
+        origin_spacing_ms: 0,
         ..RefreshLimits::default()
     })
     .unwrap();
     assert!(coordinator.register(identity(1), RefreshKind::Quota, 0, true, true));
     assert!(!coordinator.register(identity(2), RefreshKind::Quota, 0, true, true));
-    let job = coordinator.claim_due(0).unwrap();
+    let due = startup_due(&identity(1), RefreshKind::Quota, 0);
+    let job = coordinator.claim_due(due).unwrap();
     let mut forged = job.clone();
     forged.kind = RefreshKind::Models;
     assert_eq!(
-        coordinator.complete(&forged, RefreshOutcome::Success, 1),
+        coordinator.complete(&forged, RefreshOutcome::Success, due + 1),
         RefreshCompletion::Stale
     );
     coordinator.invalidate(&identity(1));
+    assert!(coordinator.register(identity(2), RefreshKind::Quota, 1, true, true));
+    let replacement_due = startup_due(&identity(2), RefreshKind::Quota, 1);
     assert_eq!(coordinator.pending_jobs(), 1);
+    assert_eq!(coordinator.next_wake(), None);
+    assert!(coordinator.claim_due(1).is_none());
     assert_eq!(
-        coordinator.complete(&job, RefreshOutcome::Success, 2),
+        coordinator.complete(&job, RefreshOutcome::Success, due + 20),
         RefreshCompletion::Stale
     );
     assert_eq!(coordinator.pending_jobs(), 0);
+    assert!(coordinator.capacity.is_idle());
+    assert_eq!(
+        coordinator.claim_due(replacement_due).unwrap().identity,
+        identity(2)
+    );
+    assert_eq!(
+        coordinator.complete(&job, RefreshOutcome::Success, 3),
+        RefreshCompletion::UnknownJob
+    );
+    assert_eq!(coordinator.capacity.occupied(), 1);
+}
+
+#[test]
+fn replacing_a_registration_keeps_running_capacity_on_the_original_origin() {
+    let mut coordinator = RefreshCoordinator::new(RefreshLimits {
+        concurrent: 4,
+        per_origin: 2,
+        start_spacing_ms: 0,
+        origin_spacing_ms: 0,
+        ..RefreshLimits::default()
+    })
+    .unwrap();
+    let kind = RefreshKind::Quota;
+    let member = identity(1);
+    let register = |coordinator: &mut RefreshCoordinator,
+                    identity: &RefreshIdentity,
+                    origin: &str| {
+        assert!(coordinator.register_origin(identity.clone(), kind, origin.into(), 0, true, true));
+    };
+    let due = startup_due(&member, kind, 0);
+    register(&mut coordinator, &member, "old.test");
+    let old_job = coordinator.claim_due(due).unwrap();
+    assert_eq!(coordinator.invalidate(&member), 1);
+    register(&mut coordinator, &member, "new.test");
+    let new_job = coordinator.claim_due(due).unwrap();
+
+    let waiting_old = RefreshIdentity::new("waiting-old", 1, 1);
+    let waiting_new = RefreshIdentity::new("waiting-new", 1, 1);
+    register(&mut coordinator, &waiting_old, "old.test");
+    register(&mut coordinator, &waiting_new, "new.test");
+    let later = 100_000;
+    assert!(coordinator.claim_due(later).is_none());
+
+    assert_eq!(
+        coordinator.complete(&old_job, RefreshOutcome::Success, later + 1),
+        RefreshCompletion::Stale
+    );
+    assert_eq!(
+        coordinator.claim_due(later + 1).unwrap().identity,
+        waiting_old
+    );
+    assert!(coordinator.claim_due(later + 1).is_none());
+    assert_eq!(
+        coordinator.complete(&new_job, RefreshOutcome::Unsupported, later + 2),
+        RefreshCompletion::Applied { next_due_ms: None }
+    );
+    assert_eq!(
+        coordinator.claim_due(later + 2).unwrap().identity,
+        waiting_new
+    );
+}
+
+#[test]
+fn periodic_quota_and_model_refresh_spread_across_accounts_and_stay_stable() {
+    use std::collections::BTreeSet;
+    for kind in [RefreshKind::Quota, RefreshKind::Models] {
+        for due_now in [true, false] {
+            let mut dues = BTreeSet::new();
+            for account_id in [
+                "periodic-account-a",
+                "periodic-account-b",
+                "periodic-account-c",
+            ] {
+                let member = RefreshIdentity::new(account_id, 1, 1);
+                let mut queue = coordinator();
+                assert!(queue.register(member.clone(), kind, 1_000, false, due_now));
+                let due = queue.next_due(&member, kind).unwrap();
+                let base = if due_now {
+                    1_000
+                } else {
+                    1_000 + kind.interval_ms(false).unwrap()
+                };
+                let expected = if due_now {
+                    startup_due(&member, kind, base)
+                } else {
+                    periodic_due(&member, kind, base)
+                };
+                assert_eq!(due, expected);
+                assert!(dues.insert(due), "{kind:?} {due_now} reused a due time");
+
+                let mut repeated = coordinator();
+                assert!(repeated.register(member, kind, 1_000, false, due_now));
+                assert_eq!(
+                    repeated.next_due(&RefreshIdentity::new(account_id, 1, 1), kind),
+                    Some(due)
+                );
+            }
+            assert_eq!(dues.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn periodic_refresh_spread_keeps_reset_and_manual_deadlines_exact() {
+    let member = RefreshIdentity::new("periodic-account-a", 1, 1);
+    let mut queue = coordinator();
+    assert!(queue.register(member.clone(), RefreshKind::Quota, 1_000, true, true));
+    let startup = startup_due(&member, RefreshKind::Quota, 1_000);
+    assert_eq!(queue.next_due(&member, RefreshKind::Quota), Some(startup));
+    let job = queue.claim_due(startup).unwrap();
+    assert!(queue.schedule_event(&member, RefreshKind::Quota, 50_000));
+    assert_eq!(
+        queue.complete(&job, RefreshOutcome::Success, startup + 100),
+        RefreshCompletion::Applied {
+            next_due_ms: Some(50_000)
+        }
+    );
+
+    let manual = RefreshIdentity::new("periodic-account-b", 1, 1);
+    let mut queue = coordinator();
+    assert!(queue.register(manual.clone(), RefreshKind::Models, 1_000, true, false));
+    assert!(queue.request_now(&manual, RefreshKind::Models, 7_000));
+    assert_eq!(queue.next_due(&manual, RefreshKind::Models), Some(7_000));
 }
 
 #[test]
@@ -780,10 +1202,11 @@ fn received_hint_survives_host_persistence_failure_or_a_newer_passive_value() {
         let mut coordinator = coordinator();
         let member = identity(1);
         coordinator.register(member.clone(), RefreshKind::Quota, 0, true, true);
-        let job = coordinator.claim_due(0).unwrap();
+        let due = startup_due(&member, RefreshKind::Quota, 0);
+        let job = coordinator.claim_due(due).unwrap();
         coordinator.defer_until(&member, RefreshKind::Quota, 7_200_000);
-        coordinator.complete(&job, outcome, 2);
-        coordinator.request_now(&member, RefreshKind::Quota, 3);
+        coordinator.complete(&job, outcome, due + 2);
+        coordinator.request_now(&member, RefreshKind::Quota, due + 3);
         assert_eq!(
             coordinator.next_due(&member, RefreshKind::Quota),
             Some(7_200_000)

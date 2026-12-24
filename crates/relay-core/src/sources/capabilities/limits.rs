@@ -13,24 +13,26 @@ pub struct ModelTokenLimits {
 }
 
 impl ModelTokenLimits {
-    pub(super) fn from_catalog(model: &Value) -> Self {
+    pub(crate) fn catalog_limit(model: &Value, aliases: &[&str]) -> Option<u64> {
+        let mut found = None;
+        for value in aliases
+            .iter()
+            .filter_map(|key| model.get(*key))
+            .filter(|v| !v.is_null())
+        {
+            let parsed = value.as_u64().filter(|value| *value > 0)?;
+            if found.is_some_and(|previous| previous != parsed) {
+                return None;
+            }
+            found = Some(parsed);
+        }
+        found
+    }
+
+    pub(in crate::sources) fn from_catalog(model: &Value) -> Self {
         // Accept documented numeric fields, not guesses from names, prices,
         // generation defaults (max_tokens), or participant capability flags.
-        let limit = |aliases: &[&str]| {
-            let mut found = None;
-            for value in aliases
-                .iter()
-                .filter_map(|key| model.get(*key))
-                .filter(|v| !v.is_null())
-            {
-                let parsed = value.as_u64().filter(|value| *value > 0)?;
-                if found.is_some_and(|previous| previous != parsed) {
-                    return None;
-                }
-                found = Some(parsed);
-            }
-            found
-        };
+        let limit = |aliases: &[&str]| Self::catalog_limit(model, aliases);
         Self {
             context: limit(&["contextWindow", "context_window", "context_length"]),
             input: limit(&["maxInputTokens", "max_input_tokens", "inputTokenLimit"]),
@@ -49,25 +51,49 @@ impl ModelTokenLimits {
         }
     }
 
+    /// Stored observations must already be normalized. Invalid numeric
+    /// evidence should not be displayed as a confirmed ceiling.
+    pub fn is_valid(self) -> bool {
+        self.validated() == self
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    /// The first ingestion stage may fill unknown reference limits or narrow
-    /// them, but cannot enlarge a known maximum or mutate the shared catalog.
-    pub(crate) fn constrain(self, capabilities: &mut ModelCapabilities) {
-        let limits = self.validated();
+    /// Fill unknown numeric limits or narrow existing ceilings without granting
+    /// endpoint or feature support. The caller supplies the exact owning scope.
+    pub fn constrain(self, capabilities: &mut ModelCapabilities) {
+        let limits = capabilities.token_limits().constrained_by(self);
+        capabilities.context_limit = limits.context;
+        capabilities.input_limit = limits.input;
+        capabilities.output_limit = limits.output;
+    }
+
+    /// Narrow these limits by a separate set of validated ceilings.
+    pub fn constrained_by(self, ceilings: Self) -> Self {
+        let mut limits = self.minimum_known(ceilings.validated());
+        if let Some(context) = limits.context {
+            limits.input = limits.input.map(|limit| limit.min(context));
+            limits.output = limits.output.map(|limit| limit.min(context));
+        }
+        limits
+    }
+
+    /// Intersect numeric evidence component-wise before applying context
+    /// policy to combined limits that may come from different routes.
+    pub(crate) fn minimum_known(self, other: Self) -> Self {
         let minimum = |left: Option<u64>, right: Option<u64>| {
             left.into_iter()
                 .chain(right)
                 .filter(|value| *value > 0)
                 .min()
         };
-        capabilities.context_limit = minimum(capabilities.context_limit, limits.context);
-        capabilities.input_limit = minimum(capabilities.input_limit, limits.input)
-            .map(|limit| limit.min(capabilities.context_limit.unwrap_or(u64::MAX)));
-        capabilities.output_limit = minimum(capabilities.output_limit, limits.output)
-            .map(|limit| limit.min(capabilities.context_limit.unwrap_or(u64::MAX)));
+        Self {
+            context: minimum(self.context, other.context),
+            input: minimum(self.input, other.input),
+            output: minimum(self.output, other.output),
+        }
     }
 }
 

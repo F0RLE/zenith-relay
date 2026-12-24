@@ -1,34 +1,23 @@
+use crate::protocol::client_metadata::TURN_METADATA_HEADER;
 use crate::providers::chatgpt::valid_codex_client_version;
 use crate::runtime::DefaultServiceTier;
+use crate::transport::{is_connection_header, is_credential_header};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 pub(in crate::gateway) const CLAUDE_CODE_SESSION_HEADER: &str = "x-claude-code-session-id";
+pub(in crate::gateway) const GROK_CACHE_HEADER: &str = "x-grok-conv-id";
 
-/// Credentials supplied by a Relay client authenticate only the local
-/// gateway. They must never be forwarded to a configured upstream source,
-/// which authenticates with its own stored credential.
-fn is_client_auth_header(header_name: &str) -> bool {
-    matches!(
-        header_name,
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-auth-token"
-            | "x-api-token"
-    ) || header_name.ends_with("-api-key")
-}
-
-// Connection options are hop-by-hop even when they name an otherwise allowed
-// protocol extension. Never restore them on the next upstream connection.
-fn is_connection_header(client_headers: &HeaderMap, header_name: &str) -> bool {
-    client_headers.get_all("connection").iter().any(|value| {
-        value.to_str().is_ok_and(|value| {
-            value
-                .split(',')
-                .any(|option| option.trim().eq_ignore_ascii_case(header_name))
-        })
-    })
+pub(in crate::gateway) fn grok_cache_header(headers: &HeaderMap) -> Option<HeaderValue> {
+    if is_connection_header(headers, GROK_CACHE_HEADER) {
+        return None;
+    }
+    let mut value = crate::transport::single_header(headers, GROK_CACHE_HEADER)?.clone();
+    let key = value.to_str().ok()?;
+    if key.trim().is_empty() || key.len() > 1024 || key.contains(',') {
+        return None;
+    }
+    value.set_sensitive(true);
+    Some(value)
 }
 
 const FORWARDED_RESPONSES_HEADERS: &[&str] = &[
@@ -46,7 +35,7 @@ const FORWARDED_RESPONSES_HEADERS: &[&str] = &[
     "x-codex-installation-id",
     "x-codex-parent-thread-id",
     "x-codex-session-id",
-    "x-codex-turn-metadata",
+    TURN_METADATA_HEADER,
     "x-codex-turn-state",
     "x-codex-window-id",
     "x-oai-attestation",
@@ -75,9 +64,8 @@ const CODEX_VERSION_USER_AGENT_PREFIXES: &[&str] =
     &["codex desktop/", "codex-tui/", "codex_cli_rs/"];
 
 /// Identifies Relay-managed Codex or ChatGPT traffic without treating an
-/// ordinary OpenAI-compatible API call as a managed client request. The result
-/// controls only the local pool's speed policy; it is never forwarded
-/// upstream.
+/// ordinary OpenAI-compatible API call as a managed client request. This
+/// selects client conventions, not authentication or continuation ownership.
 pub(in crate::gateway) fn is_managed_codex_client(headers: &HeaderMap) -> bool {
     if headers
         .keys()
@@ -127,7 +115,7 @@ pub(in crate::gateway) fn forwarded_responses_headers(client_headers: &HeaderMap
                 | "thread-id"
                 | "x-codex-session-id"
                 | "x-codex-parent-thread-id"
-                | "x-codex-turn-metadata"
+                | TURN_METADATA_HEADER
                 | "x-codex-turn-state"
                 | "x-session-id"
         ) && client_headers.get_all(header_name).iter().count() != 1
@@ -218,10 +206,8 @@ pub(in crate::gateway) fn apply_codex_routing_hint(
 ) {
     let header_name = HeaderName::from_static("x-codex-routing-hint");
     headers.remove(&header_name);
-    let tier = match service_tier {
-        DefaultServiceTier::Standard => return,
-        DefaultServiceTier::Fast => "priority",
-        DefaultServiceTier::Ultrafast => "ultrafast",
+    let Some(tier) = service_tier.openai_speed_override() else {
+        return;
     };
     let model_id = model.trim();
     if model_id.is_empty() {
@@ -283,10 +269,12 @@ pub(in crate::gateway) fn forwarded_messages_headers(client_headers: &HeaderMap)
             || header_name.starts_with("x-claude-")
             || header_name.starts_with("x-stainless-");
         if is_messages_metadata
-            && !is_client_auth_header(header_name)
+            && !is_credential_header(header_name)
             && !is_connection_header(client_headers, header_name)
-            && (header_name != CLAUDE_CODE_SESSION_HEADER
-                || client_headers.get_all(header_name).iter().count() == 1)
+            && (!matches!(
+                header_name,
+                CLAUDE_CODE_SESSION_HEADER | "anthropic-version"
+            ) || client_headers.get_all(header_name).iter().count() == 1)
         {
             headers.append(
                 HeaderName::from_bytes(header_name.as_bytes())
@@ -295,9 +283,6 @@ pub(in crate::gateway) fn forwarded_messages_headers(client_headers: &HeaderMap)
             );
         }
     }
-    headers
-        .entry(HeaderName::from_static("anthropic-version"))
-        .or_insert_with(|| HeaderValue::from_static("2023-06-01"));
     headers
 }
 

@@ -1,0 +1,140 @@
+.model-reasoning-form, .model-profile {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+
+.relay-dialog.model-profile-dialog {
+  width: min(456px, 100%);
+}
+
+.model-profile {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.model-profile :is(.relay-option-menu, .relay-option-trigger) {
+  width: 100%;
+  min-width: 0;
+}
+
+.model-profile small {
+  display: block;
+  color: var(--relay-secondary);
+  font-size: inherit;
+  line-height: 1.5;
+}
+
+.reference-results {
+  max-height: 190px;
+  overflow: auto;
+}
+
+.reference-choice {
+  padding: 9px 12px;
+  border-radius: 9px;
+  line-height: 1.5;
+}
+
+button.reference-choice {
+  width: 100%;
+  background: var(--relay-subtle);
+  cursor: pointer;
+  text-align: start;
+  border: 0;
+}
+
+div.reference-choice, .reference-choice:is(:hover, :focus-visible) {
+  background: var(--relay-accent-soft);
+}
+
+.reference-choice, .model-profile .model-budget {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.model-budget.relay-field > input[type="number"] {
+  width: 102px;
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.model-budget [role="alert"] {
+  color: var(--relay-error);
+}
+
+.model-profile-reset {
+  margin-inline-end: auto;
+}
+
+.relay-dialog.model-reasoning-dialog {
+  width: min(520px, 100%);
+}
+
+.model-reasoning-dialog .relay-dialog-body {
+  padding: 22px 24px;
+}
+
+.model-reasoning-model {
+  overflow: hidden;
+  padding: 0 8px 16px;
+  border-bottom: 1px solid var(--relay-border);
+  font-size: 16px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-reasoning-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.model-reasoning-options button {
+  min-height: 44px;
+  padding: 10px 12px;
+  white-space: nowrap;
+}
+
+.model-reasoning-options button:not(.primary) {
+  border-color: var(--relay-border);
+  color: var(--relay-secondary);
+}
+
+.model-reasoning-options .relay-button:focus-visible {
+  padding: 9px 11px;
+  border-width: 2px;
+  border-color: color-mix(in srgb, var(--relay-accent) 30%, var(--relay-border));
+}
+
+.model-reasoning-options .primary:disabled {
+  background: var(--relay-accent);
+  color: var(--relay-on-accent);
+  opacity: .6;
+}
+
+@media (max-width: 480px) {
+  .model-reasoning-dialog .relay-dialog-body {
+    padding: 18px;
+  }
+
+  .model-reasoning-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 360px) {
+  .model-reasoning-dialog .relay-dialog-body {
+    padding-inline: 10px;
+  }
+}

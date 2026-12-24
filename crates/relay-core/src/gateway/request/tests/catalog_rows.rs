@@ -452,7 +452,7 @@ fn codex_catalog_uses_unique_priorities_and_shared_capability_defaults() {
     assert_eq!(
         display_names,
         [
-            "5.4",
+            "GPT-5.4",
             "Claude Opus 4.8",
             "Gemini 3.6 Flash",
             "Grok 4.5",
@@ -523,7 +523,7 @@ fn mixed_upstream_and_fallback_catalog_rows_get_unique_priorities() {
             .iter()
             .map(|model| model["display_name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["5.6 Sol", "Claude Opus", "Grok"]
+        ["GPT-5.6 Sol", "Claude Opus", "Grok"]
     );
 }
 #[test]

@@ -1,0 +1,98 @@
+/* The owner pages keep their Hosted layout and use the compact Relay chrome. */
+.relay-app[data-desktop-workspace] {
+  --panel-radius: 8px;
+  --control-bg: var(--surface);
+  --control-edge: var(--border);
+  --nav-bg: var(--subtle);
+  --nav-ink: var(--text);
+  --nav-muted: var(--secondary);
+  --nav-border: var(--border);
+  --nav-active-bg: var(--accent-soft);
+  --nav-active-ink: var(--accent-hover);
+  --nav-hover: var(--surface);
+  --nav-brand: var(--text);
+}
+
+.hosted-app[data-desktop-workspace] .relay-sidebar {
+  border-inline-end: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.hosted-app[data-desktop-workspace] .sidebar-navigation { overflow-x: hidden; }
+.hosted-app[data-desktop-workspace] .sidebar-nav-group { gap: 4px; }
+.hosted-app[data-desktop-workspace] .sidebar-nav-group :is(a, button),
+.hosted-app[data-desktop-workspace] .mode-picker > .hosted-mode { min-height: 40px; }
+.hosted-app[data-desktop-workspace] .sidebar-nav-group :is(a, button) > span { white-space: nowrap; }
+.hosted-app[data-desktop-workspace] .mode-picker > .hosted-mode {
+  border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  background: var(--surface);
+}
+.hosted-app[data-desktop-workspace] .mode-picker > .hosted-mode strong { font-size: 13px; }
+.hosted-app[data-desktop-workspace] .hosted-brand-mark { width: 16px; height: 20px; }
+
+.relay-app[data-desktop-workspace] .table-shell { border-radius: var(--panel-radius); }
+.relay-app[data-desktop-workspace] .hosted-entry-content h1:not([data-title-in-sidebar]) {
+  font-size: 18px;
+  line-height: 24px;
+  letter-spacing: normal;
+  font-weight: 600;
+}
+@media (min-width: 640px) {
+  .hosted-app[data-desktop-workspace] {
+    --hosted-tools-space: 136px;
+    --owner-heading-row: 36px;
+  }
+  .hosted-app[data-desktop-workspace] .mode-picker { padding: 12px; }
+  .hosted-app[data-desktop-workspace] .sidebar-collapsed .mode-picker { padding-inline: 8px; }
+  .hosted-app[data-desktop-workspace] .relay-page { --owner-content-gap: 16px; padding-inline: 24px; }
+  .hosted-app[data-desktop-workspace] .hosted-tools { inset-block-start: var(--space-4); inset-inline-end: 24px; }
+  .hosted-app[data-desktop-workspace] .hosted-owner-page :is(.page-heading, .relay-page-header.relay-workspace-header) {
+    padding-block: var(--space-4);
+  }
+  .hosted-app[data-desktop-workspace] .owner-overview { --overview-control-size: var(--owner-heading-row); }
+  .hosted-app[data-desktop-workspace] :is(.button, .relay-button, .option-trigger) { min-height: 36px; padding-block: 6px; }
+  .hosted-app[data-desktop-workspace] :is(
+    .icon-button, .relay-icon-button, .hosted-request-details .dialog-header .icon-button
+  ):where(:not(.usage-filters *, .relay-card-action-strip *, .account-login-codes *)) {
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+  }
+}
+
+@media (max-height: 600px) and (min-width: 640px) {
+  .hosted-app[data-desktop-workspace] .sidebar-nav-group :is(a, button) { min-height: 34px; }
+}
+
+.hosted-app[data-desktop-pane] .relay-shell { grid-template-columns: minmax(0, 1fr); }
+
+@media (min-width: 640px) {
+  .hosted-app[data-workspace="owner"][data-desktop-pane] {
+    --hosted-tools-space: calc(var(--owner-heading-row) + var(--space-2));
+  }
+  .hosted-app[data-workspace="owner"][data-desktop-pane] .hosted-owner-page :is(.page-heading, .relay-page-header.relay-workspace-header) {
+    min-block-size: var(--desktop-page-header-height);
+    padding-block: var(--space-2);
+    align-content: center;
+  }
+  .hosted-app[data-desktop-pane] .hosted-tools {
+    /* Center the bell in the first row, excluding its 1px divider. */
+    inset-block-start: calc((var(--desktop-page-header-height) - var(--owner-heading-row) - 1px) / 2);
+  }
+  .hosted-app[data-desktop-pane] .hosted-tools .notification-button {
+    inline-size: var(--owner-heading-row);
+    block-size: var(--owner-heading-row);
+  }
+  .hosted-app[data-desktop-pane] .hosted-owner-page .relay-workspace-header {
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+    padding-inline-end: var(--hosted-tools-space);
+  }
+  .hosted-app[data-desktop-pane] .owner-section-header .relay-tabs button { padding-inline: var(--space-2); }
+  .hosted-app[data-desktop-pane] .owner-section-controls { column-gap: var(--space-2); }
+  .hosted-app[data-desktop-pane] .owner-section-controls .relay-page-actions > .relay-button {
+    padding-inline: var(--space-3);
+  }
+}
+@media (min-width: 640px) and (pointer: fine) {
+  .hosted-app[data-workspace="owner"][data-desktop-pane] { --owner-heading-row: 36px; }
+}

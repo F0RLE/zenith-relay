@@ -64,6 +64,7 @@ async fn text_only_prefix_roundtrip_is_scoped_and_never_authorizes_tools() {
 
         *crate::poison::mutex(&server.state.generation_body) = final_response();
         let mut next = request;
+        let fresh_input = next["input"].clone();
         if stream {
             next["tools"] = json!([]);
         } else {
@@ -81,13 +82,18 @@ async fn text_only_prefix_roundtrip_is_scoped_and_never_authorizes_tools() {
             .as_array_mut()
             .unwrap()
             .push(json!({"role":"user","content":"Summarize this synthetic conversation"}));
-        for (thread, reuse, changed) in [
+        for (thread, with_call_history, changed) in [
             (Some("thread-a"), true, false),
-            (Some("thread-b"), false, false),
-            (None, false, false),
-            (Some("thread-a"), false, true),
+            (Some("thread-a"), false, false),
+            (Some("thread-b"), true, false),
+            (None, true, false),
+            (Some("thread-a"), true, true),
         ] {
             let mut current = next.clone();
+            if !with_call_history {
+                current["input"] = fresh_input.clone();
+            }
+            let reuse = with_call_history && thread == Some("thread-a") && !changed;
             if changed {
                 current["instructions"] = json!("Different synthetic project constraints.");
             }
@@ -135,6 +141,13 @@ async fn text_only_prefix_roundtrip_is_scoped_and_never_authorizes_tools() {
                         .unwrap()
                         .contains("No client tools are available")
                 );
+            } else if !with_call_history {
+                let items = sent["input"].as_array().unwrap();
+                assert_eq!(items.len(), 4); // Client instructions, Relay guard, developer, user.
+                let guard = items[1]["content"][0]["text"].as_str().unwrap();
+                assert!(guard.contains("Return the answer as assistant text"));
+                assert!(!guard.contains("relay.catalog"));
+                assert!(guard.len() < 512);
             }
             let events = crate::poison::mutex(&events);
             let event = events.last().unwrap();

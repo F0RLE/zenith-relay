@@ -1,26 +1,56 @@
 use crate::{GatewayRuntime, WireApi};
 use serde_json::Value;
 
+/// The transport and the next turn's output budget can change. Instructions,
+/// tools, safety settings and the rest of the context must not. Hash selected
+/// fields without copying or reordering the forwarded history.
+pub(in crate::gateway) fn context_digest(request: &Value) -> Option<([u8; 32], [u8; 32])> {
+    let fields = request.as_object()?;
+    let context =
+        crate::json_fingerprint::canonical_fields_sha256(fields.iter().filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "continuationToken" | "generationConfig" | "stream" | "model"
+            )
+        }))
+        .ok()?;
+    let config = match fields.get("generationConfig") {
+        Some(value) => Some(value.as_object()?),
+        None => None,
+    };
+    let config = crate::json_fingerprint::canonical_fields_sha256(
+        config
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.as_str() != "maxOutputTokens"),
+    )
+    .ok()?;
+    Some((context, config))
+}
+
 fn reference(local_key: &str, request: &Value, token: &str) -> Result<String, ()> {
-    if token.is_empty() || !request.get("contents").is_some_and(Value::is_array) {
+    if local_key.trim().is_empty()
+        || token.trim().is_empty()
+        || !request.get("contents").is_some_and(Value::is_array)
+    {
         return Err(());
     }
-    // The token stays opaque; bind its owner to the caller, model and exact original contents.
+    let model = request["model"]
+        .as_str()
+        .filter(|m| !m.trim().is_empty())
+        .ok_or(())?;
     let digest = crate::json_fingerprint::sha256(&(
-        "gemini-continuation",
+        "gemini-continuation-v2",
         local_key,
-        request.get("model"),
-        request.get("contents"),
+        model,
+        context_digest(request).ok_or(())?,
         token,
     ))
     .map_err(|_| ())?;
     Ok(format!("gemini-continuation:{}", hex::encode(digest)))
 }
 
-pub(in crate::gateway) fn request_reference(
-    local_key: &str,
-    request: &Value,
-) -> Result<Option<String>, ()> {
+pub(crate) fn request_reference(local_key: &str, request: &Value) -> Result<Option<String>, ()> {
     request
         .get("continuationToken")
         .filter(|token| !token.is_null())
@@ -33,22 +63,8 @@ pub(in crate::gateway) fn prepare(
     local_key: &str,
     request: &Value,
     now_ms: u64,
-) -> Result<super::ContinuationState, ()> {
-    let key = match request_reference(local_key, request)? {
-        Some(reference) => {
-            let key = runtime.response_affinity_key(Some(&reference)).ok_or(())?;
-            if !runtime.has_response_affinity_binding(&key, now_ms) {
-                return Err(());
-            }
-            Some(key)
-        }
-        None => None,
-    };
-    Ok(super::ContinuationState {
-        requires_affinity_owner: key.is_some(),
-        response_affinity_key: key,
-        has_unpaired_tool_output: false,
-    })
+) -> Result<super::ContinuationOwnership, ()> {
+    super::prepare_native_reference(runtime, request_reference(local_key, request)?, now_ms)
 }
 
 pub(in crate::gateway) fn bind_response(

@@ -1,0 +1,83 @@
+:where(.account-pricing, .price-quotes, .price-discount-form, .price-percent, .price-threshold) {
+  --price-line: var(--border, var(--relay-border));
+  --price-edge: var(--control-border, var(--relay-border-strong));
+  --price-panel: var(--surface, var(--relay-surface));
+  --price-soft: var(--subtle, var(--relay-subtle));
+  --price-ink: var(--text, var(--relay-text));
+  --price-muted: var(--secondary, var(--relay-secondary));
+  --price-active: var(--accent, var(--relay-accent));
+  --price-active-soft: var(--accent-soft, var(--relay-accent-soft));
+  --price-control: 36px;
+  font-variant-numeric: tabular-nums;
+}
+.price-percent {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.price-percent { inline-size: 78px; flex: none; }
+.price-percent > span {
+  position: absolute;
+  inset-inline-end: 10px;
+  color: var(--price-muted);
+  font-size: 13px;
+  font-weight: 450;
+  pointer-events: none;
+}
+.price-percent > input, .price-threshold input[type="number"], .account-pricing-cells input {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: var(--price-control);
+  border: 1px solid var(--price-edge);
+  border-radius: 8px;
+  background: var(--price-panel);
+  color: var(--price-ink);
+  caret-color: var(--price-active);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  padding: 6px 10px;
+}
+.price-percent > input { padding-inline: 5px 26px; text-align: end; }
+.price-percent > input::placeholder, .account-pricing-cells input::placeholder {
+  color: var(--price-muted); opacity: 1; font-weight: 400;
+}
+:is(.price-percent, .price-threshold, .account-pricing-cells) :is(input,button):enabled:hover {
+  border-color: var(--price-active);
+}
+:is(.price-percent, .price-threshold, .account-pricing) :is(input,button):focus-visible {
+  outline: 2px solid var(--price-active); outline-offset: -2px;
+}
+:is(.price-percent, .account-pricing-cells) input[aria-invalid="true"] {
+  border-color: var(--error, var(--relay-error));
+  color: var(--error, var(--relay-error));
+}
+.price-threshold {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(5rem, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+  min-inline-size: 0;
+}
+.price-threshold label { min-inline-size: 0; display: grid; gap: 6px; font-size: 12px; color: var(--price-muted); }
+.price-threshold input[type="range"] {
+  min-inline-size: 0;
+  inline-size: 100%;
+  height: var(--price-control);
+  margin: 0;
+  accent-color: var(--price-active);
+  cursor: pointer;
+}
+@container (max-width: 450px) {
+  .price-threshold { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 8px 12px; }
+  .price-threshold > button { grid-column: 1 / -1; }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  :where(.account-pricing, .price-quotes, .price-discount-form, .price-percent, .price-threshold) { --price-control: 44px; }
+  .price-percent > input, .account-pricing-cells input, .price-threshold input[type="number"] { font-size: 16px; }
+}

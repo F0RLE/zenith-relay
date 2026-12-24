@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Zenith Relay public model catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["$schema", "schemaVersion", "orderRevision", "metadataRevision", "fetchedAtMs", "stale", "sources", "quality", "models"],
+  "properties": {
+    "$schema": {"const": "model-catalog.schema.json"},
+    "schemaVersion": {"const": 2},
+    "orderRevision": {"type": "string", "minLength": 1},
+    "metadataRevision": {"type": ["string", "null"]},
+    "fetchedAtMs": {"type": ["integer", "null"], "minimum": 0},
+    "stale": {"type": "boolean"},
+    "sources": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision", "fetchedAtMs", "stale"],
+        "properties": {
+          "revision": {"type": ["string", "null"]},
+          "fetchedAtMs": {"type": ["integer", "null"], "minimum": 0},
+          "stale": {"type": "boolean"}
+        }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["providers", "all", "chatAndResponses", "conflictsByField"],
+      "properties": {
+        "providers": {"$ref": "#/$defs/count"},
+        "all": {"$ref": "#/$defs/coverage"},
+        "chatAndResponses": {"$ref": "#/$defs/coverage"},
+        "conflictsByField": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}}
+      }
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "position", "identity", "metadata", "fieldConfidence"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "position": {"type": "integer", "minimum": 0},
+          "fieldConfidence": {
+            "type": "object",
+            "additionalProperties": {
+              "enum": ["policy", "unverified", "stale", "disputed", "version_alias", "direct", "corroborated", "reference"]
+            }
+          },
+          "identity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "family", "class", "version", "variant", "snapshot"],
+            "properties": {
+              "provider": {"type": ["string", "null"]},
+              "family": {"type": "string"},
+              "class": {"type": "string"},
+              "version": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+              "variant": {"type": "string"},
+              "snapshot": {"type": ["integer", "null"], "minimum": 0}
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "required": ["sourceModelId", "provider", "capabilities"],
+            "properties": {
+              "sourceModelId": {"type": "string"},
+              "provider": {"type": "string"},
+              "canonicalModelId": {"type": "string"},
+              "aliases": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+              "protocolPreferences": {
+                "type": "array", "uniqueItems": true,
+                "items": {"enum": ["responses", "chat_completions", "messages", "gemini"]}
+              },
+              "fieldProvenance": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/$defs/fieldOrigin",
+                  "unevaluatedProperties": false,
+                  "properties": {
+                    "corroboratedBy": {"$ref": "#/$defs/strings"},
+                    "conflicts": {
+                      "type": "array", "maxItems": 4,
+                      "items": {
+                        "$ref": "#/$defs/fieldOrigin",
+                        "unevaluatedProperties": false,
+                        "required": ["value"],
+                        "properties": {"value": {}}
+                      }
+                    }
+                  }
+                }
+              },
+              "family": {"type": ["string", "null"]},
+              "name": {"type": ["string", "null"]},
+              "releaseDate": {"type": ["string", "null"]},
+              "lastUpdated": {"type": ["string", "null"]},
+              "status": {"type": ["string", "null"]},
+              "knowledge": {"type": ["string", "null"]},
+              "details": {"$ref": "#/$defs/details"},
+              "capabilities": {
+                "type": "object",
+                "properties": {
+                  "reasoningMethods": {
+                    "type": "array", "uniqueItems": true,
+                    "items": {"enum": ["toggle", "effort", "budget_tokens", "adaptive", "unknown"]}
+                  },
+                  "reasoningMandatory": {"type": "boolean"},
+                  "reasoningDefaultEnabled": {"type": "boolean"},
+                  "adaptiveThinking": {"type": "boolean"}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0, "maximum": 100000},
+    "coverage": {
+      "type": "object",
+      "required": ["records", "named", "contextLimit", "inputLimit", "outputLimit", "toolCallKnown", "reasoningKnown", "reasoningSupported", "reasoningMethodKnown", "limitConflicts"],
+      "maxProperties": 10,
+      "additionalProperties": {"$ref": "#/$defs/count"}
+    },
+    "strings": {
+      "type": "array", "uniqueItems": true, "maxItems": 128,
+      "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+    },
+    "details": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "description": {"type": "string", "maxLength": 1024},
+        "license": {"type": "string"},
+        "links": {
+          "type": "array", "maxItems": 32,
+          "items": {
+            "type": "object", "required": ["url"], "additionalProperties": false,
+            "properties": {
+              "url": {"type": "string", "pattern": "^https://"},
+              "label": {"type": "string"},
+              "type": {"type": "string"}
+            }
+          }
+        },
+        "benchmarks": {
+          "type": "array", "maxItems": 128,
+          "items": {
+            "type": "object", "required": ["name", "score", "source"], "additionalProperties": false,
+            "properties": {
+              "name": {"type": "string"},
+              "score": {"type": "number"},
+              "source": {"type": "string", "pattern": "^https://"},
+              "date": {"type": "string"},
+              "metric": {"type": "string"},
+              "dataset": {"type": "string"},
+              "variant": {"type": "string"},
+              "harness": {"type": "string"},
+              "version": {"type": "string"}
+            }
+          }
+        },
+        "modelType": {"type": "string"},
+        "deprecationDate": {"type": "string"},
+        "expirationDate": {"type": "string"},
+        "successorModel": {"type": "string"},
+        "aliasTarget": {"type": "string"},
+        "recommendedApi": {"type": "string"},
+        "apis": {
+          "type": "array", "maxItems": 64,
+          "items": {
+            "type": "object", "required": ["protocol"], "additionalProperties": false,
+            "properties": {
+              "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+              "systemUpdates": {"type": "boolean"},
+              "effortUpdates": {"type": "boolean"},
+              "toolStrict": {"type": "boolean"},
+              "toolSearch": {"type": "boolean"},
+              "toolAsync": {"type": "boolean"},
+              "toolChoice": {"$ref": "#/$defs/strings"},
+              "toolUpdates": {"$ref": "#/$defs/strings"},
+              "toolFreeform": {"$ref": "#/$defs/strings"},
+              "reasoningField": {"enum": ["reasoning", "reasoning_content", "reasoning_text", "reasoning_details"]},
+              "maxTokensField": {"enum": ["max_tokens", "max_completion_tokens"]}
+            }
+          }
+        },
+        "cache": {
+          "type": "array", "maxItems": 2,
+          "items": {
+            "type": "object", "required": ["kind"], "additionalProperties": false,
+            "properties": {
+              "kind": {"enum": ["implicit", "explicit"]},
+              "minTokens": {"type": "integer", "minimum": 0},
+              "maxBreakpoints": {"type": "integer", "minimum": 1},
+              "ttl": {"$ref": "#/$defs/strings"},
+              "targets": {"$ref": "#/$defs/strings"}
+            }
+          }
+        },
+        "supportedEndpoints": {"$ref": "#/$defs/strings"},
+        "supportedParameters": {"$ref": "#/$defs/strings"},
+        "inputFormats": {"$ref": "#/$defs/strings"},
+        "outputFormats": {"$ref": "#/$defs/strings"},
+        "promptCacheMinTokens": {"type": "integer", "minimum": 0},
+        "promptCacheKey": {"type": "boolean"},
+        "webSearch": {"type": "boolean"},
+        "computerUse": {"type": "boolean"},
+        "toolSearch": {"type": "boolean"},
+        "pdfInput": {"type": "boolean"},
+        "audioInput": {"type": "boolean"},
+        "videoInput": {"type": "boolean"},
+        "nativeStructuredOutput": {"type": "boolean"},
+        "responseFormat": {"type": "boolean"},
+        "topP": {"type": "boolean"},
+        "topK": {"type": "boolean"},
+        "batch": {"type": "boolean"},
+        "store": {"type": "boolean"},
+        "streamUsage": {"type": "boolean"}
+      }
+    },
+    "fieldOrigin": {
+      "type": "object",
+      "required": ["source", "revision"],
+      "properties": {
+        "source": {"type": "string", "minLength": 1},
+        "revision": {"type": ["string", "null"]},
+        "provider": {"type": "string"},
+        "sourceModelId": {"type": "string"}
+      }
+    }
+  }
+}

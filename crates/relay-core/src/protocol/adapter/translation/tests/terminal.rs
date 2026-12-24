@@ -2,6 +2,93 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn text_and_tools_projection_keeps_early_text_and_dense_stream_indices() {
+    for client in [
+        WireApi::Responses,
+        WireApi::Messages,
+        WireApi::GeminiInteractions,
+        WireApi::Gemini,
+    ] {
+        let mut body = input(client);
+        body["tools"] = tool_history(client)["tools"].clone();
+        let mut prepared = prepare(client, WireApi::ChatCompletions, &body, true);
+        let crate::PreparedAdapterRequest::Translated { request } = &mut prepared else {
+            unreachable!()
+        };
+        request.restrict_to_text_and_tools();
+        let mut bridge = prepared.into_stream_bridge().unwrap();
+        for delta in [
+            json!({"role":"assistant","reasoning_content":"private-"}),
+            json!({"reasoning_content":"thought","content":"visible"}),
+        ] {
+            let event = json!({"id":"chat_test","choices":[{"index":0,"delta":delta}]});
+            bridge.push(format!("data: {event}\n\n").as_bytes());
+        }
+        let mut frames: Vec<_> = std::iter::from_fn(|| bridge.pop_output()).collect();
+        assert!(
+            String::from_utf8(frames.concat())
+                .unwrap()
+                .contains("visible")
+        );
+        assert!(bridge.completed().is_none());
+        let call = json!({"index":0,"type":"function","id":"call_first",
+            "function":{"name":"lookup","arguments":"{\"value\":1}"}});
+        for event in [
+            json!({"id":"chat_test","choices":[{"index":0,"delta":{"tool_calls":[call]}}]}),
+            json!({"id":"chat_test","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"id":"chat_test","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2}}),
+        ] {
+            bridge.push(format!("data: {event}\n\n").as_bytes());
+        }
+        bridge.push(b"data: [DONE]\n\n");
+        frames.extend(std::iter::from_fn(|| bridge.pop_output()));
+        let wire = String::from_utf8(frames.concat()).unwrap();
+        assert!(!wire.contains("private-") && !wire.contains("thought"));
+        let completed = bridge.completed().unwrap();
+        assert!(
+            serde_json::to_string(&completed.continuation)
+                .unwrap()
+                .contains("private-thought")
+        );
+        if client == WireApi::Responses {
+            let output = completed.response_body["output"].as_array().unwrap();
+            assert_eq!(output.len(), 2);
+            let mut added = Vec::new();
+            for line in wire.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                let event: Value = serde_json::from_str(line).unwrap();
+                if let Some(i) = event["output_index"].as_u64() {
+                    let item = &output[i as usize];
+                    let id = event.get("item_id").unwrap_or(&event["item"]["id"]);
+                    assert_eq!(id, &item["id"]);
+                    if event["type"] == "response.output_item.added" {
+                        added.push(i);
+                    }
+                }
+            }
+            assert_eq!(added, [0, 1]);
+        }
+    }
+}
+
+#[test]
+fn text_and_tools_projection_rejects_reasoning_only_success() {
+    let mut prepared = prepare(
+        WireApi::Responses,
+        WireApi::ChatCompletions,
+        &input(WireApi::Responses),
+        false,
+    );
+    let crate::PreparedAdapterRequest::Translated { request } = &mut prepared else {
+        unreachable!()
+    };
+    request.restrict_to_text_and_tools();
+    let mut answer = output(WireApi::ChatCompletions);
+    answer["choices"][0]["message"] =
+        json!({"role":"assistant","content":null,"reasoning_content":"private"});
+    assert!(prepared.translate_response(&answer).is_err());
+}
+
+#[test]
 fn messages_tool_block_stays_open_until_the_responses_terminal_validates() {
     for valid_terminal in [false, true] {
         let mut bridge =
@@ -86,6 +173,64 @@ fn oversized_sse_events_terminate_each_upstream_protocol_without_false_completio
         bridge.finish();
         assert!(bridge.pop_output().is_none());
         assert!(bridge.completed().is_none());
+    }
+
+    let mut bridge = prepare(
+        WireApi::Messages,
+        WireApi::Responses,
+        &input(WireApi::Messages),
+        true,
+    )
+    .into_stream_bridge()
+    .unwrap();
+    let mut event = json!({"type":"response.completed","response":output(WireApi::Responses)});
+    event["extension"] = Value::String(String::from_utf8(oversized).unwrap());
+    bridge.push_responses_event(event);
+    assert!(bridge.is_terminal());
+    assert!(bridge.completed().is_none());
+    let failure = bridge.pop_output().unwrap();
+    assert!(
+        std::str::from_utf8(&failure)
+            .unwrap()
+            .contains("stream.event_size")
+    );
+    assert!(bridge.pop_output().is_none());
+}
+
+#[test]
+fn synthetic_responses_events_keep_wire_json_parser_boundaries() {
+    let number_marker = Value::Object(serde_json::Map::from_iter([(
+        "$serde_json::private::Number".into(),
+        json!("not a number"),
+    )]));
+    let nested = |depth| (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    for (extension, valid) in [
+        (nested(126), true),
+        (nested(127), false),
+        (number_marker, false),
+    ] {
+        let event = json!({
+            "type":"response.completed",
+            "response":output(WireApi::Responses),
+            "extension":extension
+        });
+        let adapter = prepare(
+            WireApi::Messages,
+            WireApi::Responses,
+            &input(WireApi::Messages),
+            true,
+        );
+        let mut wire = adapter.clone().into_stream_bridge().unwrap();
+        let mut parsed = adapter.into_stream_bridge().unwrap();
+        wire.push(format!("event: response.completed\ndata: {event}\n\n").as_bytes());
+        parsed.push_responses_event(event);
+        assert!(wire.is_terminal() && parsed.is_terminal());
+        assert_eq!(wire.completed().is_some(), valid);
+        assert_eq!(parsed.completed().is_some(), valid);
+        assert_eq!(
+            std::iter::from_fn(|| wire.pop_output()).collect::<Vec<_>>(),
+            std::iter::from_fn(|| parsed.pop_output()).collect::<Vec<_>>()
+        );
     }
 }
 
@@ -222,7 +367,11 @@ fn responses_stream_failures_name_the_stage_without_echoing_provider_content() {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(error["error"]["param"], parameter);
+        assert_eq!(error["error"]["type"], "api_error");
+        assert_eq!(
+            error["error"]["details"]["error_code"],
+            "adapter_upstream_stream_invalid"
+        );
         assert!(
             error["error"]["message"]
                 .as_str()
@@ -286,10 +435,7 @@ fn messages_server_tool_pause_is_not_reported_as_token_exhaustion() {
                 .collect(),
         )
         .unwrap();
-        assert!(
-            wire.contains("\"param\":\"stop_reason\""),
-            "{client:?}: {wire}"
-        );
+        assert_adapter_stream_failure(client, &wire, "stop_reason");
         assert!(!wire.contains("max_output_tokens"));
         assert!(!wire.contains("MAX_TOKENS"));
     }
@@ -510,19 +656,16 @@ fn converted_tool_calls_must_agree_with_the_terminal_reason_in_json_and_sse() {
                         .collect(),
                 )
                 .unwrap();
-                assert!(
-                    wire.contains("\"param\":\"finish_reason\""),
-                    "{client:?} -> {upstream:?}: {wire}"
-                );
+                assert_adapter_stream_failure(client, &wire, "finish_reason");
             }
         }
     }
 }
 
 #[test]
-fn incomplete_stream_never_produces_a_successful_completion() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+fn protocol_matrix_incomplete_stream_never_produces_a_successful_completion() {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             if client == upstream {
                 continue;
             }
@@ -533,6 +676,14 @@ fn incomplete_stream_never_produces_a_successful_completion() {
             bridge.finish();
             assert!(bridge.is_terminal());
             assert!(bridge.completed().is_none());
+            let wire = std::iter::from_fn(|| bridge.pop_output())
+                .flatten()
+                .collect();
+            assert_adapter_stream_failure(
+                client,
+                &String::from_utf8(wire).unwrap(),
+                "stream.terminal",
+            );
         }
     }
 }
@@ -666,7 +817,7 @@ fn gemini_prompt_block_without_candidates_keeps_filtered_terminal_in_json_and_st
             WireApi::Messages,
         ] {
             let request = input(client);
-            let expected_input = (client != WireApi::Responses).then_some(3);
+            let expected_input = (client == WireApi::Messages).then_some(3);
             let completed = prepare(client, WireApi::Gemini, &request, false)
                 .translate_response_bytes(&serde_json::to_vec(&blocked).unwrap())
                 .unwrap()
@@ -680,8 +831,7 @@ fn gemini_prompt_block_without_candidates_keeps_filtered_terminal_in_json_and_st
             assert!(decoded.blocks.iter().all(
                 |block| matches!(block, Block::Text(text) | Block::Refusal(text) if text.is_empty())
             ));
-            // A Responses client gets complete usage or null; a prompt-only
-            // count is incomplete, so it stays unknown rather than invented.
+            // An OpenAI usage object requires all three counters.
             assert_eq!(decoded.usage.input, expected_input, "{client:?}");
 
             let mut bridge = prepare(client, WireApi::Gemini, &request, true)
@@ -997,15 +1147,8 @@ fn responses_terminal_diagnostics_distinguish_mismatches_without_echoing_content
                 .collect(),
         )
         .unwrap();
-        let error = wire
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .map(|data| serde_json::from_str::<Value>(data).unwrap())
-            .find(|event| event["type"] == "error")
-            .unwrap();
-        assert_eq!(error["error"]["param"], parameter);
+        assert_adapter_stream_failure(WireApi::Messages, &wire, parameter);
         assert!(!wire.contains("synthetic-private"));
-        assert!(!wire.contains("event: message_stop"));
     }
 }
 

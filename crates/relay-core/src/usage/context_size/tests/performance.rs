@@ -10,7 +10,7 @@ fn measured(items: &[Value], detailed: bool) -> u64 {
             .sum()
     } else {
         // Prior per-item byte accounting, without the new classification.
-        items.iter().map(crate::tool_policy::serialized_bytes).sum()
+        items.iter().map(crate::json_size::serialized_bytes).sum()
     }
 }
 

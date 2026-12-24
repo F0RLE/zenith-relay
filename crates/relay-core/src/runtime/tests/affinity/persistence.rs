@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+mod stream;
+
 fn prompt_runtime(store: Arc<dyn ResponseAffinityStore>) -> Arc<GatewayRuntime> {
     Arc::new(
         GatewayRuntime::from_pool(
@@ -103,6 +105,145 @@ fn blocking_store(
 }
 
 #[test]
+fn turn_batch_orders_invalidation_without_holding_scheduler_or_route_locks() {
+    let mut runtime = prompt_runtime(Arc::new(RecordedResponseAffinityStore::default()));
+    let key = runtime.response_affinity_key(Some("synthetic")).unwrap();
+    let (store, entered, release) = blocking_store(&key, BlockedOperation::Upsert);
+    Arc::get_mut(&mut runtime).unwrap().response_affinity_store = Some(store.clone());
+    let route = runtime
+        .executor_route(
+            "source-a",
+            "gpt-test",
+            &Default::default(),
+            &[WireApi::Responses],
+            false,
+        )
+        .unwrap();
+    let writer = runtime.clone();
+    let write = std::thread::spawn(move || {
+        writer.bind_turn_affinity(
+            "key-1",
+            ["call", "call", " call "],
+            Some("synthetic"),
+            &route,
+            100,
+            None,
+        );
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(runtime.scheduler.try_lock().is_ok());
+    assert!(runtime.continuation_state.routes.try_lock().is_ok());
+    let invalidator = runtime.clone();
+    let (started, ready) = mpsc::channel();
+    let (ended, done) = mpsc::channel();
+    let invalidation = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        let removed = invalidator.invalidate_response_affinity(Some(&key));
+        ended.send(removed).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(done.recv_timeout(Duration::from_millis(100)).is_err());
+    release.send(()).unwrap();
+    write.join().unwrap();
+    invalidation.join().unwrap();
+    assert!(done.recv().unwrap());
+    let bindings = crate::poison::mutex(&store.bindings);
+    let call = runtime.tool_call_affinity_key("key-1", "call").unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.contains_key(&call) && bindings.contains_key(&format!("route:{call}")));
+}
+
+#[test]
+fn shared_admission_skips_paired_result_reads_but_rechecks_unpaired_ownership() {
+    let store = Arc::new(RecordedResponseAffinityStore::default());
+    let runtime = prompt_runtime(store.clone());
+    let [a, b] = ["source-a", "source-b"].map(|id| {
+        runtime
+            .executor_route(
+                id,
+                "gpt-test",
+                &Default::default(),
+                &[WireApi::Responses],
+                false,
+            )
+            .unwrap()
+    });
+    let request = serde_json::json!({"input":[
+        {"type":"function_call","call_id":"paired","name":"read","arguments":"{}"},
+        {"type":"function_call_output","call_id":"paired","output":"synthetic"},
+        {"type":"function_call_output","call_id":"orphan","output":"synthetic"}
+    ]});
+    let mut validate = runtime.continuation_validator("key-1", &request, 105);
+    assert!(validate(&a).is_ok());
+    let tool_reads = || {
+        crate::poison::mutex(&store.found)
+            .iter()
+            .filter(|key| key.starts_with("route:tool:"))
+            .count()
+    };
+    assert_eq!(tool_reads(), 1);
+    runtime.bind_tool_call_route_affinity("key-1", "orphan", &a, 100);
+    assert!(validate(&b).is_err());
+    assert!(validate(&a).is_ok());
+    assert_eq!(tool_reads(), 1);
+}
+
+#[test]
+#[ignore = "local comparison of independent and request-scoped history validation"]
+fn measure_route_history_reuse() {
+    use serde_json::json;
+    let runtime = prompt_runtime(Arc::new(RecordedResponseAffinityStore::default()));
+    let routes = ["source-a", "source-b"].map(|id| {
+        runtime
+            .executor_route(
+                id,
+                "gpt-test",
+                &Default::default(),
+                &[WireApi::Responses],
+                false,
+            )
+            .unwrap()
+    });
+    let mut items = vec![json!({"role":"user","content":"synthetic"})];
+    for index in 0..128 {
+        let id = format!("call_{index}");
+        items.push(json!({"type":"function_call","call_id":id,"name":"read","arguments":"{}"}));
+        items.push(json!({"type":"function_call_output","call_id":id,"output":"x".repeat(8192)}));
+    }
+    let request = json!({"input":items,"model":"gpt-test"});
+    assert!(
+        crate::protocol::portable_history_key(WireApi::Responses, &request, "gpt-test")
+            .unwrap()
+            .is_some()
+    );
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..16 {
+        for mode in [round % 2, 1 - round % 2] {
+            let start = std::time::Instant::now();
+            if mode == 0 {
+                for route in &routes {
+                    runtime
+                        .validate_continuation_route(route, "key-1", &request, 100)
+                        .unwrap();
+                }
+            } else {
+                let mut check = runtime.continuation_validator("key-1", &request, 100);
+                for route in &routes {
+                    check(route).unwrap();
+                }
+            }
+            if round > 0 {
+                samples[mode].push(start.elapsed());
+            }
+        }
+    }
+    for (label, mut times) in ["independent", "shared"].into_iter().zip(samples) {
+        times.sort_unstable();
+        eprintln!("{label}: two routes, 128 pairs, median {:?}", times[7]);
+    }
+}
+
+#[test]
 fn prompt_affinity_orders_durable_mutations_without_holding_the_scheduler() {
     let key = "cache:ordered-persistence";
     let (store, entered, release) = blocking_store(key, BlockedOperation::Upsert);
@@ -194,11 +335,16 @@ fn prompt_affinity_orders_durable_mutations_without_holding_the_scheduler() {
 }
 
 #[test]
-fn prompt_affinity_orders_lazy_restoration_before_a_successful_rebalance() {
+fn prompt_affinity_orders_lazy_restoration_before_quota_based_owner_updates() {
+    assert_ordered_affinity_completion(1_000, "source-b", 200);
+    assert_ordered_affinity_completion(6_000, "source-a", 100);
+}
+
+fn assert_ordered_affinity_completion(owner_quota: u64, expected_owner: &str, bound_at_ms: u64) {
     let key = "cache:ordered-restore";
     let (store, entered, release) = blocking_store(key, BlockedOperation::Find);
     let runtime = prompt_runtime(store.clone());
-    for (candidate, quota) in [("source-a", 6_000), ("source-b", 9_000)] {
+    for (candidate, quota) in [("source-a", owner_quota), ("source-b", 9_000)] {
         assert!(runtime.update_candidate_availability_at(
             candidate,
             true,
@@ -282,15 +428,44 @@ fn prompt_affinity_orders_lazy_restoration_before_a_successful_rebalance() {
     );
     assert_eq!(
         runtime.lock_scheduler().prompt_affinity_snapshot(key, 200),
-        Some(("source-b".to_owned(), 200 + crate::PROMPT_AFFINITY_TTL_MS))
+        Some((
+            expected_owner.to_owned(),
+            bound_at_ms + crate::PROMPT_AFFINITY_TTL_MS
+        ))
     );
     assert_eq!(
         crate::poison::mutex(&store.bindings)
             .get(key)
             .unwrap()
             .candidate_id,
-        "source-b"
+        expected_owner
     );
+}
+
+#[test]
+fn prompt_affinity_restore_accepts_only_current_candidate_ids() {
+    for candidate_id in [
+        "source-a",
+        "source-a::responses_to_chat_completions",
+        "removed-source",
+    ] {
+        let store = Arc::new(RecordedResponseAffinityStore::default());
+        let runtime = prompt_runtime(store.clone());
+        let key = "cache:current-candidate";
+        *crate::poison::mutex(&store.restored_binding) = Some(ResponseAffinityBinding {
+            key: key.to_owned(),
+            candidate_id: candidate_id.to_owned(),
+            expires_at_ms: 100 + crate::PROMPT_AFFINITY_TTL_MS,
+        });
+        runtime.restore_prompt_affinity_from_store(key, 100);
+        let restored = runtime.lock_scheduler().prompt_affinity_snapshot(key, 100);
+        assert_eq!(
+            restored,
+            (candidate_id == "source-a")
+                .then(|| ("source-a".to_owned(), 100 + crate::PROMPT_AFFINITY_TTL_MS)),
+        );
+        assert!(crate::poison::mutex(&store.upserts).is_empty());
+    }
 }
 
 #[test]

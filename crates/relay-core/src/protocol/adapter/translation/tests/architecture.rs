@@ -18,9 +18,9 @@ fn try_prepare(upstream: WireApi, request: &Value) -> AdapterResult<PreparedAdap
 }
 
 #[test]
-fn exactly_four_native_and_twelve_shared_execution_paths() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+fn exactly_five_native_and_twenty_shared_execution_paths() {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             let prepared = prepare(client, upstream, &input(client), false);
             assert_eq!(
                 matches!(prepared, PreparedAdapterRequest::Native { .. }),
@@ -340,7 +340,11 @@ fn structured_output_keeps_envelope_and_schema_descriptions() {
 pub(super) fn tool_reply(protocol: WireApi) -> Value {
     let calls = (0..2).map(|index| json!({"type":"function_call","id":format!("fc_{index}"),"call_id":format!("call_new_{index}"),"name":"lookup","arguments":format!("{{\"value\":{index}}}")})).collect::<Vec<_>>();
     match protocol {
-        WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
+        WireApi::GeminiInteractions => {
+            json!({"id":"interaction_tools","status":"requires_action","steps":(0..2)
+            .map(|index|json!({"type":"function_call","id":format!("call_new_{index}"),"name":"lookup","arguments":{"value":index}}))
+            .collect::<Vec<_>>(),"usage":{"total_input_tokens":11,"total_output_tokens":7}})
+        }
         WireApi::Responses => {
             json!({"id":"resp_tools","status":"completed","output":calls,"usage":{"input_tokens":11,"output_tokens":7}})
         }
@@ -373,7 +377,7 @@ pub(super) fn append_tool_results(
         .iter()
         .filter_map(|block| {
             if let Block::ToolCall { id, name, .. } = block {
-                Some((id, name))
+                Some((id, name, format!("result:{id}")))
             } else {
                 None
             }
@@ -384,7 +388,24 @@ pub(super) fn append_tool_results(
     }
     if client == WireApi::Responses {
         request["previous_response_id"] = completed.response_id.clone().into();
-        request["input"] = calls.iter().map(|(id, _)|json!({"type":"function_call_output","call_id":id,"output":"synthetic result"})).collect::<Vec<_>>().into();
+        request["input"] = calls
+            .iter()
+            .map(|(id, _, result)| json!({"type":"function_call_output","call_id":id,"output":result}))
+            .collect::<Vec<_>>()
+            .into();
+        return request;
+    }
+    if client == WireApi::GeminiInteractions {
+        request["previous_interaction_id"] = completed.response_id.clone().into();
+        request["input"] = calls
+            .iter()
+            .map(|(id, name, result)| {
+                json!({
+                    "type":"function_result","call_id":id,"name":name,"result":result
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
         return request;
     }
     let key = if client == WireApi::Gemini {
@@ -401,22 +422,32 @@ pub(super) fn append_tool_results(
     });
     if client == WireApi::ChatCompletions {
         messages.extend(
-            calls.iter().map(
-                |(id, _)| json!({"role":"tool","tool_call_id":id,"content":"synthetic result"}),
-            ),
+            calls
+                .iter()
+                .map(|(id, _, result)| json!({"role":"tool","tool_call_id":id,"content":result})),
         );
     } else if client == WireApi::Messages {
-        messages.push(json!({"role":"user","content":calls.iter().map(|(id, _)|json!({"type":"tool_result","tool_use_id":id,"content":"synthetic result"})).collect::<Vec<_>>()}));
+        let content = calls
+            .iter()
+            .map(|(id, _, result)| json!({"type":"tool_result","tool_use_id":id,"content":result}))
+            .collect::<Vec<_>>();
+        messages.push(json!({"role":"user","content":content}));
     } else {
-        messages.push(json!({"role":"user","parts":calls.iter().map(|(id, name)|json!({"functionResponse":{"id":id,"name":name,"response":{"output":"synthetic result"}}})).collect::<Vec<_>>()}));
+        let parts = calls
+            .iter()
+            .map(|(id, name, result)| {
+                json!({"functionResponse":{"id":id,"name":name,"response":{"output":result}}})
+            })
+            .collect::<Vec<_>>();
+        messages.push(json!({"role":"user","parts":parts}));
     }
     request
 }
 
 #[test]
 fn every_conversion_completes_real_tool_result_cycles_for_json_and_fragmented_sse() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             if client == upstream {
                 continue;
             }

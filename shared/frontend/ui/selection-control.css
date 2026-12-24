@@ -1,0 +1,79 @@
+.relay-selection-control {
+  --selection-control-size: 40px;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: var(--selection-control-size);
+  height: var(--selection-control-size);
+  flex: 0 0 var(--selection-control-size);
+  cursor: pointer;
+}
+
+/* In a row the enclosing label supplies the full hit area. */
+span.relay-selection-control { --selection-control-size: 32px; }
+span.relay-selection-control .relay-selection-mark path { stroke-width: 2; }
+span.relay-selection-control .relay-selection-mark rect {
+  stroke: color-mix(in srgb, currentColor 66%, transparent);
+  stroke-width: 1.4;
+  rx: 3px;
+  transform: scale(1.15);
+  transform-origin: center;
+}
+
+.relay-selection-control > input[type="checkbox"] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.relay-selection-mark {
+  display: grid;
+  place-items: center;
+  width: min(32px, var(--selection-control-size));
+  height: min(32px, var(--selection-control-size));
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--relay-secondary);
+  pointer-events: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.relay-selection-mark svg { width: 18px; height: 18px; }
+.relay-selection-control:is([data-state="checked"], [data-state="mixed"]) .relay-selection-mark { background: var(--relay-accent-soft); color: var(--relay-accent); }
+.relay-selection-control > input:focus-visible + .relay-selection-mark { outline: 0; border-color: var(--relay-accent); }
+.relay-selection-control:has(input:disabled) { cursor: not-allowed; opacity: .5; }
+
+@media (hover: hover) and (pointer: fine) {
+  .relay-selection-control[data-state="unchecked"]:not(:has(input:disabled)):hover .relay-selection-mark {
+    background: var(--relay-subtle);
+    color: var(--relay-text);
+  }
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .relay-selection-control { --selection-control-size: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .relay-selection-mark { transition: none; }
+}
+
+@media (forced-colors: active) {
+  .relay-selection-mark { color: CanvasText; }
+  span.relay-selection-control .relay-selection-mark rect { stroke: currentColor; }
+  .relay-selection-control:is([data-state="checked"], [data-state="mixed"]) .relay-selection-mark {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+  .relay-selection-control > input:focus-visible + .relay-selection-mark { outline: 1px solid Highlight; outline-offset: 2px; }
+}

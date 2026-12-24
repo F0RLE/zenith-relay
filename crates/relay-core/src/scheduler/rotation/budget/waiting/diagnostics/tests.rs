@@ -63,6 +63,16 @@ async fn zero_wait_and_queue_rejection_are_not_missing_measurements() {
 
     let rejected = SharedRequestBudget::for_incoming_request(3);
     rejected.stop_admission(AdmissionStopReason::QueueFull);
+    let handoff = rejected.clone();
+    handoff.configure_retry_window(30_000, true);
+    handoff.stop_admission(AdmissionStopReason::WaitExpired);
+    assert_eq!(
+        handoff.admission_stop_reason(),
+        Some(AdmissionStopReason::QueueFull)
+    );
+    assert!(!handoff.begin_queue_wait(RequestWaitKind::Capacity));
+    assert!(handoff.start_dispatch().is_none());
+    assert!(handoff.start_wire_attempt().is_none());
     assert_eq!(
         serde_json::to_value(rejected.wait_diagnostics()).unwrap(),
         serde_json::json!({"totalMs": 0, "stopReason": "queue_full"})

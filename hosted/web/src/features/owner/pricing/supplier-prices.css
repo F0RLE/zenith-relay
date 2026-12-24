@@ -1,0 +1,170 @@
+.source-sheet .source-sheet-panel { grid-template-columns: minmax(0, 1fr); }
+.source-sheet .source-probe-form { min-inline-size: 0; justify-items: stretch; gap: 12px; }
+.source-sheet .source-probe-form fieldset { margin: 0; padding: 0; border: 0; min-width: 0; display: flex; flex-wrap: wrap; gap: 12px; }
+.source-sheet .source-probe-form fieldset label { flex: 1 1 120px; }
+.source-sheet .source-probe-form select { color: inherit; background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px; padding: 8px; }
+
+.supplier-prices-toolbar, .supplier-price-heading, .supplier-price-band > header,
+.source-markup-editor .catalog-actions, .supplier-percent {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.supplier-prices-toolbar { min-height: 36px; font-size: 14px; }
+.supplier-prices-toolbar > strong, .source-markup-editor .supplier-percent { font-weight: 550; }
+.supplier-prices-toolbar > span { color: var(--secondary); font-size: 12px; }
+.source-markup-editor { min-width: 0; }
+.source-markup-editor .catalog-actions { justify-content: start; }
+.source-markup-editor .supplier-percent { flex-wrap: nowrap; }
+.source-markup-editor .supplier-percent > span:first-child { text-wrap: balance; }
+.source-markup-editor small { display: block; margin-top: 6px; color: var(--error); }
+.source-sheet .owner-source-price-groups .owner-member-model-group { border-radius: 12px; }
+.owner-source-price-groups .relay-model-group-head { border-bottom: 1px solid var(--border); }
+.owner-source-price-groups .relay-model-group-disclosure { padding-inline: 16px; }
+.owner-source-price-groups .relay-model-group-disclosure > strong { font-size: 13px; font-weight: 550; }
+.owner-source-price-groups .owner-source-price-row:is(:focus-within,:hover) { background: var(--surface); }
+.supplier-price-form, .supplier-price-form fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-inline-size: 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.supplier-price-form fieldset > button { justify-self: end; }
+.supplier-price-form .supplier-percent { color: var(--secondary); font-size: 13px; gap: 8px; }
+.supplier-price-heading .source-sheet-meta { border: 0; padding: 0; min-inline-size: 0; gap: 4px 10px; }
+.supplier-price-heading .source-sheet-meta strong { font-size: 15px; font-weight: 600; }
+.supplier-price-heading .source-sheet-meta span { font-size: 12px; color: var(--secondary); }
+.supplier-rate-fields {
+  display: grid;
+  grid-template-columns: 124px;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  grid-auto-flow: column;
+  align-items: center;
+  gap: 8px 12px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.supplier-rate-fields[data-compare] { grid-template-rows: auto auto auto; }
+.supplier-rate-side, .supplier-rate-base { grid-column: 1; }
+.supplier-rate-base { grid-row: 2; }
+.supplier-rate-side {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  grid-row: -2;
+  color: var(--text);
+  font-weight: 550;
+}
+.supplier-rate-side > span { display: inline-flex; color: var(--secondary); cursor: help; }
+.supplier-rate-side svg { width: 16px; height: 16px; }
+.supplier-rate-cell {
+  display: grid;
+  grid-row: 1 / -1;
+  grid-template-rows: subgrid;
+  align-self: stretch;
+  align-items: center;
+  min-width: 0;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+.supplier-rate-cell > span { font-size: 12px; text-wrap: balance; }
+.supplier-rate-cell > :is(span,bdi) { padding-inline-end: 10px; }
+.supplier-rate-cell bdi { font-size: 14px; }
+.supplier-rate-cell input {
+  min-width: 0;
+  width: 100%;
+  min-height: 36px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 6px 9px;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  text-align: end;
+  caret-color: var(--accent);
+}
+.supplier-rate-cell input::placeholder { opacity: 1; color: var(--secondary); font-weight: 450; }
+.supplier-rate-cell input:enabled:hover { border-color: var(--accent); }
+.supplier-rate-cell input[aria-invalid="true"] { color: var(--error); border-color: var(--error); }
+.supplier-price-form .price-threshold { padding-top: 12px; border-top: 1px solid var(--border); }
+.supplier-price-form .price-threshold .relay-button { min-height: var(--price-control); }
+.supplier-price-details { min-inline-size: 0; border-top: 1px solid var(--border); }
+.supplier-price-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-block-size: 40px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+.supplier-price-details > summary::-webkit-details-marker { display: none; }
+.supplier-price-details > summary svg { inline-size: 16px; block-size: 16px; flex: none; }
+.supplier-price-details[open] > summary svg { transform: rotate(180deg); }
+.supplier-price-details > summary:hover { color: var(--accent); }
+.supplier-price-details > :not(summary) + :not(summary) { margin-block-start: 12px; }
+.supplier-price-band { display: grid; gap: 10px; }
+.supplier-price-form .supplier-price-details:not([open]):last-child { margin-bottom: -8px; }
+.supplier-price-form .supplier-price-details > small { display: block; color: var(--secondary); }
+.supplier-over-cost, .price-quote-card .supplier-over-cost, .supplier-price-form .catalog-price-hint { color: var(--error); }
+.supplier-quote {
+  inline-size: calc(100% - 2 * var(--quote-inset));
+  margin: 0 var(--quote-inset) 12px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.price-quote-card .supplier-quote :is(th, td) {
+  padding: 5px 0 5px 4px;
+  line-height: 20px;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 450;
+  text-align: end;
+}
+.price-quote-card .supplier-quote thead th { height: var(--quote-tools); padding-block: 4px 0; font-size: 12px; }
+.price-quote-card .supplier-quote :is(th, td):first-child { padding-inline-start: 0; text-align: start; width: 40%; }
+.price-quote-card .supplier-quote tbody td { font-size: 14px; }
+.price-quote-card .supplier-quote tbody td:last-child { font-weight: 550; color: var(--text); }
+.price-quote-card .supplier-quote tbody tr:nth-child(2) > * { padding-bottom: 10px; }
+.price-quote-card .supplier-quote tbody tr:nth-child(3) > * { border-block-start: 1px solid var(--price-line); padding-block-start: 10px; }
+.supplier-price-details > summary:focus-visible, .supplier-rate-cell input:focus-visible, .supplier-rate-side span:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+@container (max-width: 480px) {
+  .supplier-rate-fields, .supplier-rate-fields[data-compare] {
+    grid-auto-flow: row;
+    grid-template-columns: minmax(0, 1fr) minmax(80px, 1fr);
+    grid-template-rows: auto;
+    gap: 8px;
+  }
+  .supplier-rate-fields[data-compare] { grid-template-columns: minmax(0, 1.2fr) minmax(80px, 1fr) minmax(78px, 1fr); }
+  .supplier-rate-base, .supplier-rate-side { grid-row: 1; text-align: end; font-size: 12px; overflow-wrap: anywhere; }
+  .supplier-rate-base { grid-column: 2; }
+  .supplier-rate-side { grid-column: -2; justify-content: end; }
+  .supplier-rate-cell { grid-row: auto; grid-column: 1 / -1; grid-template-rows: auto; grid-template-columns: subgrid; }
+  .supplier-rate-cell > span { text-align: start; padding: 0; }
+  .supplier-rate-cell > bdi { padding: 0; }
+  .supplier-price-heading .supplier-percent { inline-size: 100%; }
+  .supplier-price-form fieldset > button { justify-self: stretch; }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .supplier-price-details > summary { min-block-size: 44px; }
+  .supplier-rate-cell input { min-height: 44px; font-size: 16px; }
+  .owner-source-price-groups .owner-source-price-row { padding-inline: 12px; }
+  .source-markup-editor, .source-markup-editor .supplier-percent { width: 100%; }
+}

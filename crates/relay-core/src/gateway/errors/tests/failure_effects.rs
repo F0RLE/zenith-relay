@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn siwc_websocket_requirement_is_not_sent_without_account_penalty_or_replay() {
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let error = AuthorizedRequestError::WebsocketRequired {
+            status,
+            message: "Synthetic WebSocket requirement",
+        };
+        assert_eq!(
+            error.execution_certainty(),
+            crate::scheduler::rotation::ExecutionCertainty::NotSent
+        );
+        let failure = AttemptFailure::authorized_request(error);
+        assert_eq!(failure.status, status);
+        assert_eq!(failure.category, error_codes::SIWC_WEBSOCKET_REQUIRED);
+        assert!(!failure_category_requires_cooldown(failure.category));
+        assert!(!failure_category_affects_account_state(failure.category));
+        assert!(!retryable_failure(failure.status, failure.category, false));
+        assert_eq!(
+            crate::ErrorOrigin::Account.for_category(failure.category),
+            crate::ErrorOrigin::Relay
+        );
+    }
+}
+
+#[test]
 fn http3_send_start_timeout_is_terminal_without_account_penalty_or_replay() {
     let error = AuthorizedRequestError::SendStartTimeout;
     assert_eq!(
@@ -70,7 +98,7 @@ fn tpm_request_too_large_preserves_safe_rate_limit_failover() {
         event.error_category,
         Some(error_codes::UPSTREAM_RATE_LIMITED)
     );
-    assert!(!event.semantic_output);
+    assert!(!event.semantic_output());
 
     let payload = br#"{"error":{"code":"request_too_large","message":"Request too large"}}"#;
     let failure = AttemptFailure::status_with_body(StatusCode::PAYLOAD_TOO_LARGE, Some(payload));
@@ -113,7 +141,7 @@ fn frozen_upstream_session_never_cools_an_account_or_rotates_the_request() {
         event.error_category,
         Some(error_codes::UPSTREAM_CONTENT_POLICY)
     );
-    assert!(!event.semantic_output);
+    assert!(!event.semantic_output());
 }
 
 #[test]
@@ -138,22 +166,23 @@ fn quota_rate_and_validation_failures_keep_distinct_effects() {
         ("slow_down", "upstream_rate_limited", true),
         (
             "organization_spend_limit_exceeded",
-            "upstream_quota_exhausted",
+            error_codes::UPSTREAM_ORGANIZATION_SPEND_LIMIT,
             true,
         ),
         (
             "project_spend_limit_exceeded",
-            "upstream_quota_exhausted",
+            error_codes::UPSTREAM_PROJECT_SPEND_LIMIT,
             true,
         ),
         ("INVALID_ARGUMENT", "upstream_invalid_request", false),
         ("validation_error", "upstream_invalid_request", false),
     ] {
-        let classification = classify_upstream_error_value(
-            StatusCode::BAD_GATEWAY,
-            &json!({"error": {"code": code}}),
+        let payload = json!({"error": {"code": code}});
+        assert_eq!(
+            upstream_event_failure_category(Some("error"), &payload),
+            Some(category),
+            "{code}"
         );
-        assert_eq!(classification.category, category, "{code}");
         assert_eq!(
             failure_category_requires_cooldown(category),
             cooldown,
@@ -381,8 +410,13 @@ async fn exhausted_quota_survives_the_cooldown_response_shape() {
     let response = cooldown_error(
         now_ms().saturating_add(60_000),
         Some(&failure),
-        true,
+        CooldownReason::QuotaExhausted,
         crate::ErrorOrigin::Relay,
+        Some("relay-quota"),
+    );
+    assert_eq!(
+        response.headers()["x-zenith-relay-request-id"],
+        "relay-quota"
     );
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(response.headers().contains_key(RETRY_AFTER));
@@ -393,7 +427,28 @@ async fn exhausted_quota_survives_the_cooldown_response_shape() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value.pointer("/error/type").unwrap(), "insufficient_quota");
     assert_eq!(value.pointer("/error/code").unwrap(), "insufficient_quota");
+    assert_eq!(value["error"]["zenith_relay"]["request_id"], "relay-quota");
     assert!(value.pointer("/error/param").unwrap().is_null());
+}
+
+#[tokio::test]
+async fn a_local_payment_pause_does_not_turn_into_a_retryable_429() {
+    let response = cooldown_error(
+        now_ms().saturating_add(60_000),
+        None,
+        CooldownReason::InsufficientBalance,
+        crate::ErrorOrigin::Relay,
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(!response.headers().contains_key(RETRY_AFTER));
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "insufficient_balance");
+    assert_eq!(value["error"]["type"], "billing_error");
 }
 
 #[tokio::test]
@@ -405,8 +460,9 @@ async fn transient_cooldown_is_not_reported_as_rate_limit() {
     let response = cooldown_error(
         now_ms().saturating_add(60_000),
         Some(&failure),
-        false,
+        CooldownReason::Transient,
         crate::ErrorOrigin::Relay,
+        None,
     );
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[RETRY_AFTER], "60");
@@ -421,14 +477,40 @@ async fn transient_cooldown_is_not_reported_as_rate_limit() {
     );
 }
 
+#[test]
+fn mixed_pauses_require_an_explicit_account_quota_refusal() {
+    let mut quota = AttemptFailure::status_with_body(
+        StatusCode::TOO_MANY_REQUESTS,
+        Some(br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#),
+    );
+    let response = |failure: Option<&AttemptFailure>, origin| {
+        cooldown_error(
+            now_ms() + 60_000,
+            failure,
+            CooldownReason::Mandatory,
+            origin,
+            None,
+        )
+    };
+    use crate::ErrorOrigin::{Account, Relay};
+    assert_eq!(response(None, Account).status(), 503);
+    assert_eq!(response(Some(&quota), Relay).status(), 503);
+    let rejected = response(Some(&quota), Account);
+    assert_eq!(rejected.status(), 429);
+    assert!(rejected.headers().contains_key(RETRY_AFTER));
+    quota.cooldown_hint.siwc_usage_limit = false;
+    assert_eq!(response(Some(&quota), Account).status(), 503);
+}
+
 #[tokio::test]
 async fn mixed_cooldowns_are_not_reported_as_rate_limit() {
     let failure = AttemptFailure::status_with_body(StatusCode::TOO_MANY_REQUESTS, None);
     let response = cooldown_error(
         now_ms().saturating_add(60_000),
         Some(&failure),
-        false,
+        CooldownReason::Mandatory,
         crate::ErrorOrigin::Relay,
+        None,
     );
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 

@@ -1,0 +1,52 @@
+.hosted-app .request-dialog.local-account-proxy-dialog {
+  --proxy-inset: clamp(14px, 4vw, 20px);
+  width: min(492px, calc(100% - 16px));
+  overflow: hidden;
+}
+.hosted-app .local-account-proxy-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.hosted-app .local-account-proxy-dialog > .dialog-header { padding: 14px var(--proxy-inset); }
+.hosted-app .local-account-proxy-dialog .dialog-heading { min-width: 0; display: grid; gap: 4px; }
+.hosted-app .local-account-proxy-dialog .dialog-heading h2 { margin: 0; }
+.hosted-app .local-account-proxy-dialog .dialog-subtitle {
+  min-width: 0; margin: 0; color: var(--secondary); font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hosted-app .local-account-proxy-dialog > .dialog-body {
+  min-height: 0; display: block; padding: 14px var(--proxy-inset); overflow: auto; overscroll-behavior: contain;
+}
+.local-account-proxy-dialog form { display: grid; gap: 12px; min-width: 0; }
+.local-account-proxy-dialog .proxy-route-choices { display: grid; min-width: 0; margin: 0; padding: 0; border: 0; }
+.local-account-proxy-dialog .proxy-route-choice {
+  display: grid; grid-template-columns: 16px 16px minmax(0, 1fr); align-items: center;
+  min-height: 40px; padding: 6px 8px; gap: 10px; border-radius: 8px;
+}
+.local-account-proxy-dialog .proxy-route-choice:has(input:enabled) { cursor: pointer; }
+.local-account-proxy-dialog .proxy-route-choice:hover:has(input:enabled:not(:checked)) { background: var(--subtle); }
+.local-account-proxy-dialog .proxy-route-choice:has(input:checked) { background: var(--accent-soft); }
+.local-account-proxy-dialog .proxy-route-choice > input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.local-account-proxy-dialog .proxy-route-choice > svg { width: 16px; height: 16px; color: var(--secondary); }
+.local-account-proxy-dialog .proxy-route-choice:has(input:checked) > svg { color: var(--accent-hover); }
+.local-account-proxy-dialog .proxy-route-choice:has(input:disabled) { color: var(--secondary); }
+.local-account-proxy-dialog .proxy-route-choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.local-account-proxy-dialog .proxy-route-choice > span {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; min-width: 0; overflow-wrap: anywhere;
+}
+.local-account-proxy-dialog .proxy-route-choice strong { font-size: 13px; font-weight: 550; }
+.local-account-proxy-dialog .proxy-route-choice small { color: var(--secondary); font-size: 12px; }
+.local-account-proxy-field { display: block; min-width: 0; }
+.local-account-proxy-field :is(input, .option-trigger) { width: 100%; min-width: 0; min-height: 40px; }
+.local-account-proxy-field input {
+  padding: 8px 10px; border: 1px solid var(--control-border); border-radius: 8px;
+  background: var(--subtle); color: var(--text); font-size: inherit;
+}
+.local-account-proxy-field input::placeholder { color: var(--secondary); }
+.local-account-proxy-dialog .form-note { margin: 0; }
+.hosted-app .local-account-proxy-dialog > .dialog-footer {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px;
+  padding: 10px var(--proxy-inset); border-block-start: 1px solid var(--border);
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .local-account-proxy-dialog .proxy-route-choice,
+  .local-account-proxy-field :is(input, .option-trigger),
+  .local-account-proxy-dialog .dialog-footer .button { min-height: 44px; }
+}

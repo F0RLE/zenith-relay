@@ -1,0 +1,100 @@
+.hosted-app .overview-heading .worker-add { margin-inline-start: auto; gap: var(--space-2); }
+.worker-add svg { width: 16px; height: 16px; }
+.worker-card { align-self: start; }
+.worker-summary:has(.worker-open) { cursor: pointer; }
+.worker-card [data-relay-tooltip-press="hold"] { user-select: none; -webkit-touch-callout: none; }
+.hosted-app .worker-card .worker-open {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.worker-open > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.worker-open > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--muted);
+  transition: transform var(--motion-arrive) var(--ease-arrive);
+}
+.worker-open[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.hosted-app .worker-card:has(.worker-open:focus-visible),
+.hosted-app .worker-card .owner-member-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hosted-app .worker-card .worker-open:focus-visible { outline: none; }
+.worker-card :is(.owner-quota-meter, .owner-account-values > div):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.worker-card:not(:has(.worker-open[aria-expanded="true"])) .owner-account-values {
+  border-end-start-radius: var(--connection-card-corner);
+  border-end-end-radius: var(--connection-card-corner);
+}
+.hosted-app .worker-card .owner-account-quota {
+  min-block-size: 70px;
+  align-content: center;
+  padding: 12px 14px;
+}
+.worker-card .owner-quota-track { margin-block-start: var(--space-2); }
+.worker-details {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition: grid-template-rows var(--motion-arrive) var(--ease-arrive), visibility 0s var(--motion-arrive);
+}
+.worker-details[data-expanded="true"] { grid-template-rows: 1fr; visibility: visible; transition-delay: 0s; }
+.worker-details-clip { min-block-size: 0; overflow: hidden; }
+.worker-detail-body {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-1) 14px var(--space-3);
+  border-block-start: 1px solid var(--border);
+  color: var(--secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+.worker-limit, .worker-counters > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.worker-counters { display: grid; gap: var(--space-2); margin: 0; }
+.worker-counters:first-child { padding-block-start: var(--space-2); }
+.worker-counters dd { margin: 0; color: var(--text); text-align: end; font-weight: 550; }
+.worker-rate, .worker-rate > span { display: flex; align-items: center; gap: var(--space-1); }
+.worker-rate { flex-wrap: wrap; justify-content: end; }
+.worker-rate > span + span { margin-inline-start: var(--space-1); }
+.worker-rate svg { width: 14px; height: 14px; flex: none; color: var(--secondary); }
+.worker-limit .option-menu { margin-inline-end: -6px; }
+.relay-app.hosted-app .worker-limit .option-menu > .option-trigger {
+  padding-inline: 6px;
+  gap: var(--space-1);
+  min-inline-size: 52px;
+  font-weight: 550;
+  color: var(--accent);
+  border-color: transparent;
+}
+.relay-app.hosted-app .worker-limit .option-menu > .option-trigger[aria-expanded="true"] { color: var(--pine-ink); }
+.worker-limit .option-trigger[aria-busy="true"] { cursor: progress; opacity: .55; }
+.worker-detail-body .profile-error { margin: 0; color: var(--error); }
+.hosted-app .worker-card .owner-resource-meta > span { padding: 0; font-size: 11px; color: var(--secondary); }
+.hosted-app .worker-card[data-status="ready"] .owner-resource-meta > span { color: var(--accent); }
+.hosted-app .worker-card[data-status="error"] .owner-resource-meta > span { color: var(--error); }
+.hosted-app .worker-card[data-status="warning"] .owner-resource-meta > span { color: var(--warning); }
+.hosted-app .request-dialog.worker-editor { width: min(440px, calc(100% - 24px)); }
+.hosted-app .request-dialog.worker-editor .dialog-body,
+.worker-editor .owner-setup-form { width: 100%; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); justify-items: stretch; }
+.hosted-app .worker-editor .dialog-body p { margin: 0; color: var(--secondary); font-size: 13px; line-height: 1.5; }
+.hosted-app .worker-editor .dialog-body p.profile-error { color: var(--error); }
+@media (max-height: 840px) {
+  .hosted-app .worker-editor .dialog-header { min-height: 56px; padding-block: 6px; }
+  .hosted-app .request-dialog.worker-editor .dialog-body { padding-block: 12px; gap: 12px; }
+}
+@media (hover: hover) {
+  .worker-card:has(.worker-summary:hover .worker-open) { border-color: var(--control-border); }
+}

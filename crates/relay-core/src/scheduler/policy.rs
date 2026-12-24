@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod edits;
+pub use edits::{PoolRoutingEdit, RotationPreset};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolRoutingMode {
@@ -9,12 +12,49 @@ pub enum PoolRoutingMode {
     Smart,
     #[default]
     Automatic,
-    /// Legacy equal-cycling alias; priority failover must be explicit.
-    InOrder,
+    SubscriptionExpiry,
+    #[serde(alias = "in_order")]
     RoundRobin,
     /// Opt into saved request shares without changing equal-cycling imports.
     WeightedRoundRobin,
     Failover,
+}
+
+impl PoolRoutingMode {
+    /// Legacy policies must be upgraded before reaching either scheduler.
+    pub fn runtime_mode(self) -> Option<super::rotation::RotationMode> {
+        use super::rotation::RotationMode;
+        Some(match self {
+            Self::Automatic => RotationMode::Automatic,
+            Self::SubscriptionExpiry => RotationMode::SubscriptionExpiry,
+            Self::WeightedRoundRobin => RotationMode::WeightedRoundRobin,
+            Self::Failover => RotationMode::Failover,
+            Self::RoundRobin => RotationMode::RoundRobin,
+            Self::Smart => return None,
+        })
+    }
+
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Self::Automatic | Self::SubscriptionExpiry)
+    }
+}
+
+/// A supply boundary, not a ranking preference. The host decides whether
+/// automatic mixed pools rotate both kinds or prefer configured accounts.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolSupply {
+    #[default]
+    Mixed,
+    AccountsOnly,
+    ApiOnly,
+    QuotaFallback,
+}
+
+impl PoolSupply {
+    fn is_mixed(&self) -> bool {
+        *self == Self::Mixed
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -22,6 +62,50 @@ pub enum PoolRoutingMode {
 pub enum PoolMemberKind {
     Account,
     Source,
+}
+
+impl PoolMemberKind {
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Account => "account:",
+            Self::Source => "source:",
+        }
+    }
+
+    pub(crate) fn member_key(self, id: &str) -> String {
+        let prefix = self.key_prefix();
+        let mut key = String::with_capacity(prefix.len() + id.len());
+        key.push_str(prefix);
+        key.push_str(id);
+        key
+    }
+
+    pub(crate) fn member_id(self, key: &str) -> Option<&str> {
+        key.strip_prefix(self.key_prefix())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RotationMemberField {
+    Weight,
+    MaxConcurrency,
+    RequestsPerMinute,
+}
+
+impl RotationMemberField {
+    fn validate(self, value: u32) -> Result<(), &'static str> {
+        let valid = match self {
+            Self::Weight => (1..=100).contains(&value),
+            Self::MaxConcurrency => value <= 1024,
+            Self::RequestsPerMinute => value <= 1_000_000,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("pool member weight or limit is invalid")
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -32,6 +116,20 @@ pub struct PoolRoutingMember {
     pub weight: u32,
     /// Zero leaves capacity unrestricted by this policy.
     pub max_concurrency: u32,
+    /// A separate rolling limit on dispatches, not reservations or HTTP arrivals.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub requests_per_minute: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl PoolRoutingMember {
+    pub fn validate_limits(concurrency: u32, rpm: u32) -> Result<(), &'static str> {
+        RotationMemberField::MaxConcurrency.validate(concurrency)?;
+        RotationMemberField::RequestsPerMinute.validate(rpm)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -39,7 +137,18 @@ pub struct PoolRoutingMember {
 pub struct PoolRoutingPolicy {
     pub version: u8,
     pub mode: PoolRoutingMode,
+    #[serde(default, skip_serializing_if = "PoolSupply::is_mixed")]
+    pub supply: PoolSupply,
+    /// Conservative admission: one request per account, capacity waits,
+    /// an internal quota ceiling below provider limits, and no automatic
+    /// reset-credit squeezing while ordinary capacity is exhausted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub conservative: bool,
     pub members: Vec<PoolRoutingMember>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for PoolRoutingPolicy {
@@ -47,6 +156,8 @@ impl Default for PoolRoutingPolicy {
         Self {
             version: 3,
             mode: PoolRoutingMode::Automatic,
+            supply: PoolSupply::Mixed,
+            conservative: false,
             members: Vec::new(),
         }
     }
@@ -55,6 +166,10 @@ impl Default for PoolRoutingPolicy {
 impl PoolRoutingPolicy {
     pub fn is_current_rotation(&self) -> bool {
         self.version == 3 && self.mode != PoolRoutingMode::Smart
+    }
+
+    pub fn is_conservative(&self) -> bool {
+        self.conservative
     }
 
     pub fn validate_activation(&self) -> Result<(), &'static str> {
@@ -107,12 +222,15 @@ impl PoolRoutingPolicy {
     }
     pub fn validate(&self) -> Result<(), &'static str> {
         if !matches!(self.version, 1..=3)
+            || (self.version < 3 && !self.supply.is_mixed())
             || (self.version == 1 && self.mode == PoolRoutingMode::Automatic)
             || (self.version >= 2 && self.mode == PoolRoutingMode::Smart)
             || (self.version < 3
                 && matches!(
                     self.mode,
-                    PoolRoutingMode::WeightedRoundRobin | PoolRoutingMode::Failover
+                    PoolRoutingMode::WeightedRoundRobin
+                        | PoolRoutingMode::Failover
+                        | PoolRoutingMode::SubscriptionExpiry
                 ))
         {
             return Err("unsupported pool routing policy version");
@@ -132,9 +250,8 @@ impl PoolRoutingPolicy {
             if !seen.insert((member.kind, &member.id)) {
                 return Err("pool routing members must be unique");
             }
-            if !(1..=100).contains(&member.weight) || member.max_concurrency > 1024 {
-                return Err("pool member weight or concurrency limit is invalid");
-            }
+            RotationMemberField::Weight.validate(member.weight)?;
+            PoolRoutingMember::validate_limits(member.max_concurrency, member.requests_per_minute)?;
         }
         Ok(())
     }
@@ -142,22 +259,22 @@ impl PoolRoutingPolicy {
     /// Reconcile inventory, never transient health: disabled and exhausted
     /// members keep their position, while new members append exactly once.
     pub fn reconcile(&self, members: Vec<PoolRoutingMember>) -> Self {
-        let known: BTreeSet<_> = members.iter().map(|m| (m.kind, m.id.as_str())).collect();
         let mut reconciled_policy = self.clone();
+        reconciled_policy.reconcile_inventory(members);
         reconciled_policy
-            .members
+    }
+
+    fn reconcile_inventory(&mut self, mut inventory: Vec<PoolRoutingMember>) {
+        let known: BTreeSet<_> = inventory.iter().map(|m| (m.kind, m.id.as_str())).collect();
+        self.members
             .retain(|m| known.contains(&(m.kind, m.id.as_str())));
-        let existing: BTreeSet<_> = reconciled_policy
+        let existing: BTreeSet<_> = self
             .members
             .iter()
-            .map(|m| (m.kind, m.id.clone()))
+            .map(|m| (m.kind, m.id.as_str()))
             .collect();
-        reconciled_policy.members.extend(
-            members
-                .into_iter()
-                .filter(|m| !existing.contains(&(m.kind, m.id.clone()))),
-        );
-        reconciled_policy
+        inventory.retain(|m| !existing.contains(&(m.kind, m.id.as_str())));
+        self.members.append(&mut inventory);
     }
 }
 
@@ -185,11 +302,13 @@ pub fn resolve_pool_routing(
             id,
             weight,
             max_concurrency: 0,
+            requests_per_minute: 0,
         })
         .collect();
     let mut policy = saved.cloned().unwrap_or_default();
     policy.upgrade_legacy_format();
-    policy.reconcile(members)
+    policy.reconcile_inventory(members);
+    policy
 }
 
 impl PoolRoutingPolicy {
@@ -200,15 +319,10 @@ impl PoolRoutingPolicy {
     pub(crate) fn upgrade_legacy_format(&mut self) {
         let supported = matches!(
             (self.version, self.mode),
-            (
-                1,
-                PoolRoutingMode::Smart | PoolRoutingMode::InOrder | PoolRoutingMode::RoundRobin
-            ) | (
-                2,
-                PoolRoutingMode::Automatic | PoolRoutingMode::InOrder | PoolRoutingMode::RoundRobin
-            )
+            (1, PoolRoutingMode::Smart | PoolRoutingMode::RoundRobin)
+                | (2, PoolRoutingMode::Automatic | PoolRoutingMode::RoundRobin)
         );
-        if supported {
+        if supported && self.supply.is_mixed() {
             self.version = 3;
             if self.mode == PoolRoutingMode::Smart {
                 self.mode = PoolRoutingMode::Automatic;

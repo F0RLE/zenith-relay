@@ -1,21 +1,25 @@
-use super::super::auth::{client_api_forbidden, invalid_host, unauthorized, valid_local_host};
+use super::super::auth::authorize_local_client;
+use super::super::continuation::{
+    RESPONSE_CONTINUATION_UNAVAILABLE_CODE, RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
+    is_retired_response_id,
+};
 use super::super::errors::api_error;
 use super::super::execution::{
-    AccountExecution, RoutedCompactionRequest, execute_account_endpoint, execute_client_request,
+    AccountExecution, RoutedCompactionRequest, execute_account_endpoint,
+    execute_routed_responses_request,
 };
-use super::super::request_body::read_json_object;
+use super::super::request_body::{JsonInput, read_json_object};
 use super::CODEX_RESPONSES_LITE_HEADER;
 use super::normalization::{
-    normalize_compact_account_request, responses_lite_parallel_tool_calls_valid,
+    normalize_compact_account_request, validate_responses_lite_parallel_tool_calls,
 };
-use crate::GatewayRuntime;
 use crate::error_codes;
-use crate::protocol::ClientWireApi;
 use crate::runtime::AuthenticatedKey;
+use crate::{GatewayRuntime, WireApi};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -23,10 +27,22 @@ pub(in crate::gateway) async fn responses_compact(
     State(runtime): State<Arc<GatewayRuntime>>,
     request: Request<Body>,
 ) -> Response<Body> {
-    let (headers, key, mut request_fields) = match read_account_request(&runtime, request).await {
-        Ok(request_fields) => request_fields,
-        Err(error_response) => return *error_response,
-    };
+    let (headers, key, (mut request_fields, _charge)) =
+        match read_account_request(&runtime, request).await {
+            Ok(request_fields) => request_fields,
+            Err(error_response) => return *error_response,
+        };
+    if request_fields
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(is_retired_response_id)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
+            RESPONSE_CONTINUATION_UNAVAILABLE_CODE,
+        );
+    }
     if request_fields
         .get("stream")
         .is_some_and(|stream| stream != false)
@@ -51,13 +67,18 @@ pub(in crate::gateway) async fn responses_compact(
     };
     let resolved_model = resolved_account_model(&runtime, &key, &requested_model);
     let Some(resolved_model) = resolved_model else {
-        return execute_routed_compaction(runtime, headers, Value::Object(request_fields)).await;
+        return execute_routed_compaction(runtime, headers, request_fields).await;
     };
     let responses_lite = headers.get(CODEX_RESPONSES_LITE_HEADER).cloned();
-    if responses_lite.is_some() && !responses_lite_parallel_tool_calls_valid(&request_fields) {
+    if responses_lite.is_some()
+        && let Err(message) = validate_responses_lite_parallel_tool_calls(
+            request_fields.get("parallel_tool_calls"),
+            false,
+        )
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "responses Lite requires parallel_tool_calls to be a boolean",
+            message,
             error_codes::INVALID_REQUEST,
         );
     }
@@ -86,68 +107,57 @@ pub(in crate::gateway) async fn responses_compact(
 /// a Relay checkpoint; a native Responses route receives the trigger itself.
 async fn execute_routed_compaction(
     runtime: Arc<GatewayRuntime>,
-    mut headers: HeaderMap,
-    mut request: Value,
+    headers: HeaderMap,
+    mut request_fields: Map<String, Value>,
 ) -> Response<Body> {
-    let Some(request_object) = request.as_object_mut() else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "request body must be a JSON object",
-            error_codes::INVALID_REQUEST,
-        );
-    };
-    if !super::super::compaction::prepare_routed_compaction_request(request_object) {
+    if !super::super::compaction::prepare_routed_compaction_request(&mut request_fields) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "input must be a string, item, or array",
             error_codes::INVALID_REQUEST,
         );
     }
-    let Ok(request_bytes) = serde_json::to_vec(&request) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "request body must be a JSON object",
-            error_codes::INVALID_REQUEST,
-        );
-    };
-    // The body was already decoded. Drop transport framing so the inner
-    // Responses call reads this plain JSON instead of the original bytes.
-    headers.remove(CONTENT_ENCODING);
-    headers.remove(CONTENT_LENGTH);
-    headers.remove("transfer-encoding");
-    let mut http_request = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/responses")
-        .body(Body::from(request_bytes))
-        .expect("routed compaction request");
+    let mut http_request = Request::new(request_fields);
     *http_request.headers_mut() = headers;
     http_request
         .extensions_mut()
         .insert(RoutedCompactionRequest);
-    let upstream_response =
-        execute_client_request(runtime, http_request, crate::WireApi::Responses).await;
+    let upstream_response = execute_routed_responses_request(runtime, http_request, None).await;
     routed_compaction_response(upstream_response).await
 }
 
 async fn routed_compaction_response(upstream_response: Response<Body>) -> Response<Body> {
+    use super::super::buffers::{DESKTOP_BUFFERS, MAX_BUFFERED_REPLY, undeliverable};
     if !upstream_response.status().is_success() {
         return upstream_response;
     }
-    let response_bytes = axum::body::to_bytes(upstream_response.into_body(), usize::MAX).await;
+    let response_bytes =
+        axum::body::to_bytes(upstream_response.into_body(), MAX_BUFFERED_REPLY).await;
     let Ok(response_bytes) = response_bytes else {
         return compaction_invalid();
     };
+    let mut buffer = DESKTOP_BUFFERS.charge();
+    if buffer
+        .reserve_reply(&response_bytes, response_bytes.len(), 0)
+        .is_err()
+    {
+        return undeliverable();
+    }
     let Ok(response_json) = serde_json::from_slice::<Value>(&response_bytes) else {
         return compaction_invalid();
     };
-    match super::super::compaction::compaction_document(&response_json) {
-        Ok(compaction_document) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(compaction_document))
-            .expect("compaction response"),
-        Err(_) => compaction_invalid(),
-    }
+    drop(response_bytes);
+    let Ok(document) = super::super::compaction::encode_compaction_document(response_json) else {
+        return compaction_invalid();
+    };
+    let Ok(body) = buffer.into_body(document) else {
+        return undeliverable();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("compaction response")
 }
 
 fn compaction_invalid() -> Response<Body> {
@@ -162,11 +172,11 @@ pub(in crate::gateway) async fn alpha_search(
     State(runtime): State<Arc<GatewayRuntime>>,
     request: Request<Body>,
 ) -> Response<Body> {
-    let (mut headers, key, mut request_fields) = match read_account_request(&runtime, request).await
-    {
-        Ok(request_fields) => request_fields,
-        Err(error_response) => return *error_response,
-    };
+    let (mut headers, key, (mut request_fields, _charge)) =
+        match read_account_request(&runtime, request).await {
+            Ok(request_fields) => request_fields,
+            Err(error_response) => return *error_response,
+        };
     let model_was_provided = request_fields
         .get("model")
         .and_then(Value::as_str)
@@ -231,20 +241,13 @@ pub(in crate::gateway) async fn alpha_search(
 }
 
 async fn read_account_request(
-    runtime: &GatewayRuntime,
+    runtime: &Arc<GatewayRuntime>,
     request: Request<Body>,
-) -> Result<(HeaderMap, AuthenticatedKey, Map<String, Value>), Box<Response<Body>>> {
+) -> Result<(HeaderMap, AuthenticatedKey, JsonInput), Box<Response<Body>>> {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    if !valid_local_host(&headers) {
-        return Err(Box::new(invalid_host()));
-    }
-    let Some(key) = runtime.authenticate(headers.get(AUTHORIZATION)) else {
-        return Err(Box::new(unauthorized()));
-    };
-    if !runtime.allows_client_wire_api(&key, ClientWireApi::Responses) {
-        return Err(Box::new(client_api_forbidden()));
-    }
+    let key = authorize_local_client(runtime, &headers, WireApi::Responses)
+        .map_err(|error| Box::new(error.response()))?;
     let request_fields = read_json_object(&headers, body).await?;
     runtime.refresh_basis_points_access(&key).await;
     Ok((headers, key, request_fields))

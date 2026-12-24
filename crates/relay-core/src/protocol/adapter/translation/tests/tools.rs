@@ -208,10 +208,7 @@ fn required_tool_choices_reject_text_only_success_without_rejecting_limits_or_re
                         .collect(),
                 )
                 .unwrap();
-                assert!(
-                    wire.contains("\"param\":\"tool_choice\""),
-                    "{client:?} -> {upstream:?}: {wire}"
-                );
+                assert_adapter_stream_failure(client, &wire, "tool_choice");
 
                 let mut bridge = prepare(client, upstream, &request, true)
                     .into_stream_bridge()

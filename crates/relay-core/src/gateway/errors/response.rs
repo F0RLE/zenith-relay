@@ -5,25 +5,44 @@ use crate::error_codes;
 pub(crate) fn cooldown_error(
     retry_at_ms: u64,
     failure: Option<&AttemptFailure>,
-    all_sources_rate_limited: bool,
+    reason: CooldownReason,
     origin: ErrorOrigin,
+    request_id: Option<&str>,
 ) -> Response<Body> {
+    if let Some(category) = reason.blocking_category() {
+        // A local pause is not a provider reset time. Only carry a verified
+        // upstream Retry-After (applied by the caller on the original refusal).
+        return api_error_with_origin_and_category(
+            upstream_failure_status(category),
+            upstream_failure_message(category),
+            category,
+            category,
+            origin,
+            request_id,
+        );
+    }
     let seconds = retry_at_ms
         .saturating_sub(now_ms())
         .saturating_add(999)
         .checked_div(1_000)
         .unwrap_or_default()
         .max(1);
-    let rate_limited = all_sources_rate_limited;
-    let mut error_response = if rate_limited {
+    // Mixed pauses describe the pool, not the last account's explicit
+    // refusal. Never infer a quota error from a local pause alone.
+    let report_limit = reason.is_rate_limit()
+        || (origin == ErrorOrigin::Account
+            && failure.is_some_and(AttemptFailure::is_siwc_quota_refusal));
+    let mut error_response = if report_limit {
         failure
             .filter(|failure| failure.category == error_codes::UPSTREAM_QUOTA_EXHAUSTED)
             .map_or_else(
                 || {
-                    api_error(
+                    api_error_with_origin(
                         StatusCode::TOO_MANY_REQUESTS,
-                        "all eligible sources are rate limited",
+                        "All eligible sources are paused. Respect Retry-After before trying again.",
                         error_codes::ALL_SOURCES_COOLING_DOWN,
+                        ErrorOrigin::Relay,
+                        request_id,
                     )
                 },
                 |failure| {
@@ -33,15 +52,17 @@ pub(crate) fn cooldown_error(
                         failure.category,
                         failure.category,
                         origin,
-                        None,
+                        request_id,
                     )
                 },
             )
     } else {
-        api_error(
+        api_error_with_origin(
             StatusCode::SERVICE_UNAVAILABLE,
             "all eligible sources are temporarily unavailable",
             error_codes::ALL_SOURCES_TEMPORARILY_UNAVAILABLE,
+            ErrorOrigin::Relay,
+            request_id,
         )
     };
     if let Ok(retry_after_header) = HeaderValue::from_str(&seconds.to_string()) {
@@ -113,84 +134,17 @@ pub(crate) fn api_error_with_parameter(
         category,
         request_id,
     );
-    error_response.extensions_mut().insert(LocalGatewayError);
+    if error_codes::is_billing_or_provider_limit(category) {
+        super::super::response::attach_retry_advice(&mut error_response, Some(false));
+    }
+    error_response.extensions_mut().insert(LocalGatewayError(
+        error_codes::definition(category).map(|entry| entry.code),
+    ));
     error_response
 }
 
 pub(crate) fn prefix_error_value(error_payload: &mut Value, origin: ErrorOrigin) -> bool {
-    let request_id = crate::usage::UpstreamErrorDetails::from_value(None, error_payload).request_id;
-    let message_field = if error_payload
-        .pointer("/response/error/message")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.pointer_mut("/response/error/message")
-    } else if error_payload
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.pointer_mut("/error/message")
-    } else if error_payload
-        .pointer("/error/errors/0/message")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.pointer_mut("/error/errors/0/message")
-    } else if error_payload
-        .pointer("/errors/0/message")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.pointer_mut("/errors/0/message")
-    } else if error_payload
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.get_mut("message")
-    } else if error_payload
-        .get("detail")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.get_mut("detail")
-    } else if error_payload
-        .get("error_description")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.get_mut("error_description")
-    } else if error_payload
-        .pointer("/response/error")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        error_payload.pointer_mut("/response/error")
-    } else if error_payload
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|error| !looks_like_error_code(error))
-    {
-        error_payload.get_mut("error")
-    } else {
-        None
-    };
-    if let Some(message_value) = message_field {
-        let Some(original_message) = message_value.as_str() else {
-            return false;
-        };
-        let prefixed_message = origin.prefix_message(&message_with_request_id(
-            original_message,
-            request_id.as_deref(),
-        ));
-        if prefixed_message == original_message {
-            return false;
-        }
-        *message_value = Value::String(prefixed_message);
-        return true;
-    }
-    false
+    super::native::sanitize_envelope(error_payload, origin, true)
 }
 
 /// Some clients show only `message` and ignore structured error metadata.
@@ -204,40 +158,35 @@ pub(super) fn message_with_request_id(message: &str, request_id: Option<&str>) -
     }
 }
 
-fn looks_like_error_code(candidate_code: &str) -> bool {
-    let trimmed_code = candidate_code.trim();
-    !trimmed_code.is_empty()
-        && trimmed_code
-            .chars()
-            .any(|character| matches!(character, '_' | '-'))
-        && trimmed_code
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
-}
-
-pub(crate) fn prefix_error_body(response_body: &[u8], origin: ErrorOrigin) -> Vec<u8> {
-    if response_body.is_empty() {
-        return Vec::new();
+/// Only forward a recognizable JSON rejection. In particular, an HTML edge
+/// page, malformed JSON or a binary body must not become a client response.
+pub(crate) fn prefix_error_body(response_body: &[u8], origin: ErrorOrigin) -> Option<Vec<u8>> {
+    // Re-encoding duplicate fields would turn the last code into an
+    // apparently unambiguous refusal for a downstream client or Relay.
+    let mut payload = crate::strict_json::parse_slice(response_body).ok()?;
+    super::native::sanitize_envelope(&mut payload, origin, false);
+    if ![
+        "/error",
+        "/response/error",
+        "/body/error",
+        "/errors/0/message",
+        "/message",
+        "/detail",
+        "/error_description",
+        "/code",
+    ]
+    .iter()
+    .any(|path| {
+        payload.pointer(path).is_some_and(|value| match value {
+            Value::Object(fields) => !fields.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Null => false,
+            _ => true,
+        })
+    }) {
+        return None;
     }
-    if let Ok(mut error_payload) = serde_json::from_slice::<Value>(response_body) {
-        if let Some(message) = error_payload.as_str() {
-            let prefixed_message = origin.prefix_message(message);
-            if let Ok(serialized_body) = serde_json::to_vec(&prefixed_message) {
-                return serialized_body;
-            }
-        }
-        if prefix_error_value(&mut error_payload, origin)
-            && let Ok(serialized_body) = serde_json::to_vec(&error_payload)
-        {
-            return serialized_body;
-        }
-        return response_body.to_vec();
-    }
-
-    let Ok(body_text) = std::str::from_utf8(response_body) else {
-        return response_body.to_vec();
-    };
-    origin.prefix_message(body_text).into_bytes()
+    serde_json::to_vec(&payload).ok()
 }
 
 pub(crate) fn api_error_type(status: StatusCode, code: &str) -> &'static str {

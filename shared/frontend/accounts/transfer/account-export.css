@@ -1,0 +1,252 @@
+.relay-dialog.account-export-dialog,
+.hosted-app .request-dialog.account-export-dialog {
+  --account-export-inset: 20px;
+  container-type: inline-size;
+  inline-size: min(540px, 100%);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  border-radius: 16px;
+}
+.hosted-app .request-dialog.account-export-dialog {
+  inline-size: min(540px, calc(100% - 24px));
+  max-block-size: calc(100dvh - 24px);
+}
+.hosted-app .request-dialog.account-export-dialog[open] { display: grid; }
+
+.relay-dialog.account-export-dialog > header,
+.hosted-app .request-dialog.account-export-dialog > .dialog-header {
+  justify-content: space-between;
+  min-block-size: 56px;
+  padding: 8px var(--account-export-inset);
+  border: 0;
+}
+.relay-dialog.account-export-dialog > header > .relay-icon-button {
+  position: static;
+  flex: none;
+}
+.account-export-dialog > :is(header, .dialog-header) h2 {
+  margin: 0;
+  color: var(--relay-text);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.relay-dialog.account-export-dialog > .relay-dialog-body,
+.hosted-app .account-export-dialog > .dialog-body {
+  display: block;
+  min-block-size: 0;
+  padding: 4px var(--account-export-inset) 16px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
+  scrollbar-gutter: auto;
+}
+.relay-dialog.account-export-dialog > footer,
+.hosted-app .account-export-dialog > .dialog-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-block-size: 0;
+  padding: 12px var(--account-export-inset);
+  border-block-start: 1px solid var(--relay-border);
+}
+
+.account-export-workspace, .account-export-selection, .account-export-settings {
+  display: grid;
+  min-inline-size: 0;
+}
+.account-export-workspace { gap: 12px; }
+.account-export-selection-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  padding-inline: 8px;
+  border-block-end: 1px solid var(--relay-border);
+}
+.account-export-select-all {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-block-size: 40px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.account-export-count, .account-export-item-method {
+  color: var(--relay-secondary);
+  font-size: 12px;
+}
+.account-export-count { font-variant-numeric: tabular-nums; }
+.account-export-select-all:has(input:enabled), .account-export-item-choice:has(input:enabled) { cursor: pointer; }
+.account-export-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-block-size: min(32dvh, 240px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--relay-border-strong) transparent;
+}
+.account-export-list > li + li { border-block-start: 1px solid var(--relay-border); }
+.account-export-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  padding-inline: 8px;
+}
+.account-export-item-choice {
+  display: flex;
+  flex: 1 0 76px;
+  align-self: stretch;
+  align-items: center;
+  gap: 10px;
+  min-inline-size: 0;
+  transition: background-color var(--motion-fast);
+}
+.account-export-item-name {
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--relay-text);
+  font-size: 13px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-export-item-method {
+  flex: none;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+.account-export-methods {
+  display: flex;
+  gap: 6px;
+  min-inline-size: 0;
+  padding-block: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--relay-border-strong) transparent;
+}
+.account-export-method {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-block-size: 32px;
+  padding-inline: 17px;
+  border: 1px solid var(--relay-border);
+  border-radius: 8px;
+  color: var(--relay-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
+}
+.account-export-method .relay-selection-control {
+  --selection-control-size: 16px;
+  position: absolute;
+  inset-inline-start: 6px;
+}
+.account-export-method [data-state="unchecked"] .relay-selection-mark { display: none; }
+.account-export-method .relay-selection-control[data-state="checked"] .relay-selection-mark {
+  border: 0;
+  background: none;
+  transition: opacity var(--motion-fast);
+}
+@starting-style {
+  .account-export-method .relay-selection-mark { opacity: 0; }
+}
+.account-export-method .relay-selection-mark svg { width: 16px; height: 16px; }
+.account-export-method > span:last-child { transition: translate var(--motion-toggle) var(--ease-arrive); }
+.account-export-method:has(input:checked) > span:last-child { translate: 8px; }
+.account-export-method:has(input:checked) {
+  border-color: transparent;
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+}
+.account-export-method:has(input:enabled) { cursor: pointer; }
+.account-export-method:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.account-export-empty { margin: 0; padding: 12px 8px 0; color: var(--relay-secondary); font-size: 13px; }
+
+.account-export-settings {
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--relay-subtle);
+}
+.account-export-format {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-block-size: 36px;
+  color: var(--relay-secondary);
+  font-size: 13px;
+}
+.account-export-format strong { color: var(--relay-text); font-size: 13px; font-weight: 600; }
+.account-export-password {
+  display: grid;
+  gap: 4px;
+  padding-block: 4px;
+  color: var(--relay-text);
+  font-size: 13px;
+}
+.account-export-password > input {
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  border: 1px solid var(--relay-border);
+  border-radius: 8px;
+  background: var(--relay-surface);
+  color: var(--relay-text);
+}
+.account-export-password > small { color: var(--relay-secondary); font-size: 12px; }
+
+.account-export-dialog .account-export-error {
+  margin: 0;
+  color: var(--relay-error);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.account-export-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-inline-size: 0; }
+.account-export-actions .account-export-cancel { margin-inline-end: auto; }
+.relay-dialog .account-export-download { min-inline-size: 11.5em; }
+.account-export-dialog .account-export-actions :is(.button, .relay-button) {
+  max-inline-size: 100%;
+  min-block-size: 40px;
+  white-space: normal;
+}
+.account-export-dialog .account-export-settings input:focus-visible {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: 2px;
+}
+.account-export-method:focus-visible, .account-export-method:has(input:focus-visible) {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .account-export-item-choice:has(input:enabled):hover { background: var(--relay-subtle); }
+  .account-export-method:has(input:enabled):hover { border-color: var(--relay-accent); }
+}
+@media (max-width: 620px) {
+  .relay-dialog.account-export-dialog, .hosted-app .request-dialog.account-export-dialog { --account-export-inset: 16px; }
+}
+@container (max-width: 390px) {
+  .account-export-methods { gap: 4px; }
+  .account-export-method { padding-inline: 12px; }
+  .account-export-method .relay-selection-control { inset-inline-start: 3px; }
+}
+@container (max-width: 440px) {
+  .relay-dialog .account-export-download { flex: 1 1 100%; }
+}
+@media (max-width: 520px), (pointer: coarse) {
+  .account-export-dialog .account-export-actions :is(.button, .relay-button),
+  .account-export-select-all, .account-export-method { min-block-size: 44px; }
+  .account-export-password > input { font-size: 16px; }
+}

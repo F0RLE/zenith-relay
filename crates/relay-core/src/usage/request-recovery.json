@@ -1,0 +1,84 @@
+{
+  "queue": ["admission_queue_full", "admission_wait_expired"],
+  "limit": [
+    "all_sources_cooling_down", "all_candidates_cooling_down", "upstream_rate_limited",
+    "upstream_turn_rate_limited", "upstream_model_capacity", "upstream_overloaded", "models_rate_limited"
+  ],
+  "quota": [
+    "upstream_quota_exhausted", "upstream_daily_quota", "upstream_provider_quota",
+    "upstream_organization_usage_limit"
+  ],
+  "spending": [
+    "upstream_key_spend_limit", "upstream_project_spend_limit", "upstream_organization_spend_limit",
+    "upstream_enforced_spend_limit", "upstream_contract_spend_limit"
+  ],
+  "balance": ["upstream_insufficient_balance", "upstream_billing_error"],
+  "budget": ["upstream_session_budget_exceeded"],
+  "signIn": ["account_auth", "account_rotation_recovery_required", "models_agent_task_invalid"],
+  "refresh": ["account_refresh", "upstream_refresh_token_reused"],
+  "storage": ["account_credential_store_unavailable", "account_token_persistence", "models_storage", "models_secret_store"],
+  "credentials": ["upstream_unauthorized", "models_unauthorized", "models_invalid_access_token", "models_invalid_account_id"],
+  "catalog": ["models_http_status", "models_prepare", "models_invalid_response", "models_response_too_large", "models_upstream"],
+  "catalogConnection": [
+    "models_endpoint_not_found", "models_invalid_endpoint", "models_proxy_unavailable", "models_timeout",
+    "models_transport", "models_client_init"
+  ],
+  "update": ["models_invalid_client_version"],
+  "restore": ["models_profile_restore"],
+  "verify": ["upstream_account_verification_required"],
+  "access": [
+    "upstream_forbidden", "upstream_account_disabled", "upstream_usage_not_included",
+    "upstream_edge_challenge", "upstream_region_unsupported", "upstream_siwc_not_eligible",
+    "upstream_invalid_workspace", "models_forbidden"
+  ],
+  "accessMode": ["upstream_access_program_invalid", "upstream_access_program_not_enabled"],
+  "pool": ["no_eligible_source", "all_sources_temporarily_unavailable", "upstream_candidate_rejected"],
+  "model": [
+    "upstream_model_not_found", "upstream_model_unavailable", "upstream_model_unsupported",
+    "upstream_route_degraded", "upstream_not_found", "upstream_protocol_unavailable",
+    "model_not_found", "models_required", "invalid_image_model", "image_generation_not_enabled", "token_count_unsupported",
+    "adapter_compaction_unsupported", "adapter_binding_unsupported", "chat_feature_not_supported"
+  ],
+  "size": ["upstream_context_too_large", "upstream_payload_too_large", "request_too_large"],
+  "tool": ["upstream_tool_call_mismatch"],
+  "fullHistory": ["thread_not_found", "thread_unsupported_request"],
+  "latestMessage": ["thread_already_continued"],
+  "waitForMessage": ["thread_continue_in_flight"],
+  "threadSettings": ["thread_fingerprint_mismatch"],
+  "history": [
+    "response_affinity_miss", "response_continuation_unavailable", "adapter_continuation_missing",
+    "adapter_continuation_mismatch", "upstream_previous_response_not_found", "upstream_encrypted_content_invalid"
+  ],
+  "parameters": [
+    "adapter_invalid_request", "adapter_parameter_unsupported", "adapter_reasoning_unsupported",
+    "adapter_metadata_conflict", "adapter_tool_unsupported", "upstream_invalid_request",
+    "upstream_unsupported_request", "upstream_instructions_required", "image_generation_user_error",
+    "invalid_request", "invalid_stream_id", "unsupported_value"
+  ],
+  "encoding": ["request_encoding_invalid", "request_encoding_unsupported"],
+  "policy": ["upstream_content_policy"],
+  "socket": [
+    "upstream_websocket_unsupported", "upstream_websocket_handshake_rejected",
+    "upstream_websocket_slow_handshake", "siwc_websocket_required"
+  ],
+  "reconnect": ["upstream_websocket_connection_limit", "websocket_connection_limit_reached", "websocket_stream_limit_reached"],
+  "connection": ["upstream_transport_connect"],
+  "transport": [
+    "upstream_transport", "upstream_transport_request", "upstream_transport_timeout",
+    "upstream_bad_gateway", "upstream_request_timeout", "upstream_gateway_timeout",
+    "upstream_server_error", "upstream_unavailable", "http_headers_timeout",
+    "http_send_start_timeout", "stream_first_output_timeout", "request_timeout"
+  ],
+  "partial": [
+    "upstream_transport_body", "adapter_upstream_response_invalid", "adapter_upstream_stream_invalid",
+    "upstream_websocket", "upstream_websocket_closed", "upstream_stream", "upstream_body",
+    "upstream_terminal", "upstream_cancelled", "upstream_conflict", "upstream_error",
+    "upstream_failure", "upstream_status", "stream_invalid", "stream_event_too_large",
+    "stream_incomplete", "stream_idle_timeout", "stream_error", "stream_semantic_timeout",
+    "websocket_idle_timeout", "relay_outcome_pending", "relay_upstream_failed",
+    "image_output_missing", "response_incomplete", "compaction_response_invalid"
+  ],
+  "cancelled": ["client_cancelled", "client_websocket"],
+  "localApi": ["invalid_host", "invalid_api_key", "client_api_not_allowed"],
+  "tokenCount": ["token_count_response_invalid"]
+}

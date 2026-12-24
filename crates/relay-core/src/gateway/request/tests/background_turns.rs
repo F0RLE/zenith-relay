@@ -1,4 +1,6 @@
 use super::*;
+use crate::runtime::CodexBackgroundTask::{ActivitySummary, Memory, TaskTitle};
+use crate::runtime::CodexMemoryStage::{Consolidation, Extraction};
 use serde_json::json;
 
 #[test]
@@ -8,11 +10,11 @@ fn memory_classifier_distinguishes_official_extraction_from_consolidation() {
     for (metadata, expected) in [
         (
             json!({"request_kind":"memory", "thread_source":"memory_consolidation", "turn_trigger":"memory_consolidation"}),
-            CODEX_MEMORY_EXTRACTION,
+            Memory(Extraction),
         ),
         (
             json!({"request_kind":"turn", "thread_source":"memory_consolidation", "turn_trigger":"memory_consolidation"}),
-            CODEX_MEMORY_CONSOLIDATION,
+            Memory(Consolidation),
         ),
     ] {
         headers.insert(
@@ -65,7 +67,7 @@ fn background_classifier_requires_explicit_codex_marker() {
     );
     assert_eq!(
         codex_background_request_kind(&headers, &json!({"model":"gpt-5.6-luna"})),
-        Some(CODEX_TASK_TITLE)
+        Some(TaskTitle)
     );
 }
 #[test]
@@ -76,16 +78,19 @@ fn background_classifier_accepts_exact_internal_prompt_prefixes() {
     assert_eq!(
         codex_background_request_kind(
             &headers,
-            &json!({"input":[{"content":[{"text":"Summarize the activity for this task"}]}]})
+            &json!({
+                "input":[{"content":[{"text":"Summarize the activity for this task"}]}],
+                "instructions":"Generate a concise title for this task"
+            })
         ),
-        Some(CODEX_ACTIVITY_SUMMARY)
+        Some(ActivitySummary)
     );
     assert_eq!(
         codex_background_request_kind(
             &headers,
             &json!({"instructions":"Generate a concise title for this task"})
         ),
-        Some(CODEX_TASK_TITLE)
+        Some(TaskTitle)
     );
 }
 #[test]
@@ -110,7 +115,7 @@ fn background_classifier_recognizes_current_chatgpt_background_operations() {
     );
     assert_eq!(
         codex_background_request_kind(&headers, &json!({"model":"gpt-6-luna"})),
-        Some(CODEX_TASK_TITLE)
+        Some(TaskTitle)
     );
 
     headers.insert(
@@ -119,7 +124,7 @@ fn background_classifier_recognizes_current_chatgpt_background_operations() {
     );
     assert_eq!(
         codex_background_request_kind(&headers, &json!({"model":"gpt-6-luna"})),
-        Some(CODEX_ACTIVITY_SUMMARY)
+        Some(ActivitySummary)
     );
 
     assert_eq!(
@@ -127,7 +132,7 @@ fn background_classifier_recognizes_current_chatgpt_background_operations() {
             &headers,
             &json!({"client_metadata":{"thread_source":"thread_description"}})
         ),
-        Some(CODEX_ACTIVITY_SUMMARY)
+        Some(ActivitySummary)
     );
 
     let mut websocket_headers = HeaderMap::new();
@@ -141,7 +146,7 @@ fn background_classifier_recognizes_current_chatgpt_background_operations() {
                 }
             })
         ),
-        Some(CODEX_TASK_TITLE)
+        Some(TaskTitle)
     );
 }
 #[test]
@@ -205,20 +210,20 @@ fn background_classifier_accepts_current_background_prompt_prefixes() {
             &headers,
             &json!({"input":[{"content":[{"text":"You write the one-line activity update displayed beneath an existing task"}]}]})
         ),
-        Some(CODEX_ACTIVITY_SUMMARY)
+        Some(ActivitySummary)
     );
     assert_eq!(
         codex_background_request_kind(
             &headers,
             &json!({"instructions":"Generate a concise, single-line task title of at most 36 characters"})
         ),
-        Some(CODEX_TASK_TITLE)
+        Some(TaskTitle)
     );
     assert_eq!(
         codex_background_request_kind(
             &headers,
             &json!({"input":"You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task"})
         ),
-        Some(CODEX_TASK_TITLE)
+        Some(TaskTitle)
     );
 }

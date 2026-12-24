@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::borrow::Cow;
 
 use super::PricingError;
 
@@ -14,12 +15,7 @@ pub fn usd_to_micro(price_value: &Value, unit_scale: u128) -> Result<u64, Pricin
         // scales instead of silently applying a binary or mixed scale.
         return Err(PricingError::InvalidAmount);
     }
-    let price_text = price_value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| price_value.as_number().map(ToString::to_string))
-        .ok_or(PricingError::InvalidAmount)?;
-    parse_decimal_to_scaled(&price_text, unit_scale, false)
+    parse_decimal_value(price_value, unit_scale, false)
 }
 
 /// Converts USD/token into microUSD per million tokens.
@@ -37,11 +33,11 @@ fn parse_decimal_value(
     scale: u128,
     allow_zero: bool,
 ) -> Result<u64, PricingError> {
-    let price_text = price_value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| price_value.as_number().map(ToString::to_string))
-        .ok_or(PricingError::InvalidAmount)?;
+    let price_text = match price_value {
+        Value::String(text) => Cow::Borrowed(text.as_str()),
+        Value::Number(number) => Cow::Owned(number.to_string()),
+        _ => return Err(PricingError::InvalidAmount),
+    };
     parse_decimal_to_scaled(&price_text, scale, allow_zero)
 }
 
@@ -165,6 +161,12 @@ mod tests {
     #[test]
     fn rounds_half_up_and_rejects_invalid_values() {
         assert_eq!(usd_per_request_to_micro_usd(&json!("0.0000005")), Ok(1));
+        assert_eq!(usd_to_micro(&json!("0.0000005"), 1_000_000), Ok(1));
+        assert_eq!(
+            usd_to_micro(&json!(0.0), 1_000_000),
+            Err(PricingError::InvalidAmount)
+        );
+        assert_eq!(usd_to_micro(&json!(1), 2), Err(PricingError::InvalidAmount));
         assert_eq!(
             usd_per_token_to_micro_usd_per_million(&json!(-1)),
             Err(PricingError::InvalidAmount)

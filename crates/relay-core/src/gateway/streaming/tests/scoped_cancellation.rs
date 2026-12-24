@@ -26,8 +26,13 @@ fn cancelled_usage_is_normalized_for_non_streaming_emitters_without_rewriting_pr
     }
     let events = events.lock().unwrap();
     assert_eq!(events[0].http_status, 499);
+    assert_eq!(events[0].error_origin(), Some(crate::ErrorOrigin::Relay));
     assert_eq!(events[0].total_tokens, Some(17));
+    let mut repeated = events[0].clone();
+    repeated.normalize_client_cancellation();
+    assert_eq!(repeated, events[0]);
     assert_eq!(events[1].http_status, 503);
+    assert_eq!(events[1].error_origin(), Some(crate::ErrorOrigin::Provider));
     assert_eq!(
         events[1].error_category.as_deref(),
         Some(error_codes::UPSTREAM_UNAVAILABLE)
@@ -79,6 +84,52 @@ async fn cancelling_one_stream_preserves_its_usage_and_does_not_settle_its_peer(
     assert_eq!(peer.http_status, StatusCode::OK.as_u16());
     assert_eq!(peer.total_tokens, Some(25));
     assert!(peer.error_category.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_phase_distinguishes_http_body_drop_before_and_after_keepalive() {
+    use crate::UsageTransport;
+    use crate::usage::ClientCancellationPhase;
+
+    for (ingress, poll) in [
+        (UsageTransport::Http, false),
+        (UsageTransport::Http, true),
+        (UsageTransport::Websocket, true),
+    ] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut output = usage_stream_with_events(stream::pending(), events.clone());
+        let event = output.event.as_mut().unwrap();
+        event.transport = ingress;
+        event.routing = Some(
+            serde_json::from_value(json!({
+                "reason":"only_eligible","eligibleCandidates":1,"inFlightBefore":0,
+                "dispatchesBefore":0,"transport":{"upstream":"websocket","mode":"native"}
+            }))
+            .unwrap(),
+        );
+        if poll {
+            assert_eq!(output.next().await.unwrap().unwrap(), SSE_HEARTBEAT);
+        }
+        drop(output);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.http_status, 499);
+        let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        assert_eq!(transport.client_first_output_ms, None);
+        assert_eq!(
+            transport.client_first_sse_chunk_ms.is_some(),
+            ingress == UsageTransport::Http && poll
+        );
+        assert_eq!(
+            transport.client_cancellation_phase,
+            (ingress == UsageTransport::Http).then_some(if poll {
+                ClientCancellationPhase::SseAfterFirstYield
+            } else {
+                ClientCancellationPhase::SseBeforeFirstYield
+            })
+        );
+    }
 }
 
 #[tokio::test]

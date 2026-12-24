@@ -2,6 +2,7 @@ use super::*;
 use crate::protocol::completion::{
     ChatStreamCompletion, GeminiStreamCompletion, MessagesStreamCompletion, ResponseCompletion,
 };
+use crate::usage::{ClientCancellationPhase, TransportDiagnostics};
 
 mod ingest;
 
@@ -20,10 +21,14 @@ pub(super) struct UsageStream<S> {
     pub(super) native_response: Option<Arc<Mutex<Option<Value>>>>,
     pub(super) tool_call_capture: Option<Arc<Mutex<crate::gateway::request::ToolCallCapture>>>,
     pub(super) native_gemini: bool,
+    pub(super) native_timing: bool,
     native_gemini_completion: GeminiStreamCompletion,
     chat_completion: ChatStreamCompletion,
     messages_completion: MessagesStreamCompletion,
+    pub(super) message_thread_response:
+        Option<crate::protocol::message_threads::ThreadStreamResponse>,
     interactions_completion: crate::protocol::interactions::InteractionsStreamCompletion,
+    pub(super) interactions_affinity: Option<Arc<super::completion::StreamCompletionSettlement>>,
     usage_snapshot: Option<Value>,
     native_replay_capture: NativeReplayCapture,
     pub(super) cooldown_hint: RateLimitBodyHint,
@@ -70,10 +75,13 @@ impl<S> UsageStream<S> {
             native_response,
             tool_call_capture: None,
             native_gemini,
+            native_timing: false,
             native_gemini_completion: GeminiStreamCompletion::default(),
             chat_completion: ChatStreamCompletion::default(),
             messages_completion: MessagesStreamCompletion::default(),
+            message_thread_response: None,
             interactions_completion: Default::default(),
+            interactions_affinity: None,
             usage_snapshot: None,
             native_replay_capture: NativeReplayCapture::default(),
             cooldown_hint: RateLimitBodyHint::default(),
@@ -118,6 +126,22 @@ impl<S> UsageStream<S> {
             native_response,
         )
     }
+
+    fn http_transport_mut(&mut self) -> Option<&mut TransportDiagnostics> {
+        self.event
+            .as_mut()
+            .filter(|event| event.transport == crate::UsageTransport::Http)
+            .and_then(|event| event.routing.as_mut()?.transport.as_mut())
+    }
+
+    fn observe_client_sse_chunk(&mut self) {
+        let started = self.started;
+        if let Some(transport) = self.http_transport_mut() {
+            transport
+                .client_first_sse_chunk_ms
+                .get_or_insert_with(|| started.elapsed().as_millis() as u64);
+        }
+    }
 }
 
 impl<S, E> Stream for UsageStream<S>
@@ -154,6 +178,7 @@ where
                         let forwarded = this.forward_sse_bytes(&bytes, origin);
                         if !forwarded.is_empty() {
                             this.client_frame_open = !this.sse_pending.is_empty();
+                            this.observe_client_sse_chunk();
                             return Poll::Ready(Some(Ok(Bytes::from(forwarded))));
                         }
                     } else {
@@ -181,6 +206,7 @@ where
                         let pending = std::mem::take(&mut this.sse_forward_pending);
                         this.sse_forward_mode = SseForwardMode::Detect;
                         this.client_frame_open = !this.sse_pending.is_empty();
+                        this.observe_client_sse_chunk();
                         return Poll::Ready(Some(Ok(Bytes::from(pending))));
                     }
                     if this.native_gemini {
@@ -202,7 +228,7 @@ where
                         }
                         this.sse_pending.clear();
                         this.terminated = true;
-                        return Poll::Ready(None);
+                        continue;
                     }
                     if this.event.as_ref().is_some_and(|event| event.success) {
                         if this.fail_stream(error_codes::STREAM_INCOMPLETE) {
@@ -227,6 +253,7 @@ where
                         this.heartbeat
                             .as_mut()
                             .reset(TokioInstant::now() + SSE_HEARTBEAT_INTERVAL);
+                        this.observe_client_sse_chunk();
                         return Poll::Ready(Some(Ok(Bytes::from_static(SSE_HEARTBEAT))));
                     }
                     return Poll::Pending;
@@ -238,6 +265,14 @@ where
 
 impl<S> Drop for UsageStream<S> {
     fn drop(&mut self) {
+        if let Some(transport) = self.http_transport_mut() {
+            transport.client_cancellation_phase =
+                Some(if transport.client_first_sse_chunk_ms.is_some() {
+                    ClientCancellationPhase::SseAfterFirstYield
+                } else {
+                    ClientCancellationPhase::SseBeforeFirstYield
+                });
+        }
         self.finish(Some(false), Some(error_codes::CLIENT_CANCELLED));
     }
 }

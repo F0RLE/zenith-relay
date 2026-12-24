@@ -23,7 +23,6 @@ pub(super) fn dispatch(scheduler: &mut PoolScheduler, now: u64, affinity: Option
             &selection.candidate_id,
             "gpt-5",
             now,
-            false,
             RotationOperation::Text,
             Some(budget.request_id()),
             Some(&selection.rotation_request),
@@ -31,7 +30,7 @@ pub(super) fn dispatch(scheduler: &mut PoolScheduler, now: u64, affinity: Option
         .unwrap();
     budget.with_budget(|budget| {
         scheduler
-            .begin_rotation_dispatch(reservation, budget)
+            .begin_rotation_dispatch(reservation, budget, now, GenerationOnly)
             .unwrap();
         scheduler
             .settle_rotation(
@@ -94,7 +93,7 @@ fn manual_rotation_ignores_weights_and_soft_affinity_with_native_aliases() {
 
 #[test]
 fn configured_order_and_operation_bindings_survive_rotation_admission() {
-    let mut scheduler = policy::mixed(PoolRoutingMode::InOrder);
+    let mut scheduler = policy::mixed(PoolRoutingMode::RoundRobin);
     let mut policy = scheduler.pool_routing.clone().unwrap();
     policy.members.rotate_left(2);
     scheduler.set_pool_routing(policy).unwrap();

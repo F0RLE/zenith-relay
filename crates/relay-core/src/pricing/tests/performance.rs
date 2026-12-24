@@ -31,7 +31,7 @@ fn bulk_catalog_build_keeps_aliases_and_skipped_rows_aligned() {
         catalog
             .resolve_source("sample/alias", None, None, None, None)
             .quote,
-        catalog.entries[&first_alias].token
+        catalog.entries[&first_alias].token_price()
     );
     assert!(catalog.conflicts.contains("sample/conflict"));
     assert!(!catalog.unique.contains_key("sample/conflict"));

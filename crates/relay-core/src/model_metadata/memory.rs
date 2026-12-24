@@ -42,7 +42,62 @@ impl PayloadBytes {
         }
     }
 
-    fn revision(&mut self, value: &Option<Arc<str>>) {
+    fn details(&mut self, details: &ModelDetails) {
+        self.bytes += size_of::<ModelDetails>();
+        for value in [
+            &details.description,
+            &details.license,
+            &details.model_type,
+            &details.deprecation_date,
+            &details.expiration_date,
+            &details.successor_model,
+            &details.alias_target,
+            &details.recommended_api,
+        ] {
+            self.optional(value);
+        }
+        self.strings(&details.input_formats);
+        self.strings(&details.output_formats);
+        self.strings(&details.supported_parameters);
+        self.strings(&details.supported_endpoints);
+        self.bytes += details.links.capacity() * size_of::<ReferenceLink>();
+        for link in &details.links {
+            self.owned(&link.url);
+            self.optional(&link.label);
+            self.optional(&link.kind);
+        }
+        self.bytes += details.benchmarks.capacity() * size_of::<Benchmark>();
+        for benchmark in &details.benchmarks {
+            self.owned(&benchmark.name);
+            self.owned(&benchmark.source);
+            self.optional(&benchmark.date);
+            self.optional(&benchmark.metric);
+            self.optional(&benchmark.dataset);
+            self.optional(&benchmark.variant);
+            self.optional(&benchmark.harness);
+            self.optional(&benchmark.version);
+        }
+        self.bytes += details.apis.capacity() * size_of::<ApiDetails>();
+        for api in &details.apis {
+            self.owned(&api.protocol);
+            self.optional(&api.reasoning_field);
+            self.optional(&api.max_tokens_field);
+            for values in [&api.tool_choice, &api.tool_freeform, &api.tool_updates]
+                .into_iter()
+                .flatten()
+            {
+                self.strings(values);
+            }
+        }
+        self.bytes += details.cache.capacity() * size_of::<CacheDetails>();
+        for cache in &details.cache {
+            self.owned(&cache.kind);
+            self.strings(&cache.ttl);
+            self.strings(&cache.targets);
+        }
+    }
+
+    fn shared_string(&mut self, value: &Option<Arc<str>>) {
         if let Some(value) = value
             && self.shared.insert(value.as_ptr())
         {
@@ -74,9 +129,10 @@ impl PayloadBytes {
 impl ModelMetadataCatalog {
     /// Snapshot entries/indices are Arc-owned. Count each region once, not once
     /// per handle; provenance is separate from model payloads to avoid overlap.
-    pub fn memory_diagnostics(&self) -> Vec<crate::gateway::CacheMemoryDiagnostics> {
+    pub fn memory_diagnostics(&self) -> Vec<crate::diagnostics::CacheMemoryDiagnostics> {
         let mut models = PayloadBytes::default();
         let mut provenance = PayloadBytes::default();
+        let mut seen_origins = HashSet::new();
         let mut fields = 0;
         for (key, metadata) in self.entries.iter() {
             models.bytes += size_of::<(String, ModelMetadata)>();
@@ -85,6 +141,9 @@ impl ModelMetadataCatalog {
             models.owned(&metadata.provider);
             models.optional(&metadata.canonical_model_id);
             models.strings(&metadata.aliases);
+            if let Some(details) = metadata.details.as_deref() {
+                models.details(details);
+            }
             models.bytes += metadata.protocol_preferences.capacity() * size_of::<crate::WireApi>();
             for value in [
                 &metadata.family,
@@ -98,6 +157,7 @@ impl ModelMetadataCatalog {
             }
             let caps = &metadata.capabilities;
             models.optional(&caps.reasoning_source);
+            models.bytes += caps.reasoning_methods.capacity() * size_of::<ReasoningMethod>();
             models.optional(&caps.default_reasoning_effort);
             for values in [
                 &caps.reasoning_effort_levels,
@@ -109,20 +169,24 @@ impl ModelMetadataCatalog {
             }
             models.bytes += caps.service_tiers.capacity() * size_of::<crate::DefaultServiceTier>();
             fields += metadata.field_provenance.len();
-            for (field, origin) in &metadata.field_provenance {
-                provenance.bytes += size_of::<(Cow<'static, str>, MetadataFieldProvenance)>();
-                provenance.label(field);
+            provenance.bytes += metadata.field_provenance.slots_bytes();
+            for origin in metadata.field_provenance.origin_groups() {
+                if !seen_origins.insert(Arc::as_ptr(origin)) {
+                    continue;
+                }
+                provenance.bytes += size_of::<MetadataFieldProvenance>();
                 provenance.label(&origin.source);
-                provenance.revision(&origin.revision);
-                provenance.revision(&origin.provider);
-                provenance.revision(&origin.source_model_id);
+                provenance.shared_string(&origin.revision);
+                provenance.shared_string(&origin.provider);
+                provenance.shared_string(&origin.source_model_id);
+                provenance.strings(&origin.corroborated_by);
                 provenance.bytes +=
                     origin.conflicts.capacity() * size_of::<MetadataFieldConflict>();
                 for conflict in &origin.conflicts {
                     provenance.label(&conflict.source);
-                    provenance.revision(&conflict.revision);
-                    provenance.revision(&conflict.provider);
-                    provenance.revision(&conflict.source_model_id);
+                    provenance.shared_string(&conflict.revision);
+                    provenance.shared_string(&conflict.provider);
+                    provenance.shared_string(&conflict.source_model_id);
                     provenance.json(&conflict.value);
                 }
             }
@@ -158,7 +222,7 @@ impl ModelMetadataCatalog {
         ]
         .into_iter()
         .map(
-            |(key, entries, bytes)| crate::gateway::CacheMemoryDiagnostics {
+            |(key, entries, bytes)| crate::diagnostics::CacheMemoryDiagnostics {
                 key,
                 entries: Some(entries),
                 bytes: Some(bytes),
@@ -190,53 +254,51 @@ mod tests {
     }
 
     #[test]
-    fn memory_diagnostics_count_shared_revisions_once_and_keep_contents_private() {
-        let mut catalog = ModelMetadataCatalog::from_models_dev_json(
-            r#"{"synthetic":{"models":{"example":{"name":"private-model-label"}}}}"#,
+    fn memory_diagnostics_count_shared_origins_once_and_keep_contents_private() {
+        let revision: Arc<str> = "source-revision".into();
+        let revisions = provenance::SourceRevisions::from([("models_dev", Some(revision.clone()))]);
+        let catalog = ModelMetadataCatalog::from_metadata_payload(
+            serde_json::json!({
+                "synthetic/example":{"name":"private-model-label","family":"synthetic"},
+                "synthetic/another":{"name":"Other"}
+            }),
+            None,
+            &revisions,
         )
         .unwrap();
-        catalog.sources.insert(
-            "synthetic".into(),
-            MetadataSourceStatus {
-                revision: Some("revision".repeat(8)),
-                fetched_at_ms: None,
-                stale: false,
-            },
-        );
-        let metadata = Arc::make_mut(&mut catalog.entries)
-            .values_mut()
-            .next()
-            .unwrap();
-        for field in ["name", "family"] {
-            metadata.field_provenance.insert(
-                field.into(),
-                MetadataFieldProvenance {
-                    source: "synthetic".into(),
-                    revision: None,
-                    conflicts: vec![],
-                    ..Default::default()
-                },
-            );
-        }
-        catalog.bind_field_revisions();
-        let metadata = catalog.entries.values().next().unwrap();
-        let a = metadata.field_provenance["name"].revision.as_ref().unwrap();
-        let b = metadata.field_provenance["family"]
-            .revision
-            .as_ref()
-            .unwrap();
-        assert!(Arc::ptr_eq(a, b));
-        assert_eq!(
-            serde_json::to_value(a).unwrap(),
-            serde_json::json!("revision".repeat(8))
-        );
-        let mut measured = PayloadBytes::default();
-        measured.revision(&Some(Arc::clone(a)));
-        measured.revision(&Some(Arc::clone(b)));
-        assert_eq!(measured.bytes, a.len());
+        let example = &catalog
+            .resolve("synthetic/example")
+            .unwrap()
+            .field_provenance;
+        let another = &catalog
+            .resolve("synthetic/another")
+            .unwrap()
+            .field_provenance;
+        assert!(Arc::ptr_eq(&example["name"], &example["family"]));
+        assert!(Arc::ptr_eq(
+            &example["protocolPreferences"],
+            &another["protocolPreferences"]
+        ));
+        assert!(Arc::ptr_eq(
+            another["name"].revision.as_ref().unwrap(),
+            &revision
+        ));
         let snapshot = catalog.memory_diagnostics();
         assert_eq!(snapshot.len(), 3);
         assert!(snapshot.iter().all(|region| region.bytes.unwrap() > 0));
+        let provenance = &snapshot[1];
+        let policy_revision = example["protocolPreferences"].revision.as_ref().unwrap();
+        let shared_bytes = revision.len() + policy_revision.len();
+        assert_eq!(provenance.entries, Some(5));
+        assert_eq!(
+            provenance.bytes,
+            Some(
+                example.slots_bytes()
+                    + another.slots_bytes()
+                    + 3 * size_of::<MetadataFieldProvenance>()
+                    + shared_bytes
+            )
+        );
         assert!(
             !serde_json::to_string(&snapshot)
                 .unwrap()

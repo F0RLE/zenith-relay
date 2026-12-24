@@ -1,6 +1,33 @@
 use crate::error::{normalize_error_code, safe_error_code};
 use crate::error_codes;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuotaTransportFailure {
+    StaleScope,
+    InvalidOrigin,
+    AdmissionFull,
+    AdmissionTimeout,
+    Timeout,
+    Network,
+    BodyTimeout,
+    BodyTransport,
+}
+
+impl QuotaTransportFailure {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleScope => "stale_scope",
+            Self::InvalidOrigin => "invalid_origin",
+            Self::AdmissionFull => "admission_full",
+            Self::AdmissionTimeout => "admission_timeout",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::BodyTimeout => "body_timeout",
+            Self::BodyTransport => "body_transport",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuotaRefreshFailure {
     pub code: String,
@@ -9,8 +36,10 @@ pub struct QuotaRefreshFailure {
     retry_after_ms: Option<u64>,
     endpoint_stage: Option<&'static str>,
     response_format: Option<&'static str>,
-    response_mitigation: Option<&'static str>,
+    cloudflare_challenge: bool,
+    transport_failure: Option<QuotaTransportFailure>,
     cf_ray: Option<Box<str>>,
+    validation_url: Option<String>,
 }
 
 impl QuotaRefreshFailure {
@@ -22,8 +51,10 @@ impl QuotaRefreshFailure {
             retry_after_ms: None,
             endpoint_stage: None,
             response_format: None,
-            response_mitigation: None,
+            cloudflare_challenge: false,
+            transport_failure: None,
             cf_ray: None,
+            validation_url: None,
         }
     }
 
@@ -44,11 +75,24 @@ impl QuotaRefreshFailure {
     }
 
     pub fn response_mitigation(&self) -> Option<&'static str> {
-        self.response_mitigation
+        self.cloudflare_challenge.then_some("cloudflare_challenge")
+    }
+
+    pub fn transport_failure(&self) -> Option<&'static str> {
+        self.transport_failure.map(QuotaTransportFailure::as_str)
     }
 
     pub fn cf_ray(&self) -> Option<&str> {
         self.cf_ray.as_deref()
+    }
+
+    pub fn validation_url(&self) -> Option<&str> {
+        self.validation_url.as_deref()
+    }
+
+    pub(crate) fn with_validation_url(mut self, url: Option<String>) -> Self {
+        self.validation_url = url;
+        self
     }
 
     pub(crate) fn with_cf_ray(mut self, value: Option<&str>) -> Self {
@@ -80,8 +124,13 @@ impl QuotaRefreshFailure {
         self
     }
 
-    pub(crate) fn with_response_mitigation(mut self, mitigation: Option<&'static str>) -> Self {
-        self.response_mitigation = mitigation;
+    pub(crate) fn with_cloudflare_challenge(mut self, challenge: bool) -> Self {
+        self.cloudflare_challenge = challenge;
+        self
+    }
+
+    pub(crate) fn with_transport_failure(mut self, failure: QuotaTransportFailure) -> Self {
+        self.transport_failure = Some(failure);
         self
     }
 
@@ -98,17 +147,31 @@ impl QuotaRefreshFailure {
 
 pub fn classify_quota_http_failure(status: u16, response_body: &[u8]) -> QuotaRefreshFailure {
     let retryable = status == 429 || status >= 500;
-    let code = provider_error_code(response_body).unwrap_or_else(|| {
-        match status {
-            401 => error_codes::QUOTA_UNAUTHORIZED,
-            403 => error_codes::QUOTA_FORBIDDEN,
-            429 => error_codes::QUOTA_RATE_LIMITED,
-            500..=599 => error_codes::QUOTA_UPSTREAM,
-            _ => error_codes::QUOTA_HTTP_STATUS,
-        }
-        .to_string()
-    });
-    QuotaRefreshFailure::new(&code, retryable).with_http_status(status)
+    let validation_url = (status == 403)
+        .then(|| crate::usage::validation_url_from_body(response_body))
+        .flatten();
+    let validation_required = status == 403
+        && (validation_url.is_some() || {
+            let text = String::from_utf8_lossy(response_body);
+            text.contains("VALIDATION_REQUIRED") || text.contains("Verify your account to continue")
+        });
+    let code = if validation_required {
+        error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED.to_string()
+    } else {
+        provider_error_code(response_body).unwrap_or_else(|| {
+            match status {
+                401 => error_codes::QUOTA_UNAUTHORIZED,
+                403 => error_codes::QUOTA_FORBIDDEN,
+                429 => error_codes::QUOTA_RATE_LIMITED,
+                500..=599 => error_codes::QUOTA_UPSTREAM,
+                _ => error_codes::QUOTA_HTTP_STATUS,
+            }
+            .to_string()
+        })
+    };
+    QuotaRefreshFailure::new(&code, retryable)
+        .with_http_status(status)
+        .with_validation_url(validation_url)
 }
 
 fn provider_error_code(response_body: &[u8]) -> Option<String> {

@@ -1,12 +1,10 @@
-use super::{AdapterError, AdapterResult};
+use super::{AdapterError, AdapterResult, ResponsesInput};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-pub(in crate::protocol::adapter) fn bridged_namespace_tool_name(
-    namespace: &str,
-    tool_name: &str,
-) -> String {
+
+fn bridged_namespace_tool_name(namespace: &str, tool_name: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update((namespace.len() as u64).to_le_bytes());
     hasher.update(namespace.as_bytes());
@@ -46,29 +44,28 @@ pub(in crate::protocol::adapter) fn bridged_tool_description(
 /// Explicit root declarations replace historical permissions, including an
 /// empty catalog. Without a root catalog, discoveries remain incremental.
 pub(in crate::protocol::adapter) fn request_tool_catalog(
-    request_object: &Map<String, Value>,
+    root_tools: Option<&Value>,
+    input: ResponsesInput<'_>,
 ) -> AdapterResult<Option<Vec<Value>>> {
     let mut declared = false;
     let mut tools = Vec::new();
-    if let Some(input_items) = request_object.get("input").and_then(Value::as_array) {
-        for additional_tools_item in input_items {
-            if !matches!(
-                additional_tools_item.get("type").and_then(Value::as_str),
-                Some("additional_tools" | "tool_search_output")
-            ) {
-                continue;
-            }
-            declared = true;
-            merge_tool_definitions(
-                &mut tools,
-                additional_tools_item
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .ok_or_else(AdapterError::invalid_request)?,
-            )?;
+    for additional_tools_item in input.items() {
+        if !matches!(
+            additional_tools_item.get("type").and_then(Value::as_str),
+            Some("additional_tools" | "tool_search_output")
+        ) {
+            continue;
         }
+        declared = true;
+        merge_tool_definitions(
+            &mut tools,
+            additional_tools_item
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(AdapterError::invalid_request)?,
+        )?;
     }
-    if let Some(root_tools) = request_object.get("tools").filter(|tools| !tools.is_null()) {
+    if let Some(root_tools) = root_tools.filter(|tools| !tools.is_null()) {
         declared = true;
         // History still validates and replays above, but cannot reauthorize a
         // tool (or namespace child) omitted from the current explicit catalog.
@@ -173,7 +170,8 @@ impl ClientToolTarget {
     pub(in crate::protocol::adapter) fn from_call(
         call: &Map<String, Value>,
     ) -> AdapterResult<Self> {
-        if ResponsesToolKind::from_call_item(call)? == ResponsesToolKind::ToolSearch {
+        let kind = ResponsesToolKind::from_call_item(call)?;
+        if kind == ResponsesToolKind::ToolSearch {
             return Ok(Self {
                 kind: ResponsesToolKind::ToolSearch,
                 name: "tool_search".into(),
@@ -192,7 +190,7 @@ impl ClientToolTarget {
             })
             .transpose()?;
         Ok(Self {
-            kind: ResponsesToolKind::from_call_item(call)?,
+            kind,
             name: call
                 .get("name")
                 .and_then(Value::as_str)

@@ -1,0 +1,43 @@
+@import "../../../../../shared/frontend/styles/shell.css";
+@import "../../../../../shared/frontend/styles/controls.css";
+@import "../../../../../shared/frontend/styles/tables.css";
+@import "../../../../../shared/frontend/styles/pages/overview.css";
+@import "../../../../../shared/frontend/styles/pages/settings.css";
+@import "../../../../../shared/frontend/styles/pages/usage.css";
+@import "../../../../../shared/frontend/styles/pages/connections.css";
+@import "../../../../../shared/frontend/styles/pages/workspace.css";
+
+.hosted-app .relay-shell { height: 100dvh; }
+.hosted-mode { display: flex; align-items: center; text-decoration: none; }
+.sidebar-collapsed .hosted-mode { justify-content: center; padding: 0; }
+.hosted-app .relay-content { scrollbar-gutter: stable; }
+.hosted-app .page-heading { flex-wrap: nowrap; }
+.hosted-app .page-heading > .button { flex-shrink: 0; }
+.hosted-tools { position: absolute; z-index: 9; display: flex; align-items: center; }
+.hosted-balance { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.hosted-app .page-heading > span { display: none; }
+.hosted-app .page-heading:has(.button-row), .hosted-app .page-heading:has(> button) { padding-right: var(--hosted-tools-space); }
+.hosted-app .relay-page h2:where(:not(.overview-chart-title)) { font-size: 15px; font-weight: 600; }
+.hosted-app .relay-page [hidden] { display: none !important; }
+.hosted-app .relay-content { scrollbar-color: var(--relay-border-strong) transparent; scrollbar-width: thin; }
+.hosted-app .relay-workspace-header { padding-right: var(--hosted-tools-space); }
+.hosted-app .settings-control-row .option-menu { width: min(220px, 46%); }
+.hosted-app .settings-control-row .option-trigger { border-color: transparent; background: transparent; }
+.hosted-app .table-shell { border-radius: 12px; }
+.hosted-app .request-table :is(th, td) { padding-block: 12px; }
+.hosted-app .account-identity h2 { font-size: 13px; line-height: 18px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hosted-app .settings-group > header h2 { font-size: 13px; font-weight: 650; }
+.hosted-app .usage-page .relay-page-header.relay-workspace-header {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 639px) {
+  .hosted-app .relay-shell { grid-template-columns: minmax(0, 1fr); }
+  .hosted-app .relay-sidebar { display: none; }
+  .hosted-app .relay-sidebar[data-open="true"] { display: flex; position: fixed; inset: 0 auto 0 0; width: min(280px, calc(100vw - 40px)); z-index: 90; }
+  .hosted-app .mode-picker { padding-right: 64px; }
+  .hosted-app .relay-page { padding-inline: 16px; }
+  .hosted-tools { right: 16px; gap: 8px; }
+  .hosted-app .relay-workspace-header { padding-right: 0; padding-top: 68px; }
+  .hosted-app .settings-control-row { padding: 12px; gap: 12px; }
+  .hosted-app .page-heading:has(.button-row), .hosted-app .page-heading:has(> button) { flex-wrap: wrap; padding-right: 0; padding-top: 68px; }
+}

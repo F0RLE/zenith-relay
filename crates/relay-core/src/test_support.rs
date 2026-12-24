@@ -1,10 +1,12 @@
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::{SystemRandom, generate};
 use std::path::PathBuf;
 
 mod fixture_root;
 
 pub(crate) fn temp_root(label: &str) -> PathBuf {
-    let mut random = [0u8; 16];
-    SystemRandom::new().fill(&mut random).unwrap();
-    fixture_root::create(label, &hex::encode(random))
+    fixture_root::create(label, &hex::encode(random_bytes::<16>()))
+}
+
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    generate::<[u8; N]>(&SystemRandom::new()).unwrap().expose()
 }

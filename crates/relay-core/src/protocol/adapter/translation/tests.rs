@@ -2,8 +2,11 @@ use super::*;
 use crate::{AdapterRequestContext, CacheWriteTtl, SourceAdapter};
 use serde_json::json;
 mod history;
+mod interactions;
 mod interleaved_regressions;
+mod interleaved_system;
 mod matrix;
+mod responses_envelope;
 mod responses_snapshots;
 mod responses_tool_search;
 mod responses_tools;
@@ -20,9 +23,12 @@ mod chat_usage;
 mod citations;
 mod continuation_identity;
 mod documents;
+mod gemini_display;
+mod messages_context;
 mod messages_inline_tools;
 mod messages_options;
 mod messages_reasoning;
+mod messages_system_contract;
 mod messages_tool_search;
 mod output_formats;
 mod reasoning;
@@ -44,7 +50,7 @@ fn input(protocol: WireApi) -> Value {
 fn output(protocol: WireApi) -> Value {
     match protocol {
         WireApi::GeminiInteractions => {
-            json!({"id":"interaction_test","status":"completed","outputs":[{"type":"text","text":"Hi"}],"usage":{"total_input_tokens":3,"total_output_tokens":2}})
+            json!({"id":"interaction_test","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Hi"}]}],"usage":{"total_input_tokens":3,"total_output_tokens":2}})
         }
         WireApi::Responses => {
             json!({"id":"response_test","object":"response","model":"test","status":"completed","output":[{"type":"message","id":"msg_test","role":"assistant","content":[{"type":"output_text","text":"Hi","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":2}})
@@ -97,9 +103,13 @@ fn try_convert(
 
 fn sse(protocol: WireApi) -> Vec<u8> {
     let events = match protocol {
-        WireApi::GeminiInteractions => {
-            vec![json!({"event_type":"interaction.completed","interaction":output(protocol)})]
-        }
+        WireApi::GeminiInteractions => vec![
+            json!({"event_type":"interaction.created","interaction":{"id":"interaction_test","status":"in_progress"}}),
+            json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Hi"}}),
+            json!({"event_type":"step.stop","index":0}),
+            json!({"event_type":"interaction.completed","interaction":output(protocol)}),
+        ],
         WireApi::Responses => vec![
             json!({"type":"response.created","response":{"id":"response_test","output":[]}}),
             json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_test","role":"assistant","content":[]}}),
@@ -132,11 +142,80 @@ fn sse(protocol: WireApi) -> Vec<u8> {
     stream.into_bytes()
 }
 
+fn assert_adapter_stream_failure(client: WireApi, wire: &str, parameter: &str) {
+    let data = wire
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("terminal SSE data");
+    let event: Value = serde_json::from_str(data).expect("JSON terminal, not [DONE]");
+    let code = crate::error_codes::ADAPTER_UPSTREAM_STREAM_INVALID;
+    let error = match client {
+        WireApi::Responses => {
+            assert!(wire.contains("event: response.failed\n"));
+            assert_eq!(event["type"], "response.failed");
+            assert_eq!(event["response"]["status"], "failed");
+            assert_eq!(event["response"]["error"]["code"], code);
+            assert_eq!(event["response"]["error"].as_object().unwrap().len(), 2);
+            assert!(!wire.contains("event: response.completed\n"));
+            &event["response"]["error"]
+        }
+        WireApi::ChatCompletions => {
+            assert_eq!(event["error"]["type"], "api_error");
+            assert_eq!(event["error"]["code"], code);
+            assert_eq!(event["error"]["param"], parameter);
+            assert!(!wire.contains("data: [DONE]"));
+            &event["error"]
+        }
+        WireApi::Messages => {
+            assert!(wire.contains("event: error\n"));
+            assert_eq!(event["type"], "error");
+            assert_eq!(event["error"]["type"], "api_error");
+            assert_eq!(event["error"]["details"]["error_code"], code);
+            assert!(!wire.contains("event: message_stop"));
+            &event["error"]
+        }
+        WireApi::Gemini => {
+            assert_eq!(event["error"]["code"], 502);
+            assert_eq!(event["error"]["status"], "UNAVAILABLE");
+            assert!(event.get("candidates").is_none());
+            &event["error"]
+        }
+        WireApi::GeminiInteractions => {
+            assert!(wire.contains("event: error\n"));
+            assert_eq!(event["event_type"], "error");
+            assert_eq!(event["error"]["code"], "bad_gateway");
+            assert!(!wire.contains("event: interaction.completed"));
+            &event["error"]
+        }
+    };
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!("at {parameter}:"))),
+        "{client:?}: {wire}"
+    );
+}
+
 fn tool_stream(protocol: WireApi) -> Vec<u8> {
     let mut events = Vec::new();
     match protocol {
         WireApi::GeminiInteractions => {
-            unreachable!("native-only protocol does not enter conversion fixtures")
+            events.push(json!({"event_type":"interaction.created","interaction":{"id":"interaction_tools","status":"in_progress"}}));
+            for index in 0..2 {
+                events.push(json!({"event_type":"step.start","index":index,"step":{
+                    "type":"function_call","id":format!("call_new_{index}"),"name":"lookup","arguments":{}
+                }}));
+            }
+            for index in 0..2 {
+                events.push(json!({"event_type":"step.delta","index":index,"delta":{"type":"arguments_delta","arguments":"{\"value\":"}}));
+            }
+            for index in (0..2).rev() {
+                events.push(json!({"event_type":"step.delta","index":index,"delta":{"type":"arguments_delta","arguments":format!("{index}}}")}}));
+                events.push(json!({"event_type":"step.stop","index":index}));
+            }
+            events.push(json!({"event_type":"interaction.status_update","interaction_id":"interaction_tools","status":"requires_action"}));
+            events.push(json!({"event_type":"interaction.completed","interaction":{"id":"interaction_tools","status":"requires_action","usage":{"total_input_tokens":11,"total_output_tokens":7}}}));
         }
         WireApi::Responses => {
             events.push(json!({"type":"response.created","response":{"id":"resp_tools","output":[]}}));
@@ -194,7 +273,13 @@ fn tool_stream(protocol: WireApi) -> Vec<u8> {
 fn tool_history(protocol: WireApi) -> Value {
     match protocol {
         WireApi::GeminiInteractions => {
-            unreachable!("native-only protocol does not enter conversion fixtures")
+            json!({"model":"test","system_instruction":"Be brief","input":[
+            {"type":"user_input","content":[{"type":"text","text":"Check the test value"}]},
+            {"type":"function_call","id":"call_first","name":"lookup","arguments":{"value":1}},
+            {"type":"function_result","call_id":"call_first","result":"found"},
+            {"type":"function_call","id":"call_second","name":"lookup","arguments":{"value":2}},
+            {"type":"function_result","call_id":"call_second","result":"missing"}
+        ],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"value":{"type":"integer"}}}}],"generation_config":{"tool_choice":"auto"}})
         }
         WireApi::Responses => json!({"model":"test","instructions":"Be brief","input":[
             {"role":"user","content":"Check the test value"},

@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    ActiveModelRuntime, ApiEquivalentSummary, CandidateKind, CandidateRuntimeSnapshot,
-    GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, MessagesReasoningMode, PriceEvidence,
-    ProviderSource, RuntimeLocalKey, RuntimeSource, SourceAdapter, SourcePricingMetadata,
+    ActiveModelRuntime, ApiEquivalentSummary, ApiModelPriceOverride, CandidateKind,
+    CandidateRuntimeSnapshot, GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey,
+    MessagesReasoningMode, PriceEvidence, ProviderSource, RuntimeLocalKey, RuntimeSource,
+    SourceAdapter, SourcePricingMetadata, SourceProtocolBinding,
 };
 use crate::{
     CandidateHealth, CandidateQuota,
@@ -11,23 +12,37 @@ use crate::{
     quota::{QuotaSnapshot, QuotaWindow, QuotaWindowKind, Subscription, SubscriptionStatus},
 };
 use std::sync::Arc;
+mod account_economics;
 mod accounts;
+mod endpoint_projection;
 mod inventory;
 mod pricing;
 mod reasoning;
-mod saved_presets;
+mod rotation_display;
 mod speed;
 
 fn runtime_candidate(
     candidate_id: &str,
     kind: CandidateKind,
+    member_id: &str,
     available: bool,
 ) -> CandidateRuntimeSnapshot {
     CandidateRuntimeSnapshot {
         candidate_id: candidate_id.into(),
+        dispatch_slots: 1,
+        minute_wait: false,
+        runtime_wait: false,
+        affinity_work: 0,
+        display_rank: 0,
+        member_key: match kind {
+            CandidateKind::OAuthAccount => crate::scheduler::account_member_key(member_id),
+            CandidateKind::ApiSource => crate::scheduler::source_member_key(member_id),
+        },
         kind,
         available,
         quota_wait: false,
+        linked_quota_wait: false,
+        balance_wait: false,
         capacity_wait: false,
         next_for_new_request: false,
         selection_rank: None,
@@ -38,11 +53,21 @@ fn runtime_candidate(
         active_request_count: 0,
         active_models: Vec::<ActiveModelRuntime>::new(),
         model_retries: Vec::new(),
+        all_models_have_retry: false,
         last_used_at_ms: None,
         next_retry_at_ms: None,
+        recovery_at_ms: None,
         half_open: false,
         dispatches: 0,
     }
+}
+
+fn runtime_account(id: &str, available: bool) -> CandidateRuntimeSnapshot {
+    runtime_candidate(id, CandidateKind::OAuthAccount, id, available)
+}
+
+fn runtime_source(route: &str, owner: &str, available: bool) -> CandidateRuntimeSnapshot {
+    runtime_candidate(route, CandidateKind::ApiSource, owner, available)
 }
 
 #[test]
@@ -64,12 +89,15 @@ fn account_summary(in_pool: bool, models: &[&str]) -> AccountSummary {
     AccountSummary {
         route_group_id: None,
         route_inactive: false,
+        linked_metadata_eligible: false,
+        gateway_binding_available: false,
         credit_balance_key: None,
-        oauth_client_kind: Default::default(),
+        oauth_client_kind: Some(crate::providers::chatgpt::OAuthClientKind::Codex.into()),
         id: "account".into(),
         label: "Account".into(),
         identity_hint: "account".into(),
         provider_family: None,
+        validation_url: None,
         basis_points_available: false,
         basis_points_enabled: false,
         credential_diagnostics: None,
@@ -80,15 +108,22 @@ fn account_summary(in_pool: bool, models: &[&str]) -> AccountSummary {
         auth_state: AccountAuthState::Active,
         health: "healthy".into(),
         models: models.iter().map(ToString::to_string).collect(),
+        pool_eligible: !models.is_empty(),
+        image_generation_restriction: None,
         allowed_models: Vec::new(),
         excluded_models: Vec::new(),
         priority: 0,
         weight: 1,
         api_equivalent: ApiEquivalentSummary::default(),
+        economics: None,
+        weekly_capacity_coverage: None,
         quota_window_usage: None,
         purchase_cost_micro_usd: None,
+        sale_pricing: Default::default(),
         subscription: Subscription::default(),
         quota: QuotaSnapshot::default(),
+        quota_limit_source_account_id: None,
+        quota_limit_controls: Vec::new(),
         quota_refresh_status: QuotaRefreshStatus::default(),
         refresh_state: AccountRefreshState::default(),
         secret_available: true,
@@ -128,10 +163,13 @@ fn source_summary(id: &str, models: &[&str]) -> SourceSummary {
         model_price_overrides: BTreeMap::new(),
         detected_model_prices: BTreeMap::new(),
         resolved_model_prices: BTreeMap::new(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         api_equivalent: ApiEquivalentSummary::default(),
         secret_available: true,
         last_error_code: None,
         refresh_revision: None,
+        catalog_issue: None,
         refresh_state: SourceRefreshState::default(),
         provider_stats: None,
     }
@@ -150,28 +188,4 @@ fn test_token_price(input: u64, output: u64) -> TokenPrice {
         above_272k: crate::pricing::LongContextRates::EMPTY,
         ..Default::default()
     }
-}
-
-fn valid_configuration_preset() -> ConfigurationPreset {
-    serde_json::from_value(serde_json::json!({
-            "format": CONFIGURATION_PRESET_FORMAT,
-            "schemaVersion": CONFIGURATION_PRESET_SCHEMA_VERSION,
-            "settings": {
-                "sources": [{
-                    "id": "source_1", "name": "Source", "baseUrl": "https://example.test/v1",
-                    "wireApi": "responses", "enabled": true, "inPool": true,
-                    "allowedModels": [], "excludedModels": [], "priority": 0, "weight": 1
-                }],
-                "accounts": [],
-                "routing": {
-                    "maxRetryCandidates": 3, "cooldownAfterFailures": 3,
-                    "keepLastCandidateAvailable": true, "routingStrategy": "adaptive",
-                    "subscriptionPlanOrder": [], "defaultServiceTier": "standard", "imageBaseModel": null
-                },
-                "quota": { "requestTimeoutSeconds": 20, "accountProxyRequired": false, "commonProxyId": null },
-                "hiddenModels": [], "modelPriceOverrides": {}, "modelReasoningAllowedLevels": {},
-                "modelServiceTierOverrides": {}, "modelDisplayOrder": []
-            }
-        }))
-        .expect("static configuration preset is valid")
 }

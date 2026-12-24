@@ -12,8 +12,18 @@ ChatGPT Office add-ins, not a model name or a synonym for the public Responses A
 
 ## Start at the right owner
 
-- [BASIS_POINTS.md](../../../docs/project/BASIS_POINTS.md) owns Relay's executor
+- [Basis Points](../../../docs/architecture/BASIS_POINTS.md) owns Relay's executor
   contract. Read the affected section rather than copying it into this skill.
+- Follow the [executor](../../../crates/relay-core/src/gateway/execution/basis_points/)
+  for catalog, history, dispatch and native envelope replay, and the
+  [stream reader](../../../crates/relay-core/src/gateway/streaming/basis_points.rs)
+  for terminal events and tool release. Start with the affected
+  [synthetic runtime case](../../../crates/relay-core/src/runtime/tests/basis_points/).
+- Keep Responses image tools separate from the
+  [standalone BPS image executor](../../../crates/relay-core/src/gateway/images/basis_points.rs).
+  The latter is feature-gated; client assets or an image ID in a saved catalog
+  do not qualify an image route. Use the
+  [image and attachment contract](../../../docs/architecture/BASIS_POINTS.md#attachments-capability-limits-and-authorization-failures).
 - Use the [protocol skill](../relay-protocol-adapters/SKILL.md) when changing
   request/response conversion, streaming, or tool-result continuation. This
   skill adds BPS source discovery, not a second conversion methodology.
@@ -49,7 +59,8 @@ current behavior; do not re-fetch every reference for every task.
   original client call/result association; follow the existing executor contract.
 - Historical tool declarations explain past calls; they do not authorize tools
   absent from the current request. Catalog reduction must preserve executable
-  schemas and identity rather than just shorten their text.
+  schemas and identity. Catalog preload hints are not replay state and cannot
+  replace missing original tool history.
 - Separate HTTP request compression, response decompression, WebSocket
   compression, telemetry compression, catalog token reduction, prompt caching,
   and context compaction. Evidence for one does not establish another.
@@ -69,11 +80,10 @@ third-party proxies.
 ## Establish the result
 
 Use the affected [protocol acceptance](../relay-protocol-adapters/references/acceptance.md)
-and [repository checks](../../../CONTRIBUTING.md#verification). For a behavior
+and [repository checks](../../../docs/CONTRIBUTING.md#verification). For a behavior
 change, compare the relevant synthetic regression before and after; qualify the
 complete call/result/next-turn cycle when that boundary changes. Measure bytes,
 tokens, cache hits, and latency separately on comparable inputs.
 
-Report what the sources actually establish, intentional differences, performed
-checks, and any remaining live-acceptance gap. Documentation-only work needs
-frontmatter, reference, selection-case, and diff checks, not a provider generation.
+For research alone, say which claims the sources establish and which still
+need BPS-specific evidence. A missing source is not permission for a live probe.

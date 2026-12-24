@@ -141,9 +141,7 @@ fn recovered_namespaced_arguments_keep_stream_and_tool_result_roundtrips() {
     }]});
     let translated = translate_response_value(response, &request).unwrap();
     assert_eq!(translated["output"][0]["namespace"], "repo");
-    let stream =
-        String::from_utf8(synthetic_stream(&serde_json::to_vec(&translated).unwrap()).unwrap())
-            .unwrap();
+    let stream = String::from_utf8(synthetic_stream(&translated).unwrap()).unwrap();
     let events = stream
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -517,11 +515,9 @@ fn response_restores_client_metadata_instead_of_transport_metadata() {
                 "metadata":{"task_id":"transport-task","turn_id":"transport-turn","agent_iteration":"1"},
                 "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK","annotations":[]}]}]
             });
-            let translated =
-                translate_response(&serde_json::to_vec(&response).unwrap(), &request).unwrap();
-            let translated_value: Value = serde_json::from_slice(&translated).unwrap();
+            let translated = translate_response_value(response, &request).unwrap();
             let expected = metadata.unwrap_or_else(|| json!({}));
-            assert_eq!(translated_value["metadata"], expected);
+            assert_eq!(translated["metadata"], expected);
             let stream = String::from_utf8(synthetic_stream(&translated).unwrap()).unwrap();
             let response_events = stream
                 .lines()
@@ -1078,9 +1074,7 @@ fn incomplete_json_response_preserves_usage_but_never_releases_transport_tools()
                 "content":[{"type":"output_text","text":"Partial text"}]
             }),
         );
-        let translated =
-            translate_response(&serde_json::to_vec(&response).unwrap(), &request).unwrap();
-        let translated: Value = serde_json::from_slice(&translated).unwrap();
+        let translated = translate_response_value(response.clone(), &request).unwrap();
         assert_eq!(translated["status"], "incomplete");
         assert_eq!(translated["output"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -1092,9 +1086,7 @@ fn incomplete_json_response_preserves_usage_but_never_releases_transport_tools()
             translated["incomplete_details"],
             response["incomplete_details"]
         );
-        let wire =
-            String::from_utf8(synthetic_stream(&serde_json::to_vec(&translated).unwrap()).unwrap())
-                .unwrap();
+        let wire = String::from_utf8(synthetic_stream(&translated).unwrap()).unwrap();
         assert!(wire.contains("response.incomplete"));
         assert!(!wire.contains("function_call"));
         assert!(!wire.contains("run_officejs"));
@@ -1485,7 +1477,7 @@ fn synthetic_stream_has_terminal_responses_events() {
         "status":"completed",
         "output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}]
     });
-    let stream = synthetic_stream(serde_json::to_string(&body).unwrap().as_bytes()).unwrap();
+    let stream = synthetic_stream(&body).unwrap();
     let stream = String::from_utf8(stream).unwrap();
     assert!(stream.contains("response.created"));
     assert!(stream.contains("response.output_text.delta"));
@@ -1501,7 +1493,7 @@ fn incomplete_response_is_not_reported_as_completed() {
         "id": "resp_1", "status": "incomplete", "output": [],
         "incomplete_details": {"reason": "max_output_tokens"}
     });
-    let body = translate_response(&serde_json::to_vec(&incomplete).unwrap(), &request).unwrap();
+    let body = translate_response_value(incomplete, &request).unwrap();
     let stream = String::from_utf8(synthetic_stream(&body).unwrap()).unwrap();
     assert!(stream.contains("event: response.incomplete\n"));
     assert!(!stream.contains("event: response.completed\n"));

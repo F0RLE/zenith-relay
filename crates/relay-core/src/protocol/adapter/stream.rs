@@ -17,6 +17,11 @@ impl AdapterStreamBridge {
             Self::Translated(bridge) => bridge.push(bytes),
         }
     }
+    pub(crate) fn push_responses_event(&mut self, payload: Value) {
+        match self {
+            Self::Translated(bridge) => bridge.push_responses_event(payload),
+        }
+    }
     pub fn finish(&mut self) {
         match self {
             Self::Translated(bridge) => bridge.finish(),

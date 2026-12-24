@@ -1,23 +1,35 @@
 use super::super::GatewayRuntime;
 use super::*;
+use crate::scheduler::rotation::RotationOperation;
+use crate::scheduler::{AdmissionMiss, SelectionQuery};
+use crate::usage::RouteReservationDiagnostics;
+use std::time::Instant;
 
 impl GatewayRuntime {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn select_and_wait_for_capacity(
+    pub(crate) async fn select_and_reserve_route(
         &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        response_affinity_key: Option<&str>,
+        route: AdmissionRoute<'_>,
         prompt_affinity_key: Option<&str>,
         now_ms: u64,
-        operation: RotationOperation,
         budget: &SharedRequestBudget,
     ) -> Option<(Selection, CandidateLease)> {
-        if let (Some(key), Some(store)) =
-            (response_affinity_key, self.response_affinity_store.as_ref())
-        {
+        self.select_and_reserve_route_observed(route, prompt_affinity_key, now_ms, budget, None)
+            .await
+    }
+
+    pub(crate) async fn select_and_reserve_route_observed(
+        &self,
+        route: AdmissionRoute<'_>,
+        prompt_affinity_key: Option<&str>,
+        now_ms: u64,
+        budget: &SharedRequestBudget,
+        mut timing: Option<&mut RouteReservationDiagnostics>,
+    ) -> Option<(Selection, CandidateLease)> {
+        if let (Some(key), Some(store)) = (
+            route.response_affinity,
+            self.response_affinity_store.as_ref(),
+        ) {
+            let started = timing.as_ref().map(|_| Instant::now());
             let cached = self.lock_scheduler().has_response_affinity(key, now_ms);
             if !cached && let Ok(Some(binding)) = store.find(key, now_ms) {
                 self.lock_scheduler().restore_response_affinity(
@@ -27,272 +39,251 @@ impl GatewayRuntime {
                     now_ms,
                 );
             }
+            if let (Some(stats), Some(start)) = (timing.as_deref_mut(), started) {
+                stats.response_restore_ms = Some(start.elapsed().as_millis() as u64);
+            }
         }
         if let Some(key) = prompt_affinity_key {
+            let started = timing.as_ref().map(|_| Instant::now());
             self.restore_prompt_affinity_from_store(key, now_ms);
+            if let (Some(stats), Some(start)) = (timing.as_deref_mut(), started) {
+                stats.prompt_restore_ms = Some(start.elapsed().as_millis() as u64);
+            }
         }
-        let attempted_members = budget.attempted_members();
-        let mut exclusions = self.lock_scheduler().routes_for_members(&attempted_members);
-        exclusions.extend(tried.iter().cloned());
-        self.admit(
-            AdmissionRequest {
-                key: key.clone(),
-                model: model.into(),
-                protocols: allowed_protocols.into(),
-                tried: exclusions,
-                response_affinity: response_affinity_key.map(str::to_owned),
-                prompt_affinity: prompt_affinity_key.map(str::to_owned),
-                operation,
-                budget: budget.clone(),
-            },
-            now_ms,
-        )
-        .await
+        let mut request = AdmissionRequest::for_route(route, prompt_affinity_key, budget);
+        let mut now_ms = now_ms;
+        let pacing = budget.repeated_tpm_not_before().is_some();
+        request.retry = budget.retry_candidate();
+        if pacing || request.retry.is_some() {
+            // These waits can precede the first regular admission projection.
+            self.inspect_admission(&request, now_ms, |scheduler, query, _| {
+                scheduler.pin_supply_before_wait(query)
+            });
+        }
+        if pacing {
+            if !self.wait_for_repeated_tpm(&request).await {
+                return None;
+            }
+            now_ms = crate::unix_time_ms();
+            request.retry = budget.retry_candidate();
+        }
+        let started = timing.as_ref().map(|_| Instant::now());
+        let result = match self
+            .retry_preferred_candidate(&request, timing.as_deref_mut())
+            .await
+        {
+            Ok(None) => {
+                request.retry = None;
+                request.attempted_members = budget.attempted_members();
+                self.admit_observed(&request, now_ms, timing.as_deref_mut())
+                    .await
+            }
+            Ok(selected) => selected,
+            Err(()) => None,
+        };
+        if let (Some(stats), Some(start)) = (timing, started) {
+            stats.admission_ms = Some(start.elapsed().as_millis() as u64);
+        }
+        result
     }
 
     pub(in crate::runtime) fn try_reserve_admission(
         &self,
         request: &AdmissionRequest,
         now_ms: u64,
-    ) -> (Option<(Selection, CandidateLease)>, bool) {
+    ) -> std::result::Result<(Selection, CandidateLease), AdmissionMiss> {
+        let debug_sink = self
+            .rotation_debug
+            .as_ref()
+            .and_then(|sink| sink.epoch().map(|epoch| (sink, epoch)));
+        let mut capture = None;
+        let diagnostics = debug_sink.is_some() || self.diagnostics_enabled();
+        let reserved = request.budget.with_budget(|budget| {
+            self.reserve_with_budget(
+                request,
+                now_ms,
+                budget,
+                debug_sink.as_ref().map(|_| &mut capture),
+                diagnostics,
+            )
+        });
+        if let (Some((sink, epoch)), Some(mut capture)) = (debug_sink, capture) {
+            capture.set_request_id(request.budget.request_id());
+            capture.reserved = reserved.is_ok();
+            sink.submit(epoch, capture);
+        }
+        reserved
+    }
+
+    fn reserve_with_budget(
+        &self,
+        request: &AdmissionRequest,
+        now_ms: u64,
+        state: &mut crate::RotationRequestBudget,
+        capture: Option<&mut Option<crate::RotationDebugCapture>>,
+        diagnostics: bool,
+    ) -> std::result::Result<(Selection, CandidateLease), AdmissionMiss> {
         let AdmissionRequest {
             key,
             model,
             protocols: allowed_protocols,
-            tried,
             response_affinity,
             prompt_affinity,
             operation,
             budget,
+            retry,
+            ..
         } = request;
         let operation = *operation;
         let response_affinity_key = response_affinity.as_deref();
         let prompt_affinity_key = prompt_affinity.as_deref();
-        let lane = if operation == RotationOperation::Image {
-            CandidateLeaseLane::Image
-        } else {
-            CandidateLeaseLane::Text
-        };
-        let request_id = budget.request_id();
-        if !budget.can_dispatch() {
-            return (None, false);
+        let request_id = state.request_id();
+        if !state.can_dispatch() {
+            return Err(AdmissionMiss::Unavailable);
+        }
+        // Keep the dispatch lock order: budget, principal, authorization, scheduler.
+        let scope = key.scope_read();
+        let retry_authorization = retry
+            .as_ref()
+            .and_then(|candidate| candidate.token_revision.as_ref())
+            .map(crate::accounts::TokenDispatchRevision::guard);
+        if retry_authorization.as_ref().is_some_and(Option::is_none) {
+            return Err(AdmissionMiss::Unavailable);
         }
         // Live principal scope stays locked through selection and reservation.
-        let scope = key.scope_read();
         let mut scheduler = self.lock_scheduler();
         let hidden = crate::poison::read(&self.model_state.hidden_models);
         if hidden.contains(&crate::model_id_key(model)) {
-            return (None, false);
+            return Err(AdmissionMiss::Unavailable);
         }
-        let selection_request = || SelectionRequest {
-            model,
-            allowed_protocols,
-            scope: &scope,
-            tried,
-            response_affinity_key,
-            prompt_affinity_key,
-            now_ms,
-        };
-        let selection = match (lane, operation) {
-            (CandidateLeaseLane::Text, RotationOperation::Compaction) => {
-                scheduler.select_compaction(selection_request())
-            }
-            (CandidateLeaseLane::Text, _) => scheduler.select(selection_request()),
-            (CandidateLeaseLane::Image, _) => scheduler.select_image(selection_request()),
-        };
-        let reserved = selection.and_then(|selection| {
-            let reservation = scheduler.reserve_request_with_operation(
-                &selection.candidate_id,
-                model,
-                now_ms,
-                matches!(lane, CandidateLeaseLane::Image),
-                operation,
-                Some(request_id),
-                Some(&selection.rotation_request),
-            );
-            reservation.map(|reservation_id| {
-                let image_bridge_revision = (operation == RotationOperation::Image)
-                    .then(|| self.chatgpt_accounts.get(&selection.candidate_id))
-                    .flatten()
-                    .map(|account| {
-                        let revision = account.image_bridge_revision.clone();
-                        let captured = revision.load(Ordering::Acquire);
-                        (revision, captured)
-                    });
-                let lease = CandidateLease {
-                    scheduler: self.scheduler.clone(),
-                    hidden_models: self.model_state.hidden_models.clone(),
-                    availability: self.candidate_availability.clone(),
-                    candidate_id: selection.candidate_id.clone(),
-                    candidate_permission_revision: scheduler
-                        .candidate_permission_revision(&selection.candidate_id),
-                    member_key: scheduler
-                        .member_key_for(&selection.candidate_id)
-                        .expect("a reserved candidate has a physical member"),
-                    reservation_id,
-                    principal_scope: key.scope.clone(),
-                    principal_scope_revision: (
-                        key.scope_revision.clone(),
-                        key.scope_revision.load(Ordering::Acquire),
-                    ),
-                    model: model.to_owned(),
-                    allowed_protocols: allowed_protocols.to_vec(),
-                    response_owner: response_affinity_key
-                        .filter(|_| selection.rotation_request.owner.is_some())
-                        .map(|key| {
-                            let (owner, revision) = scheduler
-                                .response_affinity_binding(key, now_ms)
-                                .expect("reserved response owner is still bound");
-                            debug_assert_eq!(owner, selection.candidate_id);
-                            (key.to_owned(), revision)
-                        }),
-                    image_bridge_revision,
-                    rotation_budget: budget.clone(),
-                    rotation_started: AtomicBool::new(false),
-                    rotation_settled: AtomicBool::new(false),
-                    activity_callback: self.activity_callback.clone(),
-                    activity_runtime_id: self.activity_runtime_id,
-                    activity_revision: self.activity_revision.clone(),
-                    released: AtomicBool::new(false),
-                };
-                (selection, lease)
-            })
-        });
-        let capacity_blocked =
-            reserved.is_none() && scheduler.capacity_blocked_for(selection_request(), operation);
-        (reserved, capacity_blocked)
+        let query = request.selection(scope.candidates(), now_ms, state);
+        let reserved =
+            scheduler.reserve_for_admission(&query, operation, request_id, capture, diagnostics);
+        reserved.map(|(selection, reservation_id)| {
+            let image_bridge_revision = (operation == RotationOperation::Image)
+                .then(|| self.account_state.executors.get(&selection.candidate_id))
+                .flatten()
+                .map(|account| {
+                    let revision = account.image_bridge_revision.clone();
+                    let captured = revision.load(Ordering::Acquire);
+                    (revision, captured)
+                });
+            let lease = CandidateLease {
+                scheduler: self.scheduler.clone(),
+                hidden_models: self.model_state.hidden_models.clone(),
+                availability: self.candidate_availability.clone(),
+                candidate_id: selection.candidate_id.clone(),
+                siwc_text: operation == RotationOperation::Text
+                    && self.is_siwc_account(&selection.candidate_id),
+                candidate_permission_revision: scheduler
+                    .candidate_permission_revision(&selection.candidate_id),
+                member_key: scheduler
+                    .reservation_member_key(reservation_id)
+                    .expect("a reserved candidate has a physical member")
+                    .to_owned(),
+                reservation_id,
+                principal_access: key.access.clone(),
+                principal_scope_revision: scope.revision(),
+                model: model.to_owned(),
+                allowed_protocols: allowed_protocols.to_vec(),
+                response_owner: response_affinity_key
+                    .filter(|_| selection.response_affinity_hit)
+                    .map(|key| {
+                        let (owner, revision) = scheduler
+                            .response_affinity_binding(key, now_ms)
+                            .expect("reserved response owner is still bound");
+                        debug_assert_eq!(owner, selection.candidate_id);
+                        (key.to_owned(), revision)
+                    }),
+                prompt_owner: prompt_affinity_key.map(|key| {
+                    let revision = scheduler
+                        .prompt_affinity_binding(key, now_ms)
+                        .map(|(_, revision)| revision);
+                    (key.to_owned(), revision)
+                }),
+                image_bridge_revision,
+                rotation_budget: budget.clone(),
+                dispatched_attempt: Mutex::default(),
+                retry_token_revision: retry
+                    .as_ref()
+                    .and_then(|candidate| candidate.token_revision.clone()),
+                rotation_started: AtomicBool::new(false),
+                rotation_settled: AtomicBool::new(false),
+                activity_callback: self.activity_callback.clone(),
+                activity_runtime_id: self.activity_runtime_id,
+                activity_revision: self.activity_revision.clone(),
+                released: AtomicBool::new(false),
+            };
+            (selection, lease)
+        })
     }
 
     pub(in crate::runtime) fn admission_activity(
         &self,
         selection: &Selection,
+        lease: &CandidateLease,
         request: &AdmissionRequest,
         now_ms: u64,
+        mut timing: Option<&mut RouteReservationDiagnostics>,
     ) {
-        let activity = {
-            let scheduler = self.lock_scheduler();
-            let (in_flight, active_request_count, active_models) =
-                scheduler.runtime_activity_for(&selection.candidate_id);
-            RuntimeActivitySnapshot {
-                runtime_id: self.activity_runtime_id,
-                revision: self.activity_revision.fetch_add(1, Ordering::AcqRel) + 1,
-                candidate_id: selection.candidate_id.clone(),
-                member_key: scheduler
-                    .member_key_for(&selection.candidate_id)
-                    .unwrap_or_default(),
-                in_flight,
-                active_request_count,
-                active_models,
-            }
-        };
-        self.emit_activity_changed(activity);
+        let started = timing.as_ref().map(|_| Instant::now());
+        lease.publish_activity();
+        if let (Some(stats), Some(start)) = (timing.as_deref_mut(), started) {
+            stats.publish_activity_ms = Some(start.elapsed().as_millis() as u64);
+        }
         if let Some(key) = &request.response_affinity
             && selection.response_affinity_hit
         {
-            self.persist_response_affinity(key, &selection.candidate_id, now_ms);
+            let started = timing.as_ref().map(|_| Instant::now());
+            self.persist_response_affinity(
+                key,
+                &selection.candidate_id,
+                now_ms,
+                Some(lease),
+                timing.as_deref_mut().map(|stats| &mut stats.owner_store),
+            );
+            if let (Some(stats), Some(start)) = (timing, started) {
+                stats.owner_refresh_ms = Some(start.elapsed().as_millis() as u64);
+            }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Availability must use the same scoped operation as admission."
-    )]
-    pub(crate) fn recovery_retry_at(
+    pub(in crate::runtime) fn recovery_retry_at(
         &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        exclusions: &HashSet<String>,
-        response_affinity_key: Option<&str>,
+        route: AdmissionRoute<'_>,
         now_ms: u64,
-        operation: RotationOperation,
+        budget: &SharedRequestBudget,
     ) -> Option<u64> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().recovery_retry_at_for(
-            availability_request(
-                model,
-                allowed_protocols,
-                &scope,
-                exclusions,
-                response_affinity_key,
-                now_ms,
-            ),
-            operation,
+        self.inspect_admission(
+            &AdmissionRequest::for_route(route, None, budget),
+            now_ms,
+            PoolScheduler::recovery_retry_at_for,
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Availability must use the same scoped operation as admission."
-    )]
-    pub(crate) fn earliest_retry_at(
-        &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        response_affinity_key: Option<&str>,
-        now_ms: u64,
-        operation: RotationOperation,
-    ) -> Option<u64> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().earliest_retry_at_for(
-            availability_request(
-                model,
-                allowed_protocols,
-                &scope,
-                tried,
-                response_affinity_key,
-                now_ms,
-            ),
-            operation,
-        )
+    pub(crate) fn earliest_retry_at(&self, route: AdmissionRoute<'_>, now_ms: u64) -> Option<u64> {
+        self.inspect_availability(route, now_ms, PoolScheduler::earliest_retry_at_for)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Availability must use the same scoped operation as admission."
-    )]
     pub(crate) fn all_applicable_cooldown(
         &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        response_affinity_key: Option<&str>,
+        route: AdmissionRoute<'_>,
         now_ms: u64,
-        operation: RotationOperation,
     ) -> Option<(u64, CooldownReason)> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().all_applicable_cooldown_for(
-            availability_request(
-                model,
-                allowed_protocols,
-                &scope,
-                tried,
-                response_affinity_key,
-                now_ms,
-            ),
-            operation,
-        )
+        self.inspect_availability(route, now_ms, PoolScheduler::all_applicable_cooldown_for)
     }
-}
 
-fn availability_request<'a>(
-    model: &'a str,
-    allowed_protocols: &'a [WireApi],
-    scope: &'a crate::CandidateScope,
-    tried: &'a HashSet<String>,
-    response_affinity_key: Option<&'a str>,
-    now_ms: u64,
-) -> SelectionRequest<'a> {
-    SelectionRequest {
-        model,
-        allowed_protocols,
-        scope,
-        tried,
-        response_affinity_key,
-        prompt_affinity_key: None,
-        now_ms,
+    fn inspect_availability<T>(
+        &self,
+        route: AdmissionRoute<'_>,
+        now_ms: u64,
+        check: impl FnOnce(&mut PoolScheduler, SelectionQuery<'_>, RotationOperation) -> T,
+    ) -> T {
+        let scope = route.key.scope_snapshot();
+        check(
+            &mut self.lock_scheduler(),
+            route.selection(&scope, None, now_ms).into(),
+            route.operation,
+        )
     }
 }

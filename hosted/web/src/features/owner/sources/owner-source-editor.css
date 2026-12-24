@@ -1,0 +1,121 @@
+@import "../../../../../../shared/frontend/sources/source-sheet.css";
+@import "../../../../../../shared/frontend/sources/api-provider-setup.css";
+
+.hosted-app .request-dialog.owner-source-dialog { width: min(560px, calc(100% - 32px)); }
+.hosted-app .owner-source-dialog .dialog-body { gap: 16px; }
+.hosted-app .owner-source-dialog p { font-size: 14px; max-width: none; }
+.hosted-app .request-dialog.owner-source-add-dialog {
+  --source-add-inset: 20px;
+  width: min(820px, calc(100% - 32px)); overflow: hidden; border-radius: 16px;
+}
+.hosted-app .owner-source-add-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.hosted-app .owner-source-add-dialog > .dialog-header { min-height: 64px; padding: 10px var(--source-add-inset); }
+.hosted-app .owner-source-add-dialog > .dialog-body {
+  display: block; min-height: 0; padding: 16px var(--source-add-inset); overflow: auto; overscroll-behavior: contain;
+}
+.hosted-app .owner-source-add-dialog > .dialog-footer {
+  padding: 10px var(--source-add-inset); border-block-start: 1px solid var(--border);
+}
+.hosted-app .owner-source-add-dialog .button-row { gap: 8px; }
+.hosted-app .owner-source-form { display: grid; gap: 20px; min-width: 0; }
+.hosted-app .owner-source-fields { display: grid; align-content: start; gap: 12px; min-width: 0; }
+.hosted-app :is(.owner-source-fields label, .api-provider-configuration > label, .owner-source-protocol-field, .owner-source-key-label) {
+  display: grid; gap: 7px; min-width: 0; font-size: 12px; color: var(--secondary);
+}
+.hosted-app .owner-source-form input:not(.sr-only) { width: 100%; min-width: 0; min-height: 40px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 13px; }
+.hosted-app .owner-source-form input::placeholder { color: var(--secondary); }
+.hosted-app .owner-source-add-dialog .owner-source-form :is(input, .option-trigger) { min-height: 42px; background: var(--subtle); }
+.hosted-app .owner-source-form input[aria-invalid="true"] { border-color: var(--error); }
+.hosted-app .source-form-error { color: var(--error); margin: -8px 0 0; }
+.hosted-app .owner-source-protocol-field .option-trigger { width: 100%; }
+.hosted-app .owner-route-trigger { min-height: 40px; padding-inline: 10px; font-size: 13px; }
+.hosted-app .owner-route-options { max-inline-size: min(560px, calc(100vw - 16px)); }
+.hosted-app :is(.owner-route-trigger, .owner-route-options) .option-value {
+  display: flex; align-items: center; gap: 8px; min-inline-size: 0;
+}
+.hosted-app .owner-route-trigger .option-value > span {
+  overflow: hidden; text-overflow: ellipsis;
+}
+.hosted-app .option-list.owner-route-options:not(.language-menu) [role="option"] {
+  gap: 10px; padding: 6px 8px;
+}
+.hosted-app .owner-route-options .option-value > svg {
+  box-sizing: content-box; padding: 6px; border-radius: 6px; background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.hosted-app .owner-route-options .option-detail { font-size: 12px; font-weight: 450; }
+@media (forced-colors: none) {
+  .hosted-app .source-generation-options [role="option"][aria-disabled="true"]:not([data-active="true"]) {
+    color: color-mix(in srgb, var(--pine-secondary) 84%, var(--pine));
+  }
+}
+.relay-app.hosted-app .owner-source-add-dialog :is(.api-provider-options button, .owner-source-key-input button, .api-key-link):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.owner-source-details dt { color: var(--secondary); }
+.owner-source-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.owner-source-key-field { display: grid; gap: 7px; min-width: 0; }
+.hosted-app .owner-source-key-field .owner-source-key-label { display: flex; }
+.owner-source-key-input { display: flex; position: relative; align-items: center; }
+.hosted-app .owner-source-form .owner-source-key-input > input { padding-inline-end: 48px; }
+.hosted-app .owner-source-key-input > .relay-icon-button {
+  position: absolute; inset-inline-end: 4px; width: 34px; height: 34px; min-height: 34px;
+  border: 0; background: transparent; color: var(--secondary);
+}
+.hosted-app .request-dialog.source-sheet.owner-member-dialog {
+  width: min(790px, calc(100% - 32px)); max-height: calc(100dvh - 32px); overflow: hidden;
+}
+.hosted-app .source-sheet.owner-member-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.hosted-app .source-sheet.owner-member-dialog > .dialog-header {
+  min-height: 64px; padding: 10px var(--sheet-inset);
+  border-block-end: 1px solid var(--border);
+}
+.hosted-app .request-dialog.source-sheet.owner-member-dialog > .dialog-body {
+  min-height: 0; display: flex; flex-direction: column; padding: 0; gap: 0; overflow: hidden;
+}
+.source-sheet .source-sheet-workspace { min-height: min(240px, 38dvh); }
+.source-sheet .source-sheet-panel { display: grid; align-content: start; gap: 16px; }
+.source-sheet .dialog-body > .owner-member-error { margin: 0; padding: 8px var(--sheet-inset); }
+.source-sheet .owner-member-model-group { border-radius: 8px; }
+.source-sheet .owner-source-fields > :is(label, .owner-source-protocol-field, .owner-source-key-field) {
+  grid-template-columns: minmax(82px, .34fr) minmax(0, 1fr); align-items: center; gap: 8px 16px;
+}
+.hosted-app .source-sheet .owner-source-form :is(input, .option-trigger) { background: var(--subtle); }
+.source-sheet .owner-source-fields > .source-form-error { margin: 0; }
+.source-sheet-note { color: var(--secondary); font-size: 12px; }
+.source-sheet-meta, .source-editor-feedback {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; color: var(--secondary);
+}
+.source-sheet-meta { padding-block-end: 10px; border-block-end: 1px solid var(--border); font-size: 12px; }
+.source-sheet-meta > strong { color: var(--text); }
+.owner-member-setting + .source-probe-form { border-block-start: 1px solid var(--border); }
+.source-probe-form > .owner-member-setting { min-height: 52px; }
+.source-probe-form > button { justify-self: start; }
+.source-editor-feedback small { font-size: 12px; }
+.source-editor-feedback .button-row:empty { display: none; }
+.owner-source-details { display: grid; gap: 10px; margin: 0; }
+.owner-source-details > div { display: grid; grid-template-columns: minmax(108px, .4fr) minmax(0, 1fr); align-items: baseline; gap: 6px 16px; }
+.owner-source-price-groups { display: grid; gap: 8px; min-width: 0; }
+.owner-source-price-groups .owner-source-price-rows { padding: 0; }
+.owner-source-price-groups .owner-source-price-row { display: block; padding: 14px 16px; min-width: 0; container-type: inline-size; }
+.owner-source-price-row strong { font-size: 13px; overflow-wrap: anywhere; }
+.owner-source-price-row fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
+.owner-source-price-row .key-button { justify-self: end; }
+@media (max-width: 680px) {
+  .hosted-app .request-dialog.source-sheet.owner-member-dialog { width: calc(100% - 24px); max-height: calc(100dvh - 24px); }
+  .source-sheet .owner-source-fields > :is(label, .owner-source-protocol-field, .owner-source-key-field) { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}
+@media (max-height: 480px) { .source-sheet .source-sheet-workspace { min-height: 0; } }
+.hosted-app .owner-source-form-actions { justify-content: flex-end; margin: 0; }
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .owner-source-form :is(input:not(.sr-only), .option-trigger),
+  .hosted-app .owner-source-add-dialog .owner-source-form :is(input, .option-trigger) { min-height: 44px; }
+  .hosted-app .option-list.owner-route-options:not(.language-menu) [role="option"] { min-height: 44px; }
+  .hosted-app .owner-source-key-input > .relay-icon-button { inset-inline-end: 0; width: 44px; height: 44px; min-height: 44px; }
+}
+@media (max-width: 639px) {
+  .hosted-app .request-dialog:is(.owner-source-dialog, .owner-source-add-dialog) { width: calc(100% - 16px); }
+  .hosted-app .request-dialog.owner-source-add-dialog { --source-add-inset: 16px; }
+}
+@media (max-width: 480px) {
+  .hosted-app .owner-source-add-dialog .dialog-footer .button { flex: 1 1 auto; padding-inline: 12px; }
+}

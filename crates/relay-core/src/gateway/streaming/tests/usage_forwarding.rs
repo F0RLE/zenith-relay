@@ -1,6 +1,169 @@
 use super::*;
 
 #[tokio::test]
+async fn socket_restart_has_one_safe_terminal_in_each_client_protocol() {
+    use crate::usage::WebsocketStreamDetail;
+
+    for wire in [
+        WireApi::Responses,
+        WireApi::ChatCompletions,
+        WireApi::Messages,
+        WireApi::Gemini,
+        WireApi::GeminiInteractions,
+    ] {
+        let mut event = test_usage_event();
+        event.wire_api = wire;
+        let id = event.request_id.clone();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let capture = recorded.clone();
+        let mut stream = UsageStream::new(
+            stream::iter([Err::<Bytes, _>(WebsocketStreamDetail::CloseRestart)]),
+            Arc::new(move |event| capture.lock().unwrap().push(event)),
+            event,
+            Instant::now(),
+            Arc::new(|_, _, _| {}),
+        );
+        let frame = stream.next().await.unwrap().unwrap();
+        let text = std::str::from_utf8(&frame).unwrap();
+        let data = text.split_once("data: ").unwrap().1;
+        let value: Value = serde_json::from_str(data).unwrap();
+        assert!(text.contains("service restart signal"));
+        assert!(!text.contains("timeout=") && !text.contains("siwc="));
+        match wire {
+            WireApi::Responses => assert_eq!(value["type"], "response.failed"),
+            WireApi::ChatCompletions => assert_eq!(value["error"]["code"], "upstream_stream"),
+            WireApi::Messages => {
+                assert_eq!(value["request_id"], id);
+                assert_eq!(value["error"]["type"], "api_error");
+            }
+            WireApi::Gemini => assert_eq!(value["error"]["status"], "UNAVAILABLE"),
+            WireApi::GeminiInteractions => assert_eq!(value["event_type"], "error"),
+        }
+        assert!(stream.next().await.is_none());
+        let events = recorded.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let details = events[0].upstream_error.as_ref().unwrap();
+        assert_eq!(
+            details.websocket_stream_detail,
+            Some(WebsocketStreamDetail::CloseRestart)
+        );
+        assert!(!events[0].success);
+    }
+}
+
+#[tokio::test]
+async fn native_passthrough_observations_include_late_text_and_terminal() {
+    for fast in [true, false] {
+        let mut event = test_usage_event();
+        event.routing = Some(serde_json::from_value(json!({
+            "reason":"only_eligible", "eligibleCandidates":1, "inFlightBefore":0, "dispatchesBefore":0,
+            "transport":{"upstream":"websocket","mode":"native"}
+        })).unwrap());
+        let mut delta = json!({"type":"response.output_text.delta","delta":"synthetic"});
+        if !fast {
+            delta["usage"] = json!({"input_tokens":10,"output_tokens":1});
+        }
+        let frames = [
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"reasoning","id":"synthetic-reasoning","summary":[]}}),
+            json!({"type":"response.output_text.delta","delta":""}),
+            delta,
+            json!({"type":"response.completed","response":{"id":"synthetic-response",
+                "status":"completed","output":[]}}),
+        ];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let input = frames
+            .into_iter()
+            .map(|event| Ok::<_, Infallible>(Bytes::from(format!("data: {event}\n\n"))));
+        let mut stream = UsageStream::new(
+            stream::iter(input),
+            Arc::new(move |event| observed.lock().unwrap().push(event)),
+            event,
+            Instant::now(),
+            Arc::new(|_, _, _| {}),
+        );
+        stream.native_timing = true;
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.unwrap().is_ok());
+        let current = stream
+            .event
+            .as_ref()
+            .unwrap()
+            .routing
+            .as_ref()
+            .unwrap()
+            .transport
+            .as_ref()
+            .unwrap();
+        assert!(
+            current
+                .stream_response
+                .as_ref()
+                .unwrap()
+                .upstream_output_first_ms
+                .is_none()
+        );
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert!(event.success);
+        let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let timing = transport.stream_response.as_ref().unwrap();
+        assert!(timing.upstream_reasoning_first_ms.is_some());
+        assert!(timing.upstream_text_first_ms.is_some(), "fast={fast}");
+        assert_eq!(
+            timing.upstream_output_first_ms,
+            timing.upstream_text_first_ms
+        );
+        assert!(transport.upstream_response_ms.is_some(), "fast={fast}");
+        assert!(transport.upstream_response_ms <= transport.client_response_ready_ms);
+    }
+}
+
+#[tokio::test]
+async fn native_passthrough_cancelled_stream_does_not_invent_terminal_timing() {
+    let mut event = test_usage_event();
+    event.routing = Some(serde_json::from_value(json!({
+        "reason":"only_eligible", "eligibleCandidates":1, "inFlightBefore":0, "dispatchesBefore":0,
+        "transport":{"upstream":"websocket","mode":"native"}
+    })).unwrap());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let input = stream::iter([Ok::<_, Infallible>(Bytes::from_static(
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"synthetic\"}\n\n",
+    ))]);
+    let mut stream = UsageStream::new(
+        input,
+        Arc::new(move |event| observed.lock().unwrap().push(event)),
+        event,
+        Instant::now(),
+        Arc::new(|_, _, _| {}),
+    );
+    stream.native_timing = true;
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert!(!event.success);
+    let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
+    assert!(
+        transport
+            .stream_response
+            .as_ref()
+            .unwrap()
+            .upstream_output_first_ms
+            .is_some()
+    );
+    assert!(transport.upstream_response_ms.is_none());
+    assert!(transport.client_response_ready_ms.is_none());
+}
+
+#[tokio::test]
 async fn normalized_output_timing_survives_raw_timing_settlement_without_inventing_readiness() {
     for outcome in ["completed", "empty", "invalid", "cancelled"] {
         let mut event = test_usage_event();
@@ -398,6 +561,25 @@ async fn usage_stream_preserves_upstream_terminal_failures_after_output() {
 }
 
 #[tokio::test]
+async fn duplicate_failure_codes_cannot_become_an_overload_on_the_next_hop() {
+    let frame = Bytes::from_static(
+        b"event: error\ndata: {\"type\":\"error\",\"code\":\"relay_outcome_pending\",\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}\n\n",
+    );
+    let mut stream = UsageStream::new(
+        stream::iter([Ok::<_, Infallible>(frame)]),
+        Arc::new(|_| {}),
+        test_usage_event(),
+        Instant::now(),
+        Arc::new(|_, _, _| {}),
+    );
+    let forwarded = stream.next().await.unwrap().unwrap();
+    let next = parse_sse_event(&forwarded).into_body_failure(false).failure;
+    assert_eq!(next.category, error_codes::STREAM_INVALID);
+    assert_eq!(next.downstream_retry_advice(), Some(false));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn upstream_stream_errors_prefix_the_selected_account() {
     let mut event = test_usage_event();
     event.account_id = Some("synthetic-account".to_string());
@@ -513,7 +695,9 @@ async fn incomplete_native_response_is_captured_without_gateway_failure_status()
     );
     stream.native_response = Some(captured_response.clone());
     stream.ingest_sse(
-        br#"data: {"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":3,"output_tokens":4}}}
+        br#"data: {"type":"response.in_progress","response":{"service_tier":"flex","usage":{"input_tokens":3,"input_tokens_details":{"cached_tokens":0},"output_tokens":1,"total_tokens":4}}}
+
+data: {"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":null,"output_tokens":4,"total_tokens":null}}}
 
 "#,
     );
@@ -536,7 +720,11 @@ async fn incomplete_native_response_is_captured_without_gateway_failure_status()
         events[0].error_category.as_deref(),
         Some("response_incomplete")
     );
+    assert_eq!(events[0].input_tokens, Some(3));
+    assert_eq!(events[0].cached_input_tokens, Some(0));
     assert_eq!(events[0].output_tokens, Some(4));
+    assert_eq!(events[0].total_tokens, Some(7));
+    assert_eq!(events[0].applied_service_tier.as_deref(), Some("flex"));
 }
 
 #[tokio::test]

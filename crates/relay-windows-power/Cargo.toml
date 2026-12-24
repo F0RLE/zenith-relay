@@ -1,0 +1,19 @@
+[package]
+name = "zenith-relay-windows-power"
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.99"
+publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_imports = "deny"
+unused_must_use = "deny"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_System_Power",
+  "Win32_System_SystemServices",
+  "Win32_UI_WindowsAndMessaging",
+] }

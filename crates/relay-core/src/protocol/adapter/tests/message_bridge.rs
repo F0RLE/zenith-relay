@@ -41,6 +41,43 @@ fn messages_cache_write_lifetime_marks_stable_prefix_and_latest_turn() {
     );
 }
 #[test]
+fn messages_cache_preserves_chosen_boundaries_and_skips_thinking_only_tails() {
+    let mut request = json!({"system":"stable","messages":[
+        {"role":"user","content":"initial"},
+        {"role":"assistant","content":vec![json!({"type":"text","text":"chunk"}); 20]},
+        {"role":"user","content":"latest"},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"synthetic","signature":"test"}]}
+    ]});
+    let original = request.clone();
+    messages::apply_cache_write_ttl(&mut request, CacheWriteTtl::Provider).unwrap();
+    assert_eq!(request, original);
+    messages::apply_cache_write_ttl(&mut request, CacheWriteTtl::FiveMinutes).unwrap();
+    for index in [0, 2] {
+        assert_eq!(
+            request["messages"][index]["content"][0]["cache_control"]["ttl"],
+            "5m"
+        );
+    }
+    assert_eq!(request["messages"][3], original["messages"][3]);
+    assert_eq!(request.to_string().matches("cache_control").count(), 3);
+    let once = request.clone();
+    messages::apply_cache_write_ttl(&mut request, CacheWriteTtl::FiveMinutes).unwrap();
+    assert_eq!(request, once);
+    let mut manual = original.clone();
+    manual["cache_control"] = json!({"type":"ephemeral","scope":"global"});
+    messages::apply_cache_write_ttl(&mut manual, CacheWriteTtl::OneHour).unwrap();
+    assert_eq!(
+        manual["cache_control"],
+        json!({"type":"ephemeral","scope":"global","ttl":"1h"})
+    );
+    assert_eq!(manual["messages"], original["messages"]);
+    let mut threaded = original;
+    threaded["thread"] = json!({"type":"create"});
+    messages::apply_cache_write_ttl(&mut threaded, CacheWriteTtl::OneHour).unwrap();
+    assert!(!threaded.to_string().contains("cache_control"));
+}
+
+#[test]
 fn messages_bridge_converts_user_image_input_to_anthropic_blocks() {
     let prepared = prepare_responses_to_messages(
         &request(json!([{

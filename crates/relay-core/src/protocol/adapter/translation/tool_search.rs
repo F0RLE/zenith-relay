@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::adapter::contracts::ResponsesInput;
 use serde_json::json;
 
 pub(super) fn history_block(item: &Value) -> AdapterResult<Block> {
@@ -52,7 +53,7 @@ pub(super) fn history_block(item: &Value) -> AdapterResult<Block> {
             name: String::new(),
             content: vec![Block::Text(json!({"tools":tools}).to_string())],
             is_error: false,
-            raw_text: false,
+            format: ToolResultFormat::JsonObject,
         })
     }
 }
@@ -90,28 +91,25 @@ fn names(
     Ok(())
 }
 
-pub(super) fn filter_deferred(request: &mut Request, body: &Value) -> AdapterResult<()> {
-    let input = body.get("input").and_then(Value::as_array);
+pub(super) fn filter_deferred(
+    request: &mut Request,
+    input: ResponsesInput<'_>,
+    catalog: &[Value],
+) -> AdapterResult<()> {
     if !request
         .client_tools
         .values()
         .any(|target| target.kind == ResponsesToolKind::ToolSearch)
-        && !input.is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["type"] == "tool_search_call" && item["execution"] == "client")
-        })
+        && !input
+            .items()
+            .any(|item| item["type"] == "tool_search_call" && item["execution"] == "client")
     {
         return Ok(());
     }
-    let catalog = super::super::contracts::request_tool_catalog(
-        body.as_object().ok_or_else(AdapterError::invalid_request)?,
-    )?
-    .unwrap_or_default();
     let mut deferred = BTreeSet::new();
-    names(&catalog, None, true, &mut deferred)?;
+    names(catalog, None, true, &mut deferred)?;
     let mut loaded = BTreeSet::new();
-    for item in input.into_iter().flatten() {
+    for item in input.items() {
         if matches!(
             item["type"].as_str(),
             Some("tool_search_output" | "additional_tools")
@@ -132,17 +130,21 @@ pub(super) fn filter_deferred(request: &mut Request, body: &Value) -> AdapterRes
     request
         .tools
         .retain(|tool| !deferred.contains(&tool.name) || loaded.contains(&tool.name));
+    deferred.retain(|name| loaded.contains(name));
+    request.deferred_responses = deferred;
     Ok(())
 }
 
 pub(super) fn lower_result(
     block: &mut Block,
     targets: &BTreeMap<String, ClientToolTarget>,
+    references: Option<&mut MessagesReferences>,
 ) -> AdapterResult<()> {
     let Block::ToolResult {
+        id,
         name,
         content,
-        raw_text,
+        format,
         ..
     } = block
     else {
@@ -170,6 +172,92 @@ pub(super) fn lower_result(
     )?;
     // Exact definitions stay in the catalog and checkpoint, not twice in the model input.
     *content = vec![Block::Text(json!({"loaded_tools":loaded}).to_string())];
-    *raw_text = false;
+    *format = ToolResultFormat::JsonObject;
+    if let Some(references) = references {
+        references.results.insert(id.clone(), loaded);
+    }
     Ok(())
+}
+
+/// Only validated client-search call IDs enter this map. Never interpret an
+/// ordinary tool's text as a declaration or grant authority from old history.
+#[derive(Default)]
+pub(super) struct MessagesReferences {
+    results: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl MessagesReferences {
+    pub(super) fn for_request(
+        request: &Request,
+        protocol: WireApi,
+        capabilities: Option<&crate::model_metadata::ModelCapabilities>,
+    ) -> Option<Self> {
+        (protocol == WireApi::Messages
+            && request.origin == Some(WireApi::Responses)
+            && capabilities.is_some_and(|c| c.messages_tool_references)
+            && !request.deferred_responses.is_empty()
+            && !matches!(
+                request.tool_choice,
+                Some(ToolChoice::None | ToolChoice::Function(_))
+            )
+            && request.tools.iter().any(|tool| {
+                request
+                    .client_tools
+                    .get(&tool.name)
+                    .is_some_and(|target| target.kind == ResponsesToolKind::ToolSearch)
+            }))
+        .then(Self::default)
+    }
+
+    pub(super) fn apply(self, fields: &mut serde_json::Map<String, Value>, request: &Request) {
+        if self.results.is_empty() {
+            return;
+        }
+        let allowed = request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .filter(|name| request.deferred_responses.contains(*name))
+            .collect::<BTreeSet<_>>();
+        let mut referenced = BTreeSet::new();
+        let Some(messages) = fields.get_mut("messages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for message in messages {
+            let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for block in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                let Some(id) = block["tool_use_id"].as_str() else {
+                    continue;
+                };
+                let Some(names) = self.results.get(id) else {
+                    continue;
+                };
+                // Preserve the portable representation for empty, mixed or
+                // revoked results. Never produce a dangling tool_reference.
+                if names.is_empty() || !names.iter().all(|n| allowed.contains(n.as_str())) {
+                    continue;
+                }
+                referenced.extend(names.iter().map(String::as_str));
+                block["content"] = Value::Array(
+                    names
+                        .iter()
+                        .map(|name| json!({"type":"tool_reference","tool_name":name}))
+                        .collect(),
+                );
+            }
+        }
+        let Some(tools) = fields.get_mut("tools").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for tool in tools {
+            if tool["name"]
+                .as_str()
+                .is_some_and(|n| referenced.contains(n))
+            {
+                tool["defer_loading"] = Value::Bool(true);
+            }
+        }
+    }
 }

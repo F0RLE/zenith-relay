@@ -1,0 +1,37 @@
+@import "../../../../shared/frontend/styles/tokens.css";
+
+:root {
+  color-scheme: light;
+  background: var(--relay-bg);
+  color: var(--relay-text);
+
+  --relay-selection-background: light-dark(#d8d8d8, #383838);
+  --relay-selection-text: var(--relay-text);
+  --relay-field-focus-background: light-dark(#eeeeee, #202020);
+  --relay-popover-radius: 10px;
+  --relay-popover-item-radius: var(--radius-compact);
+  --relay-popover-item-height: 34px;
+  --relay-popover-padding: 6px;
+  --relay-popover-shadow: var(--relay-shadow);
+  --relay-overlay: light-dark(rgb(32 43 41 / 52%), rgb(0 0 0 / 62%));
+  --relay-scrollbar-thumb: var(--relay-border-strong-light);
+  --relay-scrollbar-thumb-hover: #829387;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --relay-shadow-geometry: 0 12px 30px;
+  --relay-scrollbar-thumb: var(--relay-border-strong-dark);
+  --relay-scrollbar-thumb-hover: #777772;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    color-scheme: dark;
+
+    --relay-shadow-geometry: 0 12px 30px;
+    --relay-scrollbar-thumb: var(--relay-border-strong-dark);
+    --relay-scrollbar-thumb-hover: #777772;
+  }
+}

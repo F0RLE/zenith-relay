@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::time::Instant;
 
 #[test]
 fn memory_diagnostics_distinguish_input_bytes_from_compiled_validator_memory() {
@@ -63,76 +64,6 @@ fn concurrent_compilation_reuses_one_retained_validator() {
             .iter()
             .all(|value| Arc::ptr_eq(&validators[0], value))
     );
-}
-
-fn entry(schema_bytes: usize, now: Instant) -> Entry {
-    Entry {
-        validator: Arc::new(jsonschema::options().offline().build(&json!(true)).unwrap()),
-        schema_bytes,
-        last_used: now,
-    }
-}
-
-#[test]
-fn idle_maintenance_releases_expired_entries_without_invalidating_request_handles() {
-    let mut cache = ValidatorCache::default();
-    let now = Instant::now();
-    cache.insert([0; 32], entry(10, now), now);
-    cache.insert([1; 32], entry(10, now), now);
-    let live = cache.get(&[0; 32], now).unwrap();
-    assert!(cache.get(&[1; 32], now + IDLE_TTL / 2).is_some());
-    let expired = cache.take_expired(now + IDLE_TTL);
-    assert_eq!(expired.len(), 1);
-    assert_eq!(cache.entries.len(), 1);
-    drop(expired);
-    assert_eq!(Arc::strong_count(&live), 1);
-    assert!(live.is_valid(&json!({"still":"valid"})));
-    assert!(cache.get(&[1; 32], now + IDLE_TTL).is_some());
-}
-
-#[test]
-fn cache_expires_idle_entries_but_refreshes_active_entries() {
-    let mut cache = ValidatorCache::default();
-    let now = Instant::now();
-    cache.insert([0; 32], entry(10, now), now);
-    cache.insert([1; 32], entry(10, now), now);
-    assert!(cache.get(&[0; 32], now + IDLE_TTL / 2).is_some());
-    let later = now + IDLE_TTL;
-    assert!(cache.get(&[1; 32], later).is_none());
-    cache.insert([2; 32], entry(10, later), later);
-    assert!(!cache.entries.contains_key(&[1; 32]));
-    assert!(cache.get(&[0; 32], later).is_some());
-    assert!(cache.get(&[0; 32], later + IDLE_TTL).is_none());
-}
-
-#[test]
-fn cache_bounds_entries_and_schema_bytes_and_evicts_least_recently_used() {
-    for schema_bytes in [10, MAX_SCHEMA_BYTES] {
-        let mut cache = ValidatorCache::default();
-        let now = Instant::now();
-        let limit = MAX_ENTRIES.min(MAX_RETAINED_SCHEMA_BYTES / schema_bytes);
-        for index in 0..limit {
-            let key = Sha256::digest(index.to_le_bytes()).into();
-            let time = now + Duration::from_millis(index as u64);
-            cache.insert(key, entry(schema_bytes, time), time);
-        }
-        let oldest = Sha256::digest(0_usize.to_le_bytes()).into();
-        let second: [u8; 32] = Sha256::digest(1_usize.to_le_bytes()).into();
-        let later = now + Duration::from_secs(1);
-        assert!(cache.get(&oldest, later).is_some());
-        cache.insert([255; 32], entry(schema_bytes, later), later);
-        assert!(cache.entries.contains_key(&oldest));
-        assert!(!cache.entries.contains_key(&second));
-        assert_eq!(cache.entries.len(), limit);
-        assert!(
-            cache
-                .entries
-                .values()
-                .map(|entry| entry.schema_bytes)
-                .sum::<usize>()
-                <= MAX_RETAINED_SCHEMA_BYTES
-        );
-    }
 }
 
 #[test]

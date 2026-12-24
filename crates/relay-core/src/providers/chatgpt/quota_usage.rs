@@ -1,7 +1,8 @@
 use super::{
     ResponseBodyError,
     agent_identity::is_agent_identity_task_invalid_response,
-    bearer_authorization as shared_bearer_authorization, collect_response_body,
+    bearer_authorization as shared_bearer_authorization, codex_user_agent_default,
+    collect_response_body,
     quota_subscription::{CodexSubscriptionClient, merge_subscription_metadata_at},
     valid_access_token,
 };
@@ -32,6 +33,7 @@ pub struct CodexQuotaClient {
     usage_endpoint: Url,
     subscription: CodexSubscriptionClient,
     scope: ManagementHttpScope,
+    device_identity: super::AccountDeviceIdentity,
 }
 
 impl CodexQuotaClient {
@@ -65,7 +67,7 @@ impl CodexQuotaClient {
         let builder = reqwest::Client::builder()
             .redirect(Policy::none())
             .timeout(request_timeout)
-            .user_agent("Zenith Relay");
+            .user_agent(codex_user_agent_default());
         let http = match proxy {
             Some(proxy) => proxy.apply(builder),
             None => builder,
@@ -78,7 +80,28 @@ impl CodexQuotaClient {
             usage_endpoint,
             subscription,
             scope: ManagementHttpScope::default(),
+            device_identity: super::AccountDeviceIdentity::new("unbound-quota-refresh"),
         })
+    }
+
+    pub fn with_account_device_identity(
+        mut self,
+        device_identity: super::AccountDeviceIdentity,
+    ) -> Self {
+        self.subscription = self
+            .subscription
+            .clone()
+            .with_account_device_identity(device_identity.clone());
+        self.device_identity = device_identity;
+        self
+    }
+
+    pub fn with_proxy_timezone(
+        mut self,
+        timezone: Option<crate::request_timezone::ProxyTimezone>,
+    ) -> Self {
+        self.subscription = self.subscription.with_proxy_timezone(timezone);
+        self
     }
 
     pub fn with_http_scope(mut self, scope: ManagementHttpScope) -> Self {
@@ -194,9 +217,12 @@ impl CodexQuotaClient {
                 false,
             ));
         }
-        let identity = CodexIdentityEnvelope::standard(chatgpt_account_id).map_err(|_| {
-            QuotaRefreshFailure::new(error_codes::INVALID_CHATGPT_ACCOUNT_ID, false)
-        })?;
+        let identity = CodexIdentityEnvelope::for_account_device(
+            chatgpt_account_id,
+            &super::configured_codex_client_version(),
+            self.device_identity.clone(),
+        )
+        .map_err(|_| QuotaRefreshFailure::new(error_codes::INVALID_CHATGPT_ACCOUNT_ID, false))?;
         let (response, permit) = self
             .scope
             .send(
@@ -333,7 +359,10 @@ impl CodexQuotaClient {
         }
         if !subscription_refreshed
             && let Some(input) = quota_refresh.quota.subscription.as_mut()
-            && input.plan_type == previous_subscription.plan_type
+            && !crate::quota::subscription_plan_changed(
+                previous_subscription.plan_type.as_deref(),
+                input.plan_type.as_deref(),
+            )
         {
             // A quota-only observation (or a failed/unsupported subscription
             // read) must not postpone the next independent metadata refresh.

@@ -1,0 +1,43 @@
+.relay-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.import-failure-list {
+  display: grid;
+  gap: 0;
+  margin: 8px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--relay-border);
+  list-style: none;
+}
+
+.import-failure-list li {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.import-failure-list li > strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-failure-list li > span {
+  grid-column: 2;
+  grid-row: 1;
+  color: var(--relay-muted);
+  font-size: 13px;
+}
+
+.import-failure-list li > p {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 13px;
+}

@@ -1,6 +1,11 @@
+use super::super::errors::{
+    RateLimitBodyHint, RejectionBody, classify_rejection, effective_upstream_failure,
+};
+use super::super::request::CODEX_MEMORY_DISABLED_MESSAGE;
 use super::*;
 use crate::ErrorOrigin;
 use crate::error_codes;
+use crate::runtime::CodexBackgroundTask;
 
 pub(super) async fn send_gateway_error(
     downstream: &mut WebSocket,
@@ -8,14 +13,13 @@ pub(super) async fn send_gateway_error(
     request_id: Option<&str>,
     stream_id: Option<&str>,
 ) {
-    let event = gateway_error_event(failure, request_id, stream_id);
-    if send_message(downstream, Message::Text(event.to_string().into()))
+    if send_request_error(downstream, failure, request_id, stream_id)
         .await
         .is_err()
     {
         return;
     }
-    let _ = send_message(
+    super::io::close_downstream(
         downstream,
         Message::Close(Some(CloseFrame {
             code: if failure.status.is_client_error() {
@@ -29,6 +33,16 @@ pub(super) async fn send_gateway_error(
     .await;
 }
 
+pub(super) async fn send_request_error(
+    downstream: &mut WebSocket,
+    failure: &GatewayFailure,
+    request_id: Option<&str>,
+    stream_id: Option<&str>,
+) -> Result<(), ()> {
+    let event = gateway_error_event(failure, request_id, stream_id);
+    send_message(downstream, Message::Text(event.to_string().into())).await
+}
+
 pub(super) fn gateway_error_event(
     failure: &GatewayFailure,
     request_id: Option<&str>,
@@ -39,15 +53,24 @@ pub(super) fn gateway_error_event(
     // never turn an ownership mismatch into permission to reset a conversation.
     let local_history_missing = failure.origin == ErrorOrigin::Relay
         && failure.category == error_codes::ADAPTER_CONTINUATION_MISSING;
-    let code = super::super::errors::api_error_code(if local_history_missing {
-        error_codes::UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND
+    let upstream_code = failure
+        .upstream_error
+        .as_ref()
+        .and_then(|details| details.code.as_deref());
+    let code = if local_history_missing {
+        super::super::errors::api_error_code(error_codes::UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND)
+    } else if failure.category == error_codes::UPSTREAM_INVALID_REQUEST
+        && upstream_code == Some("invalid_prompt")
+    {
+        "invalid_prompt"
     } else {
-        failure.category
-    });
+        super::super::errors::api_error_code(failure.category)
+    };
     let origin = failure.origin.for_category(failure.category);
     let message = failure
         .upstream_error
         .as_ref()
+        .filter(|_| error_codes::ProviderLimit::for_category(failure.category).is_none())
         .and_then(|details| details.message.as_deref())
         .unwrap_or(failure.message);
     let mut event = json!({
@@ -60,7 +83,8 @@ pub(super) fn gateway_error_event(
             ),
             "code": code,
             "message": origin.prefix_message(message),
-            "param": local_history_missing.then_some("previous_response_id"),
+            "param": local_history_missing.then_some("previous_response_id")
+                .or_else(|| failure.upstream_error.as_ref()?.parameter.as_deref()),
             "zenith_relay": {
                 "origin": origin.as_str(),
                 "category": failure.category,
@@ -85,17 +109,13 @@ pub(super) struct GatewayFailure {
 }
 
 impl GatewayFailure {
-    pub(super) fn blocked_memory(kind: &str) -> Option<Self> {
-        let category = match kind {
-            "memory_extraction" => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_EXTRACTION,
-            "memory_consolidation" => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_CONSOLIDATION,
-            _ => return None,
-        };
-        Some(Self {
+    pub(super) fn blocked_memory(kind: CodexBackgroundTask) -> Option<Self> {
+        let status = kind.blocked_status();
+        (!status.is_success()).then_some(Self {
             upstream_error: None,
-            status: StatusCode::FORBIDDEN,
-            category,
-            message: "This memory stage is disabled in Relay",
+            status,
+            category: kind.blocked_code(),
+            message: CODEX_MEMORY_DISABLED_MESSAGE,
             retry_at_ms: None,
             origin: ErrorOrigin::Relay,
         })
@@ -123,20 +143,27 @@ impl GatewayFailure {
 
     pub(super) fn with_retry_headers(mut self, headers: &HeaderMap) -> Self {
         if self.status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_at = crate::transport::retry_after_ms(headers, std::time::SystemTime::now())
-                .map(|delay| now_ms().saturating_add(delay));
+            let now = std::time::SystemTime::now();
+            let retry_at = crate::transport::retry_after_ms(headers, now)
+                .map(|delay| crate::unix_time_ms_at(now).saturating_add(delay));
+            self.retry_at_ms = self.retry_at_ms.into_iter().chain(retry_at).max();
+        }
+        self
+    }
+
+    pub(super) fn with_retry_hint(mut self, hint: RateLimitBodyHint) -> Self {
+        if self.status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_at = hint
+                .retry_clock_for_account(self.origin == ErrorOrigin::Account)
+                .map(|clock| clock.not_before_ms);
             self.retry_at_ms = self.retry_at_ms.into_iter().chain(retry_at).max();
         }
         self
     }
 
     pub(super) fn apply_degraded_route_policy(mut self, runtime: &GatewayRuntime) -> Self {
-        let category = runtime.effective_upstream_category(self.category);
-        if category != self.category {
-            self.status = super::super::errors::canonical_upstream_status(self.status, category);
-            self.message = super::super::errors::upstream_failure_message(category);
-            self.category = category;
-        }
+        (self.status, self.category, self.message) =
+            effective_upstream_failure(runtime, self.status, self.category, self.message);
         self
     }
 
@@ -292,25 +319,60 @@ impl GatewayFailure {
         }
     }
 
+    pub(super) fn local_http_error(
+        status: StatusCode,
+        category: &'static str,
+        origin: ErrorOrigin,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+    ) -> Self {
+        Self {
+            status,
+            category,
+            origin,
+            message: "Relay could not complete the request.",
+            upstream_error: None,
+            retry_at_ms: None,
+        }
+        .with_upstream_error(body.map(|bytes| {
+            crate::usage::UpstreamErrorDetails::from_response_body(Some(status.as_u16()), bytes)
+        }))
+        .with_retry_headers(headers)
+    }
+
     pub(super) fn upstream_status(
         status: StatusCode,
         upstream_error_body: Option<&[u8]>,
         origin: ErrorOrigin,
     ) -> Self {
-        let classification =
-            super::super::errors::classify_upstream_error(status, upstream_error_body);
+        Self::upstream_rejection(
+            status,
+            &RejectionBody::from_optional(upstream_error_body),
+            None,
+            origin,
+        )
+    }
+
+    pub(super) fn upstream_rejection(
+        status: StatusCode,
+        body: &RejectionBody<'_>,
+        headers: Option<&HeaderMap>,
+        origin: ErrorOrigin,
+    ) -> Self {
+        let classification = classify_rejection(status, body, headers);
         let mut failure = Self::classified(status, classification.category, origin)
-            .with_upstream_error(upstream_error_body.map(|error_body| {
-                crate::usage::UpstreamErrorDetails::from_response_body(
-                    Some(status.as_u16()),
-                    error_body,
-                )
-            }));
+            .with_upstream_error(
+                body.is_present()
+                    .then(|| body.error_details(Some(status.as_u16()))),
+            );
+        if headers.is_some() {
+            failure.message = classification.message;
+        }
         if failure.status == StatusCode::TOO_MANY_REQUESTS {
-            failure.retry_at_ms = upstream_error_body
-                .map(rate_limit_body_hint)
-                .and_then(|hint| hint.retry_after_for_account(origin == ErrorOrigin::Account))
-                .map(|delay| now_ms().saturating_add(delay));
+            failure = failure.with_retry_hint(body.retry_hint());
+            if let Some(headers) = headers {
+                failure = failure.with_retry_headers(headers);
+            }
         }
         failure
     }

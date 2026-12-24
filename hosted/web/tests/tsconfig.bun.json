@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["../src/*"],
+      "@shared/*": ["../../../shared/frontend/*"],
+      "react": ["../node_modules/react"],
+      "react/*": ["../node_modules/react/*"]
+    }
+  }
+}

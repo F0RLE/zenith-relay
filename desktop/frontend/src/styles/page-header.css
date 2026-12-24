@@ -1,0 +1,82 @@
+.relay-shell {
+  --desktop-page-header-gap: var(--space-4);
+}
+
+.relay-shell .relay-page > .relay-page-header {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-2) var(--space-3);
+  min-height: var(--desktop-page-header-height);
+  padding-block: var(--space-2);
+  margin-block-end: var(--desktop-page-header-gap);
+}
+
+.relay-page-header:not(.relay-workspace-header) {
+  position: relative;
+}
+
+.relay-page-header .relay-page-title {
+  font-size: 18px;
+  line-height: 24px;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
+
+.relay-page-controls {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.relay-page-header > .relay-page-actions {
+  min-width: 0;
+  max-width: 100%;
+  width: auto;
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.relay-page-header :is(.relay-tabs button, .relay-button, .relay-icon-button, .relay-option-trigger, .relay-action-menu > summary) {
+  min-height: 36px;
+}
+
+.relay-page-controls:has(> .overview-filters) + .relay-page-actions {
+  container: overview-actions / inline-size;
+  /* Reserve two 36px buttons and their gap before the header wraps. */
+  flex: 1 0 80px;
+}
+
+@container overview-actions (width < 344px) {
+  .relay-page-actions .relay-button {
+    inline-size: 36px;
+    padding-inline: 0;
+  }
+
+  .relay-button > span { display: none; }
+}
+
+@container relay-page (max-width: 510px) {
+  .relay-page-controls:has(> .overview-filters) {
+    --overview-filter-width: 100%;
+    flex: 1 0 192px;
+  }
+
+  .relay-page-controls:has(> .overview-filters) + .relay-page-actions {
+    flex-grow: 0;
+    align-self: flex-end;
+  }
+}
+
+.relay-shell:not(.sidebar-collapsed) .settings-page > .relay-page-header {
+  min-height: 0;
+  padding-block: 0;
+  border: 0;
+}
+
+@container relay-page (max-width: 560px) {
+  .sidebar-collapsed .relay-page-header:has(> .relay-page-controls) > .relay-page-title {
+    flex-basis: 100%;
+  }
+}

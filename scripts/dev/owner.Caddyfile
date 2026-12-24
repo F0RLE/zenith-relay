@@ -1,0 +1,20 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	skip_install_trust
+	storage file_system "{$RELAY_EDGE_STATE}"
+}
+
+# Temporary, loopback-only edge for the standalone first-owner command.
+https://localhost:{$RELAY_EDGE_PORT} {
+	bind 127.0.0.1
+	tls internal
+	route {
+		@wrong not vars {http.request.hostport} localhost:{$RELAY_EDGE_PORT}
+		respond @wrong 421
+		@setup path /setup/owner /assets/* /fonts/* /api/hosted/v1/setup/start /api/hosted/v1/setup/register /api/hosted/v1/setup/prove /api/hosted/v1/public/config /api/hosted/v1/public/logo
+		reverse_proxy @setup 127.0.0.1:{$RELAY_EDGE_CONTROL_PORT}
+		respond 404
+	}
+}

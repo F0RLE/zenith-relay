@@ -1,4 +1,4 @@
-use super::is_valid_model_id;
+use super::normalize_model_policy_map;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -10,31 +10,19 @@ const MAX_MODEL_REASONING_LEVELS: usize = 64;
 pub fn normalize_model_reasoning_allowed_levels(
     allowed_levels: BTreeMap<String, Vec<String>>,
 ) -> Result<BTreeMap<String, Vec<String>>, &'static str> {
-    let mut normalized = BTreeMap::new();
-    for (model_id, levels) in allowed_levels {
-        let model_id = model_id.trim();
-        if !is_valid_model_id(model_id) {
-            return Err("model reasoning allowed levels are invalid");
-        }
-        if levels.len() > MAX_MODEL_REASONING_LEVELS {
-            return Err("model reasoning allowed levels are invalid");
-        }
-        let mut model_levels = Vec::new();
-        for level in levels {
-            let level = level.trim().to_ascii_lowercase();
-            if !valid_reasoning_effort(&level) {
-                return Err("model reasoning allowed levels are invalid");
-            }
-            model_levels.push(level);
+    const INVALID_LEVELS: &str = "model reasoning allowed levels are invalid";
+    normalize_model_policy_map(allowed_levels, INVALID_LEVELS, |levels| {
+        if levels.len() > MAX_MODEL_REASONING_LEVELS
+            || levels
+                .iter()
+                .any(|level| !valid_reasoning_effort(level.trim()))
+        {
+            return Err(INVALID_LEVELS);
         }
         // An explicit empty list is meaningful: it is the user's override
         // that disables every provider-reported mode for this model.
-        normalized.insert(
-            crate::model_id_key(model_id),
-            crate::canonicalize_reasoning_levels(model_levels),
-        );
-    }
-    Ok(normalized)
+        Ok(crate::canonicalize_reasoning_levels(levels))
+    })
 }
 
 /// Reads the v2 one-default format as a one-item allow-list so local state

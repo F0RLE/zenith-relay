@@ -1,4 +1,119 @@
 use super::*;
+use crate::scheduler::refresh::staggered_due;
+
+#[tokio::test(start_paused = true)]
+async fn refusal_only_checks_linked_automatic_quota_and_respects_backoff() {
+    let service = RefreshService::new(RefreshLimits::default()).unwrap();
+    let kind = RefreshKind::Quota;
+    let id = |name: &str| RefreshIdentity::new(name, 1, 1);
+    for name in ["selected", "excel", "codex", "disabled", "other"] {
+        for resource in [kind, RefreshKind::Models] {
+            let mut entry = registration(1, name != "disabled");
+            entry.identity = id(name);
+            entry.kind = resource;
+            service
+                .register(entry, |_| {
+                    Box::pin(async {
+                        RefreshResult {
+                            refresh_value: (),
+                            outcome: RefreshOutcome::Success,
+                        }
+                    })
+                })
+                .unwrap();
+        }
+    }
+    service.set_activity_groups([vec![
+        "selected".into(),
+        "excel".into(),
+        "codex".into(),
+        "disabled".into(),
+    ]]);
+    service.respect_retry_after(&id("codex"), kind, 30_000);
+    service.check_linked_quota("selected");
+    let job = {
+        let mut state = service.state.lock().unwrap();
+        let coordinator = &mut state.coordinator;
+        assert_eq!(coordinator.next_due(&id("codex"), kind), Some(30_000));
+        let job = coordinator.claim_due(0).unwrap();
+        assert_eq!(job.identity, id("excel"));
+        assert_eq!(job.kind, kind);
+        assert!(coordinator.claim_due(10_000).is_none());
+        job
+    };
+    service.check_linked_quota("selected");
+    {
+        let mut state = service.state.lock().unwrap();
+        let entry = state
+            .coordinator
+            .entries
+            .values()
+            .find(|e| e.in_flight == Some(job.id))
+            .unwrap();
+        assert!(entry.reschedule_due_ms.is_none());
+        state
+            .coordinator
+            .complete(&job, RefreshOutcome::retry_after(0, None), 0);
+    }
+    service.check_linked_quota("selected");
+    {
+        let state = service.state.lock().unwrap();
+        assert_eq!(state.coordinator.next_due(&id("excel"), kind), Some(60_000));
+    }
+    service.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_linked_traffic_accelerates_an_older_reader_without_duplicate_reads() {
+    use crate::{quota::QuotaSnapshot, scheduler::refresh::QuotaReaderSchedule};
+    let service = RefreshService::new(RefreshLimits::default()).unwrap();
+    let mut registration = registration(1, true);
+    registration.due_now = true;
+    let id = registration.identity.clone();
+    let quota = QuotaSnapshot {
+        updated_at_ms: Some(1),
+        limit_reached: true,
+        ..Default::default()
+    };
+    let schedule = QuotaReaderSchedule::new("reader", &quota, false, 360_001);
+    let (sent, mut received) = mpsc::unbounded_channel();
+    service
+        .register_with_reader(registration, Some(schedule), move |_| {
+            let sent = sent.clone();
+            Box::pin(async move {
+                sent.send(()).unwrap();
+                RefreshResult {
+                    refresh_value: (),
+                    outcome: RefreshOutcome::Success,
+                }
+            })
+        })
+        .unwrap();
+    let next = || {
+        service
+            .state
+            .lock()
+            .unwrap()
+            .coordinator
+            .next_due(&id, RefreshKind::Quota)
+    };
+    service.set_activity_groups([vec!["selected".into(), id.member_id.clone()]]);
+    service.set_member_active("elsewhere");
+    assert_eq!(next(), Some(540_000));
+    service.set_member_active("selected");
+    assert_eq!(next(), Some(0));
+    for _ in 0..20 {
+        service.set_member_active("selected");
+    }
+    service.request(&id, RefreshKind::Quota).await.unwrap();
+    received.try_recv().unwrap();
+    assert!(received.try_recv().is_err());
+    let periodic = staggered_due(&id, RefreshKind::Quota, 600_000, false);
+    assert_eq!(next(), Some(periodic));
+    service.set_member_active("selected");
+    assert_eq!(next(), Some(periodic));
+    service.shutdown().await;
+}
 
 #[tokio::test(start_paused = true)]
 async fn reset_event_accelerates_quota_without_changing_activity_or_models() {
@@ -135,6 +250,66 @@ async fn becoming_eligible_schedules_once_without_resetting_every_reconciliation
             .next_due(&identity, RefreshKind::Quota),
         scheduled
     );
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn traffic_activates_only_linked_registered_readers_and_detach_removes_the_link() {
+    let service = RefreshService::new(RefreshLimits::default()).unwrap();
+    let members = [
+        "account:siwc",
+        "account:codex",
+        "account:bps",
+        "account:unrelated",
+    ];
+    for member in members {
+        let mut entry = registration(1, false);
+        entry.identity.member_id = member.into();
+        service
+            .register(entry, |_| {
+                Box::pin(async {
+                    RefreshResult {
+                        refresh_value: (),
+                        outcome: RefreshOutcome::Success,
+                    }
+                })
+            })
+            .unwrap();
+    }
+    service.set_activity_groups([vec![
+        members[0].into(),
+        members[1].into(),
+        members[2].into(),
+        "account:missing".into(),
+    ]]);
+    service.set_member_active(members[0]);
+    {
+        let state = service.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 4);
+        assert!(Arc::ptr_eq(
+            &state.activity_groups[members[0]],
+            &state.activity_groups[members[1]],
+        ));
+        for (key, entry) in &state.coordinator.entries {
+            assert_eq!(entry.active, key.identity.member_id != members[3]);
+            assert!(!entry.automatic);
+        }
+    }
+    let mut changed = service.changed.subscribe();
+    service.set_member_active(members[0]);
+    assert!(!changed.has_changed().unwrap());
+    service.set_activity_groups([]);
+    for member in members {
+        service.set_active(&RefreshIdentity::new(member, 1, 1), false);
+    }
+    changed.borrow_and_update();
+    service.set_member_active(members[0]);
+    {
+        let state = service.state.lock().unwrap();
+        for (key, entry) in &state.coordinator.entries {
+            assert_eq!(entry.active, key.identity.member_id == members[0]);
+        }
+    }
     service.shutdown().await;
 }
 

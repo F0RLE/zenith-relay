@@ -1,0 +1,50 @@
+/* Keep the live request table out of the blur pass. */
+.hosted-app .hosted-request-details::backdrop { backdrop-filter: none; }
+.hosted-app .request-dialog.hosted-request-details {
+  width: min(720px, calc(100% - 32px));
+  --relay-text: var(--text);
+  --relay-muted: var(--muted);
+  --relay-secondary: var(--secondary);
+  --relay-border: var(--border);
+  --relay-accent: var(--accent);
+  --relay-success: var(--accent);
+  --relay-danger: var(--error);
+  --relay-warning: var(--warning);
+}
+.hosted-app .hosted-request-details .dialog-header { min-height: 56px; padding: 8px 24px; }
+.hosted-app .hosted-request-details .dialog-header h2 { color: var(--text); font-size: 16px; font-weight: 550; line-height: 24px; letter-spacing: -.015em; }
+.hosted-app .hosted-request-details .dialog-header .icon-button { width: 40px; height: 40px; min-height: 40px; padding: 0; border-color: transparent; background: transparent; box-shadow: none; transform: none; }
+.hosted-app .request-dialog.hosted-request-details .dialog-body { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 20px 24px 6px; }
+.hosted-app .hosted-request-details .dialog-header .icon-button:is(:hover, :focus-visible) { background: var(--accent-soft); color: var(--accent); }
+.hosted-request-details .relay-problem-copy p { font: inherit; max-width: none; }
+.hosted-request-details .relay-problem-copy p + p { margin-block-start: 4px; }
+.hosted-request-details .receipt-usage { display: grid; min-width: 0; gap: 8px; }
+.hosted-request-details .request-image-count { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.hosted-request-details .request-image-count strong { font-size: 18px; }
+.hosted-request-details .request-id .copy-icon-button { width: 28px; min-height: 28px; height: 28px; }
+.hosted-request-details .request-id .copy-control { flex: none; }
+.hosted-request-details .request-id dd:has(.copy-fallback) { flex-wrap: wrap; }
+.hosted-request-details .request-id .copy-control:has(.copy-fallback) { flex-basis: 100%; }
+.hosted-request-details .receipt-diagnostic { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; }
+.hosted-request-details .receipt-diagnostic > :is(.relay-problem-copy[role], p) { flex: 1 1 320px; }
+.hosted-request-details .receipt-diagnostic .button { min-height: 44px; }
+.hosted-request-details .relay-problem .relay-problem-copy[role] { row-gap: 3px; }
+.hosted-request-details .relay-problem-copy h3 + div { grid-column: 2; }
+.hosted-request-details .relay-problem-copy h3 + div:empty { display: none; }
+.hosted-request-details .receipt-usage-note { margin: 0; color: var(--secondary); font-size: 12px; }
+.hosted-request-details .receipt-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+.hosted-request-details .receipt-actions > small { flex-basis: 100%; color: var(--secondary); font-size: 13px; }
+.hosted-request-details .receipt-actions > a { display: inline-flex; align-items: center; min-height: 32px; }
+.hosted-request-details .receipt-actions .button { min-height: 44px; max-width: 100%; }
+@container receipt (max-width: 440px) {
+  .hosted-request-details .relay-problem-copy h3 + div { grid-column: 1 / -1; }
+  .hosted-request-details .receipt-diagnostic :is(.relay-problem-actions, .button) { width: 100%; }
+  .hosted-request-details .receipt-actions :is(.copy-control, .button) { width: 100%; justify-content: center; }
+}
+@media (max-width: 639px) {
+  .hosted-app .request-dialog.hosted-request-details { width: calc(100% - 24px); max-height: calc(100dvh - 24px); }
+  .hosted-app .hosted-request-details .dialog-header { padding-inline: 16px; }
+  .hosted-app .request-dialog.hosted-request-details .dialog-body { padding-inline: 16px; }
+  .hosted-app .hosted-request-details :is(.request-id .copy-icon-button, .dialog-header .icon-button) { width: 44px; height: 44px; min-height: 44px; }
+  .hosted-request-details .receipt-actions > a { min-height: 44px; }
+}

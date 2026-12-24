@@ -1,4 +1,8 @@
 mod formats;
+mod hosted;
+pub use hosted::observed_hosted_balance_via;
+mod subscriptions;
+pub use subscriptions::read_subscription_stats;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -27,6 +31,11 @@ pub enum SourceStatsProvider {
     #[serde(rename = "siliconflow")]
     SiliconFlow,
     Moonshot,
+    KimiCode,
+    MinimaxPlan,
+    Antigravity,
+    GoogleUltra,
+    Devin,
     Unsupported,
 }
 
@@ -67,9 +76,32 @@ pub struct SourceStatsAmount {
     pub spent_micros: Option<i64>,
 }
 
+/// Closed display facts, never a credential, balance or permission to spend.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePlanTier {
+    Pro,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourcePlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<SourcePlanTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceProviderStats {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<crate::quota::ProviderWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_plan: Option<SourcePlan>,
     pub provider: SourceStatsProvider,
     pub balance_micro_usd: Option<i64>,
     pub spent_micro_usd: Option<i64>,
@@ -96,15 +128,71 @@ fn is_false(flag: &bool) -> bool {
 }
 
 impl SourceProviderStats {
+    pub fn subscription_quota(&self) -> Option<crate::quota::ProviderQuota> {
+        if self.status != SourceStatsStatus::Available || self.quota_windows.is_empty() {
+            return None;
+        }
+        let mut quota = crate::quota::ProviderQuota {
+            observed_at_ms: self.as_of_ms?,
+            windows: self.quota_windows.clone(),
+        };
+        if self.stale {
+            quota.keep_blocks_only();
+        }
+        Some(quota)
+    }
+
     /// Preserve a successful value only inside the same fenced source scope.
-    pub fn observed(mut self, previous_stats: Option<&Self>, now_ms: u64) -> Self {
+    pub fn observed(self, previous_stats: Option<&Self>, now_ms: u64) -> Self {
+        self.observed_with_ttl(previous_stats, now_ms, crate::QUOTA_STALE_AFTER_MS)
+    }
+
+    pub fn observed_with_ttl(
+        mut self,
+        previous_stats: Option<&Self>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Self {
+        if self.status == SourceStatsStatus::Available
+            && self.balance_kind == SourceBalanceKind::Subscription
+            && let Some(previous) = previous_stats.filter(|p| p.provider == self.provider)
+            && let Some(previous) = previous.subscription_quota()
+        {
+            let mut next = crate::quota::ProviderQuota {
+                observed_at_ms: now_ms,
+                windows: std::mem::take(&mut self.quota_windows),
+            };
+            if now_ms <= previous.observed_at_ms
+                || !next.valid()
+                || !next.retain_blocks(
+                    &previous,
+                    subscriptions::plan_counter(self.provider),
+                    ttl_ms,
+                )
+            {
+                self.status = SourceStatsStatus::InvalidResponse;
+            } else {
+                self.quota_windows = next.windows;
+            }
+        }
         if self.status == SourceStatsStatus::Available {
             self.as_of_ms = Some(now_ms);
             self.stale = false;
             self.refresh_error = None;
         } else if self.status != SourceStatsStatus::Unsupported
-            && let Some(previous_stats) = previous_stats
-                .filter(|previous_stats| previous_stats.status == SourceStatsStatus::Available)
+            && let Some(previous_stats) = previous_stats.filter(|stats| {
+                // Autodetection can fail before identifying a compatible API.
+                // Never reuse a different named provider's quota in this case.
+                let unidentified = self.provider == SourceStatsProvider::Unsupported
+                    && matches!(
+                        stats.provider,
+                        SourceStatsProvider::Sub2Api
+                            | SourceStatsProvider::NewApi
+                            | SourceStatsProvider::Billing
+                    );
+                stats.status == SourceStatsStatus::Available
+                    && (stats.provider == self.provider || unidentified)
+            })
         {
             let mut retained = previous_stats.clone();
             retained.stale = true;
@@ -116,6 +204,8 @@ impl SourceProviderStats {
 
     pub fn empty(provider: SourceStatsProvider, status: SourceStatsStatus) -> Self {
         Self {
+            quota_windows: Vec::new(),
+            subscription_plan: None,
             provider,
             status,
             balance_micro_usd: None,
@@ -198,6 +288,19 @@ pub async fn read_source_provider_stats_with_scope_and_proxy(
     proxy_url: Option<&str>,
     scope: ManagementHttpScope,
 ) -> super::SourceRead<Result<SourceProviderStats, String>> {
+    // Vertex uses project/location-specific origins, not one of Service's
+    // fixed hosts. Never try generic billing paths with its cloud bearer.
+    if crate::providers::vertex::is_root(base_url)
+        || crate::providers::partner::reserved_credential(api_key)
+    {
+        return super::SourceRead {
+            read_value: Ok(SourceProviderStats::empty(
+                SourceStatsProvider::Unsupported,
+                SourceStatsStatus::Unsupported,
+            )),
+            retry_after_ms: None,
+        };
+    }
     let client = match StatsClient::new_with_scope_and_proxy(base_url, api_key, proxy_url, scope) {
         Ok(client) => client,
         Err(error) => {
@@ -246,21 +349,23 @@ async fn fetch_stats(
             Ok(key_stats)
         }
         P::Deepseek => formats::deepseek_stats(&client.get("user/balance", true, true).await?),
-        P::Moonshot => {
-            let currency = match client.host() {
-                Some("api.moonshot.cn") => SourceStatsCurrency::Cny,
-                _ => SourceStatsCurrency::Usd,
-            };
-            formats::moonshot_stats(
-                &client.get("/v1/users/me/balance", false, true).await?,
-                currency,
-            )
-        }
+        P::Moonshot => moonshot_balance(client).await,
         // SiliconFlow retired /user/info on 2026-08-14 and has not announced
         // a replacement account endpoint. Do not send a key to a dead API.
-        P::SiliconFlow => Err(SourceStatsStatus::Unsupported),
+        P::SiliconFlow | P::KimiCode | P::MinimaxPlan => Err(SourceStatsStatus::Unsupported),
         _ => autodetect(client).await,
     }
+}
+
+async fn moonshot_balance(client: &StatsClient) -> StatsResult<SourceProviderStats> {
+    let currency = match client.host() {
+        Some("api.moonshot.cn") => SourceStatsCurrency::Cny,
+        _ => SourceStatsCurrency::Usd,
+    };
+    formats::moonshot_stats(
+        &client.get("/v1/users/me/balance", false, true).await?,
+        currency,
+    )
 }
 
 async fn autodetect(client: &StatsClient) -> StatsResult<SourceProviderStats> {

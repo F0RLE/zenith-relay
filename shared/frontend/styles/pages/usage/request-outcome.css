@@ -1,0 +1,21 @@
+.request-provider-response h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.request-upstream-message {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.request-upstream-message > span {
+  min-width: 0;
+  user-select: text;
+  overflow-wrap: anywhere;
+  color: var(--relay-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}

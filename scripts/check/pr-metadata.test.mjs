@@ -17,6 +17,14 @@ describe("contributor consent", () => {
     expect(check()).toEqual([]);
   });
 
+  test.each([
+    "CONTRIBUTING.md",
+    "CONTRIBUTOR_LICENSE_AGREEMENT.md",
+  ])("the template links to the maintained document in docs: %s", (filename) => {
+    expect(template).toContain(`https://github.com/F0RLE/zenith-relay/blob/main/docs/${filename}`);
+    expect(readFileSync(new URL(`../../docs/${filename}`, import.meta.url), "utf8")).toMatch(/^# /);
+  });
+
   test("an untouched template does not imply consent", () => {
     expect(check(template).filter((error) => error.includes("Contributor Agreement"))).toHaveLength(1);
   });
@@ -52,7 +60,7 @@ describe("contributor consent", () => {
   });
 
   test("the linked agreement cannot be replaced with an unrelated document", () => {
-    expect(check(completed.replace("/CONTRIBUTOR_LICENSE_AGREEMENT.md)", "/LICENSE)")).length)
+    expect(check(completed.replace("/docs/CONTRIBUTOR_LICENSE_AGREEMENT.md)", "/LICENSE)")).length)
       .toBeGreaterThan(0);
   });
 
@@ -132,11 +140,21 @@ describe("release metadata", () => {
 
 describe("dependency automation exception", () => {
   const bot = { type: "Bot", login: "dependabot[bot]" };
-  const files = [{ filename: "src/package.json" }, { filename: "src/bun.lock" }];
+  const files = [{ filename: "desktop/frontend/package.json" }, { filename: "desktop/frontend/bun.lock" }];
   const dependencyPr = { user: bot, body: "Dependency update", changed_files: files.length };
 
   test("known dependency updates are exempt without pretending that a bot signed", () => {
     expect(validatePullRequest(dependencyPr, files)).toEqual({ errors: [], dependencyAutomation: true });
+  });
+
+  const dependabot = Bun.YAML.parse(readFileSync(new URL("../../.github/dependabot.yml", import.meta.url), "utf8"));
+  const manifests = { bun: ["package.json", "bun.lock"], cargo: ["Cargo.toml", "Cargo.lock"] };
+  const updateFiles = dependabot.updates.flatMap(({ directory, "package-ecosystem": ecosystem }) =>
+    (manifests[ecosystem] ?? []).map((filename) => [directory.slice(1), filename].filter(Boolean).join("/")));
+
+  test.each(updateFiles)("Dependabot may update the configured dependency file %s", (filename) => {
+    const pullRequest = { ...dependencyPr, changed_files: 1 };
+    expect(validatePullRequest(pullRequest, [{ filename }])).toEqual({ errors: [], dependencyAutomation: true });
   });
 
   test("Actions dependency updates retain the exception", () => {
@@ -144,8 +162,13 @@ describe("dependency automation exception", () => {
       .toBe(true);
   });
 
-  test("source changes in a dependency PR require a human PR", () => {
-    expect(validatePullRequest(dependencyPr, [files[0], { filename: "src/src/main.tsx" }]).errors.length)
+  test.each([
+    "desktop/frontend/src/main.tsx",
+    "hosted/web/vite.config.ts",
+    "hosted/server/src/lib.rs",
+    "hosted/worker/src/main.rs",
+  ])("changes outside dependency files require a human PR: %s", (filename) => {
+    expect(validatePullRequest(dependencyPr, [files[0], { filename }]).errors.length)
       .toBeGreaterThan(0);
   });
 
@@ -166,7 +189,7 @@ describe("dependency automation exception", () => {
   });
 
   test("renaming a non-dependency file cannot hide it from the policy", () => {
-    const renamed = [{ filename: "src/package.json", previous_filename: "LICENSE" }];
+    const renamed = [{ filename: "desktop/frontend/package.json", previous_filename: "LICENSE" }];
     expect(validatePullRequest({ ...dependencyPr, changed_files: 1 }, renamed).errors.length).toBeGreaterThan(0);
   });
 });
@@ -215,9 +238,9 @@ describe("workflow integration", () => {
     expect(checkout.with.ref).toBe("${{ github.event.pull_request.base.sha }}");
     expect(checkout.with["persist-credentials"]).toBe(false);
     expect(checkout.with["sparse-checkout-cone-mode"]).toBe(true);
-    const sparse = checkout.with["sparse-checkout"];
-    const sparsePaths = Array.isArray(sparse) ? sparse.join("\n") : String(sparse);
+    const sparsePaths = checkout.with["sparse-checkout"].trim().split(/\s+/);
     expect(sparsePaths).toContain(".github");
+    expect(sparsePaths).toContain("docs");
     expect(sparsePaths).toContain("scripts/check");
     expect(steps.find((step) => step.name === "Test policy").run)
       .toBe("bun test ./scripts/check/pr-metadata.test.mjs");
@@ -242,10 +265,10 @@ describe("workflow integration", () => {
 
   test("the bot exception fetches all file pages and checks their paths", async () => {
     const botPr = { user: { type: "Bot", login: "dependabot[bot]" }, body: null, changed_files: 1 };
-    const accepted = await runWorkflow(botPr, [{ filename: "src/bun.lock" }]);
+    const accepted = await runWorkflow(botPr, [{ filename: "desktop/frontend/bun.lock" }]);
     expect(accepted.failed).toEqual([]);
     expect(accepted.reads[1]).toEqual({ owner: "example-owner", repo: "example-relay", pull_number: 17, per_page: 100 });
-    const rejected = await runWorkflow(botPr, [{ filename: "src/src/main.tsx" }]);
+    const rejected = await runWorkflow(botPr, [{ filename: "desktop/frontend/src/main.tsx" }]);
     expect(rejected.failed).toHaveLength(1);
   });
 });

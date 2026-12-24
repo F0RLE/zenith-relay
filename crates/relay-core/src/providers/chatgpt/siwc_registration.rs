@@ -47,6 +47,15 @@ impl SiwcRegistration {
                 .all(|required| self.scopes.iter().any(|scope| scope == required))
     }
 
+    pub(crate) fn allows_identity_only(&self) -> bool {
+        !self.scopes.iter().any(|scope| {
+            matches!(
+                scope.as_str(),
+                "offline_access" | "chatgpt.tokens.use.direct"
+            )
+        })
+    }
+
     pub fn identity_key(&self) -> String {
         let mut digest = Sha256::new();
         for part in [&self.issuer, &self.client_id, &self.subject] {
@@ -54,6 +63,10 @@ impl SiwcRegistration {
             digest.update(b"\0");
         }
         hex::encode(digest.finalize())
+    }
+
+    pub(crate) fn registration_identity(&self) -> (&str, &str, &str) {
+        (&self.client_id, &self.subject, &self.host_id)
     }
 }
 

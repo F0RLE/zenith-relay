@@ -26,6 +26,9 @@ fn client_with_subscription(usage_endpoint: Url) -> CodexQuotaClient {
         http,
         usage_endpoint,
         scope: ManagementHttpScope::default(),
+        device_identity: crate::providers::chatgpt::AccountDeviceIdentity::new(
+            "synthetic-test-account",
+        ),
     }
 }
 
@@ -179,6 +182,10 @@ fn reset_credit_count_accepts_provider_variants() {
             Some(3),
         ),
         (
+            r#"{"rate_limit_reset_credits":{"availableCount":"0","available_count":0}}"#,
+            Some(0),
+        ),
+        (
             r#"{"rate_limit_reset_credits":{"available_count":-1}}"#,
             None,
         ),
@@ -194,6 +201,36 @@ fn reset_credit_count_accepts_provider_variants() {
                 .reset_credits_available,
             expected
         );
+    }
+}
+
+#[test]
+fn malformed_reset_summary_preserves_the_base_quota() {
+    for summary in [
+        serde_json::json!(true),
+        serde_json::json!([{"available_count": 1}]),
+        serde_json::json!({"available_count": {"count": 1}}),
+        serde_json::json!({"availableCount": [1]}),
+        serde_json::json!({"available_count": 1, "availableCount": 0}),
+        serde_json::json!({"available_count": 1, "availableCount": "unknown"}),
+    ] {
+        let body = serde_json::json!({
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {"used_percent": 10, "limit_window_seconds": 18000},
+                "secondary_window": {"used_percent": 75, "limit_window_seconds": 604800}
+            },
+            "rate_limit_reset_credits": summary
+        });
+        let result = parse_codex_usage(&serde_json::to_vec(&body).unwrap(), 1_000).unwrap();
+        assert_eq!(result.quota.reset_credits_available, None);
+        assert_eq!(result.quota.primary.unwrap().available_percent, Some(90.0));
+        assert_eq!(
+            result.quota.secondary.unwrap().available_percent,
+            Some(25.0)
+        );
+        assert_eq!(result.allowed, Some(true));
     }
 }
 
@@ -354,6 +391,103 @@ fn empty_secondary_provider_window_is_not_reported() {
 
     assert!(quota.primary.is_some());
     assert!(quota.secondary.is_none());
+}
+
+#[test]
+fn invalid_quota_windows_do_not_discard_valid_neighbors_or_reuse_old_capacity() {
+    for invalid in [
+        serde_json::json!({"used_percent":101}),
+        serde_json::json!({"used_percent":-1}),
+        serde_json::json!({"used_percent":"unknown"}),
+        serde_json::json!({"used_percent":50,"reset_at":"invalid"}),
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!(false),
+    ] {
+        for invalid_primary in [true, false] {
+            let valid = serde_json::json!({
+                "used_percent":98,"limit_window_seconds":604800,"reset_after_seconds":60
+            });
+            let (primary, secondary) = if invalid_primary {
+                (invalid.clone(), valid)
+            } else {
+                (valid, invalid.clone())
+            };
+            let body = serde_json::json!({"rate_limit":{
+                "primary_window":primary,"secondary_window":secondary
+            }});
+            let before = parse_codex_usage(
+                br#"{"rate_limit":{"primary_window":{"used_percent":0},"secondary_window":{"used_percent":100,"limit_window_seconds":604800}}}"#,
+                1_000,
+            )
+            .unwrap()
+            .quota
+            .normalize(&QuotaSnapshot::default())
+            .unwrap()
+            .0;
+            let parsed = parse_codex_usage(&serde_json::to_vec(&body).unwrap(), 2_000).unwrap();
+            let (next, subscription) = parsed.quota.normalize(&before).unwrap();
+            assert!(subscription.is_none());
+            let mut saved = before;
+            saved.merge_observation(&next);
+            let (unknown, valid) = if invalid_primary {
+                (saved.primary.unwrap(), saved.secondary.unwrap())
+            } else {
+                (saved.secondary.unwrap(), saved.primary.unwrap())
+            };
+            assert_eq!(valid.available_basis_points, Some(200));
+            assert_eq!(valid.window_minutes, Some(10_080));
+            assert_eq!(valid.observed_at_ms, 2_000);
+            assert_eq!(unknown.available_basis_points, None, "{body}");
+            assert_eq!(unknown.reset_at_ms, None);
+            assert_eq!(unknown.observed_at_ms, 2_000);
+            assert!(!unknown.is_fully_available());
+            assert!(!unknown.is_exhausted());
+        }
+    }
+}
+
+#[test]
+fn partial_quota_reads_preserve_explicit_exhaustion_and_invalid_only_reads_fail() {
+    for (allowed, reached) in [(true, false), (false, true)] {
+        let body = serde_json::json!({"rate_limit":{
+            "allowed":allowed,"limit_reached":reached,
+            "primary_window":{"used_percent":0,"limit_window_seconds":18000},
+            "secondary_window":{"used_percent":101}
+        }});
+        let parsed = parse_codex_usage(&serde_json::to_vec(&body).unwrap(), 2_000).unwrap();
+        assert_eq!(parsed.allowed, Some(allowed));
+        assert_eq!(parsed.reported_limit_reached, Some(reached));
+        assert_eq!(parsed.quota.limit_reached, reached);
+        assert_eq!(parsed.quota.secondary.unwrap().available_percent, None);
+    }
+    for body in [
+        serde_json::json!({"rate_limit":{"primary_window":false}}),
+        serde_json::json!({"rate_limit":{"secondary_window":{"used_percent":"bad"}}}),
+        serde_json::json!({"rate_limit":{"primary_window":{},"secondary_window":[]}}),
+    ] {
+        assert_eq!(
+            parse_codex_usage(&serde_json::to_vec(&body).unwrap(), 2_000)
+                .unwrap_err()
+                .code,
+            "quota_invalid_percentage"
+        );
+    }
+}
+
+#[test]
+fn malformed_supplemental_window_does_not_poison_account_quota() {
+    let parsed = parse_codex_usage(
+        br#"{"rate_limit":{"primary_window":{"used_percent":25}},"code_review_rate_limit":{"primary_window":false,"secondary_window":{"used_percent":10,"limit_window_seconds":604800}}}"#,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(parsed.quota.primary.unwrap().available_percent, Some(75.0));
+    assert_eq!(parsed.quota.supplemental.len(), 1);
+    assert_eq!(
+        parsed.quota.supplemental[0].window.available_percent,
+        Some(90.0)
+    );
 }
 
 #[tokio::test]
@@ -538,7 +672,10 @@ async fn failed_subscription_probe_preserves_metadata_and_refresh_time() {
 
 #[tokio::test]
 async fn quota_only_or_unsupported_subscription_read_keeps_expiry_freshness() {
-    let router = Router::new().route("/backend-api/wham/usage", get(successful_usage));
+    let router = Router::new().route(
+        "/backend-api/wham/usage",
+        get(|| async { Json(json!({ "plan_type": "chatgpt_pro" })) }),
+    );
     let (usage_endpoint, server) = spawn(router).await;
     let client = client_with_subscription(usage_endpoint);
     let previous = Subscription {

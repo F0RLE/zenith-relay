@@ -1,0 +1,8 @@
+@import "./dialogs/frame.css";
+@import "./dialogs/fields.css";
+@import "./dialogs/application-picker.css";
+@import "./dialogs/confirmation.css";
+@import "./dialogs/update.css";
+@import "./dialogs/import-errors.css";
+@import "./dialogs/markdown.css";
+@import "./dialogs/import.css";

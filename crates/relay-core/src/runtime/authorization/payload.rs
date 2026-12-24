@@ -40,7 +40,18 @@ pub(super) async fn encode(
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
         });
-    // An existing encoding is opaque: do not call encoded bytes JSON or identity.
+    if json && let Some(mode) = diagnostics_mode {
+        let mut encodings = request.headers().get_all(header::CONTENT_ENCODING).iter();
+        if encodings
+            .next()
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
+            && encodings.next().is_none()
+        {
+            let observed = observe_gzip(&request, mode).await;
+            return (request, observed);
+        }
+    }
+    // Other existing encodings stay opaque and never enter the encoder.
     let body = request
         .body()
         .and_then(|body| body.as_bytes())
@@ -98,6 +109,37 @@ pub(super) async fn encode(
         request.headers_mut().remove(header::CONTENT_LENGTH);
     }
     (request, observed)
+}
+
+// Only when diagnostics are enabled. Do not queue unbounded CPU work, trust
+// the gzip size trailer, or change what is sent if observation fails.
+async fn observe_gzip(request: &Request, mode: TransportMode) -> Option<RequestPayloadDiagnostics> {
+    use std::io::Read;
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let permit = READERS.try_acquire().ok()?;
+    let body = shared_body(request)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let wire = body.as_bytes().filter(|b| b.len() <= LIMIT)?;
+        let mut decoder = flate2::bufread::GzDecoder::new(wire);
+        let mut json = Vec::new();
+        decoder
+            .by_ref()
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut json)
+            .ok()?;
+        if json.len() > LIMIT || !decoder.into_inner().is_empty() {
+            return None;
+        }
+        serde_json::from_slice::<serde::de::IgnoredAny>(&json).ok()?;
+        let mut observed = RequestPayloadDiagnostics::identity(&json, mode);
+        observed.body_bytes = wire.len() as u64;
+        observed.content_encoding = RequestContentEncoding::Gzip;
+        Some(observed)
+    })
+    .await
+    .ok()?
 }
 
 fn shared_body(request: &Request) -> Option<reqwest::Body> {
@@ -220,6 +262,35 @@ mod tests {
         assert!(observed.is_none());
         assert!(!encoded.headers().contains_key(header::CONTENT_ENCODING));
     }
+
+    #[tokio::test]
+    async fn gzip_diagnostics_measure_json_and_wire_without_rewriting_the_body() {
+        use std::io::Write;
+        let mut req = request("https://example.test/v1/messages", "");
+        let json = br#"{"thread":{"type":"continue","previous_message_id":"private"}}"#;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        encoder.write_all(json).unwrap();
+        let wire = encoder.finish().unwrap();
+        req.headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        *req.body_mut() = Some(wire.clone().into());
+        let (mut req, stats) = encode(req, false, Some(TransportMode::Native)).await;
+        let stats = stats.unwrap();
+        assert_eq!(stats.json_bytes, json.len() as u64);
+        assert_eq!(stats.body_bytes, wire.len() as u64);
+        assert_eq!(stats.content_encoding, RequestContentEncoding::Gzip);
+        assert_eq!(stats.mode, crate::usage::RequestPayloadMode::Continuation);
+        assert_eq!(req.body().unwrap().as_bytes().unwrap(), wire);
+        assert!(!serde_json::to_string(&stats).unwrap().contains("private"));
+        for invalid in [wire[..wire.len() - 1].to_vec(), wire.repeat(2)] {
+            *req.body_mut() = Some(invalid.clone().into());
+            let (unchanged, stats) = encode(req, false, Some(TransportMode::Native)).await;
+            assert!(stats.is_none());
+            assert_eq!(unchanged.body().unwrap().as_bytes().unwrap(), invalid);
+            req = unchanged;
+        }
+    }
+
     #[tokio::test]
     async fn already_encoded_bodies_are_opaque_and_not_reencoded() {
         let mut request = request(

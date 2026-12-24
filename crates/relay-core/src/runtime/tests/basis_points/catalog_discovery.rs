@@ -143,6 +143,19 @@ async fn catalog_discovery_uses_one_budget_and_preserves_client_tool_roundtrip()
             assert!(events[1].success);
             let sent = crate::poison::mutex(&server.state.generation_bodies);
             for (event, body) in events.iter().zip(sent.iter()) {
+                let placement = event
+                    .tool_use
+                    .upstream_context
+                    .as_ref()
+                    .and_then(|context| context.instruction_placement);
+                assert_eq!(placement.is_some(), debug);
+                if let Some(split) = placement {
+                    assert_eq!(
+                        split.leading_bytes,
+                        crate::json_size::serialized_bytes(&body["input"][0])
+                    );
+                    assert_eq!(split.trailing_bytes, 0);
+                }
                 let payload = event
                     .routing
                     .as_ref()
@@ -177,11 +190,7 @@ async fn catalog_discovery_uses_one_budget_and_preserves_client_tool_roundtrip()
                 }
             }
             for event in events.iter() {
-                let first = event.ttft_ms.unwrap_or_else(|| {
-                    panic!("missing upstream timing: stream={stream}, batched={batched}, debug={debug}, attempt={}", event.attempt)
-                });
-                assert!(first <= event.latency_ms);
-                assert_eq!(event.generation_ms, Some(event.latency_ms - first));
+                crate::gateway::test_support::assert_output_timing(event);
             }
             let catalog = events[1].tool_use.basis_points_catalog.as_ref();
             assert_eq!(catalog.is_some(), debug);
@@ -242,6 +251,24 @@ async fn catalog_discovery_uses_one_budget_and_preserves_client_tool_roundtrip()
         assert!(next_input.contains("Previously discovered but not called"));
         let events = crate::poison::mutex(&events);
         if debug {
+            let placement = events
+                .last()
+                .unwrap()
+                .tool_use
+                .upstream_context
+                .as_ref()
+                .unwrap()
+                .instruction_placement
+                .unwrap();
+            let items = bodies.last().unwrap()["input"].as_array().unwrap();
+            let trailing: u64 = items
+                .iter()
+                .rev()
+                .take_while(|item| item["role"] == "developer")
+                .map(crate::json_size::serialized_bytes)
+                .sum();
+            assert!(trailing > 0);
+            assert_eq!(placement.trailing_bytes, trailing);
             let context = events
                 .last()
                 .unwrap()
@@ -554,7 +581,7 @@ async fn catalog_continuation_rejects_replaced_incarnation_before_dispatch() {
         .into_iter()
         .find(|route| route.candidate_id == "account-1")
         .unwrap();
-    runtime.chatgpt_accounts["account-1"]
+    runtime.account_state.executors["account-1"]
         .token_authority
         .register(
             "account-1",

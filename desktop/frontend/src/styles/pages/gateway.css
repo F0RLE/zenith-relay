@@ -1,0 +1,263 @@
+.model-rules header {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.model-rules header h2 {
+  flex: 0 0 180px;
+  white-space: nowrap;
+}
+
+.model-rules header p {
+  min-width: 0;
+  margin: 0;
+}
+
+.gateway-page {
+  min-width: 0;
+  padding: 0 var(--access-inset) var(--space-4);
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.gateway-api-overview,
+.gateway-api-status,
+.gateway-api-metrics,
+.gateway-api-controls,
+.gateway-api-port-control {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.gateway-api-overview {
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  color: var(--relay-muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.sidebar-collapsed .gateway-api-overview {
+  border-inline-start: 1px solid var(--relay-border);
+  padding-inline-start: var(--space-4);
+}
+
+.gateway-api-status { font-weight: 600; }
+.gateway-api-status.running { color: var(--relay-accent-hover); }
+.gateway-api-status.failed { color: var(--relay-error); }
+.gateway-api-status.degraded { color: var(--relay-warning); }
+
+.gateway-api-status::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.gateway-api-metrics {
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.gateway-api-metrics > span + span::before { content: "·"; margin-inline-end: var(--space-2); }
+.gateway-api-controls { gap: var(--space-1); }
+.gateway-api-controls .relay-icon-button { background: transparent; color: var(--relay-muted); }
+.gateway-api-controls .relay-button.secondary { border-color: var(--relay-border); }
+
+.gateway-api-fields {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.gateway-api-local { grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr); }
+
+.gateway-api-fields .relay-button {
+  min-width: 0;
+  width: 100%;
+  min-height: 40px;
+  padding: 6px var(--space-3);
+  justify-content: space-between;
+  flex-direction: row-reverse;
+  background: var(--access-field);
+  border-color: var(--relay-border);
+  color: var(--relay-muted);
+  border-radius: var(--radius-control);
+  text-align: start;
+  font-size: 12px;
+}
+
+.gateway-api-fields .relay-button:is(:hover, :focus-visible):enabled {
+  border-color: var(--relay-border-strong);
+  background: var(--relay-surface);
+  color: var(--relay-text);
+}
+
+.gateway-api-fields .relay-button > span {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gateway-api-fields svg { width: 16px; height: 16px; flex: none; }
+.gateway-api-local .relay-button > span > span:first-of-type { flex: none; }
+
+.gateway-network-details .gateway-api-field { display: grid; gap: 6px; margin-top: var(--space-4); }
+.gateway-network-details .relay-button > span { display: grid; gap: 0; }
+.gateway-network-details .relay-button > span > svg { display: none; }
+.gateway-api-value > .relay-icon-button { flex: none; }
+
+.gateway-api-address,
+.gateway-api-secret {
+  min-width: 0;
+  color: var(--relay-text);
+  font: 600 12px/20px var(--relay-mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.gateway-api-secret {
+  color: var(--relay-secondary);
+  overflow: hidden;
+  letter-spacing: 1px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.gateway-api-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: center;
+  padding-bottom: var(--space-4);
+  margin-bottom: var(--space-4);
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.gateway-api-settings label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.gateway-api-port-control input {
+  width: 92px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gateway-api-issue,
+.gateway-network-dialog p {
+  margin: 0;
+  grid-column: 1 / -1;
+  color: var(--relay-muted);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.gateway-api-issue {
+  font-size: 12.5px;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  color: var(--relay-warning);
+}
+
+.gateway-api-issue svg { width: 15px; height: 15px; margin-top: 2px; flex: none; }
+.gateway-network-details > p { margin-top: var(--space-2); }
+
+@container relay-page (width < 680px) {
+  .sidebar-collapsed .gateway-api-overview { border: 0; padding: 0; }
+  .gateway-api-local { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+}
+
+@container relay-page (width < 365px) {
+  .gateway-api-local .relay-button { padding-inline: var(--space-2); }
+  .gateway-api-local .relay-button > span { gap: 6px; }
+  .gateway-api-local .relay-button > span > svg { display: none; }
+}
+
+@container relay-page (width < 310px) {
+  .gateway-api-local .relay-button > span { display: grid; gap: 0; }
+  .gateway-api-controls .relay-button { padding-inline: 6px; }
+  .gateway-api-controls .relay-button > svg { display: none; }
+}
+
+.relay-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--relay-secondary);
+  font-size: 12px;
+}
+
+.center-loading {
+  min-height: 180px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  color: var(--relay-muted);
+  font-size: 12px;
+}
+
+.center-loading svg {
+  width: 18px;
+  height: 18px;
+  color: var(--relay-accent);
+}
+
+.success-text {
+  color: var(--relay-accent-hover);
+}
+
+.setting-toggle {
+  min-width: 0;
+  min-height: 54px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--relay-subtle);
+  cursor: pointer;
+  transition: border-color var(--motion-toggle) ease, background-color var(--motion-toggle) ease;
+}
+
+.setting-toggle:hover {
+  border-color: transparent;
+}
+
+.setting-toggle:has(input:checked) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--relay-accent) 7%, var(--relay-subtle));
+}
+
+.setting-toggle.warning {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--relay-warning) 6%, var(--relay-subtle));
+}
+
+.setting-toggle > span {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.setting-toggle strong {
+  color: var(--relay-text);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.setting-toggle small {
+  color: var(--relay-muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+}

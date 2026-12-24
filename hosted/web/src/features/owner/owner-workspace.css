@@ -1,0 +1,32 @@
+.hosted-app .owner-section-header h1 { color: var(--text); overflow-wrap: anywhere; }
+.hosted-app .owner-resource-controls { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.hosted-app .owner-resource-summary-band { display: grid; grid-template-columns: minmax(0, 1fr); border-bottom: 1px solid var(--border); }
+.hosted-app .owner-resource-summary-band[data-values] { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); }
+.hosted-app .owner-resource-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; }
+.hosted-app .owner-resource-economics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; border-left: 1px solid var(--border); }
+.hosted-app :is(.owner-resource-summary, .owner-resource-economics) > div { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px; min-width: 0; min-height: 44px; }
+.hosted-app :is(.owner-resource-summary, .owner-resource-economics) > div + div { border-left: 1px solid var(--border); }
+.hosted-app :is(.owner-resource-summary, .owner-resource-economics) dt { display: flex; align-items: center; color: var(--secondary); font-size: 14px; }
+.hosted-app :is(.owner-resource-summary, .owner-resource-economics) dd { margin: 0; font-size: 14px; line-height: 20px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.hosted-app .owner-resource-summary [data-tone="ready"] dt { color: var(--accent); }
+.hosted-app .owner-resource-summary [data-tone="warning"] dt { color: var(--warning); }
+.hosted-app .owner-resource-summary [data-tone="error"] dt { color: var(--error); }
+.hosted-app .owner-resource-summary [data-tone="muted"] dd { color: var(--secondary); }
+.hosted-app .owner-resource-economics svg { color: var(--info); }
+.hosted-app .owner-resource-economics [data-paid] dd { color: var(--accent); }
+.hosted-app .owner-resource-toolbar { display: grid; grid-template-columns: minmax(136px, 1fr) auto; align-items: center; gap: 12px; padding: 8px 12px; min-height: 64px; }
+.hosted-app .owner-resource-selection { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.hosted-app .owner-resource-selection > span { color: var(--secondary); font-size: 12px; line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.hosted-app .owner-resource-toolbar .option-menu, .hosted-app .owner-resource-toolbar .option-trigger { min-width: 0; width: 100%; }
+.hosted-app .owner-resource-toolbar .relay-icon-button.owner-resource-add { color: var(--accent); }
+.hosted-app .owner-resource-toolbar .relay-icon-button.owner-resource-add:is(:focus-visible, :hover) { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+.hosted-app .owner-resource-bulk { position: absolute; inset: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+@container relay-page (max-width: 760px) {
+  .hosted-app .owner-resource-toolbar { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}
+@container relay-page (max-width: 600px) {
+  .hosted-app .owner-resource-summary-band[data-values] { grid-template-columns: minmax(0, 1fr); }
+  .hosted-app .owner-resource-economics { border-left: 0; border-top: 1px solid var(--border); }
+  .hosted-app .owner-resource-bulk .relay-button { width: 44px; height: 44px; min-width: 44px; padding: 0; justify-content: center; }
+  .hosted-app .owner-resource-bulk .relay-button > span { display: none; }
+}

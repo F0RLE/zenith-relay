@@ -170,6 +170,7 @@ impl StoreState {
         // preload contracts and make discovery continuations within one request.
         // Preserve provider evidence and correct concurrent-client classifications.
         let provider = diagnostics.provider.take();
+        let removals = diagnostics.reasoning_removals.take();
         let response_id = diagnostics.provider_response_id.take();
         let comparison_at = if observed.overlapping.load(Ordering::Relaxed) {
             now_ms
@@ -184,6 +185,7 @@ impl StoreState {
                 .map(|previous| candidate != previous.candidate);
         }
         diagnostics.provider = provider;
+        diagnostics.reasoning_removals = removals;
         diagnostics.provider_response_id = response_id;
         if !event.success {
             return;

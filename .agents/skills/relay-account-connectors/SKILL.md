@@ -1,6 +1,6 @@
 ---
 name: relay-account-connectors
-description: Add, review, or repair Relay provider sign-in, reauthentication, or credential import. Excludes API-key-only setup, UI copy, and Zenith product-user login.
+description: Add, review, or repair Relay provider sign-in, reauthentication, or account bundle import/export. Excludes API-key-only setup, UI copy, and Zenith product-user login.
 ---
 
 # Relay account connectors
@@ -9,9 +9,9 @@ Implement a supported provider account connection from authorization through
 durable credential storage. Successful sign-in and pool admission are separate
 operations.
 
-Use [PLANNING.md](../../../docs/project/PLANNING.md#connections-discovery-and-metadata)
+Use [connections and discovery](../../../docs/architecture/CONNECTION_LIFECYCLE.md#connections-discovery-and-metadata)
 for the current contract and
-[CONTRIBUTING.md](../../../CONTRIBUTING.md#account-connector-references) for
+[CONTRIBUTING.md](../../../docs/CONTRIBUTING.md#account-connector-references) for
 development guidance. For provider API work, also follow its official contract
 workflow.
 
@@ -27,14 +27,12 @@ workflow.
   Record its inspected commit and paths and compare against the official
   contract. Use local source for callback/state fixes. New API's product-user OAuth is unrelated
   to provider account credentials.
-- Trace the affected owner under `src-tauri/src/local_pool/accounts/oauth/` or
-  `src-tauri/src/local_pool/accounts/oauth_flow/`, then
-  `src-tauri/src/local_pool/commands/oauth/{flow,checkpoint,completion,account}.rs`.
-  Imports belong to `src-tauri/src/local_pool/accounts/import_orchestrator/`
-  and the shared `crates/relay-core/src/accounts/import/`.
-  These paths are currently ChatGPT-specific: reuse lifecycle primitives, but
-  introduce a typed provider credential when needed instead of pretending a
-  new provider is a Codex or Excel client.
+- Start at the shared [ChatGPT connector](../../../crates/relay-core/src/providers/chatgpt/connector/):
+  `oauth/` owns exchange, `oauth_flow/` owns durable claims, completion and
+  cancellation. Desktop adapts these in
+  [OAuth commands](../../../desktop/src-tauri/src/local_pool/commands/oauth/)
+  and [attempt storage and listeners](../../../desktop/src-tauri/src/local_pool/accounts/oauth_flow/).
+  Reuse the lifecycle primitives, not an unrelated provider's credential type.
 
 ## Extend the existing lifecycle
 
@@ -59,20 +57,45 @@ workflow.
   ID takes precedence over a changed email. Preserve notes, account ID, proxy,
   model rules, operator settings, and membership; apply credentials through
   the existing lock, checkpoint, revision, and conditional rollback owners.
+- A Desktop card can select among distinct saved grants. Follow
+  [account route commands](../../../desktop/src-tauri/src/local_pool/commands/account_routes.rs)
+  for identity checks, ambiguity handling and saved-grant reuse before starting
+  OAuth. Editable notes and account labels do not establish identity.
 - Store secrets through the Desktop credential store and protected vault.
-  Renderer state and diagnostics receive redacted status. An import consumes
-  an explicitly selected account document; browser profiles and cookies stay
-  outside the importer. Keep profile configuration and backups with the existing profile
-  integration rather than inventing another store in the client's directory.
+  Renderer snapshots and diagnostics receive redacted status. Browser profiles
+  and cookies stay outside the account importer.
+
+## Account bundles
+
+Use the [bundle and linked-authorization contract](../../../docs/architecture/CONNECTION_LIFECYCLE.md#account-bundles-and-linked-authorizations).
+The shared [import](../../../crates/relay-core/src/accounts/import/) and
+[export](../../../crates/relay-core/src/accounts/export/) codecs own the document.
+Desktop [import sessions](../../../desktop/src-tauri/src/local_pool/accounts/import_session/)
+and [orchestration](../../../desktop/src-tauri/src/local_pool/accounts/import_orchestrator/)
+own preview/confirm, proxy selection and reconciliation;
+[protected transfer](../../../desktop/src-tauri/src/local_pool/accounts/protected_transfer.rs)
+wraps the document without changing its grant semantics.
+
+- Export each selected connection's own credentials. Include the group's saved
+  notes only by opt-in. On import, group/selection hints can narrow admission but cannot link
+  grants, switch an existing card or override a saved proxy.
+- An imported SIWC registration needs fresh authorization before token use,
+  refresh, discovery or admission. Do not treat a copied refresh grant as a
+  second active session.
+- Hosted [development preview](../../../hosted/web/README.md) creates synthetic
+  rows. The [local account workspace](../../../hosted/server/SUPPLY.md#local-account-workspace)
+  is an opt-in localhost development build. Test [standard Hosted sign-in](../../../hosted/server/SUPPLY.md#server-account-supply)
+  separately, including the configured issuer, owner approval and vault.
+  [Desktop-to-Hosted API source copy](../../../hosted/server/SUPPLY.md#copy-desktop-api-sources)
+  is a separate operation.
 
 ## Establish acceptance
 
 Use [acceptance.md](references/acceptance.md) for the affected login or import
-path. Inspect existing coverage; run or extend checks only within task and
-harness permissions. Report local checks and live-provider acceptance separately.
+path. Check which grant was saved and which account changed, not just whether
+the callback succeeded.
 
 When pool execution or renewal changes, use the
 [pool lifecycle skill](../relay-account-pool-lifecycle/SKILL.md).
 Update the existing contract and localized Help only for implemented behavior.
-Report adopted behavior, intentional differences, source revisions, and actual
-checks; preserve source attribution and license terms for reused code.
+Preserve source attribution and license terms for reused code.

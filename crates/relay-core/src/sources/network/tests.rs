@@ -1,4 +1,5 @@
 use super::*;
+use crate::scheduler::refresh::http::HttpTransportPhase;
 use axum::{Router, http::StatusCode, routing::get};
 use std::sync::{
     Arc,
@@ -9,7 +10,10 @@ use std::sync::{
 fn admission_and_transport_timeouts_preserve_their_known_status() {
     for failure in [
         HttpSendError::Admission(HttpAdmissionError::TimedOut),
-        HttpSendError::Transport { timeout: true },
+        HttpSendError::Transport {
+            phase: HttpTransportPhase::Connect,
+            timeout: true,
+        },
     ] {
         let mut observation = ConnectionProbeObservation::pending(false);
         observation.finish(Instant::now(), Ok(Err(ProbeFailure::http(failure))));
@@ -17,7 +21,10 @@ fn admission_and_transport_timeouts_preserve_their_known_status() {
         assert_eq!(observation.http_status, None);
     }
     assert_eq!(
-        ProbeFailure::http(HttpSendError::Transport { timeout: false }),
+        ProbeFailure::http(HttpSendError::Transport {
+            phase: HttpTransportPhase::Exchange,
+            timeout: false,
+        }),
         ProbeFailure::Unavailable
     );
 }

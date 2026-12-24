@@ -1,9 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    convert::Infallible,
+};
 
 #[cfg(test)]
 mod saved_order_tests;
 
 const MAX_MODEL_ID_BYTES: usize = 256;
+const UNKNOWN_REASONING_RANK: u8 = 8;
 /// Shared ceiling for a stored model list. Callers count the input length,
 /// including blanks, before trimming and de-duplication.
 pub const MAX_MODEL_LIST_LEN: usize = 4_096;
@@ -100,24 +104,45 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    sort_reasoning_levels(levels, true)
+}
+
+/// Reference catalogs can advertise only the recognized effort identifiers.
+pub fn canonicalize_known_reasoning_levels<I, S>(levels: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    sort_reasoning_levels(levels, false)
+}
+
+fn sort_reasoning_levels<I, S>(levels: I, keep_unknown: bool) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut seen = HashSet::new();
     let mut ordered = Vec::new();
-    for (source_order, level) in levels.into_iter().enumerate() {
+    for level in levels {
         let level = canonical_reasoning_level(level.as_ref());
-        if !level.is_empty() && seen.insert(level.clone()) {
-            ordered.push((source_order, level));
+        let rank = canonical_reasoning_rank(&level);
+        if !level.is_empty()
+            && (keep_unknown || rank != UNKNOWN_REASONING_RANK)
+            && seen.insert(level.clone())
+        {
+            ordered.push((rank, level));
         }
     }
-    ordered.sort_by(|(left_order, left), (right_order, right)| {
-        reasoning_level_rank(left)
-            .cmp(&reasoning_level_rank(right))
-            .then_with(|| left_order.cmp(right_order))
-    });
+    ordered.sort_by_key(|(rank, _)| *rank);
     ordered.into_iter().map(|(_, level)| level).collect()
 }
 
 pub fn reasoning_level_rank(level: &str) -> u8 {
-    match canonical_reasoning_level(level).as_str() {
+    canonical_reasoning_rank(&canonical_reasoning_level(level))
+}
+
+fn canonical_reasoning_rank(level: &str) -> u8 {
+    match level {
         "none" => 0,
         "minimal" => 1,
         "low" => 2,
@@ -126,7 +151,7 @@ pub fn reasoning_level_rank(level: &str) -> u8 {
         "xhigh" => 5,
         "max" => 6,
         "ultra" => 7,
-        _ => 8,
+        _ => UNKNOWN_REASONING_RANK,
     }
 }
 
@@ -137,49 +162,78 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    merge_model_display_order_with_groups(models, saved_order, &BTreeMap::new())
+    if saved_order.is_empty() {
+        return normalize_model_ids(models);
+    }
+    let prepared = filter_map_model_ids(models, |model, key| {
+        Some((model.to_owned(), key.to_owned(), ()))
+    });
+    merge_prepared_model_order(prepared, saved_order, |_| None)
 }
 
 /// Keep new models beside their saved provider block without moving any
-/// saved anchors. Callers without catalog groups retain discovery ordering.
-pub(crate) fn merge_model_display_order_with_groups<I, S>(
-    models: I,
+/// saved anchors. Rows already carry unique normalized keys in default order.
+pub(crate) fn merge_prepared_model_order<T>(
+    mut catalog: Vec<(String, String, T)>,
     saved_order: &[String],
-    groups: &BTreeMap<String, String>,
-) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut catalog = normalize_model_ids(models);
+    group_for: impl Fn(&T) -> Option<&str>,
+) -> Vec<String> {
+    if let Some(positions) = saved_model_positions(&catalog, saved_order, group_for) {
+        return positions
+            .into_iter()
+            .map(|position| std::mem::take(&mut catalog[position].0))
+            .collect();
+    }
+    catalog.into_iter().map(|(model, _, _)| model).collect()
+}
+
+fn saved_model_positions<T>(
+    catalog: &[(String, String, T)],
+    saved_order: &[String],
+    group_for: impl Fn(&T) -> Option<&str>,
+) -> Option<Vec<usize>> {
     if saved_order.is_empty() {
-        return catalog;
+        return None;
     }
     let catalog_positions = catalog
         .iter()
         .enumerate()
-        .map(|(position, model)| (model_id_key(model), position))
+        .map(|(position, (_, key, _))| (key.as_str(), position))
         .collect::<BTreeMap<_, _>>();
-    let mut saved = vec![false; catalog.len()];
-    let mut ordered = Vec::with_capacity(catalog.len());
-    for model in saved_order {
-        if let Some(&position) = catalog_positions.get(&model_id_key(model))
-            && !saved[position]
-        {
+    let anchors = saved_order
+        .iter()
+        .filter_map(|model| catalog_positions.get(model_id_key(model).as_str()).copied());
+    merge_positions(catalog.len(), anchors, |i| group_for(&catalog[i].2))
+}
+
+/// Merge one publisher block in default catalog order. Positions are zero-based;
+/// using them instead of normalized IDs keeps distinct, case-sensitive rows intact.
+pub fn merge_model_display_positions(
+    count: usize,
+    anchors: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    merge_positions(count, anchors, |_| None).unwrap_or_else(|| (0..count).collect())
+}
+
+fn merge_positions<'a>(
+    count: usize,
+    anchors: impl IntoIterator<Item = usize>,
+    group_for: impl Fn(usize) -> Option<&'a str>,
+) -> Option<Vec<usize>> {
+    let mut saved = vec![false; count];
+    let mut ordered = Vec::with_capacity(count);
+    for position in anchors {
+        if position < count && !saved[position] {
             saved[position] = true;
             ordered.push(position);
         }
     }
     if ordered.is_empty() {
-        return catalog;
+        return None;
     }
-    // Insertion compares immutable catalog positions, not freshly normalized
-    // strings. Resolve groups once and move the original IDs only at the end.
-    let model_groups = catalog
-        .iter()
-        .map(|model| groups.get(&model_id_key(model)))
-        .collect::<Vec<_>>();
-    for model_position in 0..catalog.len() {
+    // Compare default positions and the groups already attached to those rows.
+    let model_groups = (0..count).map(group_for).collect::<Vec<_>>();
+    for model_position in 0..count {
         if saved[model_position] {
             continue;
         }
@@ -207,16 +261,31 @@ where
             ordered.push(model_position);
         }
     }
-    ordered
-        .into_iter()
-        .map(|position| std::mem::take(&mut catalog[position]))
-        .collect()
+    Some(ordered)
 }
 
-/// Compare model ids without regard to case or surrounding whitespace.
+/// Compare model IDs without regard to ASCII case or surrounding whitespace.
 /// Callers keep the original spelling.
 pub fn model_id_key(model: &str) -> String {
     model.trim().to_ascii_lowercase()
+}
+
+pub(crate) fn normalize_model_policy_map<T>(
+    policies: BTreeMap<String, T>,
+    invalid_id: &'static str,
+    normalize_value: impl Fn(T) -> Result<T, &'static str>,
+) -> Result<BTreeMap<String, T>, &'static str> {
+    let mut normalized = BTreeMap::new();
+    for (model_id, value) in policies {
+        let model_id = model_id.trim();
+        if !is_valid_model_id(model_id) {
+            return Err(invalid_id);
+        }
+        // Validate every value, even if a later spelling replaces its key.
+        let value = normalize_value(value)?;
+        normalized.insert(model_id_key(model_id), value);
+    }
+    Ok(normalized)
 }
 
 /// Trim and de-duplicate model IDs while preserving the first spelling and
@@ -228,36 +297,67 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut seen = HashSet::new();
-    models
-        .into_iter()
-        .map(|model| model.as_ref().trim().to_string())
-        .filter(|model| !model.is_empty())
-        .filter(|model| seen.insert(model_id_key(model)))
-        .collect()
+    filter_map_model_ids(models, |model, _| Some(model.to_owned()))
 }
 
-/// Trim, drop blanks, and de-duplicate model IDs without changing the first
-/// spelling or source order. The input length is checked before trimming.
+/// Check the raw length and validate every nonblank trimmed ID.
+pub fn validate_bounded_model_ids(models: &[String], limit: usize) -> Result<(), ModelIdListError> {
+    if models.len() > limit {
+        return Err(ModelIdListError::TooLarge);
+    }
+    for model in models {
+        let model = model.trim();
+        if !model.is_empty() && !is_valid_model_id(model) {
+            return Err(ModelIdListError::InvalidId);
+        }
+    }
+    Ok(())
+}
+
+/// Validate, then normalize while preserving the first spelling and order.
 pub fn normalize_bounded_model_ids(
     models: Vec<String>,
     limit: usize,
 ) -> Result<Vec<String>, ModelIdListError> {
-    if models.len() > limit {
-        return Err(ModelIdListError::TooLarge);
-    }
-    let mut seen = HashSet::new();
+    validate_bounded_model_ids(&models, limit)?;
+    Ok(normalize_model_ids(models))
+}
+
+/// Project each first spelling with the same key used to de-duplicate it.
+pub(crate) fn filter_map_model_ids<I, S, T>(
+    models: I,
+    project: impl FnMut(&str, &str) -> Option<T>,
+) -> Vec<T>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    try_filter_map_model_ids(models, |_, _| Ok::<_, Infallible>(()), project)
+        .unwrap_or_else(|never| match never {})
+}
+
+/// Validate every nonblank input before projecting the first spelling.
+pub(crate) fn try_filter_map_model_ids<I, S, T, E>(
+    models: I,
+    mut validate: impl FnMut(&str, &str) -> Result<(), E>,
+    mut project: impl FnMut(&str, &str) -> Option<T>,
+) -> Result<Vec<T>, E>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashMap::new();
     let mut normalized = Vec::new();
     for model_id in models {
-        let model_id = model_id.trim();
+        let model_id = model_id.as_ref().trim();
         if model_id.is_empty() {
             continue;
         }
-        if !is_valid_model_id(model_id) {
-            return Err(ModelIdListError::InvalidId);
-        }
-        if seen.insert(model_id_key(model_id)) {
-            normalized.push(model_id.to_string());
+        let key = model_id_key(model_id);
+        validate(model_id, &key)?;
+        if let Entry::Vacant(entry) = seen.entry(key) {
+            normalized.extend(project(model_id, entry.key()));
+            entry.insert(());
         }
     }
     Ok(normalized)
@@ -279,7 +379,7 @@ fn known_model_family(model: &str) -> Option<KnownModelFamily> {
     }
 }
 
-pub(super) fn model_leaf(model: &str) -> &str {
+pub(crate) fn model_leaf(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model).trim()
 }
 
@@ -298,34 +398,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_id_normalization_preserves_first_spelling_and_source_order() {
+    fn model_policy_keys_use_the_last_value_but_check_every_entry() {
+        let policies = BTreeMap::from([(" GPT-5 ".into(), 1), ("gpt-5".into(), 2)]);
         assert_eq!(
-            normalize_model_ids([
-                " GPT-5 ".to_string(),
-                "gpt-5".to_string(),
-                "claude-sonnet".to_string(),
-                "".to_string(),
-                "CLAUDE-SONNET".to_string(),
-            ]),
-            ["GPT-5", "claude-sonnet"]
+            normalize_model_policy_map(policies.clone(), "invalid model", Ok),
+            Ok(BTreeMap::from([("gpt-5".into(), 2)]))
+        );
+        assert_eq!(
+            normalize_model_policy_map(policies, "invalid model", |value| {
+                (value == 2).then_some(value).ok_or("invalid value")
+            }),
+            Err("invalid value")
+        );
+        assert_eq!(
+            normalize_model_policy_map(BTreeMap::from([(" \t ".into(), 1)]), "invalid model", Ok),
+            Err("invalid model")
         );
     }
 
     #[test]
-    fn bounded_model_ids_keep_the_first_spelling_and_reject_the_limit() {
+    fn both_model_id_lists_keep_first_spelling_and_qualified_identity() {
+        let models = [
+            "\u{2003}Host/GPT-5 ",
+            "host/gpt-5",
+            " GPT-5 ",
+            "",
+            "other/gpt-5",
+            "host/É",
+            "host/é",
+        ];
+        let expected = ["Host/GPT-5", "GPT-5", "other/gpt-5", "host/É", "host/é"];
+        assert_eq!(normalize_model_ids(models), expected);
         assert_eq!(
-            normalize_bounded_model_ids(vec![" GPT-5 ".into(), "gpt-5".into(), "  ".into()], 4)
-                .unwrap(),
-            vec!["GPT-5".to_string()]
+            normalize_bounded_model_ids(models.map(String::from).to_vec(), models.len()).unwrap(),
+            expected
         );
-        assert_eq!(
-            normalize_bounded_model_ids(vec!["ok".into(), "a".repeat(257)], 4),
-            Err(ModelIdListError::InvalidId)
-        );
-        assert_eq!(
-            normalize_bounded_model_ids(vec!["a".into(), "b".into()], 1),
-            Err(ModelIdListError::TooLarge)
-        );
+    }
+
+    #[test]
+    fn bounded_model_ids_check_raw_size_then_validate_nonblank_ids() {
+        for (models, limit, expected) in [
+            (
+                vec!["ok".into(), "a".repeat(257)],
+                4,
+                Err(ModelIdListError::InvalidId),
+            ),
+            (
+                vec![" A ".into(), "a".into(), " \t ".into()],
+                2,
+                Err(ModelIdListError::TooLarge),
+            ),
+            (
+                vec!["bad\nid".into(), "".into()],
+                1,
+                Err(ModelIdListError::TooLarge),
+            ),
+            (vec!["bad\nid".into()], 1, Err(ModelIdListError::InvalidId)),
+            (vec![" A ".into(), "a".into(), " \t ".into()], 3, Ok(())),
+        ] {
+            assert_eq!(validate_bounded_model_ids(&models, limit), expected);
+            assert_eq!(
+                normalize_bounded_model_ids(models, limit).map(|_| ()),
+                expected
+            );
+        }
+        assert_eq!(normalize_model_ids([" bad\nid "]), ["bad\nid"]);
     }
 
     #[test]
@@ -369,19 +506,33 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_levels_use_the_codex_picker_order_and_keep_unknown_levels() {
+    fn reasoning_levels_share_one_order_but_only_reference_filters_unknowns() {
+        let levels = [
+            "high",
+            "vendor_z",
+            "very_high",
+            "max",
+            "low",
+            "medium",
+            "vendor_a",
+            "low",
+            " x-high ",
+        ];
         assert_eq!(
-            canonicalize_reasoning_levels([
-                "high",
-                "very_high",
-                "max",
-                "low",
-                "medium",
-                "provider_custom",
-                "low",
-            ]),
-            ["low", "medium", "high", "xhigh", "max", "provider_custom"]
+            canonicalize_reasoning_levels(levels),
+            [
+                "low", "medium", "high", "xhigh", "max", "vendor_z", "vendor_a"
+            ]
         );
+        assert_eq!(
+            canonicalize_known_reasoning_levels(levels),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            reasoning_level_rank(" extra-high "),
+            reasoning_level_rank("xhigh")
+        );
+        assert_eq!(reasoning_level_rank("vendor_z"), 8);
     }
 
     #[test]

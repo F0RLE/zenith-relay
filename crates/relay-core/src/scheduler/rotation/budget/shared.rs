@@ -1,33 +1,60 @@
 use super::super::*;
 #[cfg(test)]
 use super::AttemptId;
-use super::{ExecutionObservation, QueueWaitBudget, RequestBudget, RequestId};
+use super::{ExecutionObservation, QueueWaitBudget, RequestBudget, RequestId, RetryCandidate};
+
+#[derive(Debug)]
+pub(super) struct BudgetState {
+    pub(super) budget: RequestBudget,
+    waiting: QueueWaitBudget,
+    /// Only a real dispatch visits a physical member, across all drivers.
+    attempted_members: BTreeSet<String>,
+    pub(super) retry_candidate: Option<RetryCandidate>,
+}
 
 /// A request may cross an async transport boundary (WebSocket to HTTP), but
-/// its dispatch counter must not be copied or held locked across an await.
+/// the same attempt history and retry policy travel with it. No lock spans an await.
 #[derive(Clone, Debug)]
 pub(crate) struct SharedRequestBudget {
-    budget: Arc<Mutex<RequestBudget>>,
-    pub(super) waiting: Arc<Mutex<QueueWaitBudget>>,
-    /// Admission incompatibility excludes an exact route. A real dispatch
-    /// instead visits a physical member, across every driver of this request.
-    /// At most one entry per dispatch can be added, so this is budget-bounded.
-    attempted_members: Arc<Mutex<BTreeSet<String>>>,
+    state: Arc<Mutex<BudgetState>>,
+    pub(crate) reasoning: Option<crate::usage::ReasoningLevel>,
+    pub(crate) work: WorkEstimate,
 }
 
 impl SharedRequestBudget {
+    pub(crate) fn for_owned_text(configured_limit: usize) -> Self {
+        let owned = Self::for_incoming_request(1);
+        owned.with_budget(|budget| {
+            budget.quota_dispatch_ceiling = Some(u8::try_from(configured_limit).unwrap_or(u8::MAX));
+        });
+        owned
+    }
+
     pub(crate) fn for_incoming_request(configured_limit: usize) -> Self {
         Self {
-            budget: Arc::new(Mutex::new(RequestBudget::for_incoming_request(
-                configured_limit,
-            ))),
-            attempted_members: Arc::default(),
-            waiting: Arc::default(),
+            reasoning: None,
+            work: WorkEstimate::default(),
+            state: Arc::new(Mutex::new(BudgetState {
+                budget: RequestBudget::for_incoming_request(configured_limit),
+                waiting: QueueWaitBudget::default(),
+                attempted_members: BTreeSet::new(),
+                retry_candidate: None,
+            })),
         }
     }
 
     pub(crate) fn can_dispatch(&self) -> bool {
-        crate::poison::mutex(&self.budget).can_dispatch()
+        self.with_budget(|budget| budget.can_dispatch())
+    }
+
+    pub(crate) fn mark_websocket_ingress(&self, started: tokio::time::Instant) {
+        self.with_budget(|budget| {
+            budget.websocket_ingress.get_or_insert(started);
+        });
+    }
+
+    pub(crate) fn websocket_ingress(&self) -> Option<tokio::time::Instant> {
+        self.with_budget(|budget| budget.websocket_ingress)
     }
 
     #[cfg(test)]
@@ -36,7 +63,15 @@ impl SharedRequestBudget {
     }
 
     pub(crate) fn dispatches(&self) -> u8 {
-        crate::poison::mutex(&self.budget).dispatches()
+        self.with_budget(|budget| budget.dispatches())
+    }
+
+    pub(crate) fn mark_image_generation(&self) {
+        self.with_budget(|budget| budget.image_generation = true);
+    }
+
+    pub(crate) fn is_image_generation(&self) -> bool {
+        self.with_budget(|budget| budget.image_generation)
     }
 
     pub(crate) fn http_headers_deadline(
@@ -54,21 +89,30 @@ impl SharedRequestBudget {
     }
 
     pub(crate) fn request_id(&self) -> RequestId {
-        crate::poison::mutex(&self.budget).request_id()
+        self.with_budget(|budget| budget.request_id())
     }
 
     pub(crate) fn with_budget<R>(&self, callback: impl FnOnce(&mut RequestBudget) -> R) -> R {
-        let mut budget = crate::poison::mutex(&self.budget);
-        callback(&mut budget)
+        self.with_state(|state| callback(&mut state.budget))
+    }
+
+    pub(super) fn with_state<R>(&self, callback: impl FnOnce(&mut BudgetState) -> R) -> R {
+        callback(&mut crate::poison::mutex(&self.state))
+    }
+
+    pub(super) fn with_waiting<R>(
+        &self,
+        callback: impl FnOnce(&mut RequestBudget, &mut QueueWaitBudget) -> R,
+    ) -> R {
+        self.with_state(|state| callback(&mut state.budget, &mut state.waiting))
     }
 
     pub(crate) fn start_wire_attempt(&self) -> Option<u16> {
-        crate::poison::mutex(&self.budget).start_wire_attempt()
+        self.with_budget(RequestBudget::start_wire_attempt)
     }
 
     pub(crate) fn configure_retry_window(&self, window_ms: u64, persistent: bool) {
         self.with_budget(|budget| budget.configure_retry_window(window_ms, persistent));
-        crate::poison::mutex(&self.waiting).persistent = persistent;
     }
 
     /// Bound rate-limit recovery unless the user explicitly opted into waiting
@@ -76,55 +120,68 @@ impl SharedRequestBudget {
     /// persistent waiting nor a transport handoff refunds dispatches.
     pub(crate) fn limit_rate_limit_recovery(&self, window_ms: u64) {
         self.with_budget(|budget| {
-            let deadline = tokio::time::Instant::now()
-                + std::time::Duration::from_millis(window_ms.min(30_000));
-            budget.rate_limit_deadline = Some(
-                budget
-                    .rate_limit_deadline
-                    .map_or(deadline, |old| old.min(deadline)),
+            bound_recovery(
+                &mut budget.rate_limit_deadline,
+                tokio::time::Instant::now(),
+                window_ms,
             );
         });
     }
 
-    pub(crate) fn rate_limit_deadline(&self) -> Option<tokio::time::Instant> {
-        self.with_budget(|budget| {
-            budget
-                .rate_limit_deadline
-                .filter(|_| !budget.persistent_retry)
-        })
+    /// Only a proven refusal arms these limits. Time already spent on the
+    /// WebSocket turn reduces waiting, not the chance to take a ready route.
+    pub(crate) fn limit_siwc_quota_recovery(&self, window_ms: u64) {
+        self.with_waiting(|budget, waiting| {
+            bound_recovery(
+                &mut budget.siwc_quota_deadline,
+                tokio::time::Instant::now(),
+                window_ms,
+            );
+            if let Some(received) = budget.websocket_ingress {
+                bound_recovery(&mut waiting.websocket_quota_deadline, received, window_ms);
+            }
+        });
+    }
+
+    pub(crate) fn repeated_tpm_not_before(&self) -> Option<tokio::time::Instant> {
+        self.with_budget(|budget| budget.repeated_tpm_not_before(tokio::time::Instant::now()))
     }
 
     pub(crate) fn attempted_members(&self) -> BTreeSet<String> {
-        crate::poison::mutex(&self.attempted_members).clone()
+        self.with_state(|state| state.attempted_members.clone())
     }
 
-    pub(crate) fn record_member_attempt(&self, member: &str) {
-        crate::poison::mutex(&self.attempted_members).insert(member.to_owned());
+    /// Publish the generation charge and its visited member together.
+    pub(crate) fn start_member_dispatch<T, E>(
+        &self,
+        member: &str,
+        start: impl FnOnce(&mut RequestBudget) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.with_state(|state| {
+            let attempt = start(&mut state.budget)?;
+            state.attempted_members.insert(member.to_owned());
+            Ok(attempt)
+        })
     }
 
     /// A verified compatibility repair may retry its owner; it cannot refund
     /// dispatches or undo unknown/commit/cancel evidence.
     pub(crate) fn allow_member_repair(&self, member: &str) {
-        crate::poison::mutex(&self.attempted_members).remove(member);
+        self.with_state(|state| {
+            state.attempted_members.remove(member);
+        });
     }
 
     /// Called only after the controller awaited actionable scheduler recovery.
     pub(crate) fn begin_recovery_pass(&self) {
-        crate::poison::mutex(&self.attempted_members).clear();
+        self.with_state(|state| state.attempted_members.clear());
     }
 
     pub(crate) fn retry_wait_deadline(&self, window_ms: u64) -> tokio::time::Instant {
         self.with_budget(|budget| {
-            let started = *budget
-                .retry_started_at
-                .get_or_insert_with(tokio::time::Instant::now);
-            budget.retry_deadline = budget
-                .retry_window_ms
-                .map(|window_ms| started + std::time::Duration::from_millis(window_ms));
-            let deadline = started + std::time::Duration::from_millis(window_ms);
+            let deadline = budget.start_retry_clock() + std::time::Duration::from_millis(window_ms);
             budget
-                .rate_limit_deadline
-                .filter(|_| !budget.persistent_retry)
+                .recovery_deadline()
                 .map_or(deadline, |rate_limit| deadline.min(rate_limit))
         })
     }
@@ -132,4 +189,13 @@ impl SharedRequestBudget {
     pub(crate) fn observe_rejection(&self) {
         self.with_budget(|budget| budget.observe_execution(ExecutionObservation::not_sent()));
     }
+}
+
+fn bound_recovery(
+    deadline: &mut Option<tokio::time::Instant>,
+    start: tokio::time::Instant,
+    window_ms: u64,
+) {
+    let next = start + std::time::Duration::from_millis(window_ms.min(30_000));
+    *deadline = Some(deadline.map_or(next, |old| old.min(next)));
 }

@@ -27,7 +27,7 @@ fn profile_local_catalog_payloads() {
                 .chain(origin.conflicts.iter().map(|conflict| &conflict.revision))
             {
                 repeated_bytes += revision.as_ref().map_or(0, |value| value.len());
-                shared.revision(revision);
+                shared.shared_string(revision);
             }
         }
     }

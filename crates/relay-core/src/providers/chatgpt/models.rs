@@ -1,8 +1,11 @@
-use super::{CodexIdentityEnvelope, is_agent_identity_task_invalid_response};
+use super::{
+    CodexIdentityEnvelope, codex_user_agent_default, codex_user_agent_for_device,
+    configured_codex_client_version, is_agent_identity_task_invalid_response,
+};
 use crate::ProxyConfig;
 use crate::scheduler::refresh::http::ManagementHttpScope;
 use reqwest::{
-    header::{AUTHORIZATION, HeaderValue},
+    header::{AUTHORIZATION, HeaderValue, USER_AGENT},
     redirect::Policy,
 };
 use std::time::Duration;
@@ -12,11 +15,13 @@ mod basis_points;
 mod failure;
 mod parse;
 mod request;
-pub(crate) use basis_points::normalize_basis_points_reasoning_effort;
 pub use basis_points::{
-    BASIS_POINTS_ACCESS_ENDPOINT, BasisPointsModelAccess, MAX_BASIS_POINTS_ACCESS_BYTES,
+    BASIS_POINTS_ACCESS_ENDPOINT, BasisPointsCatalogDiagnostics, BasisPointsModelAccess,
+    BasisPointsModelDiagnostic, BasisPointsModelOutcome, MAX_BASIS_POINTS_ACCESS_BYTES,
     basis_points_access_url, parse_basis_points_model_access,
+    parse_basis_points_model_access_with_diagnostics,
 };
+pub(crate) use basis_points::{BasisPointsModel, normalize_basis_points_reasoning_effort};
 pub use failure::{ModelDiscoveryFailure, ModelDiscoveryFailureCode};
 
 pub const CODEX_MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
@@ -24,7 +29,12 @@ pub const CODEX_MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/m
 const MAX_ACCOUNT_ID_BYTES: usize = 512;
 const MAX_MODEL_SLUG_BYTES: usize = 256;
 const MAX_MODELS: usize = 4_096;
-const MAX_MODELS_RESPONSE_BYTES: usize = crate::transport::MAX_MODEL_CATALOG_BODY_BYTES;
+
+#[derive(Clone, Debug)]
+pub struct AccountModelsDiscovery {
+    pub models: Vec<String>,
+    pub basis_points_diagnostics: Option<BasisPointsCatalogDiagnostics>,
+}
 
 #[derive(Clone)]
 pub struct AccountModelsClient {
@@ -33,21 +43,19 @@ pub struct AccountModelsClient {
     endpoint_is_custom: bool,
     scope: ManagementHttpScope,
     client_kind: super::OAuthClientKind,
+    device_identity: super::AccountDeviceIdentity,
 }
 
 impl AccountModelsClient {
     pub fn new_with_proxy(proxy: Option<&ProxyConfig>) -> Result<Self, ModelDiscoveryFailure> {
-        Self::new_with_proxy_and_timeout_and_user_agent(
-            proxy,
-            Duration::from_secs(20),
-            "Zenith Relay",
-        )
+        let user_agent = codex_user_agent_default();
+        Self::new_with_proxy_and_timeout_and_user_agent(proxy, Duration::from_secs(20), &user_agent)
     }
 
     pub fn new_with_proxy_and_timeout_and_user_agent(
         proxy: Option<&ProxyConfig>,
         request_timeout: Duration,
-        user_agent: &'static str,
+        user_agent: &str,
     ) -> Result<Self, ModelDiscoveryFailure> {
         let endpoint = Url::parse(CODEX_MODELS_ENDPOINT)
             .map_err(|_| ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidEndpoint))?;
@@ -61,11 +69,12 @@ impl AccountModelsClient {
 
     #[cfg(test)]
     pub fn with_endpoint(endpoint: Url) -> Result<Self, ModelDiscoveryFailure> {
+        let user_agent = codex_user_agent_default();
         let mut client = Self::with_endpoint_proxy_timeout_and_user_agent(
             endpoint,
             None,
             Duration::from_secs(10),
-            "Zenith Relay",
+            &user_agent,
         )?;
         client.endpoint_is_custom = true;
         Ok(client)
@@ -75,7 +84,7 @@ impl AccountModelsClient {
         endpoint: Url,
         proxy: Option<&ProxyConfig>,
         request_timeout: Duration,
-        user_agent: &'static str,
+        user_agent: &str,
     ) -> Result<Self, ModelDiscoveryFailure> {
         parse::validate_endpoint(&endpoint)?;
         let builder = reqwest::Client::builder()
@@ -94,6 +103,7 @@ impl AccountModelsClient {
             endpoint_is_custom: false,
             scope: ManagementHttpScope::default(),
             client_kind: super::OAuthClientKind::Codex,
+            device_identity: super::AccountDeviceIdentity::new("unbound-model-discovery"),
         })
     }
 
@@ -107,6 +117,14 @@ impl AccountModelsClient {
             .expect("constant HTTPS endpoint");
         }
         self.client_kind = kind;
+        self
+    }
+
+    pub fn with_account_device_identity(
+        mut self,
+        device_identity: super::AccountDeviceIdentity,
+    ) -> Self {
+        self.device_identity = device_identity;
         self
     }
 
@@ -137,6 +155,23 @@ impl AccountModelsClient {
         chatgpt_account_id: &str,
         client_version: &str,
     ) -> Result<Vec<String>, ModelDiscoveryFailure> {
+        self.discover_authorized_with_diagnostics(
+            authorization,
+            chatgpt_account_id,
+            client_version,
+            false,
+        )
+        .await
+        .map(|discovery| discovery.models)
+    }
+
+    pub async fn discover_authorized_with_diagnostics(
+        &self,
+        authorization: HeaderValue,
+        chatgpt_account_id: &str,
+        client_version: &str,
+        collect_diagnostics: bool,
+    ) -> Result<AccountModelsDiscovery, ModelDiscoveryFailure> {
         parse::validate_account_id(chatgpt_account_id)?;
         let basis_points = self.client_kind == super::OAuthClientKind::ExcelBps;
         let siwc = self.client_kind == super::OAuthClientKind::Siwc;
@@ -157,49 +192,56 @@ impl AccountModelsClient {
             .header(AUTHORIZATION, authorization);
         let request = if basis_points {
             request
-                .headers(super::basis_points_headers(chatgpt_account_id, None, None))
+                .headers(super::basis_points_headers(
+                    chatgpt_account_id,
+                    None,
+                    None,
+                    Some(&self.device_identity),
+                ))
                 .timeout(Duration::from_secs(5))
         } else if siwc {
-            request
+            let user_agent = codex_user_agent_for_device(
+                &self.device_identity,
+                &configured_codex_client_version(),
+            );
+            request.header(USER_AGENT, user_agent)
         } else {
-            CodexIdentityEnvelope::new(chatgpt_account_id, client_version)
-                .map_err(|_| {
-                    ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccountId)
-                })?
-                .apply(request)
+            CodexIdentityEnvelope::for_account_device(
+                chatgpt_account_id,
+                client_version,
+                self.device_identity.clone(),
+            )
+            .map_err(|_| ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccountId))?
+            .apply(request)
         };
         let (status, retry_after_ms, models_response_body) =
             self.read_response(request, basis_points).await?;
         if !status.is_success() {
-            let (code, retryable) = if is_agent_identity_task_invalid_response(
-                status.as_u16(),
-                &models_response_body,
-            ) {
-                (ModelDiscoveryFailureCode::AgentTaskInvalid, false)
-            } else {
-                match status.as_u16() {
-                    401 => (ModelDiscoveryFailureCode::Unauthorized, false),
-                    403 => (ModelDiscoveryFailureCode::Forbidden, false),
-                    429 => (ModelDiscoveryFailureCode::RateLimited, true),
-                    _ if status.is_server_error() => (ModelDiscoveryFailureCode::Upstream, true),
-                    _ => (ModelDiscoveryFailureCode::HttpStatus, false),
-                }
-            };
-            return Err(ModelDiscoveryFailure {
-                code,
-                retryable,
-                http_status: Some(status.as_u16()),
-                retry_after_ms,
-            });
+            let mut failure = ModelDiscoveryFailure::from_http_status(status, retry_after_ms);
+            if is_agent_identity_task_invalid_response(status.as_u16(), &models_response_body) {
+                failure.code = ModelDiscoveryFailureCode::AgentTaskInvalid;
+            }
+            return Err(failure);
         }
 
-        if basis_points {
-            parse_basis_points_model_access(&models_response_body).map(|access| access.model_ids())
+        let (models, basis_points_diagnostics) = if basis_points && collect_diagnostics {
+            let (access, diagnostics) =
+                parse_basis_points_model_access_with_diagnostics(&models_response_body)?;
+            (access.model_ids(), Some(diagnostics))
+        } else if basis_points {
+            (
+                parse_basis_points_model_access(&models_response_body)?.model_ids(),
+                None,
+            )
         } else if siwc {
-            parse::parse_siwc_models(&models_response_body)
+            (parse::parse_siwc_models(&models_response_body)?, None)
         } else {
-            parse::parse_models(&models_response_body)
-        }
+            (parse::parse_models(&models_response_body)?, None)
+        };
+        Ok(AccountModelsDiscovery {
+            models,
+            basis_points_diagnostics,
+        })
     }
 }
 

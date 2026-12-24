@@ -1,4 +1,5 @@
 //! Optional provider-reported counters, never inferred charges or extra tokens.
+use crate::protocol::token_counts::cache_write;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -11,6 +12,11 @@ pub struct ProviderUsageDetails {
     /// These are subsets of cache-write totals, not additional consumption.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cache_write_tokens_by_ttl: BTreeMap<String, u64>,
+    /// Provider response policy, independent of writes and per-prefix overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_mode: Option<super::CachePolicyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<String>,
 }
 
 impl ProviderUsageDetails {
@@ -24,6 +30,27 @@ impl ProviderUsageDetails {
         .into_iter()
         .flatten()
         {
+            let options = owner.get("prompt_cache_options");
+            if let Some(mode) = options.and_then(|v| v.get("mode")).and_then(Value::as_str) {
+                match mode {
+                    "implicit" => self.cache_mode = Some(super::CachePolicyMode::Implicit),
+                    "explicit" => self.cache_mode = Some(super::CachePolicyMode::Explicit),
+                    _ => {}
+                }
+            }
+            if let Some(retention) = options
+                .and_then(|v| v.get("ttl"))
+                .and_then(Value::as_str)
+                .filter(|ttl| ttl.len() <= 12 && !ttl.contains([',', '+']))
+                .and_then(super::normalize_reported_cache_ttls)
+                .or_else(|| match owner.get("prompt_cache_retention")?.as_str()? {
+                    "in_memory" | "in-memory" => Some("in_memory".into()),
+                    "24h" => Some("24h".into()),
+                    _ => None,
+                })
+            {
+                self.cache_retention = Some(retention);
+            }
             let Some(usage) = owner.get("usage") else {
                 continue;
             };
@@ -38,7 +65,7 @@ impl ProviderUsageDetails {
                     }
                 }
             }
-            for (ttl, count) in reported_cache_write_buckets(usage) {
+            for (ttl, count) in cache_write::reported_buckets(usage) {
                 if self.cache_write_tokens_by_ttl.contains_key(ttl)
                     || self.cache_write_tokens_by_ttl.len() < 24
                 {
@@ -49,44 +76,11 @@ impl ProviderUsageDetails {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.server_tool_calls.is_empty() && self.cache_write_tokens_by_ttl.is_empty()
+        self.server_tool_calls.is_empty()
+            && self.cache_write_tokens_by_ttl.is_empty()
+            && self.cache_mode.is_none()
+            && self.cache_retention.is_none()
     }
-}
-
-/// Provider-reported subsets only; no defaults, summation, or price inference.
-pub(crate) fn reported_cache_write_buckets(usage: &Value) -> impl Iterator<Item = (&str, u64)> {
-    [
-        Some(usage),
-        usage.get("input_tokens_details"),
-        usage.get("prompt_tokens_details"),
-        usage.get("inputTokensDetails"),
-        usage.get("promptTokensDetails"),
-    ]
-    .into_iter()
-    .flatten()
-    .flat_map(|owner| {
-        [
-            (
-                owner
-                    .get("cache_creation")
-                    .or_else(|| owner.get("cacheCreation")),
-                "ephemeral_",
-                "_input_tokens",
-            ),
-            (owner.get("cache_write_tokens_details"), "ttl_", "_tokens"),
-        ]
-        .into_iter()
-        .filter_map(|(value, prefix, suffix)| {
-            value?.as_object().map(|fields| (fields, prefix, suffix))
-        })
-    })
-    .flat_map(|(fields, prefix, suffix)| {
-        fields.iter().filter_map(move |(field, value)| {
-            let ttl = field.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            let count = value.as_u64()?;
-            valid_ttl(ttl).then_some((ttl, count))
-        })
-    })
 }
 
 fn observe(counters: &mut BTreeMap<String, u64>, key: &str, value: u64) {
@@ -98,21 +92,32 @@ fn observe(counters: &mut BTreeMap<String, u64>, key: &str, value: u64) {
         .or_insert(value);
 }
 
-fn valid_ttl(ttl: &str) -> bool {
-    let Some(unit) = ttl.as_bytes().last() else {
-        return false;
-    };
-    matches!(unit, b's' | b'm' | b'h')
-        && ttl.len() <= 10
-        && ttl[..ttl.len() - 1]
-            .parse::<u32>()
-            .is_ok_and(|value| value > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn returned_policy_is_not_a_write_or_an_expiry() {
+        let mut tools = crate::ToolUseDiagnostics::default();
+        tools.observe_provider_usage(&json!({"request":{"prompt_cache_options":{"ttl":"12h"}},
+            "prompt_cache_options":{"mode":"private","ttl":"private"},"prompt_cache_retention":"private"}));
+        assert!(tools.provider_usage.is_none());
+        tools.observe_provider_usage(&json!({"response":{"prompt_cache_retention":"in-memory"}}));
+        let usage = tools.provider_usage.as_ref().unwrap();
+        assert_eq!(usage.cache_retention.as_deref(), Some("in_memory"));
+        assert!(usage.cache_write_tokens_by_ttl.is_empty());
+        tools.observe_provider_usage(&json!({"response":{"response":{
+            "prompt_cache_options":{"mode":"explicit","ttl":"30m"},
+            "usage":{"input_tokens_details":{"cache_write_tokens_details":{"ttl_12h_tokens":128}}}
+        }}}));
+        tools.observe_provider_usage(&json!({"response":{"status":"completed"}}));
+        let stored = serde_json::to_value(tools.provider_usage.unwrap()).unwrap();
+        assert_eq!(
+            stored,
+            json!({"cacheMode":"explicit","cacheRetention":"30m","cacheWriteTokensByTtl":{"12h":128}})
+        );
+    }
 
     #[test]
     fn structured_counters_keep_zero_missing_and_cumulative_snapshots_distinct() {

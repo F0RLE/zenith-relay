@@ -40,27 +40,7 @@ impl QuotaWindow {
         } else {
             None
         };
-        let exhausted = available_basis_points == Some(0);
-        let exhaustion_transition_fingerprint = if exhausted {
-            previous_window
-                .filter(|previous_window| previous_window.is_exhausted())
-                .and_then(|previous_window| {
-                    previous_window.exhaustion_transition_fingerprint.clone()
-                })
-                .or_else(|| {
-                    Some(cycle_fingerprint(
-                        true,
-                        quota_input.kind,
-                        reset_at_ms,
-                        quota_input.window_minutes,
-                        quota_input.provider_cycle_id.as_deref(),
-                        quota_input.observed_at_ms,
-                    ))
-                })
-        } else {
-            None
-        };
-        Ok(Self {
+        let mut window = Self {
             kind: quota_input.kind,
             provider_cycle_id: quota_input.provider_cycle_id,
             window_start_ms: quota_input.window_minutes.and_then(|minutes| {
@@ -72,8 +52,10 @@ impl QuotaWindow {
             window_minutes: quota_input.window_minutes,
             observed_at_ms: quota_input.observed_at_ms,
             full_transition_fingerprint,
-            exhaustion_transition_fingerprint,
-        })
+            exhaustion_transition_fingerprint: None,
+        };
+        window.reconcile_exhaustion_fingerprint(previous_window);
+        Ok(window)
     }
 
     pub fn is_fully_available(&self) -> bool {
@@ -85,6 +67,39 @@ impl QuotaWindow {
 
     pub fn is_exhausted(&self) -> bool {
         self.available_basis_points == Some(0)
+    }
+
+    pub(crate) fn reconcile_exhaustion_fingerprint(&mut self, previous: Option<&Self>) {
+        // Another zero does not lift a saved redemption fence for this window.
+        self.exhaustion_transition_fingerprint = self.is_exhausted().then(|| {
+            previous
+                .filter(|window| {
+                    self.kind == window.kind
+                        && window.is_exhausted()
+                        && !self.has_new_exhaustion_window(window)
+                })
+                .unwrap_or(self)
+                .exhaustion_fingerprint()
+        });
+    }
+
+    fn has_new_exhaustion_window(&self, previous: &Self) -> bool {
+        self.observed_at_ms > previous.observed_at_ms
+            && self.explicitly_full != Some(true)
+            && self.window_minutes == previous.window_minutes
+            && previous
+                .reset_at_ms
+                .is_some_and(|deadline| self.running_window_starts_at_or_after(deadline))
+    }
+
+    pub(crate) fn running_window_starts_at_or_after(&self, deadline: u64) -> bool {
+        deadline != 0
+            && self
+                .reset_at_ms
+                .filter(|reset| *reset > self.observed_at_ms)
+                .zip(self.window_minutes.filter(|minutes| *minutes != 0))
+                .and_then(|(reset, minutes)| reset.checked_sub(u64::from(minutes) * 60_000))
+                .is_some_and(|start| (deadline..=self.observed_at_ms).contains(&start))
     }
 
     pub(crate) fn is_empty_provider_placeholder(&self) -> bool {
@@ -127,26 +142,12 @@ impl QuotaWindow {
         previous_window: Option<&Self>,
     ) -> Option<QuotaTransition> {
         let previous_window = previous_window?;
-        (previous_window.kind == self.kind
-            && !previous_window.is_exhausted()
-            && self.is_exhausted())
-        .then(|| QuotaTransition {
-            window_kind: self.kind,
-            fingerprint: self
-                .exhaustion_transition_fingerprint
-                .clone()
-                .unwrap_or_else(|| {
-                    cycle_fingerprint(
-                        true,
-                        self.kind,
-                        self.reset_at_ms,
-                        self.window_minutes,
-                        self.provider_cycle_id.as_deref(),
-                        self.observed_at_ms,
-                    )
-                }),
-            transitioned_at_ms: self.observed_at_ms,
-        })
+        if previous_window.kind != self.kind
+            || (previous_window.is_exhausted() && !self.has_new_exhaustion_window(previous_window))
+        {
+            return None;
+        }
+        self.exhaustion_transition()
     }
 
     /// Returns the stable exhaustion identity for the current window. This is
@@ -156,21 +157,24 @@ impl QuotaWindow {
     pub fn exhaustion_transition(&self) -> Option<QuotaTransition> {
         self.is_exhausted().then(|| QuotaTransition {
             window_kind: self.kind,
-            fingerprint: self
-                .exhaustion_transition_fingerprint
-                .clone()
-                .unwrap_or_else(|| {
-                    cycle_fingerprint(
-                        true,
-                        self.kind,
-                        self.reset_at_ms,
-                        self.window_minutes,
-                        self.provider_cycle_id.as_deref(),
-                        self.observed_at_ms,
-                    )
-                }),
+            fingerprint: self.exhaustion_fingerprint(),
             transitioned_at_ms: self.observed_at_ms,
         })
+    }
+
+    fn exhaustion_fingerprint(&self) -> String {
+        self.exhaustion_transition_fingerprint
+            .clone()
+            .unwrap_or_else(|| {
+                cycle_fingerprint(
+                    true,
+                    self.kind,
+                    self.reset_at_ms,
+                    self.window_minutes,
+                    self.provider_cycle_id.as_deref(),
+                    self.observed_at_ms,
+                )
+            })
     }
 }
 
@@ -190,13 +194,14 @@ fn full_cycle_changed(
     {
         return true;
     }
-    // Relative reset values may drift between reads, and a wake itself may
-    // advance the deadline. Neither is another cycle before the old deadline.
+    // Starting an idle timer is the same cycle. Expiring a running timer
+    // can produce either a new deadline or an idle window with zero seconds.
     previous
         .reset_at_ms
+        .filter(|reset| *reset > previous.observed_at_ms)
         .zip(reset_at_ms)
         .is_some_and(|(previous_reset, current_reset)| {
-            input.observed_at_ms >= previous_reset && current_reset > input.observed_at_ms
+            input.observed_at_ms >= previous_reset && current_reset >= input.observed_at_ms
         })
 }
 
@@ -204,7 +209,13 @@ fn percent_to_basis_points(percent: f64) -> Result<u16, QuotaNormalizationError>
     if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
         return Err(QuotaNormalizationError::InvalidPercentage);
     }
-    Ok((percent * 100.0).round() as u16)
+    let rounded = (percent * 100.0).round() as u16;
+    // Exhausted and exactly full are evidence, not rounding artifacts.
+    Ok(if percent > 0.0 && percent < 100.0 {
+        rounded.clamp(1, 9_999)
+    } else {
+        rounded
+    })
 }
 
 fn cycle_fingerprint(

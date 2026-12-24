@@ -69,7 +69,8 @@ impl Http3Transport {
         candidate_id: &str,
         client: &Client,
     ) -> Option<Client> {
-        if !self.enabled || !direct || !eligible(request) {
+        let disabled = request.headers_mut().remove("x-relay-no-http3").is_some();
+        if !self.enabled || !direct || disabled || !eligible(request) {
             return None;
         }
         let origin = request.url().origin().ascii_serialization();
@@ -148,6 +149,9 @@ impl Http3Transport {
 fn eligible(request: &Request) -> bool {
     request.url().scheme() == "https"
         && request.url().host_str().is_some()
+        // Codex CLI/ChatGPT account traffic stays on TCP until its HTTP/3
+        // behavior is measured; an opportunistic HEAD probe is itself a signal.
+        && request.url().host_str() != Some("chatgpt.com")
         && !crate::sources::url_has_userinfo(request.url())
         && request.method() == reqwest::Method::POST
         // The startup guard observes a buffered payload without changing its

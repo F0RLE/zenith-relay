@@ -1,23 +1,49 @@
 use super::*;
+use crate::pricing::CatalogRefreshKind;
+use reqwest::header::{ETAG, HeaderMap, HeaderValue, LAST_MODIFIED};
 use serde_json::json;
 use std::fs;
+use std::time::Duration;
 
 #[tokio::test]
-async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshots() {
+#[ignore = "contacts the public LiteLLM catalog; run explicitly"]
+async fn public_pricing_catalog_passes_atomic_refresh_validation() {
+    let directory = crate::test_support::temp_root("pricing-public");
+    let path = directory.join("litellm.json");
+    let loader = PricingCatalogLoader::open(&path).unwrap();
+    let started = std::time::Instant::now();
+    let outcome = loader.refresh(false).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(outcome, CatalogRefreshOutcome::Updated { .. }));
+    assert_eq!(loader.status(), CatalogStatus::Current);
+    let snapshot = loader.snapshot();
+    assert!(!snapshot.entries.is_empty());
+    assert!(!snapshot.stale);
+
+    let reloaded = PricingCatalogLoader::open(&path).unwrap();
+    assert_eq!(reloaded.status(), CatalogStatus::Current);
+    assert!(
+        *reloaded.snapshot() == *snapshot,
+        "published catalog must survive reload"
+    );
+    eprintln!(
+        "pricing_records={}; refresh_ms={}; cache_reload=unchanged",
+        snapshot.entries.len(),
+        elapsed.as_millis(),
+    );
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshots() {
     let directory = crate::test_support::temp_root("pricing-shared");
     let store = PricingCacheStore::new(directory.join("catalog.json"));
     let envelope = PricingCacheEnvelope::new(json!({"openai/synthetic":{"litellm_provider":"openai","input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}), "revision".into(), 1).unwrap();
     store.write(&envelope).unwrap();
     let loader = PricingCatalogLoader::open(store.path()).unwrap();
     let original = loader.snapshot();
-    let source = loader
-        .envelope
-        .read()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .payload
-        .clone();
+    let source = loader.cached_envelope().unwrap().payload;
     let same = loader.catalog_for_envelope(&envelope).unwrap();
     assert!(Arc::ptr_eq(&same.entries, &original.entries));
     assert_eq!(
@@ -30,17 +56,12 @@ async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshot
     assert!(Arc::ptr_eq(&stale.entries, &original.entries));
     assert!(Arc::ptr_eq(
         &source,
-        &loader.envelope.read().unwrap().as_ref().unwrap().payload
+        &loader.cached_envelope().unwrap().payload
     ));
-    let response = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(304)
-            .header("etag", "synthetic-v2")
-            .body("")
-            .unwrap(),
-    );
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, HeaderValue::from_static("synthetic-v2"));
     assert!(matches!(
-        loader.accept_not_modified(response).await.unwrap(),
+        loader.accept_not_modified(&headers).unwrap(),
         CatalogRefreshOutcome::NotModified { .. }
     ));
     let refreshed = loader.snapshot();
@@ -63,15 +84,9 @@ async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshot
         updated.resolve_account("synthetic", Some("openai")).quote,
         original.resolve_account("synthetic", Some("openai")).quote
     );
-    let invalid = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(304)
-            .header("etag", "x".repeat(2048))
-            .body("")
-            .unwrap(),
-    );
+    headers.insert(ETAG, HeaderValue::from_bytes(&[b'x'; 2048]).unwrap());
     assert_eq!(
-        loader.accept_not_modified(invalid).await,
+        loader.accept_not_modified(&headers),
         Err(PricingError::InvalidCache)
     );
     assert_eq!(
@@ -79,16 +94,72 @@ async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshot
         Some("synthetic-v2")
     );
     let cold = PricingCatalogLoader::open(directory.join("missing.json")).unwrap();
-    let response = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(304)
-            .body("")
-            .unwrap(),
-    );
     assert_eq!(
-        cold.accept_not_modified(response).await,
+        cold.accept_not_modified(&HeaderMap::new()),
         Err(PricingError::InvalidCache)
     );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fresh_download_keeps_content_revision_and_only_publishes_after_persistence() {
+    let directory = crate::test_support::temp_root("pricing-download");
+    let store = PricingCacheStore::new(directory.join("catalog.json"));
+    let loader = PricingCatalogLoader::open(store.path()).unwrap();
+    let payload = json!({
+        "synthetic": {"input_cost_per_token": "0.000001", "output_cost_per_token": "0.000002"}
+    });
+    let revision = super::super::payload_hash(&payload).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, HeaderValue::from_static("synthetic-v1"));
+    headers.insert(
+        LAST_MODIFIED,
+        HeaderValue::from_static("Fri, 01 Jan 2021 00:00:00 GMT"),
+    );
+    assert_eq!(
+        loader.accept_download(payload.clone(), &headers),
+        Ok(CatalogRefreshOutcome::Updated {
+            revision: revision.clone(),
+        })
+    );
+    let published = loader.snapshot();
+    let (saved, reopened) = store.read_catalog().unwrap().unwrap();
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.payload_sha256, revision);
+    assert_eq!(saved.payload, payload);
+    assert_eq!(saved.etag.as_deref(), Some("synthetic-v1"));
+    assert_eq!(
+        saved.last_modified.as_deref(),
+        Some("Fri, 01 Jan 2021 00:00:00 GMT")
+    );
+    assert_eq!(reopened, *published);
+
+    headers.remove(LAST_MODIFIED);
+    assert_eq!(
+        loader.accept_not_modified(&headers),
+        Ok(CatalogRefreshOutcome::NotModified {
+            revision: revision.clone(),
+        })
+    );
+    assert_eq!(
+        store.read().unwrap().unwrap().last_modified,
+        saved.last_modified
+    );
+
+    headers.insert(ETAG, HeaderValue::from_bytes(&[b'x'; 2048]).unwrap());
+    let mut changed_payload = payload;
+    changed_payload["synthetic"]["input_cost_per_token"] = json!("0.000003");
+    assert_eq!(
+        loader.accept_download(changed_payload, &headers),
+        Err(PricingError::InvalidCache)
+    );
+    let saved_after_failure = store.read().unwrap().unwrap();
+    assert_eq!(saved_after_failure.revision, revision);
+    assert_eq!(saved_after_failure.etag, saved.etag);
+    assert!(saved_after_failure.stale);
+    assert_eq!(loader.status(), CatalogStatus::Stale);
+    assert!(Arc::ptr_eq(&loader.snapshot().entries, &published.entries));
+    assert!(!published.stale);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -107,13 +178,6 @@ fn cache_store_round_trips_and_rejects_corrupt_data() {
     fs::write(store.path(), b"{}").unwrap();
     assert_eq!(store.read(), Err(PricingError::InvalidCache));
     let _ = fs::remove_dir_all(directory);
-}
-
-#[test]
-fn stale_detection_is_monotonic() {
-    assert!(!is_stale(100, 100, 10));
-    assert!(is_stale(100, 110, 10));
-    assert!(is_stale(0, 1, 10));
 }
 
 #[test]
@@ -207,48 +271,19 @@ fn refresh_failure_persists_stale_marker_for_the_next_startup() {
 }
 
 #[test]
-fn retry_backoff_progresses_and_reset_allows_an_immediate_attempt() {
-    let mut retry = RefreshRetryState::default();
-    let now = 10_000;
-
-    assert!(retry.allows_attempt(now));
-    retry.record_failure(now);
-    assert_eq!(retry.next_retry_at_ms, Some(now + FIRST_RETRY_DELAY_MS));
-    assert!(!retry.allows_attempt(now + FIRST_RETRY_DELAY_MS - 1));
-    assert!(retry.allows_attempt(now + FIRST_RETRY_DELAY_MS));
-
-    retry.record_failure(now + FIRST_RETRY_DELAY_MS);
-    assert_eq!(
-        retry.next_retry_at_ms,
-        Some(now + FIRST_RETRY_DELAY_MS + SECOND_RETRY_DELAY_MS)
-    );
-    retry.record_failure(now + FIRST_RETRY_DELAY_MS + SECOND_RETRY_DELAY_MS);
-    assert_eq!(
-        retry.next_retry_at_ms,
-        Some(now + FIRST_RETRY_DELAY_MS + SECOND_RETRY_DELAY_MS + SUBSEQUENT_RETRY_DELAY_MS)
-    );
-
-    retry.reset();
-    assert_eq!(retry, RefreshRetryState::default());
-    assert!(retry.allows_attempt(now));
-}
-
-#[test]
 fn retry_deadline_precedes_the_daily_schedule_and_is_not_jittered() {
     let directory = crate::test_support::temp_root("pricing-retry-deadline");
     let loader = PricingCatalogLoader::open(directory.join("litellm.json")).unwrap();
-    let now = 10_000;
-
-    loader.record_refresh_failure(now);
     assert_eq!(
-        loader.next_refresh_deadline(now),
-        CatalogRefreshDeadline {
-            at_ms: now + FIRST_RETRY_DELAY_MS,
-            kind: CatalogRefreshKind::Retry,
-        }
+        loader.refresh_failed::<()>(PricingError::Network),
+        Err(PricingError::Network)
     );
-    assert!(!loader.refresh_due(now + FIRST_RETRY_DELAY_MS - 1));
-    assert!(loader.refresh_due(now + FIRST_RETRY_DELAY_MS));
+    let now = now_ms();
+    let deadline = loader.next_refresh_deadline(now);
+    assert_eq!(deadline.kind, CatalogRefreshKind::Retry);
+    assert!(deadline.at_ms > now);
+    assert!(!loader.refresh_due(deadline.at_ms - 1));
+    assert!(loader.refresh_due(deadline.at_ms));
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -288,7 +323,7 @@ async fn successful_manual_refresh_wakes_schedule_waiters() {
     });
     tokio::task::yield_now().await;
 
-    loader.record_refresh_success();
+    loader.accept_not_modified(&HeaderMap::new()).unwrap();
 
     let (status, deadline) = tokio::time::timeout(Duration::from_secs(1), waiter)
         .await
@@ -351,12 +386,13 @@ fn startup_check_precedes_ttl_and_then_daily_schedule_controls_refresh() {
             kind: CatalogRefreshKind::Startup,
         }
     );
-    loader.record_refresh_success();
-    assert!(!loader.refresh_due(now));
+    loader.accept_not_modified(&HeaderMap::new()).unwrap();
+    let refreshed_at = loader.snapshot().fetched_at_ms.unwrap();
+    assert!(!loader.refresh_due(refreshed_at));
     assert_eq!(
-        loader.next_refresh_deadline(now),
+        loader.next_refresh_deadline(refreshed_at),
         CatalogRefreshDeadline {
-            at_ms: now + 60_000,
+            at_ms: refreshed_at + 60_000,
             kind: CatalogRefreshKind::Scheduled,
         }
     );

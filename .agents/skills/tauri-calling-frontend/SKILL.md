@@ -20,13 +20,15 @@ existing hook and event owners instead of adding another subscription manager.
   redacted state required by the intended frontend/window.
 - Propagate or classify delivery errors through the existing error contract;
   production event delivery must not add `unwrap`/panic paths.
-- Clean up subscriptions when components unmount, including when async listener
-  registration completes after unmount. Avoid duplicate handlers on remount.
+- Reuse `subscribeToEvent` for best-effort effect subscriptions. It stops
+  delivery immediately on cleanup and unlistens after late registration.
+  When registration is required, await the typed listener and handle failure
+  while preserving the same cleanup guarantees.
 - Preserve operation IDs/revisions where concurrent updates need ordering.
   Persist and authorize through the canonical owners; events notify the UI.
 - Do not interpolate untrusted text into `eval`. If evaluation is genuinely
   necessary, use a fixed script and safe serialization, not string concatenation.
 
-Use [the affected checks](../../../CONTRIBUTING.md#verification) for changed
+Use [the affected checks](../../../docs/CONTRIBUTING.md#verification) for changed
 serialization, delivery, remount, or cancellation behavior. Add regression
 coverage only where existing checks leave a meaningful gap.

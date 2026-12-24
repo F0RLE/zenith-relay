@@ -7,14 +7,23 @@
 
 use std::collections::BTreeMap;
 
+mod capacity;
 mod coordinator;
 pub mod http;
 mod limits;
+mod reader;
 pub mod service;
+use capacity::{ManagementClass, OriginCapacity};
 pub use limits::RefreshLimits;
+pub use reader::QuotaReaderSchedule;
 
 const ACTIVE_QUOTA_INTERVAL_MS: u64 = 5 * 60 * 1_000;
 const IDLE_QUOTA_INTERVAL_MS: u64 = 15 * 60 * 1_000;
+const QUOTA_PERIODIC_SPREAD_MS: u64 = 30_000;
+const MODELS_PERIODIC_SPREAD_MS: u64 = 10 * 60 * 1_000;
+const STARTUP_SPREAD_MS: u64 = 30_000;
+const RESET_PROPAGATION_RETRY_MS: u64 = 30_000;
+const RESET_PROPAGATION_WINDOW_MS: u64 = 5 * 60 * 1_000;
 const ACTIVE_MODELS_INTERVAL_MS: u64 = 8 * 60 * 60 * 1_000;
 const IDLE_MODELS_INTERVAL_MS: u64 = 24 * 60 * 60 * 1_000;
 const ACTIVE_BALANCE_INTERVAL_MS: u64 = 5 * 60 * 1_000;
@@ -42,6 +51,15 @@ pub enum RefreshKind {
 }
 
 impl RefreshKind {
+    const fn management_class(self) -> ManagementClass {
+        match self {
+            Self::Auth => ManagementClass::Auth,
+            Self::Quota | Self::Models | Self::Balance | Self::Metadata | Self::Prices => {
+                ManagementClass::Ordinary
+            }
+        }
+    }
+
     /// Returns the periodic cadence. Auth is intentionally expiry/event driven
     /// and therefore has no polling cadence.
     pub const fn interval_ms(self, active: bool) -> Option<u64> {
@@ -56,6 +74,23 @@ impl RefreshKind {
             (Self::Metadata, true) => Some(ACTIVE_METADATA_INTERVAL_MS),
             (Self::Metadata, false) => Some(IDLE_METADATA_INTERVAL_MS),
             (Self::Prices, _) => Some(PRICES_INTERVAL_MS),
+        }
+    }
+
+    /// Bounded deterministic offset for account-scoped periodic work. Startup
+    /// and periodic reads use separate windows so a process restart does not
+    /// release every account against the provider in one burst.
+    const fn spread_ms(self, startup: bool) -> u64 {
+        if startup {
+            return match self {
+                Self::Quota | Self::Models => STARTUP_SPREAD_MS,
+                _ => 0,
+            };
+        }
+        match self {
+            Self::Quota => QUOTA_PERIODIC_SPREAD_MS,
+            Self::Models => MODELS_PERIODIC_SPREAD_MS,
+            _ => 0,
         }
     }
 }
@@ -143,28 +178,74 @@ pub fn source_stats_outcome(stats: &crate::SourceProviderStats, now_ms: u64) -> 
     }
 }
 
+fn account_spread(account_id: &str, range_ms: u64) -> u64 {
+    if range_ms == 0 {
+        return 0;
+    }
+    account_id.bytes().fold(0_u64, |hash, byte| {
+        hash.wrapping_mul(16_777_619) ^ u64::from(byte)
+    }) % range_ms
+}
+
+fn staggered_due(identity: &RefreshIdentity, kind: RefreshKind, at_ms: u64, startup: bool) -> u64 {
+    at_ms.saturating_add(account_spread(&identity.member_id, kind.spread_ms(startup)))
+}
+
 /// Schedule a quota verification shortly after the provider's reported reset.
 /// The stable per-account jitter spreads simultaneous resets without replacing
 /// the ordinary cadence or shortening a provider Retry-After floor.
-/// An elapsed deadline remains due until the window is observed at or after
-/// that deadline. Otherwise a read crossing reset can drop the pending check.
+/// If the provider still reports the elapsed cycle, retry every 30 seconds for
+/// five minutes after reset, then resume the ordinary cadence.
 pub fn quota_reset_delay(
     account_id: &str,
     quota: &crate::quota::QuotaSnapshot,
     now_ms: u64,
 ) -> Option<u64> {
-    let jitter = 5_000
-        + account_id.bytes().fold(0_u64, |hash, byte| {
-            hash.wrapping_mul(16_777_619) ^ u64::from(byte)
-        }) % 10_000;
+    let jitter = 5_000 + account_spread(account_id, 10_000);
     quota
-        .primary
-        .iter()
-        .chain(quota.secondary.iter())
+        .standard_windows()
         .filter_map(|window| {
-            let verification_at_ms = window.reset_at_ms?.saturating_add(jitter);
-            (window.observed_at_ms < verification_at_ms)
-                .then(|| verification_at_ms.saturating_sub(now_ms))
+            reset_delay(window.reset_at_ms?, window.observed_at_ms, jitter, now_ms)
+        })
+        .min()
+}
+
+fn reset_delay(reset: u64, observed: u64, jitter: u64, now: u64) -> Option<u64> {
+    let verify = reset.saturating_add(jitter);
+    if observed < verify {
+        return Some(verify.saturating_sub(now));
+    }
+    let end = reset.saturating_add(RESET_PROPAGATION_WINDOW_MS);
+    (now < end && observed < end).then(|| {
+        observed
+            .saturating_add(RESET_PROPAGATION_RETRY_MS)
+            .saturating_sub(now)
+    })
+}
+
+/// One scheduled read covers all the provider's counters, including model
+/// families. A partial response cannot turn an old retained block into a poll loop.
+pub fn provider_quota_verification_delay(
+    source: &str,
+    quota: &crate::quota::ProviderQuota,
+    now: u64,
+) -> Option<u64> {
+    if !quota.valid() || quota.observed_at_ms > now {
+        return None;
+    }
+    let jitter = 5_000 + account_spread(source, 10_000);
+    quota
+        .windows
+        .iter()
+        .filter_map(|w| {
+            let reset = w
+                .reset_at_ms
+                .and_then(|at| reset_delay(at, quota.observed_at_ms, jitter, now));
+            if w.remaining > 0 && u128::from(w.remaining) * 100 <= u128::from(w.limit) {
+                earliest(reset, Some(REFRESH_FAILURE_RETRY_MS))
+            } else {
+                reset
+            }
         })
         .min()
 }
@@ -177,13 +258,7 @@ pub fn quota_verification_delay(
     now_ms: u64,
 ) -> Option<u64> {
     let reset_delay = quota_reset_delay(account_id, quota, now_ms);
-    let remaining = quota
-        .primary
-        .iter()
-        .chain(quota.secondary.iter())
-        .filter_map(|window| window.available_basis_points)
-        .min();
-    match remaining {
+    match quota.standard_remaining_basis_points() {
         Some(1..=100) => earliest(reset_delay, Some(REFRESH_FAILURE_RETRY_MS)),
         _ => reset_delay,
     }
@@ -197,11 +272,7 @@ pub fn passive_quota_age_ms(quota: &crate::quota::QuotaSnapshot, now_ms: u64) ->
     if quota.error.is_some() || updated_at_ms > now_ms || ledger_at_ms > now_ms {
         return None;
     }
-    let mut windows = quota
-        .primary
-        .iter()
-        .chain(quota.secondary.iter())
-        .peekable();
+    let mut windows = quota.standard_windows().peekable();
     windows.peek()?;
     let (oldest, newest) = windows.try_fold((u64::MAX, 0_u64), |(oldest, newest), window| {
         (window.available_basis_points.is_some() || window.reset_at_ms.is_some()).then_some((
@@ -233,6 +304,38 @@ pub enum RefreshCompletion {
     UnknownJob,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PassiveQuotaSchedule {
+    received_at_ms: u64,
+    age_at_receive_ms: u64,
+    due_at_ms: u64,
+}
+
+impl PassiveQuotaSchedule {
+    fn new(now_ms: u64, age_ms: u64, interval_ms: u64) -> Self {
+        Self {
+            received_at_ms: now_ms,
+            age_at_receive_ms: age_ms,
+            due_at_ms: Self::deadline(now_ms, age_ms, interval_ms),
+        }
+    }
+
+    fn with_interval(self, now_ms: u64, interval_ms: u64) -> Self {
+        let age_ms = self
+            .age_at_receive_ms
+            .saturating_add(now_ms.saturating_sub(self.received_at_ms));
+        Self {
+            due_at_ms: Self::deadline(now_ms, age_ms, interval_ms),
+            ..self
+        }
+    }
+
+    fn deadline(now_ms: u64, age_ms: u64, interval_ms: u64) -> u64 {
+        // The observation may predate this process's monotonic clock.
+        now_ms.saturating_add(interval_ms.saturating_sub(age_ms))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RefreshEntry {
     origin: String,
@@ -246,10 +349,12 @@ struct RefreshEntry {
     dirty: bool,
     in_flight: Option<RefreshJobId>,
     last_success_ms: Option<u64>,
+    // Keep the ordering fence even after an authoritative read replaces the cadence.
     passive_observation_wall_ms: Option<u64>,
-    passive_age_at_receive: Option<(u64, u64)>,
-    passive_fresh_until_ms: Option<u64>,
+    passive_quota_schedule: Option<PassiveQuotaSchedule>,
     passive_during_job_due_ms: Option<u64>,
+    reader: Option<reader::ReaderState>,
+    low_quota: bool,
     failed: bool,
     unsupported: bool,
     no_progress_count: u32,
@@ -270,9 +375,10 @@ impl RefreshEntry {
             in_flight: None,
             last_success_ms: None,
             passive_observation_wall_ms: None,
-            passive_age_at_receive: None,
-            passive_fresh_until_ms: None,
+            passive_quota_schedule: None,
             passive_during_job_due_ms: None,
+            reader: None,
+            low_quota: false,
             failed: false,
             unsupported: false,
             no_progress_count: 0,
@@ -289,6 +395,21 @@ impl RefreshEntry {
             self.next_due_ms = earliest(self.next_due_ms, due);
         }
     }
+
+    fn schedule_event(&mut self, at_ms: u64) {
+        self.event_due_ms = earliest(self.event_due_ms, Some(at_ms));
+        self.schedule(Some(at_ms));
+    }
+
+    fn set_passive_quota_schedule(&mut self, schedule: PassiveQuotaSchedule) {
+        self.passive_quota_schedule = Some(schedule);
+        let due_ms = schedule.due_at_ms;
+        if self.in_flight.is_some() {
+            self.passive_during_job_due_ms = Some(due_ms);
+        } else if !self.manual {
+            self.next_due_ms = earliest(self.event_due_ms, Some(due_ms));
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +424,7 @@ struct RunningJob {
 pub struct RefreshCoordinator {
     entries: BTreeMap<RefreshKey, RefreshEntry>,
     jobs: BTreeMap<RefreshJobId, RunningJob>,
+    capacity: OriginCapacity,
     next_job_id: u64,
     limits: RefreshLimits,
     next_start_ms: u64,

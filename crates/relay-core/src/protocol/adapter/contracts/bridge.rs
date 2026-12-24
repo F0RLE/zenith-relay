@@ -29,7 +29,10 @@ impl AdapterContinuationState {
     }
 
     pub(crate) fn storage_key<'a>(&'a self, response_id: &'a str) -> &'a str {
-        if self.client_wire_api == Some(WireApi::Responses) {
+        if matches!(
+            self.client_wire_api,
+            Some(WireApi::Responses | WireApi::GeminiInteractions)
+        ) {
             response_id
         } else {
             self.history_key.as_deref().unwrap_or(response_id)

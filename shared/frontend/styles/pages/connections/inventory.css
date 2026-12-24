@@ -1,0 +1,109 @@
+.account-trash-view {
+  display: grid;
+  gap: 16px;
+}
+
+.account-trash-toolbar {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.account-trash-toolbar > .inline-actions {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.account-trash-view .search-field {
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.account-trash-view .account-identity small {
+  color: var(--relay-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+@container (max-width: 780px) {
+  .account-trash-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.account-filter-summary {
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: -2px 0 10px;
+  padding: 5px 8px;
+  border-left: 2px solid var(--relay-info);
+  background: var(--relay-subtle);
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+
+.account-filter-summary button {
+  min-height: 24px;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--relay-muted);
+  font: inherit;
+  font-weight: 600;
+}
+
+.account-filter-summary button:hover {
+  color: var(--relay-text);
+}
+
+.account-filter-summary svg {
+  width: 13px;
+  height: 13px;
+}
+
+.account-list {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 10px;
+}
+
+@media (max-width: 1250px) {
+  .account-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 900px) {
+  .account-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 620px) {
+  .account-list { grid-template-columns: minmax(0, 1fr); }
+}
+
+.account-plan-group-heading {
+  min-width: 0;
+  min-height: 30px;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 4px;
+  border-bottom: 1px solid var(--relay-border);
+  color: var(--relay-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.account-plan-group-heading > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

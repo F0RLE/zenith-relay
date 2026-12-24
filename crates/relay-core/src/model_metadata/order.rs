@@ -6,8 +6,8 @@ use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeSet, sync::LazyLock};
 
-pub const MODEL_ORDER_JSON: &str = include_str!("../../../../catalog/model-order.json");
-const MODEL_ORDER_SCHEMA: &str = include_str!("../../../../catalog/model-order.schema.json");
+pub const MODEL_ORDER_JSON: &str = include_str!("../../catalog/model-order.json");
+const MODEL_ORDER_SCHEMA: &str = include_str!("../../catalog/model-order.schema.json");
 
 static POLICY: LazyLock<OrderPolicy> =
     LazyLock::new(|| OrderPolicy::parse().expect("the bundled model order catalog must be valid"));
@@ -485,16 +485,35 @@ fn classify_variant(family: &FamilyRule, variant: String) -> (usize, String, Str
     if family.classes.is_empty() {
         return (0, "base".into(), variant);
     }
-    if (variant.is_empty() || variant_rank(&family.variants, &variant) < family.variants.len())
-        && let Some((rank, class)) = family
+    let stem = class_stem(&variant, &family.variants);
+    if stem.is_empty() || variant_rank(&family.variants, stem) < family.variants.len() {
+        if let Some((rank, class)) = family
             .classes
             .iter()
             .enumerate()
             .find(|(_, class)| class.aliases.is_empty())
-    {
-        return (rank, class.id.clone(), variant);
+        {
+            return (rank, class.id.clone(), variant);
+        }
+    } else if stem.len() < variant.len() {
+        let suffix = &variant[stem.len() + 1..];
+        return (family.classes.len(), stem.to_owned(), suffix.to_owned());
     }
     (family.classes.len(), variant, String::new())
+}
+
+/// Peel complete, longest matching modifiers from the right. The remaining
+/// name groups new lines even before the policy assigns them a priority.
+fn class_stem<'a>(mut name: &'a str, variants: &[String]) -> &'a str {
+    while let Some(prefix) = variants
+        .iter()
+        .filter(|suffix| !suffix.is_empty())
+        .filter_map(|suffix| name.strip_suffix(suffix.as_str())?.strip_suffix('-'))
+        .min_by_key(|prefix| prefix.len())
+    {
+        name = prefix;
+    }
+    name
 }
 
 fn segment_position(text: &str, segment: &str) -> Option<usize> {

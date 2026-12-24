@@ -1,0 +1,30 @@
+.hosted-app .profit-actions { display: inline-flex; align-items: center; }
+.hosted-app .profit-actions .icon-button {
+  width: 32px; height: 32px; min-width: 32px; min-height: 32px; margin-block: -2px;
+  border-color: transparent; border-radius: var(--radius-control); background: transparent; color: var(--secondary);
+}
+.hosted-app .profit-actions .icon-button:is(:hover, :focus-visible) { background: var(--accent-soft); }
+.hosted-app .profit-actions svg { width: 16px; height: 16px; }
+
+/* Hosted ticks are report boundaries, not the local bucket centers. */
+.overview-chart-time-axis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 0;
+  padding-block-start: var(--space-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.overview-chart-time-axis time { justify-self: start; white-space: nowrap; }
+.overview-chart-time-axis time:not(:first-child, :last-child) { transform: translateX(-50%); }
+.overview-chart-time-axis time:last-child { transform: translateX(-100%); }
+@container overview-plot (max-width: 340px) {
+  .overview-chart-time-axis { font-size: 11px; }
+  .overview-chart-time-axis time:nth-child(even) { visibility: hidden; }
+}
+@container overview-plot (max-width: 180px) {
+  .overview-chart-time-axis time:nth-child(3) { visibility: hidden; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .profit-actions .icon-button { width: 44px; height: 44px; margin-block: 0; }
+}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" role="img" aria-labelledby="app-title">
+  <title id="app-title">Zenith Relay</title>
+  <defs>
+    <linearGradient id="app-jade" x1=".2" y1="0" x2=".82" y2="1">
+      <stop stop-color="#b3ffdd"/>
+      <stop offset=".53" stop-color="#63f1c5"/>
+      <stop offset="1" stop-color="#22c9b5"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="53" fill="url(#app-jade)"/>
+  <g fill="#0a2732">
+    <path d="M62 50H162L129 83H42Z"/>
+    <path d="M137 173H214L194 206H139.78L130.87 183Z"/>
+    <path d="M213 43L201 93L111 183L73 145L163 55Z"/>
+    <path d="M48 120L79 132L124 177L136 208L101 194L89 182L65 206L47 209L50 191L74 167L62 155Z"/>
+  </g>
+  <path fill="url(#app-jade)" d="M191 65L180 86L108 158L87 169Z"/>
+</svg>

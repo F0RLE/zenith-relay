@@ -1,33 +1,70 @@
 use super::*;
 
 #[test]
-fn context_windows_keep_native_account_evidence_separate_from_bps_and_api() {
-    let mut account = account_summary(true, &["gpt-test"]);
-    let mut models = pool_model_summaries(&[], std::slice::from_ref(&account), &[]);
-    models[0].catalog_context_limit = Some(1_000_000);
+fn without_runtime_only_api_sources_can_use_the_catalog_context_window() {
+    use crate::providers::chatgpt::OAuthClientKind;
+
     for kind in [
-        crate::providers::chatgpt::OAuthClientKind::Codex,
-        crate::providers::chatgpt::OAuthClientKind::ExcelBps,
+        Some(OAuthClientKind::Codex),
+        Some(OAuthClientKind::Siwc),
+        Some(OAuthClientKind::ExcelBps),
+        None,
     ] {
-        account.oauth_client_kind = kind;
+        let account = kind.map(|kind| {
+            let mut account = account_summary(true, &["gpt-test"]);
+            account.oauth_client_kind = Some(kind.into());
+            account
+        });
+        let api = kind.is_none().then(|| source_summary("api", &["gpt-test"]));
+        let mut models = pool_model_summaries(api.as_slice(), account.as_slice(), &[]);
+        models[0].catalog_context_limit = Some(1_000_000);
         apply_pool_model_configuration(
             &mut models,
-            &[],
-            std::slice::from_ref(&account),
+            api.as_slice(),
+            account.as_slice(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
         );
-        let windows = models[0].context_windows.unwrap();
-        assert_eq!(windows.default_tokens, None);
-        assert_eq!(
-            windows.maximum_tokens,
-            (kind == crate::providers::chatgpt::OAuthClientKind::ExcelBps).then_some(1_000_000)
-        );
+        let reference = api.is_some();
         let serialized = serde_json::to_value(&models[0]).unwrap();
-        assert!(serialized.get("contextWindows").is_some());
+        assert_eq!(
+            serialized["context"],
+            serde_json::json!({
+                "policy": {"mode": "short"},
+                "limits": {
+                    "shortTokens": reference.then_some(250_000),
+                    "extendedTokens": reference.then_some(1_000_000),
+                    "maximumTokens": reference.then_some(1_000_000),
+                    "customMinTokens": 1_024,
+                    "customMaxTokens": if reference { 1_000_000 } else { 2_000_000 },
+                }
+            }),
+            "account: {kind:?}"
+        );
     }
+}
+
+#[test]
+fn non_text_management_models_omit_context_settings() {
+    let account = account_summary(true, &["gpt-image-test"]);
+    let mut models = pool_model_summaries(&[], std::slice::from_ref(&account), &[]);
+    apply_pool_model_configuration(
+        &mut models,
+        &[],
+        &[account],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    );
+    assert!(
+        serde_json::to_value(&models[0])
+            .unwrap()
+            .get("context")
+            .is_none()
+    );
 }
 
 #[test]
@@ -86,31 +123,103 @@ fn usage_query_pagination_uses_bounded_defaults() {
     assert_eq!(query.bucket_ms, Some(60_000));
 }
 #[test]
-fn runtime_and_native_account_helpers_keep_summary_rules_shared() {
+fn runtime_source_availability_matches_only_the_physical_owner() {
+    let mut busy = runtime_source("busy::messages", "busy", false);
+    busy.capacity_wait = true;
+    let mut unidentified = runtime_source("unknown::responses", "unknown", true);
+    unidentified.member_key.clear();
     let runtime = [
-        runtime_candidate("source::messages", CandidateKind::ApiSource, true),
-        runtime_candidate("source::responses", CandidateKind::ApiSource, false),
-        runtime_candidate("source", CandidateKind::OAuthAccount, true),
+        runtime_source("source::responses", "source", false),
+        runtime_source("source::messages", "source", true),
+        runtime_source("bridge::responses_to_messages", "bridge", true),
+        runtime_source("legacy", "legacy", true),
+        runtime_source("nested::source::messages", "nested::source", true),
+        runtime_account("account-only", true),
+        busy,
+        unidentified,
     ];
-    assert!(source_runtime_available(&runtime, "source"));
-    assert!(pooled_source_runtime_available(&runtime, "source"));
-    let responses = [runtime_candidate(
-        "source::responses_to_messages",
-        CandidateKind::ApiSource,
-        true,
-    )];
-    assert!(pooled_source_runtime_available(&responses, "source"));
-    let legacy = [runtime_candidate("source", CandidateKind::ApiSource, true)];
-    assert!(pooled_source_runtime_available(&legacy, "source"));
-    assert!(!source_runtime_available(&runtime, "missing"));
-    assert!(!source_runtime_available(&runtime, "sour"));
+    let index = RuntimeMemberIndex::new(&runtime, 0);
+    for id in ["source", "bridge", "legacy", "nested::source"] {
+        assert!(index.source_available(id), "{id}");
+    }
+    for id in [
+        "missing",
+        "sour",
+        "account-only",
+        "busy",
+        "nested",
+        "unknown",
+        "source::messages",
+        "source::responses",
+    ] {
+        assert!(!index.source_available(id), "{id}");
+    }
+}
 
+#[test]
+fn runtime_account_availability_keeps_kind_presence_capacity_and_quota_separate() {
+    let mut busy = runtime_account("busy", false);
+    busy.capacity_wait = true;
+    let mut duplicate = runtime_account("limited", true);
+    duplicate.quota_wait = true;
+    let runtime = [
+        runtime_source("limited", "limited", true),
+        runtime_source("source-only", "source-only", true),
+        runtime_account("limited", false),
+        duplicate,
+        busy,
+        runtime_account("ready", true),
+    ];
+    let index = RuntimeMemberIndex::new(&runtime, 0);
+    for (id, operational, quota_wait) in [
+        ("ready", true, false),
+        ("busy", true, false),
+        ("limited", false, true),
+    ] {
+        assert_eq!(
+            index.account(id),
+            Some(AccountRuntimeAvailability {
+                operational,
+                quota_wait
+            }),
+            "{id}"
+        );
+    }
+    assert_eq!(index.account("missing"), None);
+    assert_eq!(index.account("source-only"), None);
+    assert!(index.source_available("limited"));
+}
+
+#[test]
+fn native_account_model_route_uses_eligible_accounts() {
     let accounts = [
         account_summary(true, &["GPT-5"]),
         account_summary(false, &["other"]),
     ];
     assert!(model_has_native_account_route(&accounts, "gpt-5"));
     assert!(!model_has_native_account_route(&accounts, "other"));
+}
+
+#[test]
+fn an_unidentified_connection_cannot_advertise_an_invented_responses_route() {
+    use crate::providers::chatgpt::OAuthClientKind;
+    let mut account = account_summary(true, &["gpt-test"]);
+    for (kind, native, priority) in [
+        (None, false, false),
+        (Some(OAuthClientKind::ExcelBps), false, false),
+        (Some(OAuthClientKind::Siwc), false, true),
+        (Some(OAuthClientKind::Codex), true, true),
+    ] {
+        account.oauth_client_kind = kind.map(Into::into);
+        let accounts = std::slice::from_ref(&account);
+        let index = model_protocols::ModelProtocolIndex::new(&[], accounts);
+        assert_eq!(!index.routes_for("gpt-test").is_empty(), kind.is_some());
+        assert_eq!(model_has_native_account_route(accounts, "gpt-test"), native);
+        assert_eq!(
+            index.supports_service_tier("gpt-test", DefaultServiceTier::Fast),
+            priority
+        );
+    }
 }
 #[test]
 fn usage_summary_accepts_saved_rows_without_reasoning_telemetry() {

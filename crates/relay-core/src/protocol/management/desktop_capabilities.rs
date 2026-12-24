@@ -36,7 +36,10 @@ impl DesktopCapabilities {
             "account_proxies",
             "runtime_routing",
             "rotation_v3",
-            "configuration_presets",
+            "rotation_edits",
+            "rotation_subscription_expiry",
+            "rotation_supply",
+            "rotation_rpm",
             "codex_background_tasks",
             "codex_websockets",
             "chatgpt_retry_until_available",
@@ -51,7 +54,9 @@ impl DesktopCapabilities {
         .collect();
         Self {
             features,
-            account_connectors: crate::providers::connectors::available_account_connectors(),
+            account_connectors: crate::providers::access::AuthSwitches::desktop()
+                .map(|policy| policy.account_connectors())
+                .unwrap_or_default(),
         }
     }
 }

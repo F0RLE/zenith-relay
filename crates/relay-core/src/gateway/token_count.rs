@@ -1,18 +1,17 @@
-//! Native, non-generating token counts. A generation route is not evidence of
-//! a tokenizer for another provider: unsupported routes never estimate or infer.
+//! Native, non-generating token counts on routes with tokenizer support.
 
-use super::auth::{
-    authenticate_client, client_api_forbidden, invalid_host, unauthorized, valid_local_host,
-};
+use super::auth::authorize_local_client;
 use super::errors::{api_error, api_error_with_origin_and_category};
-use crate::protocol::ClientWireApi;
+use crate::protocol::token_counts::{native_input_token_count, native_input_token_count_url};
 use crate::runtime::{
-    AuthenticatedKey, AuthorizationDispatch, AuthorizationIdentityPolicy, ExecutorRoute,
+    AdmissionRoute, AuthenticatedKey, AuthorizationDispatch, AuthorizationIdentityPolicy,
+    ExecutorRoute,
 };
 use crate::scheduler::rotation::{
     AttemptObservation, ExecutionObservation, HealthObservation, RotationOperation,
     SharedRequestBudget,
 };
+use crate::transport::{is_connection_header, single_header};
 use crate::{GatewayRuntime, WireApi, error_codes};
 use axum::body::Body;
 use axum::extract::State;
@@ -28,11 +27,15 @@ use std::time::Duration;
 const MAX_COUNT_RESPONSE_BYTES: usize = 256 * 1024;
 const COUNT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+mod tests;
+
 pub(super) async fn messages(
     State(runtime): State<Arc<GatewayRuntime>>,
     request: Request<Body>,
 ) -> Response<Body> {
-    super::messages::native_messages_error_response(
+    super::protocol_http::native_error_response(
+        WireApi::Messages,
         count(runtime, request, WireApi::Messages, None).await,
     )
     .await
@@ -43,11 +46,15 @@ pub(super) async fn gemini(
     request: Request<Body>,
     model: &str,
 ) -> Response<Body> {
-    count(
-        runtime,
-        request,
+    super::protocol_http::native_error_response(
         WireApi::Gemini,
-        Some(model.strip_prefix("models/").unwrap_or(model)),
+        count(
+            runtime,
+            request,
+            WireApi::Gemini,
+            Some(model.strip_prefix("models/").unwrap_or(model)),
+        )
+        .await,
     )
     .await
 }
@@ -59,24 +66,17 @@ async fn count(
     path_model: Option<&str>,
 ) -> Response<Body> {
     let (parts, body) = request.into_parts();
-    if !valid_local_host(&parts.headers) {
-        return invalid_host();
-    }
-    let Some(key) = authenticate_client(&runtime, &parts.headers, protocol) else {
-        return unauthorized();
+    let key = match authorize_local_client(&runtime, &parts.headers, protocol) {
+        Ok(key) => key,
+        Err(error) => return error.response(),
     };
-    let client_api = if protocol == WireApi::Messages {
-        ClientWireApi::Messages
-    } else {
-        ClientWireApi::Gemini
-    };
-    if !runtime.allows_client_wire_api(&key, client_api) {
-        return client_api_forbidden();
-    }
-    let body = match super::request_body::read_json_object(&parts.headers, body).await {
-        Ok(body) => Value::Object(body),
+    let (body, _charge) = match super::request_body::read_json_object(&parts.headers, body).await {
+        Ok((body, charge)) => (Value::Object(body), charge),
         Err(error) => return *error,
     };
+    if protocol == WireApi::Messages && body.get("thread").is_some_and(|value| !value.is_null()) {
+        return invalid_request("count_tokens requires the full conversation without thread");
+    }
     let model = path_model.or_else(|| body.get("model").and_then(Value::as_str));
     let Some(model) = model.filter(|model| crate::is_valid_model_id(model)) else {
         return invalid_request("model must be a valid non-empty identifier");
@@ -164,20 +164,7 @@ fn native_route(route: &ExecutorRoute, protocol: WireApi) -> bool {
 }
 
 fn count_url(route: &ExecutorRoute, protocol: WireApi) -> Option<url::Url> {
-    let mut url = route.upstream_url.clone();
-    let path = if protocol == WireApi::Messages {
-        format!(
-            "{}/messages/count_tokens",
-            url.path().strip_suffix("/messages")?
-        )
-    } else {
-        format!(
-            "{}:countTokens",
-            url.path().strip_suffix(":generateContent")?
-        )
-    };
-    url.set_path(&path);
-    Some(url)
+    native_input_token_count_url(protocol, route.upstream_url.clone())
 }
 
 async fn execute(
@@ -208,14 +195,17 @@ async fn execute(
         .collect();
     let budget = SharedRequestBudget::for_incoming_request(runtime.request_dispatch_budget());
     let Some((_, lease)) = runtime
-        .select_and_reserve_operation_with_budget(
-            key,
-            model,
-            &[protocol],
-            &excluded,
-            (None, None),
+        .select_and_reserve_route(
+            AdmissionRoute {
+                key,
+                model,
+                protocols: &[protocol],
+                tried: &excluded,
+                response_affinity: None,
+                operation: RotationOperation::Metadata,
+            },
+            None,
             super::now_ms(),
-            RotationOperation::Metadata,
             &budget,
         )
         .await
@@ -260,11 +250,14 @@ async fn execute(
             request["model"] = Value::String(format!("models/{}", route.source_model));
         }
     }
-    let forwarded = if protocol == WireApi::Messages {
+    let mut forwarded = if protocol == WireApi::Messages {
         super::request::forwarded_messages_headers(headers)
     } else {
         super::request::forwarded_bridge_gemini_headers(headers)
     };
+    if crate::providers::claude::is_messages_endpoint(&route.upstream_url) {
+        crate::providers::claude::Generation::for_count(&body).apply(&mut forwarded);
+    }
     let request = runtime
         .request_client(&route.candidate_id)
         .post(url)
@@ -276,6 +269,7 @@ async fn execute(
     let upstream = runtime
         .send_authorized_request_for_route(
             &route,
+            key,
             request,
             AuthorizationDispatch {
                 client_version: None,
@@ -290,6 +284,9 @@ async fn execute(
         .await;
     let response = match upstream {
         Ok(upstream) => response(upstream.response, protocol).await,
+        Err(crate::runtime::AuthorizedRequestError::UnsupportedPartnerRequest) => {
+            invalid_request("unsupported native token-counting request")
+        }
         Err(_) => upstream_error(
             StatusCode::BAD_GATEWAY,
             "token-counting upstream request failed",
@@ -319,25 +316,72 @@ async fn response(upstream: reqwest::Response, protocol: WireApi) -> Response<Bo
     let headers = upstream.headers().clone();
     if !status.is_success() {
         // Never echo an upstream error body: it can contain prompt text or credentials.
-        let mut response = upstream_error(
-            status,
-            "upstream token-counting endpoint rejected the request",
-            error_codes::UPSTREAM_ERROR,
-        );
-        if let Some(retry_after) = headers.get(RETRY_AFTER) {
+        let (category, body_delay) = if status == StatusCode::TOO_MANY_REQUESTS {
+            let body = super::errors::read_error_body(upstream).await;
+            (
+                body.as_ref()
+                    .and_then(super::errors::limit_category)
+                    .unwrap_or(error_codes::UPSTREAM_RATE_LIMITED),
+                body.as_ref().and_then(super::errors::google_retry_ms),
+            )
+        } else if status == StatusCode::GATEWAY_TIMEOUT
+            || status == StatusCode::INTERNAL_SERVER_ERROR
+                && super::errors::read_error_body(upstream)
+                    .await
+                    .as_ref()
+                    .and_then(super::errors::event_service_category)
+                    == Some(error_codes::UPSTREAM_GATEWAY_TIMEOUT)
+        {
+            (error_codes::UPSTREAM_GATEWAY_TIMEOUT, None)
+        } else if status == StatusCode::REQUEST_TIMEOUT {
+            (error_codes::UPSTREAM_REQUEST_TIMEOUT, None)
+        } else {
+            (error_codes::UPSTREAM_ERROR, None)
+        };
+        let mut response = if matches!(
+            category,
+            error_codes::UPSTREAM_REQUEST_TIMEOUT | error_codes::UPSTREAM_GATEWAY_TIMEOUT
+        ) {
+            upstream_error(status, "Token counting timed out.", category)
+        } else if category == error_codes::UPSTREAM_ERROR {
+            upstream_error(
+                status,
+                if status.is_server_error() {
+                    "The token counting service failed."
+                } else {
+                    "The service rejected the token count request."
+                },
+                category,
+            )
+        } else {
+            upstream_error(
+                super::errors::upstream_failure_status(category),
+                error_codes::upstream_message(category),
+                category,
+            )
+        };
+        if let Some(retry_after) = single_header(&headers, RETRY_AFTER.as_str())
+            .filter(|_| !is_connection_header(&headers, RETRY_AFTER.as_str()))
+            .filter(|_| {
+                crate::transport::retry_after_ms(&headers, std::time::SystemTime::now()).is_some()
+            })
+        {
             response
                 .headers_mut()
                 .insert(RETRY_AFTER, retry_after.clone());
         }
+        if let Some(delay) = body_delay
+            && crate::transport::retry_after_ms(response.headers(), std::time::SystemTime::now())
+                .is_none_or(|header| header < delay)
+        {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, delay.div_ceil(1000).into());
+        }
         return response;
     }
-    let count_field = if protocol == WireApi::Messages {
-        "input_tokens"
-    } else {
-        "totalTokens"
-    };
     match crate::catalog_io::response_json(upstream, MAX_COUNT_RESPONSE_BYTES).await {
-        Ok(body) if body.get(count_field).and_then(Value::as_u64).is_some() => {
+        Ok(body) if native_input_token_count(protocol, &body).is_some() => {
             super::response::proxy_response(
                 status,
                 &headers,

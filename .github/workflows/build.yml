@@ -12,8 +12,11 @@ on:
 permissions:
   contents: read
 
-# Pull requests, main and release branches run checks only. Installers are built for a manual
-# run or a pushed v* tag. Only that tag push publishes.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+# Desktop installers are built for a manual run or a pushed v* tag. Only the tag push publishes.
 concurrency:
   group: build-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,7 +25,7 @@ jobs:
   check-plan:
     name: Plan release-branch checks
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
@@ -31,45 +34,90 @@ jobs:
       run-checks: ${{ steps.plan.outputs.run-checks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
       - name: Confirm independent PR coverage
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bun scripts/check/ci-plan.mjs >> "$GITHUB_OUTPUT"
+        run: bun scripts/check/ci/plan.mjs >> "$GITHUB_OUTPUT"
 
-  check-runtime:
-    name: Check runtime
+  check-dev:
+    name: Check development scripts and docs
     needs: check-plan
     if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: "-Dwarnings --cfg reqwest_unstable"
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
-        working-directory: src
-      - name: Test development scripts
-        run: bun test ./scripts/check ./scripts/lib ./scripts/maintenance ./scripts/build
-      - name: Check documentation links
-        run: bun ./scripts/check/check-docs.mjs
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+        working-directory: desktop/frontend
+      - name: Scripts, documentation, guardrails and duplicate code
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bun run ci dev
+
+  check-format:
+    name: Check Rust formatting
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          workspaces: src-tauri -> target
-      - uses: taiki-e/install-action@59a357c0513d39d45e24a79eb9489a3a28086290 # cargo-audit
+          bun-version-file: .bun-version
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - run: bun run ci format
+
+  check-audit:
+    name: Audit dependencies (${{ matrix.component }})
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: Rust
+          - component: Desktop UI
+            directory: desktop/frontend
+          - component: Hosted UI
+            directory: hosted/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: matrix.component != 'Rust'
+        with:
+          bun-version-file: .bun-version
+      - name: Audit locked Bun dependencies
+        if: matrix.component != 'Rust'
+        working-directory: ${{ matrix.directory }}
+        run: |
+          bun install --frozen-lockfile
+          bun audit
+      - name: Install pinned Rust toolchain
+        if: matrix.component == 'Rust'
+        run: rustup toolchain install --no-self-update
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        if: matrix.component == 'Rust'
         with:
           tool: cargo-audit
       - name: Prepare RustSec advisory database
+        if: matrix.component == 'Rust'
         run: |
           RUSTSEC_ADVISORY_DB="$RUNNER_TEMP/rustsec-advisory-db"
           echo "RUSTSEC_ADVISORY_DB=$RUSTSEC_ADVISORY_DB" >> "$GITHUB_ENV"
@@ -78,91 +126,174 @@ jobs:
           git -C "$RUSTSEC_ADVISORY_DB" fetch --depth=1 origin refs/heads/main
           git -C "$RUSTSEC_ADVISORY_DB" checkout --detach --quiet FETCH_HEAD
           git -C "$RUSTSEC_ADVISORY_DB" show -s --format='RustSec snapshot: %H (%cI)' HEAD
+      - name: Audit Cargo lockfiles
+        if: matrix.component == 'Rust'
+        run: |
+          status=0
+          for directory in crates/relay-core desktop/src-tauri hosted/server hosted/worker; do
+            echo "::group::Audit $directory/Cargo.lock"
+            cargo fetch --locked --manifest-path "$directory/Cargo.toml" &&
+              cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file "$directory/Cargo.lock" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+  check-runtime:
+    name: Check Core and Desktop (Linux)
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-Dwarnings --cfg reqwest_unstable"
+      CARGO_TARGET_DIR: desktop/src-tauri/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: desktop/src-tauri -> target
       - name: Install Linux Tauri dependencies
         run: |
           sudo find /etc/apt/sources.list.d -type f \( -name '*microsoft*' -o -name '*azure*' \) -delete
           sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
           sudo apt-get install -y dbus-x11 gnome-keyring libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xdg-utils
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked -- -D warnings
-      - name: Agent guardrails
-        run: bun ./scripts/check/check-agent-guardrails.mjs
-      - name: No new duplicate code
-        run: bun ./scripts/check/check-duplicate-code.mjs
-      - run: cargo fmt --manifest-path crates/relay-core/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path crates/relay-core/Cargo.toml --all-targets --locked -- -D warnings
-      - run: cargo test --manifest-path crates/relay-core/Cargo.toml --locked
-      - name: Bounded pool admission under contention
-        run: cargo test --manifest-path crates/relay-core/Cargo.toml --locked --lib large_mixed_queue_reaches_per_principal_limit_without_starvation -- --ignored
-      - run: cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file crates/relay-core/Cargo.lock
-      - run: cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file src-tauri/Cargo.lock
-      - run: bun audit
-        working-directory: src
-      - name: Run verification with Linux Secret Service
+      - name: Core checks and admission under contention
+        run: bun run ci core
+      - run: bun install --frozen-lockfile
+        working-directory: desktop/frontend
+      - name: Desktop checks with Linux Secret Service
         run: |
           dbus-run-session -- bash -euc '
             mkdir -p "$HOME/.local/share/keyrings"
             printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            bun run test:unit
-            bun run build
-            bun ../scripts/build/cargo.mjs test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+            bun run ci desktop
           '
-        working-directory: src
+
+  check-desktop:
+    name: Test and build Desktop UI
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+        working-directory: desktop/frontend
+      - run: bun run ci desktop-ui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: checked-desktop-ui
+          path: desktop/frontend/dist/
+          if-no-files-found: error
+          retention-days: 7
 
   check-ui:
     name: Check UI (${{ matrix.shard }}/4)
-    needs: check-plan
-    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
-    runs-on: ubuntu-latest
+    needs: check-desktop
+    if: ${{ !cancelled() && needs.check-desktop.result == 'success' }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     defaults:
       run:
-        working-directory: src
+        working-directory: desktop/frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: checked-desktop-ui
+          path: desktop/frontend/dist/
       - name: Use canonical Ubuntu archive
         run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
       - name: Install test browser
         run: bunx --no-install playwright install --with-deps chromium
         timeout-minutes: 10
       - name: Run browser tests
-        run: bun run test:e2e --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+        env:
+          RELAY_VERIFY_BUILT_DESKTOP: "1"
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: bun run test:e2e --shard="$SHARD/$SHARDS"
       - name: Retain failed browser traces
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: playwright-failure-${{ matrix.shard }}
-          path: src/test-results/
+          path: desktop/frontend/test-results/
           if-no-files-found: ignore
           retention-days: 7
 
+  plan-hosted-packages:
+    name: Plan Hosted packaging
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      required: ${{ steps.paths.outputs.required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Check the merge candidate for Hosted build changes
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bun scripts/check/ci/hosted-packages.mjs >> "$GITHUB_OUTPUT"
+
+  check-hosted-packages:
+    name: Package Hosted
+    needs: plan-hosted-packages
+    if: needs.plan-hosted-packages.outputs.required == 'true'
+    uses: ./.github/workflows/hosted-installer.yml
+
   check:
     name: Check
-    needs: [check-plan, check-runtime, check-ui, check-windows, check-web]
-    if: always() && needs.check-plan.outputs.run-checks != 'false'
-    runs-on: ubuntu-latest
+    needs: [check-plan, check-dev, check-format, check-audit, check-runtime, check-desktop, check-ui, check-windows, check-web, check-hosted-ui, plan-hosted-packages, check-hosted-packages]
+    if: always() && !(needs.check-plan.result == 'success' && needs.check-plan.outputs.run-checks == 'false')
+    runs-on: ubuntu-24.04
     steps:
-      - name: Require runtime, every browser shard, Windows and web
-        shell: pwsh
+      - name: Require development, audit, native, browser and applicable packaging checks
+        shell: node {0}
         env:
-          PLAN_RESULT: ${{ needs.check-plan.result }}
-          RUNTIME_RESULT: ${{ needs.check-runtime.result }}
-          UI_RESULT: ${{ needs.check-ui.result }}
-          WINDOWS_RESULT: ${{ needs.check-windows.result }}
-          WEB_RESULT: ${{ needs.check-web.result }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          if ($env:PLAN_RESULT -notin @('success', 'skipped')) { exit 1 }
-          $results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT)
-          if (@($results | Where-Object { $_ -ne 'success' }).Count -gt 0) {
-            exit 1
+          // Every new dependency is required by default. Only planning and
+          // conditional packaging can be skipped, for the events below.
+          const jobs = JSON.parse(process.env.RESULTS);
+          const pr = process.env.GITHUB_EVENT_NAME === "pull_request";
+          const release = process.env.GITHUB_EVENT_NAME === "push" && process.env.GITHUB_REF.startsWith("refs/heads/release/");
+          const packages = jobs["plan-hosted-packages"].outputs?.required;
+          if (pr && !["true", "false"].includes(packages)) throw Error("Missing Hosted packaging decision");
+          const skipped = new Set();
+          if (!release) skipped.add("check-plan");
+          if (!pr) skipped.add("plan-hosted-packages");
+          if (!pr || packages === "false") skipped.add("check-hosted-packages");
+          for (const [name, job] of Object.entries(jobs)) {
+            const expected = skipped.has(name) ? "skipped" : "success";
+            console.log(`${name}: ${job.result}`);
+            if (job.result !== expected) process.exitCode = 1;
           }
 
   check-windows:
@@ -174,39 +305,158 @@ jobs:
       RUSTFLAGS: "-Dwarnings --cfg reqwest_unstable"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri -> target
-      - name: Compile Windows Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run --timings
-      - name: Run Windows Rust tests
-        # The test keyring is process-global, so its system key must not be mutated concurrently.
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
-
-  check-web:
-    name: Check web preview
-    needs: check-plan
-    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
+      - name: Test Windows Rust cache isolation
+        shell: pwsh
+        run: ./scripts/maintenance/rust-cache.test.ps1
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Windows compiler, test linking and native tests
+        run: bun run ci windows
+
+  check-hosted-ui:
+    name: Check Hosted UI (${{ matrix.shard }}/4)
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: hosted/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            hosted
+            shared/frontend
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
-      - run: bun run test
-      - run: bun audit
-      - run: bun run build
       - name: Use canonical Ubuntu archive
         run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-      - name: Install preview test browser
+      - name: Install test browser
         run: bunx --no-install playwright install --with-deps chromium
         timeout-minutes: 10
-      - run: bun run test:e2e
+      - name: Run Hosted browser tests
+        run: bun run test:e2e --shard="$SHARD/$SHARDS"
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+      - name: Retain failed browser traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hosted-playwright-failure-${{ matrix.shard }}
+          path: hosted/web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  check-web:
+    name: Check Hosted web and server
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: hosted/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .cargo
+            crates/relay-core
+            crates/relay-hosted-device
+            crates/relay-vault-envelope
+            hosted
+            scripts/build
+            scripts/check/ci
+            scripts/lib
+            shared/frontend
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Install pinned Rust toolchain
+        working-directory: .
+        run: rustup toolchain install --no-self-update
+      - name: Use canonical Ubuntu archive
+        run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+      - name: Install Hosted compiler prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+      - name: Standalone worker
+        working-directory: .
+        run: bun run ci worker
+      - name: Hosted default, HTTPS, local account and companion libraries
+        working-directory: .
+        run: bun run ci hosted
+      - run: bun install --frozen-lockfile
+      - name: Test and build Hosted web
+        working-directory: .
+        run: bun run ci hosted-ui
+      - name: Install test browser
+        run: bunx --no-install playwright install --with-deps chromium
+        timeout-minutes: 10
+      - name: Check the built Hosted catalog and installation branding with synthetic responses
+        run: bun run test:built
+      - name: Prepare isolated database, HTTPS and S3 fixtures
+        working-directory: .
+        run: |
+          sudo apt-get install -y --no-install-recommends postgresql-16 pgbackrest
+          # Test the oldest supported PostgreSQL, even if the runner has a newer one.
+          export RELAY_TEST_PG_BIN=/usr/lib/postgresql/16/bin
+          test -x "$RELAY_TEST_PG_BIN/initdb"
+          # The standalone HTTPS fixture uses the Caddy version documented for its Caddyfile.
+          caddy_dir="$(mktemp -d "$RUNNER_TEMP/relay-caddy.XXXXXXXX")"
+          (
+            cd "$caddy_dir"
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+              https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz \
+              -o caddy.tar.gz
+            printf '%s  caddy.tar.gz\n' 5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb | sha256sum --check
+            tar -xzf caddy.tar.gz caddy
+          )
+          export RELAY_TEST_CADDY="$caddy_dir/caddy"
+          test -x "$RELAY_TEST_CADDY"
+          s3_dir="$(mktemp -d "$RUNNER_TEMP/relay-s3.XXXXXXXX")"
+          GOBIN="$s3_dir" go install github.com/minio/minio@v0.0.0-20251015172955-9e49d5e7a648
+          GOBIN="$s3_dir" go install github.com/minio/mc@v0.0.0-20250813083541-7394ce0dd2a8
+          export RELAY_TEST_PGBACKREST=/usr/bin/pgbackrest
+          export RELAY_TEST_MINIO="$s3_dir/minio"
+          export RELAY_TEST_MINIO_CLIENT="$s3_dir/mc"
+          for tool in "$RELAY_TEST_PGBACKREST" "$RELAY_TEST_MINIO" "$RELAY_TEST_MINIO_CLIENT"; do
+            test -x "$tool"
+          done
+          for key in RELAY_TEST_PG_BIN RELAY_TEST_CADDY RELAY_TEST_PGBACKREST RELAY_TEST_MINIO RELAY_TEST_MINIO_CLIENT; do
+            echo "$key=${!key}" >> "$GITHUB_ENV"
+          done
+      - name: Installer checks
+        working-directory: .
+        run: |
+          bash -n hosted/deploy/installer/runner.sh
+          bash -n hosted/deploy/installer/install.sh
+          bash -n hosted/deploy/installer/worker.sh
+          python3 hosted/deploy/installer/test_checks.py
+      - name: Hosted dispatch, recovery, browser and isolated load checks
+        working-directory: .
+        env:
+          RELAY_HOSTED_TEST_WEB: "1"
+        run: |
+          bun run ci hosted-integration
+          test ! -e desktop
 
   build:
     name: ${{ matrix.name }}
@@ -227,7 +477,7 @@ jobs:
           - name: macos-intel
             os: macos-15-intel
           - name: linux-x64
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - name: linux-arm64
             os: ubuntu-24.04-arm
 
@@ -235,13 +485,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+          bun-version-file: .bun-version
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: desktop/src-tauri -> target
       - run: bun install --frozen-lockfile
-        working-directory: src
+        working-directory: desktop/frontend
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
@@ -251,16 +502,19 @@ jobs:
       - name: Run platform Rust tests
         if: runner.os != 'Linux'
         # The test keyring is process-global, so its system key must not be mutated concurrently.
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Run Linux platform Rust tests with Secret Service
         if: runner.os == 'Linux'
         run: |
           dbus-run-session -- bash -euc '
             mkdir -p "$HOME/.local/share/keyrings"
             printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+            cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
+            bun run ci desktop-keyring
           '
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        with:
+          projectPath: desktop
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -275,9 +529,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          apps=(src-tauri/target/release/bundle/macos/*.app)
-          dmgs=(src-tauri/target/release/bundle/dmg/*.dmg)
-          archives=(src-tauri/target/release/bundle/macos/*.app.tar.gz)
+          apps=(desktop/src-tauri/target/release/bundle/macos/*.app)
+          dmgs=(desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          archives=(desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz)
           if (( ${#apps[@]} != 1 || ${#dmgs[@]} != 1 || ${#archives[@]} != 1 )); then
             echo 'Expected exactly one macOS app, DMG and updater archive.' >&2
             exit 1
@@ -337,21 +591,21 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           function Copy-Required($Filter, $Destination) {
-            $file = Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -File -Filter $Filter | Select-Object -First 1
+            $file = Get-ChildItem -Path desktop/src-tauri/target/release/bundle -Recurse -File -Filter $Filter | Select-Object -First 1
             if (!$file) {
               throw "Missing required $env:RUNNER_OS release artifact: $Filter"
             }
             Copy-Item $file.FullName $Destination
           }
           $patterns = @("*.exe", "*.dmg", "*.app.tar.gz", "*.deb", "*.rpm", "*.AppImage", "*.sig", "latest.json")
-          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -File |
+          Get-ChildItem -Path desktop/src-tauri/target/release/bundle -Recurse -File |
             Where-Object { $file = $_; $patterns | Where-Object { $file.Name -like $_ } } |
             Copy-Item -Destination artifacts
           if ($env:RUNNER_OS -eq "Windows") {
-            if (!(Test-Path "src-tauri/target/release/zenith-relay.exe")) {
+            if (!(Test-Path "desktop/src-tauri/target/release/zenith-relay.exe")) {
               throw "Missing required Windows portable executable"
             }
-            Copy-Item "src-tauri/target/release/zenith-relay.exe" "artifacts/zenith-relay-${{ matrix.name }}.exe"
+            Copy-Item "desktop/src-tauri/target/release/zenith-relay.exe" "artifacts/zenith-relay-${{ matrix.name }}.exe"
             Copy-Required "*setup.exe" "artifacts/zenith-relay-${{ matrix.name }}-setup.exe"
             Copy-Required "*setup.exe.sig" "artifacts/zenith-relay-${{ matrix.name }}-setup.exe.sig"
           }
@@ -371,12 +625,12 @@ jobs:
       - name: Sign portable executable
         if: runner.os == 'Windows'
         shell: pwsh
-        working-directory: src
+        working-directory: desktop/frontend
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: |
-          $portable = "../artifacts/zenith-relay-${{ matrix.name }}.exe"
+          $portable = "../../artifacts/zenith-relay-${{ matrix.name }}.exe"
           bunx tauri signer sign $portable
           if (!(Test-Path "$portable.sig")) {
             throw "Portable updater signature was not created"
@@ -394,13 +648,17 @@ jobs:
       !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       needs.check.result == 'success' && needs.check-windows.result == 'success' &&
       needs.check-web.result == 'success' && needs.build.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: zenith-relay-*
           path: release-artifacts
       - name: Prepare release body
         shell: pwsh
@@ -420,21 +678,11 @@ jobs:
 
           License: [AGPL-3.0-only](${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/LICENSE.txt) · [Corresponding source](${{ github.server_url }}/${{ github.repository }}/archive/refs/tags/${{ github.ref_name }}.zip)
           "@
-          $version = [regex]::Escape(($env:GITHUB_REF_NAME -replace "^v", ""))
-          $changelog = Get-Content -Raw -LiteralPath "docs/releases/CHANGELOG.md"
-          $releaseSection = [regex]::Match($changelog, "(?ms)^## \[$version\].*?(?=^## \[|\z)")
-          if (-not $releaseSection.Success) {
-            throw "docs/releases/CHANGELOG.md must contain a user-facing section for release $version"
+          $notes = bun scripts/release/build-release-notes.mjs $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot assemble localized release notes for $env:GITHUB_REF_NAME"
           }
-          $notes = $releaseSection.Value.Trim()
-          if (-not $notes) {
-            throw "User-facing release notes are empty for $env:GITHUB_REF_NAME"
-          }
-          foreach ($locale in @("en", "ru")) {
-            if ($notes -notmatch "(?im)<!--\s*relay-notes:$locale\s*-->") {
-              throw "Release notes for $env:GITHUB_REF_NAME must include a relay-notes:$locale section"
-            }
-          }
+          $notes = $notes -join "`n"
           "$downloads`n`n$notes" | Set-Content -Path release-notes.md -Encoding utf8
       - name: Check all release assets before publishing
         shell: pwsh
@@ -490,13 +738,14 @@ jobs:
     if: >-
       !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       !contains(github.ref_name, '-') && needs.publish-release.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: zenith-relay-*
           path: release-artifacts
       - name: Prepare updater assets
         shell: pwsh
@@ -533,7 +782,7 @@ jobs:
       needs.publish-release.result == 'success' &&
       (needs.publish-updater-manifest.result == 'success' ||
       (contains(github.ref_name, '-') && needs.publish-updater-manifest.result == 'skipped'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:

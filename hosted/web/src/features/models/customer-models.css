@@ -1,0 +1,81 @@
+.customer-models-page { min-inline-size: 0; }
+.customer-models-page .pricing-sheet { inline-size: 100%; }
+.customer-models-page .price-table-layout {
+  padding-inline: var(--space-5); border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+.customer-models-page .price-table .price-row:first-child { border-block-start: 0; }
+.customer-models-page .price-table .price-row:last-child { border-block-end: 0; }
+
+.customer-price-model > strong { display: block; font-size: 13px; font-weight: 550; }
+.customer-price-model-id {
+  display: inline-grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  max-inline-size: 100%; column-gap: var(--space-1);
+}
+.customer-price-model-id > .copy-control { display: contents; }
+.customer-price-model-id :is(.copy-fallback, .form-note) { grid-column: 1 / -1; min-inline-size: 0; }
+.customer-price-model-id .copy-fallback textarea { min-block-size: 44px; }
+.customer-price-model > .copy-control { vertical-align: middle; }
+.customer-price-model > .copy-control button {
+  display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; min-height: 36px; max-width: 100%;
+  padding: 0 var(--space-1) 0 0; border: 0; background: transparent; color: var(--text); text-align: start;
+}
+.customer-price-model .copy-control svg { flex: none; width: 14px; height: 14px; color: var(--secondary); }
+.customer-price-model > .copy-control button:hover, .customer-price-model .copy-control button:hover svg { color: var(--accent); }
+.relay-app .customer-price-model > .copy-control button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-control); }
+.customer-price-model .copy-control input { width: 100%; min-width: 0; padding: var(--space-2); font-size: 13px; }
+.customer-price-state { display: grid; justify-items: start; gap: var(--space-3); padding-block: var(--space-4); color: var(--secondary); }
+.customer-price-state [role="alert"] { color: var(--error); }
+
+.hosted-app .price-breakdown-panel :is(.price-breakdown-meta dt, .catalog-price-schedule, .catalog-static-choice) {
+  color: var(--tooltip-muted);
+}
+.price-breakdown-meta {
+  display: grid; gap: var(--space-1); margin: var(--space-2) 0 0;
+  padding-block-start: var(--space-2); border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+.price-breakdown-meta > div { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+.price-breakdown-meta dd { min-inline-size: 0; max-inline-size: 100%; margin: 0; }
+.hosted-app .price-breakdown-meta .catalog-choice-trigger { width: auto; min-block-size: 44px; max-width: 100%; font-size: 12px; }
+
+@container price-sheet (width > 560px) {
+  .customer-models-page .price-table thead th { padding-block: var(--space-4); }
+  .customer-models-page .price-table tbody .price-row { height: var(--space-8); }
+  .customer-models-page .price-table tbody th :is(code, .customer-price-model > strong) { font-size: 14px; }
+  .customer-models-page .price-table[data-comparison="true"] {
+    th:first-child { width: 30%; padding-inline-end: var(--space-1); }
+    .price-saving-heading { width: 18%; text-wrap: balance; }
+    :is(.price-saving-heading, .price-saving) { padding-inline-start: var(--space-1); }
+  }
+}
+@container price-sheet (560px < width <= 680px) {
+  .customer-models-page .price-table[data-comparison="true"] {
+    .price-pair { font-size: 14px; column-gap: 2px; }
+    .price-saving-heading { width: 110px; }
+  }
+}
+
+@container price-sheet (max-width: 560px) {
+  .customer-models-page :is(.customer-price-model .copy-control button, .price-model-hint-trigger) { min-block-size: 44px; }
+  .customer-models-page :is(.price-official, .price-retail) .price-pair { margin-inline-start: 0; }
+  .customer-models-page .price-table[data-comparison="true"] {
+    /* Let the ID and copy button use the space beside a single badge. */
+    .price-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-2); }
+    .price-saving { align-self: center; max-inline-size: 110px; }
+    tbody .price-row > :is(.price-official, .price-retail) {
+      grid-area: 2 / 1 / 3 / -1; width: calc(50% - var(--space-1)); text-align: center;
+    }
+    .price-retail { justify-self: end; }
+    .price-pair { margin-inline: auto; }
+    .price-breakdown-trigger { text-align: center; }
+  }
+}
+@container price-sheet (max-width: 300px) {
+  .customer-models-page .price-table[data-comparison="true"] .price-pair { font-size: 13px; column-gap: 2px; }
+}
+@media (pointer: coarse) {
+  .customer-models-page :is(.customer-price-model .copy-control button, .price-model-hint-trigger) { min-block-size: 44px; }
+}
+@media (max-width: 639px) {
+  .hosted-app .relay-shell[data-page="models"] .relay-content { scroll-padding-block-start: 68px; }
+  .customer-models-page .price-table-layout { padding-inline: var(--space-4); }
+}

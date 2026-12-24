@@ -4,6 +4,49 @@ use serde_json::json;
 mod sharing;
 
 #[test]
+fn native_replay_protects_scoped_active_heads_without_extending_ttl() {
+    use crate::usage::NativeReplayMiss::*;
+    let snapshot = |input: &str| {
+        NativeResponsesReplayState::from_response(
+            &json!({"input":input}),
+            "model",
+            &json!({"id":"test","output":[]}),
+        )
+        .unwrap()
+        .1
+    };
+    let active = snapshot("active");
+    let other = snapshot("second");
+    let bytes = serde_json::to_vec(&active).unwrap().len();
+    for (cap, budget, reason) in [(2, 4096, EntryCapacity), (8, bytes * 2, ByteBudget)] {
+        let mut store = NativeResponsesReplayStore::with_limits(cap, 100, 4096, budget);
+        store.insert("key", "a", "owner", active.clone(), 1);
+        store.insert("key", "b", "owner", other.clone(), 2);
+        store.for_turn("key", "a", "owner", "model", 3).unwrap();
+        assert!(store.for_turn("key", "b", "foreign", "model", 4).is_err());
+        store.insert("key", "c", "owner", snapshot("latest"), 5);
+        assert!(store.get("key", "a", "owner", 5).is_some());
+        for (key, owner, expected) in [
+            ("key", "owner", reason),
+            ("other", "owner", Unobserved),
+            ("key", "foreign", Unobserved),
+        ] {
+            let error = store.for_turn(key, "b", owner, "model", 5).unwrap_err();
+            assert_eq!(error.native_replay_miss(), Some(expected));
+            assert_eq!(error.code(), "adapter_continuation_missing");
+        }
+        let miss = |store: &mut NativeResponsesReplayStore, now| {
+            store
+                .for_turn("key", "a", "owner", "model", now)
+                .unwrap_err()
+                .native_replay_miss()
+        };
+        assert_eq!(miss(&mut store, 102), Some(Expired));
+        assert_eq!(miss(&mut store, 203), Some(Unobserved));
+    }
+}
+
+#[test]
 fn native_replay_retains_other_conversations_before_superseded_snapshots() {
     let snapshot = |id: &str, request: &Value| {
         NativeResponsesReplayState::from_response(
@@ -53,6 +96,13 @@ fn native_replay_retains_other_conversations_before_superseded_snapshots() {
         assert!(store.get("key", "resp_busy_next", "route", 40).is_some());
         assert!(store.get("key", "resp_new_chat", "route", 40).is_some());
         assert!(store.get("key", "resp_busy_first", "route", 40).is_none());
+        let miss = store
+            .for_turn("key", "resp_busy_first", "route", "gpt-test", 40)
+            .unwrap_err();
+        assert_eq!(
+            miss.native_replay_miss(),
+            Some(crate::usage::NativeReplayMiss::Superseded)
+        );
         let (entries, bytes, limit) = store.memory_usage();
         assert!(entries <= max_entries && bytes <= limit);
     }
@@ -286,6 +336,68 @@ fn native_responses_replay_materializes_tool_turn_without_protocol_conversion() 
     assert_eq!(input[1], upstream["output"][0]);
     assert_eq!(input[2], continuation["input"][0]);
 }
+
+#[test]
+fn native_responses_replay_preserves_standalone_named_function_results() {
+    let standalone = json!({"type":"function_call_output","id":"fco_context",
+        "name":"snapshot","namespace":"workspace","output":"Synthetic external context",
+        "internal_chat_message_metadata_passthrough":{"turn_id":"synthetic"}});
+    let initial = json!({"input":[{"role":"user","content":"Synthetic first turn"}, standalone]});
+    let call = json!({"type":"function_call","id":"fc_lookup","call_id":"call_lookup",
+        "name":"lookup","arguments":"{}"});
+    let (_, replay) = NativeResponsesReplayState::from_response(
+        &initial,
+        "gpt-test",
+        &json!({"id":"resp_first","output":[call]}),
+    )
+    .unwrap();
+    let result =
+        json!({"type":"function_call_output","call_id":"call_lookup","output":"Synthetic result"});
+    let appended = json!({"type":"function_call_output","name":"snapshot","call_id":null,
+        "caller":{"type":"direct"},"namespace":null,
+        "output":[{"type":"input_text","text":"Synthetic additional context"}]});
+    let request = json!({"input":[result, appended],"previous_response_id":"resp_first"});
+    let replayed = replay.replay_request(&request, "gpt-test", true).unwrap();
+    assert_eq!(
+        replayed["input"],
+        json!([initial["input"][0], standalone, call, result, appended])
+    );
+    assert!(replayed.get("previous_response_id").is_none());
+}
+
+#[test]
+fn native_responses_replay_keeps_linked_and_malformed_results_strict() {
+    let (_, replay) = NativeResponsesReplayState::from_response(
+        &json!({"input":"Synthetic first turn"}),
+        "gpt-test",
+        &json!({"id":"resp_first","output":[]}),
+    )
+    .unwrap();
+    for item in [
+        json!({"type":"function_call_output","name":"lookup","call_id":"orphan","output":"synthetic"}),
+        json!({"type":"function_call_output","name":"lookup","call_id":"","output":"synthetic"}),
+        json!({"type":"function_call_output","name":"lookup","call_id":7,"output":"synthetic"}),
+        json!({"type":"function_call_output","id":"fco_context","output":"synthetic"}),
+        json!({"type":"function_call_output","name":" ","output":"synthetic"}),
+        json!({"type":"function_call_output","name":"lookup","namespace":7,"output":"synthetic"}),
+        json!({"type":"function_call_output","name":"lookup","output":null}),
+        json!({"type":"function_call_output","name":"lookup","output":[7]}),
+        json!({"type":"function_call_output","name":"lookup","output":"synthetic",
+            "caller":{"type":"program","caller_id":"synthetic"}}),
+        json!({"type":"custom_tool_call_output","name":"lookup","output":"synthetic"}),
+        json!({"type":"tool_search_output","name":"lookup","tools":[]}),
+    ] {
+        let request = json!({"input":[item],"previous_response_id":"resp_first"});
+        assert_eq!(
+            replay.replay_request(&request, "gpt-test", true),
+            Err(AdapterError::mismatch(
+                crate::usage::ContinuationMismatch::ReplayToolOutput
+            )),
+            "{item}"
+        );
+    }
+}
+
 #[test]
 fn native_responses_replay_preserves_current_turn_options() {
     let initial = json!({

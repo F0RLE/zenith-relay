@@ -7,11 +7,33 @@ use crate::quota::{
     QuotaErrorState, QuotaNormalizationError, QuotaRefreshFailure, QuotaRefreshResult,
     QuotaSnapshot, QuotaTransition, QuotaWindowKind, Subscription,
 };
+use serde::Serialize;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
 pub enum AccountQuotaOutcome {
-    Updated { transitions: Vec<QuotaTransition> },
-    Failed { code: String, retryable: bool },
+    Skipped,
+    Updated {
+        transitions: Vec<QuotaTransition>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        exhaustion_transitions: Vec<QuotaTransition>,
+    },
+    Failed {
+        code: String,
+        retryable: bool,
+    },
+}
+
+impl AccountQuotaOutcome {
+    pub fn exhaustion_transitions(&self) -> &[QuotaTransition] {
+        match self {
+            Self::Updated {
+                exhaustion_transitions,
+                ..
+            } => exhaustion_transitions,
+            Self::Skipped | Self::Failed { .. } => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -20,8 +42,8 @@ pub struct AccountQuotaUpdate {
     pub subscription: Subscription,
     pub health: AccountHealthState,
     pub last_error_code: Option<String>,
+    pub validation_url: Option<String>,
     pub outcome: AccountQuotaOutcome,
-    pub exhaustion_transitions: Vec<QuotaTransition>,
 }
 
 pub fn reduce_account_quota(
@@ -91,8 +113,11 @@ pub fn reduce_account_quota(
                 subscription: subscription.unwrap_or_else(|| previous_subscription.clone()),
                 health,
                 last_error_code,
-                outcome: AccountQuotaOutcome::Updated { transitions },
-                exhaustion_transitions,
+                validation_url: None,
+                outcome: AccountQuotaOutcome::Updated {
+                    transitions,
+                    exhaustion_transitions,
+                },
             })
         }
         Err(failure) => {
@@ -108,6 +133,9 @@ pub fn reduce_account_quota(
                 None if failure.http_status() == Some(401) => {
                     (AccountHealthState::Unhealthy, Some(failure.code.clone()))
                 }
+                None if failure.code == error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED => {
+                    (AccountHealthState::Degraded, Some(failure.code.clone()))
+                }
                 None => (
                     previous_health,
                     previous_last_error_code.map(str::to_string),
@@ -118,23 +146,26 @@ pub fn reduce_account_quota(
                 subscription: previous_subscription.clone(),
                 health,
                 last_error_code,
+                validation_url: failure.validation_url().map(str::to_owned),
                 outcome: AccountQuotaOutcome::Failed {
                     code: failure.code,
                     retryable: failure.retryable,
                 },
-                exhaustion_transitions: Vec::new(),
             })
         }
     }
 }
 
-fn is_auth_owned_error(code: &str) -> bool {
+pub(super) fn is_auth_owned_error(code: &str) -> bool {
     matches!(
         provider_account_failure(code),
         Some(ProviderAccountFailure::Authentication)
     ) || matches!(
         code,
-        "credential_access_expiry_failed" | error_codes::UPSTREAM_UNAUTHORIZED
+        "credential_access_expiry_failed"
+            | error_codes::ACCOUNT_AUTH
+            | error_codes::UPSTREAM_UNAUTHORIZED
+            | error_codes::QUOTA_UNAUTHORIZED
     ) || code.starts_with("auth_")
 }
 
@@ -289,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn weekly_exhaustion_transition_is_emitted_only_on_positive_to_zero() {
+    fn repeated_exhaustion_in_the_same_week_emits_one_transition() {
         let prior_quota_state = reduce_account_quota(
             &QuotaSnapshot::default(),
             &subscription(),
@@ -316,9 +347,9 @@ mod tests {
             2_000,
         )
         .unwrap();
-        assert_eq!(exhausted.exhaustion_transitions.len(), 1);
+        assert_eq!(exhausted.outcome.exhaustion_transitions().len(), 1);
         assert_eq!(
-            exhausted.exhaustion_transitions[0].window_kind,
+            exhausted.outcome.exhaustion_transitions()[0].window_kind,
             QuotaWindowKind::Secondary
         );
         let repeated = reduce_account_quota(
@@ -334,7 +365,7 @@ mod tests {
             3_000,
         )
         .unwrap();
-        assert!(repeated.exhaustion_transitions.is_empty());
+        assert!(repeated.outcome.exhaustion_transitions().is_empty());
     }
 
     #[test]

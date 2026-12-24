@@ -91,15 +91,14 @@ async fn last_completed_lookup_survives_exhausted_dispatch_budget() {
             .state
             .stream_generations
             .store(true, Ordering::SeqCst);
+        let mut last = tool_response("relay.catalog", "call_last", json!({"names":["lookup"]}));
+        last["usage"] = json!({"input_tokens":123,"output_tokens":7,"total_tokens":130});
         crate::poison::mutex(&server.state.generation_replies).extend([
             (
                 StatusCode::OK,
                 tool_response("relay.catalog", "call_first", json!({"names":["first"]})),
             ),
-            (
-                StatusCode::OK,
-                tool_response("relay.catalog", "call_last", json!({"names":["lookup"]})),
-            ),
+            (StatusCode::OK, last),
             (
                 StatusCode::OK,
                 tool_response("lookup", "call_answer", json!({"path":"synthetic.txt"})),
@@ -156,11 +155,18 @@ async fn last_completed_lookup_survives_exhausted_dispatch_budget() {
         );
         let events = crate::poison::mutex(&events);
         assert_eq!(events.len(), 3, "one usage event per physical generation");
+        assert_eq!(
+            events[0].routing.as_ref().unwrap().attempt_outcome,
+            Some(crate::AttemptOutcome::ToolDiscovery)
+        );
         assert_eq!(events[1].attempt, 2);
         assert!(!events[1].success);
+        assert_eq!(events[1].input_tokens, Some(123));
+        assert_eq!(events[1].output_tokens, Some(7));
         let catalog = events[1].tool_use.basis_points_catalog.as_ref().unwrap();
         assert_eq!(catalog.discovery_rounds, 2);
-        assert_eq!(catalog.discovery_input_tokens, Some(200));
+        assert_eq!(catalog.discovery_input_tokens, Some(223));
+        assert_eq!(catalog.discovery_output_tokens, Some(17));
         task.abort();
     }
 }
@@ -188,6 +194,15 @@ async fn completed_lookup_is_preloaded_on_explicit_retry_after_failed_answer() {
             ),
             (
                 StatusCode::OK,
+                tool_response(
+                    "relay.catalog",
+                    "call_other_catalog",
+                    json!({"names":["alternate"]}),
+                ),
+            ),
+            (StatusCode::OK, final_response()),
+            (
+                StatusCode::OK,
                 tool_response("lookup", "call_answer", json!({"path":"synthetic.txt"})),
             ),
         ]);
@@ -198,6 +213,10 @@ async fn completed_lookup_is_preloaded_on_explicit_retry_after_failed_answer() {
         }));
         request["tools"].as_array_mut().unwrap().push(json!({
             "type":"function","name":"retired","description":"Removed contract must not return","parameters":{"type":"object","properties":{}}
+        }));
+        request["tools"].as_array_mut().unwrap().push(json!({
+            "type":"function","name":"alternate","defer_loading":true,
+            "description":"Contract for the restricted turn","parameters":{"type":"object","properties":{}}
         }));
         request["input"] = json!([
             {"type":"function_call","name":"previous","call_id":"call_prior","arguments":"{}"},
@@ -225,6 +244,21 @@ async fn completed_lookup_is_preloaded_on_explicit_retry_after_failed_answer() {
         assert!(!first.contains("response.completed"));
         assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 2);
 
+        // Lookup another contract at the same checkpoint with different permissions.
+        let mut restricted = request.clone();
+        restricted["tool_choice"] = json!({"type":"allowed_tools","mode":"auto",
+            "tools":[{"type":"function","name":"alternate"}]});
+        let restricted = client
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .json(&restricted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restricted.status(), StatusCode::OK);
+        assert!(restricted.text().await.unwrap().contains("Ready"));
+        assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 4);
+
         // This is an explicit client retry, never an automatic generation replay.
         request["tools"][0]["description"] = json!("Current lookup contract must be preloaded");
         request["tools"][0]["parameters"]["properties"]["path"]["maxLength"] = json!(64);
@@ -243,16 +277,22 @@ async fn completed_lookup_is_preloaded_on_explicit_retry_after_failed_answer() {
         let body = retry.text().await.unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("lookup"), "{body}");
-        assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 5);
         let bodies = crate::poison::mutex(&server.state.generation_bodies);
-        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies.len(), 5);
         assert!(
             !bodies[0]
                 .to_string()
                 .contains("Synthetic lookup contract must be preloaded")
         );
-        let retry_body = bodies[2].to_string();
+        for restricted_body in &bodies[2..4] {
+            let body = restricted_body.to_string();
+            assert!(!body.contains("Synthetic lookup contract must be preloaded"));
+            assert!(!body.contains("Removed contract must not return"));
+        }
+        let retry_body = bodies[4].to_string();
         assert!(retry_body.contains("Current lookup contract must be preloaded"));
+        assert!(retry_body.contains("Contract for the restricted turn"));
         assert!(retry_body.contains("maxLength"));
         assert!(!retry_body.contains("Synthetic lookup contract must be preloaded"));
         assert!(!retry_body.contains("retired"));

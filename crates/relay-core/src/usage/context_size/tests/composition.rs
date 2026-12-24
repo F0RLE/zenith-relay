@@ -34,7 +34,7 @@ fn response_history_categories_are_disjoint_and_private() {
         {"type":"additional_tools","tools":[{"type":"function","name":"private_tool"}]}
     ]});
     let parts = partition(&request);
-    let bytes = crate::tool_policy::serialized_bytes;
+    let bytes = crate::json_size::serialized_bytes;
     assert_eq!(parts.tool_call_bytes, bytes(&call));
     assert_eq!(parts.tool_result_bytes, bytes(&result));
     assert_eq!(parts.reasoning_bytes, bytes(&reasoning));
@@ -52,7 +52,7 @@ fn mixed_provider_blocks_keep_text_in_its_parent_category() {
     let attachment = json!({"type":"image","source":{"data":"synthetic".repeat(4096)}});
     let result = json!({"type":"tool_result","content":["result text",{"type":"text","text":"more"},attachment]});
     let parts = partition(&json!({"messages":[{"role":"user","content":[result]}]}));
-    let bytes = crate::tool_policy::serialized_bytes;
+    let bytes = crate::json_size::serialized_bytes;
     assert_eq!(parts.tool_result_bytes, bytes(&result) - bytes(&attachment));
     assert_eq!(parts.attachment_bytes, bytes(&attachment));
     assert!(parts.message_bytes > 0);

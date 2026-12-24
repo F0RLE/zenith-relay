@@ -167,16 +167,23 @@ fn working_tools_are_ready_without_loading_the_entire_catalog() {
         ])
     );
     let upstream = prepare_request(&request).unwrap();
-    let contracts = upstream["input"].as_array().unwrap().last().unwrap()["content"][0]["text"]
-        .as_str()
-        .unwrap();
+    let input = upstream["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    let contracts = input[0]["content"][0]["text"].as_str().unwrap();
     assert!(contracts.contains("no catalog lookup needed"));
     assert!(contracts.contains("Run a command"));
     assert!(!contracts.contains("Read a file"));
     request["tool_choice"] = json!({"type":"function","name":"files.read"});
-    let selected = DiscoverySession::new(&request, true).unwrap().unwrap();
+    let mut selected = DiscoverySession::new(&request, true).unwrap().unwrap();
     assert!(!selected.loaded.contains("exec_command"));
     assert_eq!(selected.loaded, BTreeSet::from(["files.read".to_string()]));
+    let mut restricted = prepare_request(&request).unwrap();
+    assert_eq!(&restricted["input"].as_array().unwrap()[..2], input);
+    let lookup = response(LOOKUP_TOOL, json!({"names":["exec_command"]}));
+    assert!(selected.advance(&lookup, &mut restricted).unwrap());
+    let result = restricted["input"].as_array().unwrap().last().unwrap();
+    let result: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    assert_eq!(result["error"], "invalid_catalog_lookup");
     let error = translate_response(
         &serde_json::to_vec(&response("exec_command", json!({"cmd":"echo synthetic"}))).unwrap(),
         &request,

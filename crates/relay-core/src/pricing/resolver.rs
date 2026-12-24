@@ -1,6 +1,43 @@
 use super::{CatalogEntry, PriceSource, PricingCatalog, ResolvedPrice, TokenPrice};
 
 impl PricingCatalog {
+    pub(crate) fn is_image_generation(&self, model: &str) -> bool {
+        self.exact_entry(model, None)
+            .or_else(|| {
+                Self::official_model_family(model)
+                    .and_then(|family| self.canonical_entry(model, family))
+            })
+            .is_some_and(|entry| entry.image_generation)
+    }
+
+    pub fn resolve_image(
+        &self,
+        model: &str,
+        account: bool,
+        pricing_provider: Option<&str>,
+        provider_family: Option<&str>,
+    ) -> (Option<super::ImageModelPrice>, PriceSource) {
+        if !account
+            && let Some(image) = self
+                .exact_entry(model, pricing_provider)
+                .and_then(|entry| entry.image)
+        {
+            return (Some(image), PriceSource::LiteLlmExact);
+        }
+        let family = if account {
+            provider_family
+        } else {
+            Self::official_model_family(model).or(provider_family)
+        };
+        match family
+            .and_then(|family| self.canonical_entry(model, family))
+            .and_then(|entry| entry.image)
+        {
+            Some(image) => (Some(image), PriceSource::LiteLlmCanonical),
+            None => (None, PriceSource::Unpriced),
+        }
+    }
+
     /// Resolves a source price using provider evidence, then LiteLLM exact,
     /// the official catalog family for a known model id, an explicitly
     /// declared family for any other model, and finally a manual override.
@@ -16,8 +53,9 @@ impl PricingCatalog {
         if let Some(price) = provider_price {
             return self.resolved(price, PriceSource::Provider);
         }
-        if let Some(pricing_entry) = self.exact_entry(model, pricing_provider)
-            && let Some(price) = pricing_entry.token
+        if let Some(price) = self
+            .exact_entry(model, pricing_provider)
+            .and_then(CatalogEntry::token_price)
         {
             return self.resolved(price, PriceSource::LiteLlmExact);
         }
@@ -26,8 +64,9 @@ impl PricingCatalog {
         // that explicit declaration. Neither choice reads a source label or URL.
         let family = Self::official_model_family(model).or(official_provider_family);
         if let Some(family) = family
-            && let Some(pricing_entry) = self.canonical_entry(model, family)
-            && let Some(price) = pricing_entry.token
+            && let Some(price) = self
+                .canonical_entry(model, family)
+                .and_then(CatalogEntry::token_price)
         {
             return self.resolved(price, PriceSource::LiteLlmCanonical);
         }
@@ -64,7 +103,7 @@ impl PricingCatalog {
     pub fn resolve_account(&self, model: &str, provider_family: Option<&str>) -> ResolvedPrice {
         provider_family
             .and_then(|family| self.canonical_entry(model, family))
-            .and_then(|pricing_entry| pricing_entry.token)
+            .and_then(CatalogEntry::token_price)
             .map_or_else(
                 || ResolvedPrice::unpriced(self.metadata()),
                 |price| self.resolved(price, PriceSource::LiteLlmCanonical),

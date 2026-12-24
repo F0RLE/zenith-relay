@@ -51,11 +51,7 @@ pub fn merge_codex_quota_headers(
     if let Some(window) = secondary {
         merged.secondary = merge_window(previous_snapshot.secondary.as_ref(), window);
     }
-    let observed_limit = merged
-        .primary
-        .iter()
-        .chain(merged.secondary.iter())
-        .any(|window| window.available_basis_points == Some(0));
+    let observed_limit = merged.standard_remaining_basis_points() == Some(0);
     merged.limit_reached = observed_limit || (previous_snapshot.limit_reached && !new_cycle);
     merged.updated_at_ms = Some(
         previous_snapshot
@@ -123,6 +119,7 @@ fn merge_window(
     }
     observed.reset_at_ms = observed.reset_at_ms.or(previous_window.reset_at_ms);
     observed.window_minutes = observed.window_minutes.or(previous_window.window_minutes);
+    observed.reconcile_exhaustion_fingerprint(Some(previous_window));
     Some(observed)
 }
 
@@ -207,6 +204,66 @@ mod tests {
         assert_eq!(merged.quota_observed_at_ms(), Some(1_000));
         assert_eq!(merged.provider_credits_observed_at_ms, Some(500));
         assert_eq!(merged.updated_at_ms, Some(2_000));
+    }
+
+    #[test]
+    fn passive_headers_preserve_the_exhaustion_identity_of_a_live_week() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        headers.insert(
+            "x-codex-secondary-reset-after-seconds",
+            HeaderValue::from_static("600"),
+        );
+        headers.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        let baseline =
+            merge_codex_quota_headers(&QuotaSnapshot::default(), &headers, 1_000).unwrap();
+        let fingerprint = baseline
+            .secondary
+            .as_ref()
+            .unwrap()
+            .exhaustion_transition()
+            .unwrap()
+            .fingerprint;
+
+        for used in [Some("100"), None, Some("80")] {
+            headers.remove("x-codex-secondary-used-percent");
+            if let Some(used) = used {
+                headers.insert(
+                    "x-codex-secondary-used-percent",
+                    HeaderValue::from_static(used),
+                );
+            }
+            let merged = merge_codex_quota_headers(&baseline, &headers, 2_000).unwrap();
+            let window = merged.secondary.unwrap();
+            assert!(window.is_exhausted());
+            assert_eq!(
+                window.exhaustion_transition_fingerprint.as_deref(),
+                Some(fingerprint.as_str()),
+                "a passive {used:?} reading cannot drop a saved weekly reset fence",
+            );
+        }
+
+        headers.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        headers.insert(
+            "x-codex-secondary-reset-after-seconds",
+            HeaderValue::from_static("604800"),
+        );
+        let next = merge_codex_quota_headers(&baseline, &headers, 601_000).unwrap();
+        let edge = next
+            .secondary
+            .unwrap()
+            .exhaustion_transition_from(baseline.secondary.as_ref())
+            .unwrap();
+        assert_ne!(edge.fingerprint, fingerprint);
     }
 
     #[test]

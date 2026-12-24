@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 const MODEL_RANK_STRIDE: u32 = 4_096;
 
-pub fn model_lightness_rank(model: &str, index: usize) -> u32 {
+fn model_lightness_rank(model: &str, index: usize) -> u32 {
     let model_id = crate::model_id_key(model);
     let tier = if model_id.contains("nano") {
         0
@@ -72,16 +72,86 @@ pub enum WakeExecutionPolicy {
     RequireConfirmation,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeTaskSettings {
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    pub account_selector: AccountSelector,
+    pub model_policy: WakeModelPolicy,
+    #[serde(default = "quota_full_trigger")]
+    pub trigger: WakeTrigger,
+    #[serde(default)]
+    pub weekly_reset_remaining_basis_points: Option<u16>,
+    #[serde(default)]
+    pub jitter_seconds: u32,
+    #[serde(default = "default_attempt_limit")]
+    pub max_attempts_per_cycle: u8,
+}
+
+impl WakeTaskSettings {
+    pub fn into_task(
+        self,
+        id: String,
+        created_at_ms: u64,
+        updated_at_ms: u64,
+    ) -> Result<WakeTask, WakeTaskValidationError> {
+        let (window, model_policy) = if self.trigger == WakeTrigger::Weekly {
+            (
+                QuotaWindowKind::Secondary,
+                WakeModelPolicy::LightestSupported,
+            )
+        } else {
+            let policy = match self.model_policy {
+                WakeModelPolicy::Explicit(id) => WakeModelPolicy::Explicit(id.trim().to_owned()),
+                WakeModelPolicy::LightestSupported => WakeModelPolicy::LightestSupported,
+            };
+            (QuotaWindowKind::Primary, policy)
+        };
+        let task = WakeTask {
+            id,
+            enabled: self.enabled,
+            account_selector: self.account_selector,
+            window_kinds: [window].into(),
+            model_policy,
+            trigger: self.trigger,
+            weekly_reset_remaining_basis_points: self.weekly_reset_remaining_basis_points,
+            fallback_schedule: None,
+            execution_policy: WakeExecutionPolicy::Automatic,
+            jitter_seconds: self.jitter_seconds,
+            max_attempts_per_cycle: self.max_attempts_per_cycle,
+            created_at_ms,
+            updated_at_ms,
+        };
+        task.validate()?;
+        Ok(task)
+    }
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn default_attempt_limit() -> u8 {
+    1
+}
+
+fn quota_full_trigger() -> WakeTrigger {
+    WakeTrigger::QuotaFull
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeTask {
     pub id: String,
-    pub name: String,
     pub enabled: bool,
     pub account_selector: AccountSelector,
     pub window_kinds: BTreeSet<QuotaWindowKind>,
     pub model_policy: WakeModelPolicy,
     pub trigger: WakeTrigger,
+    /// Opt-in weekly redemption threshold. None preserves reserve behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_reset_remaining_basis_points: Option<u16>,
     pub fallback_schedule: Option<WakeTrigger>,
     pub execution_policy: WakeExecutionPolicy,
     pub jitter_seconds: u32,
@@ -94,9 +164,6 @@ impl WakeTask {
     pub fn validate(&self) -> Result<(), WakeTaskValidationError> {
         if !is_safe_id(&self.id) {
             return Err(WakeTaskValidationError::InvalidId);
-        }
-        if self.name.trim().is_empty() {
-            return Err(WakeTaskValidationError::InvalidName);
         }
         if self.fallback_schedule.is_some()
             || !matches!(self.trigger, WakeTrigger::QuotaFull | WakeTrigger::Weekly)
@@ -112,6 +179,12 @@ impl WakeTask {
         if self.trigger == WakeTrigger::Weekly
             && (self.window_kinds != BTreeSet::from([QuotaWindowKind::Secondary])
                 || self.execution_policy != WakeExecutionPolicy::Automatic)
+        {
+            return Err(WakeTaskValidationError::UnsupportedSchedule);
+        }
+        if self
+            .weekly_reset_remaining_basis_points
+            .is_some_and(|threshold| threshold > 10_000 || self.trigger != WakeTrigger::Weekly)
         {
             return Err(WakeTaskValidationError::UnsupportedSchedule);
         }
@@ -131,7 +204,6 @@ impl WakeTask {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeTaskValidationError {
     InvalidId,
-    InvalidName,
     UnsupportedSchedule,
     InvalidAccountSelector,
     InvalidWindowSelection,
@@ -159,14 +231,30 @@ pub struct WakeAdapterPolicy {
 }
 
 impl WakeAdapterPolicy {
+    pub fn countdown<'a>(
+        windows_requiring_activity: BTreeSet<QuotaWindowKind>,
+        eligible_models: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            windows_requiring_activity,
+            models: eligible_models
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| WakeModel {
+                    id: id.to_owned(),
+                    lightness_rank: model_lightness_rank(id, index),
+                    wake_capable: true,
+                })
+                .collect(),
+            verification_delay_ms: 5_000,
+            output_token_cap: 8,
+        }
+    }
+
     pub(super) fn is_valid(&self) -> bool {
         self.verification_delay_ms <= MAX_VERIFICATION_DELAY_MS
             && (1..=MAX_OUTPUT_TOKEN_CAP).contains(&self.output_token_cap)
     }
-}
-
-pub trait WakePolicyAdapter: Send + Sync {
-    fn wake_policy(&self, account: &AccountRecord) -> WakeAdapterPolicy;
 }
 
 pub(super) fn select_model(policy: &WakeModelPolicy, models: &[WakeModel]) -> Option<String> {

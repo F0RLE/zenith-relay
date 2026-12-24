@@ -1,6 +1,6 @@
 use super::super::{
-    MAX_WAKE_ATTEMPTS, MAX_WAKE_JITTER_SECONDS, WakeCycle, WakeCycleStatus, WakeHistory,
-    WakeOutcome, is_safe_id,
+    DEFAULT_WAKE_JITTER_SECONDS, MAX_WAKE_ATTEMPTS, MAX_WAKE_JITTER_SECONDS, WakeCycle,
+    WakeCycleStatus, WakeHistory, WakeOutcome, is_safe_id,
 };
 use crate::accounts::AccountRecord;
 use crate::error::safe_error_code;
@@ -89,10 +89,16 @@ pub(super) fn same_cycle(
         && cycle.transition_fingerprint == transition_fingerprint
 }
 
-pub(super) fn deterministic_jitter_ms(cycle_key: &str, attempt: u8, jitter_seconds: u32) -> u64 {
-    if jitter_seconds == 0 {
-        return 0;
+pub(super) fn effective_jitter_seconds(configured: u32) -> u32 {
+    if configured == 0 {
+        DEFAULT_WAKE_JITTER_SECONDS
+    } else {
+        configured
     }
+}
+
+pub(super) fn deterministic_jitter_ms(cycle_key: &str, attempt: u8, jitter_seconds: u32) -> u64 {
+    let jitter_seconds = effective_jitter_seconds(jitter_seconds);
     let digest = Sha256::digest(format!("{cycle_key}\0{attempt}").as_bytes());
     let mut bytes = [0_u8; 8];
     bytes.copy_from_slice(&digest[..8]);

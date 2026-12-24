@@ -1,77 +1,9 @@
 use super::*;
+use axum::http::header::RETRY_AFTER;
 use serde_json::json;
 
-#[test]
-fn websocket_model_guard_checks_text_and_binary_envelopes_only() {
-    use crate::gateway::websocket::upstream::message_serves_rejected_model;
-    use reqwest_websocket::Message;
-    let payload = r#"{"type":"response.created","response":{"model":"gpt-5.6-luna"}}"#;
-    for message in [
-        Message::Text(payload.into()),
-        Message::Binary(payload.as_bytes().to_vec().into()),
-    ] {
-        assert!(message_serves_rejected_model(&message, "gpt-6-astra"));
-        assert!(!message_serves_rejected_model(&message, "gpt-5.6-luna"));
-    }
-    assert!(!message_serves_rejected_model(
-        &Message::Text(r#"{"delta":"gpt-5.6-luna"}"#.into()),
-        "gpt-6-astra"
-    ));
-}
-
-#[test]
-fn websocket_delta_fast_path_does_not_bypass_model_or_error_checks() {
-    use crate::gateway::websocket::upstream::message_serves_rejected_model;
-    use reqwest_websocket::Message;
-
-    for payload in [
-        json!({"type":"response.output_text.delta","delta":"hello"}),
-        json!({"type":"response.output_text.delta","delta":"hello","model":"gpt-other"}),
-        json!({"type":"response.output_text.delta","delta":"hello","response":{"model":"gpt-other"}}),
-        json!({"type":"response.output_text.delta","delta":"hello","model":"gpt-other","error":{"code":"permission_denied","type":"permission_error"},"status":403}),
-    ] {
-        let expected = crate::gateway::streaming::served_model_is_rejected(&payload, "gpt-test");
-        let encoded = payload.to_string();
-        for message in [
-            Message::Text(encoded.clone()),
-            Message::Binary(encoded.as_bytes().to_vec().into()),
-        ] {
-            assert_eq!(
-                message_serves_rejected_model(&message, "gpt-test"),
-                expected
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "manual synthetic WebSocket model-guard throughput measurement"]
-fn measure_websocket_delta_model_guard() {
-    use crate::gateway::websocket::upstream::message_serves_rejected_model;
-    use std::{hint::black_box, time::Instant};
-
-    let text = json!({"type":"response.output_text.delta","output_index":0,"sequence_number":42,"delta":"synthetic \"quoted\"\ntext"}).to_string();
-    let message = reqwest_websocket::Message::Text(text.clone());
-    let started = Instant::now();
-    for _ in 0..100_000 {
-        let payload: Value = serde_json::from_slice(black_box(text.as_bytes())).unwrap();
-        assert!(!black_box(
-            crate::gateway::streaming::served_model_is_rejected(&payload, "gpt-test")
-        ));
-    }
-    let previous = started.elapsed();
-    let started = Instant::now();
-    for _ in 0..100_000 {
-        assert!(!black_box(message_serves_rejected_model(
-            black_box(&message),
-            "gpt-test"
-        )));
-    }
-    eprintln!(
-        "100000 quoted/multiline WebSocket deltas, debug_assertions={}: previous={previous:?}, current={:?}",
-        cfg!(debug_assertions),
-        started.elapsed()
-    );
+fn event_terminal(payload: &Value) -> super::super::EventTerminal {
+    super::super::events::inspect_event(payload).1
 }
 
 #[test]
@@ -93,7 +25,7 @@ fn response_incomplete_is_terminal_but_not_slot_success() {
         }
     }));
 
-    assert_eq!(terminal.outcome, Some(EventTerminalOutcome::Incomplete));
+    assert_eq!(terminal.outcome, Some(TerminalOutcome::Incomplete));
     assert_eq!(terminal.error_category, Some("response_incomplete"));
     assert!(!incomplete_requires_cooldown("response_incomplete"));
 }
@@ -104,7 +36,7 @@ fn completed_websocket_event_does_not_override_an_explicit_failed_status() {
         "type": "response.completed",
         "response": {"id": "resp_failed", "status": "failed"}
     }));
-    assert_eq!(terminal.outcome, Some(EventTerminalOutcome::Failure));
+    assert_eq!(terminal.outcome, Some(TerminalOutcome::Failure));
     assert_eq!(
         terminal.error_category,
         Some(crate::error_codes::UPSTREAM_TERMINAL)
@@ -112,66 +44,100 @@ fn completed_websocket_event_does_not_override_an_explicit_failed_status() {
 }
 
 #[test]
-fn websocket_bootstrap_retries_only_empty_zero_token_incomplete() {
-    let empty = vec![
-        json!({"type": "response.created", "response": {"id": "resp_1"}}),
-        json!({
-            "type": "response.incomplete",
-            "response": {"output": [], "usage": {"output_tokens": 0}}
-        }),
-    ];
-    assert!(initial_payloads_are_empty_incomplete(&empty));
+fn responses_terminal_classification_matches_sse_and_websocket() {
+    use crate::error_codes;
+    use crate::gateway::streaming::parse_sse_event;
+    use crate::gateway::websocket::resolved_terminal_failure;
 
-    let with_reasoning = vec![
-        json!({"type": "response.reasoning_text.delta", "delta": "thinking"}),
-        json!({
-            "type": "response.incomplete",
-            "response": {"output": [], "usage": {"output_tokens": 0}}
-        }),
-    ];
-    assert!(!initial_payloads_are_empty_incomplete(&with_reasoning));
-
-    let with_completed_item = vec![
-        json!({"type": "response.output_item.done", "item": {"type": "message"}}),
-        json!({
-            "type": "response.incomplete",
-            "response": {"output": [], "usage": {"output_tokens": 0}}
-        }),
-    ];
-    assert!(!initial_payloads_are_empty_incomplete(&with_completed_item));
-
-    let non_zero = vec![json!({
-        "type": "response.incomplete",
-        "response": {"output": [], "usage": {"output_tokens": 1}}
-    })];
-    assert!(!initial_payloads_are_empty_incomplete(&non_zero));
+    let usage = json!({"input_tokens": 5, "output_tokens": 2});
+    for (payload, outcome, category) in [
+        (json!({"type":"response.in_progress"}), None, None),
+        (
+            json!({"type":"response.completed","response":{
+                "status":"completed","output":[],"usage":usage
+            }}),
+            Some(TerminalOutcome::Success),
+            None,
+        ),
+        (
+            json!({"type":"response.done","response":{
+                "status":"incomplete","output":[],"usage":usage
+            }}),
+            Some(TerminalOutcome::Incomplete),
+            Some(error_codes::RESPONSE_INCOMPLETE),
+        ),
+        (
+            json!({"type":"response.completed","response":{"status":"incomplete","output":[]}}),
+            Some(TerminalOutcome::Incomplete),
+            Some(error_codes::RESPONSE_INCOMPLETE),
+        ),
+        (
+            json!({"type":"response.completed","status":"incomplete","output":[]}),
+            Some(TerminalOutcome::Failure),
+            Some(error_codes::STREAM_INVALID),
+        ),
+        (
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+            Some(TerminalOutcome::Failure),
+            Some(error_codes::STREAM_INVALID),
+        ),
+        (
+            json!({"type":"response.completed","status":403,"response":{
+                "status":"incomplete","output":[],"usage":usage,
+                "error":{"code":"content_policy_violation","message":"Synthetic rejection"}
+            }}),
+            Some(TerminalOutcome::Failure),
+            Some(error_codes::UPSTREAM_CONTENT_POLICY),
+        ),
+    ] {
+        let websocket = event_terminal(&payload);
+        let sse = parse_sse_event(format!("data: {payload}\n\n").as_bytes());
+        assert_eq!(
+            (sse.outcome, sse.error_category),
+            (outcome, category),
+            "{payload}"
+        );
+        assert_eq!(
+            (websocket.outcome, websocket.error_category),
+            (outcome, category),
+            "{payload}"
+        );
+        assert_eq!(sse.reported_usage(), payload.pointer("/response/usage"));
+        if category == Some(error_codes::UPSTREAM_CONTENT_POLICY) {
+            assert_eq!(sse.error_status, Some(StatusCode::FORBIDDEN));
+            assert_eq!(
+                resolved_terminal_failure(&websocket),
+                (StatusCode::FORBIDDEN, error_codes::UPSTREAM_CONTENT_POLICY)
+            );
+        }
+    }
 }
 
 #[test]
 fn websocket_setup_events_do_not_commit_route_ownership() {
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.created","response":{"id":"resp_1"}}"#
     ));
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.in_progress","response":{"id":"resp_1"}}"#
     ));
-    assert!(semantic_output_payload(
+    assert!(visible_output_payload(
         br#"{"type":"response.output_text.delta","delta":"hello"}"#
     ));
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.compaction.delta","opaque":true}"#
     ));
-    assert!(!semantic_output_payload(
+    assert!(!visible_output_payload(
         br#"{"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"opaque"}}"#
     ));
 }
 
 #[test]
 fn websocket_unknown_or_malformed_frames_are_conservative() {
-    assert!(semantic_output_payload(
+    assert!(visible_output_payload(
         br#"{"type":"response.future_output_event"}"#
     ));
-    assert!(semantic_output_payload(b"not-json"));
+    assert!(visible_output_payload(b"not-json"));
 }
 
 #[test]
@@ -185,7 +151,7 @@ fn http_fallback_preserves_opaque_compaction_data() {
         .flatten()
         .expect("opaque compaction must produce a WebSocket message");
 
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
     match message.message {
         axum::extract::ws::Message::Text(text) => {
             assert_eq!(text.to_string(), "encrypted-compaction-fragment");
@@ -207,7 +173,7 @@ fn http_fallback_moves_non_utf8_compaction_data_into_a_binary_frame() {
         .ok()
         .flatten()
         .expect("opaque compaction must produce a WebSocket message");
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
     let axum::extract::ws::Message::Binary(bytes) = message.message else {
         panic!("non-UTF-8 compaction must remain binary");
     };
@@ -227,7 +193,7 @@ data: {"type":"response.compaction.delta","delta":"opaque","stream_id":"other"}
         .ok()
         .flatten()
         .expect("named compaction JSON must be forwarded");
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
     let text = match message.message {
         axum::extract::ws::Message::Text(text) => Some(text),
         _ => None,
@@ -252,6 +218,8 @@ fn http_fallback_classification_matches_the_forwarded_frame() {
         json!({"type":"response.output_text.delta","delta":"hello"}),
         json!({"type":"response.function_call_arguments.delta","delta":"{"}),
         json!({"type":"response.compaction.delta","delta":"opaque"}),
+        json!({"type":"error","message":"Synthetic refusal"}),
+        json!({"event_type":"step.delta","delta":{"type":"text","text":"synthetic"}}),
     ] {
         let wire = format!("data: {payload}\n\n");
         for stream_id in [None, Some("main")] {
@@ -264,8 +232,8 @@ fn http_fallback_classification_matches_the_forwarded_frame() {
                 unreachable!()
             };
             assert_eq!(
-                message.semantic_output,
-                semantic_output_payload(text.as_bytes())
+                message.visible_output,
+                visible_output_payload(text.as_bytes())
             );
         }
     }
@@ -283,7 +251,7 @@ fn http_fallback_does_not_commit_response_setup_events() {
         .flatten()
         .expect("setup event must still be forwarded");
 
-    assert!(!message.semantic_output);
+    assert!(!message.visible_output);
 }
 
 #[test]
@@ -312,26 +280,57 @@ data: {"type":"response.failed","response":{"error":{"code":"server_error","mess
 }
 
 #[test]
-fn absolute_usage_reset_becomes_retry_delay() {
+fn absolute_usage_reset_retains_its_millisecond_deadline() {
+    let observed = crate::unix_time_ms();
+    let reset = observed + 120_123;
     let value = json!({
         "type": "error",
-        "body": {"error": {"type": "usage_limit_reached", "resets_at": 1_700_000_120}}
+        "body": {"error": {"type": "usage_limit_reached", "resets_at": reset}}
     });
-    assert_eq!(
-        websocket_reset_delay_seconds(&value, 1_700_000_000),
-        Some(120)
-    );
+    let terminal = event_terminal(&value);
+    assert!(terminal.headers.get(RETRY_AFTER).is_none());
+    let clock = terminal.body_hint.retry_clock_for_account(true).unwrap();
+    assert_eq!(clock.not_before_ms, reset);
+    assert!((observed..=crate::unix_time_ms()).contains(&clock.observed_at_ms.unwrap()));
 }
 
 #[test]
 fn terminal_errors_never_keep_a_success_status() {
+    for (status, expected) in [
+        (200, StatusCode::BAD_GATEWAY),
+        (429, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let terminal = event_terminal(&json!({"type": "error", "status": status}));
+        assert_eq!(terminal.status, StatusCode::from_u16(status).ok());
+        assert_eq!(terminal.attempt_failure(false).status, expected);
+    }
+}
+
+#[test]
+fn invalid_prompt_keeps_its_code_after_visible_websocket_output() {
+    let value = json!({"type":"response.failed","response":{"status":"failed","error":{
+        "type":"invalid_request_error", "code":"invalid_prompt",
+        "message":"Provider: Invalid prompt: private"
+    }}});
+    let terminal = event_terminal(&value);
+    let attempt = terminal.attempt_failure(true);
+    assert_eq!(attempt.status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        terminal_failure_status(Some(StatusCode::OK)),
-        StatusCode::BAD_GATEWAY
+        attempt.execution,
+        crate::scheduler::rotation::ExecutionObservation::committed()
+    );
+    let failure =
+        GatewayFailure::classified(attempt.status, attempt.category, ErrorOrigin::Account)
+            .with_upstream_error(terminal.upstream_error);
+    let event = super::super::failure::gateway_error_event(&failure, None, None);
+    assert_eq!(event["error"]["code"], "invalid_prompt");
+    assert_eq!(
+        event["error"]["message"],
+        "Account: Invalid prompt (invalid_prompt)"
     );
     assert_eq!(
-        terminal_failure_status(Some(StatusCode::TOO_MANY_REQUESTS)),
-        StatusCode::TOO_MANY_REQUESTS
+        event["error"]["zenith_relay"]["category"],
+        "upstream_invalid_request"
     );
 }
 
@@ -366,15 +365,17 @@ fn websocket_terminal_and_handshake_keep_original_failure_details() {
 
 #[test]
 fn upstream_status_accepts_string_status_codes() {
-    let value = serde_json::json!({"type": "error", "status": "429"});
+    let value = json!({"type": "error", "status": "429", "body": {"status": 503}});
+    let terminal = event_terminal(&value);
+    assert_eq!(terminal.status, Some(StatusCode::TOO_MANY_REQUESTS));
     assert_eq!(
-        crate::gateway::errors::upstream_status_from_value(&value),
-        Some(StatusCode::TOO_MANY_REQUESTS)
+        terminal.error_category,
+        Some(crate::error_codes::UPSTREAM_RATE_LIMITED)
     );
 }
 
 #[test]
-fn websocket_retry_headers_preserve_nested_reset_and_quota_hints() {
+fn websocket_retry_metadata_keeps_body_clocks_separate_from_actual_headers() {
     let value = json!({
         "body": {
             "error": {"resets_in_seconds": 45},
@@ -383,18 +384,76 @@ fn websocket_retry_headers_preserve_nested_reset_and_quota_hints() {
     });
     let headers = websocket_retry_headers(&value);
 
-    assert_eq!(
-        headers
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok()),
-        Some("45")
-    );
+    assert!(headers.get(RETRY_AFTER).is_none());
+    let terminal = event_terminal(&value);
+    let clock = terminal.body_hint.retry_clock_for_account(true).unwrap();
+    assert_eq!(clock.not_before_ms - clock.observed_at_ms.unwrap(), 45_000);
     assert_eq!(
         headers
             .get("x-codex-primary-used-percent")
             .and_then(|value| value.to_str().ok()),
         Some("99")
     );
+    let value = json!({"response":{
+        "error":{"resets_in_seconds":45},
+        "headers":{"retry_after":"120"}
+    }});
+    let terminal = event_terminal(&value);
+    assert_eq!(terminal.headers[RETRY_AFTER], "120");
+    let clock = terminal.body_hint.retry_clock_for_account(true).unwrap();
+    assert_eq!(clock.not_before_ms - clock.observed_at_ms.unwrap(), 120_000);
+}
+
+#[test]
+fn websocket_retry_metadata_reads_nested_retry_after_only() {
+    for payload in [
+        json!({
+            "type": "error", "status": 429,
+            "error": {"headers": {"Retry-After": "120", "x-codex-primary-used-percent": "100"}}
+        }),
+        json!({
+            "type": "error", "status": 429,
+            "body": {"error": {"headers": {"retry_after": 120}}}
+        }),
+        json!({
+            "type": "response.failed",
+            "response": {"error": {"code": "server_is_overloaded", "headers": {"rEtRy-AfTeR": "120"}}}
+        }),
+    ] {
+        let terminal = event_terminal(&payload);
+        assert_eq!(terminal.outcome, Some(TerminalOutcome::Failure));
+        assert_eq!(terminal.headers[RETRY_AFTER], "120");
+        assert_eq!(terminal.headers.len(), 1);
+        let clock = terminal.body_hint.retry_clock_for_account(true).unwrap();
+        assert_eq!(clock.not_before_ms - clock.observed_at_ms.unwrap(), 120_000);
+    }
+}
+
+#[test]
+fn websocket_retry_metadata_preserves_outer_retry_after_precedence() {
+    let mut payload = json!({
+        "type": "error", "status": 429,
+        "headers": {"Retry-After": "20"},
+        "body": {"headers": {"retry_after": "30"}},
+        "response": {
+            "headers": {"retry-after": "40"},
+            "error": {"headers": {"Retry-After": "120"}}
+        }
+    });
+    for (path, seconds) in [
+        ("/headers", "20"),
+        ("/body/headers", "30"),
+        ("/response/headers", "40"),
+    ] {
+        let headers = websocket_retry_headers(&payload);
+        assert_eq!(headers[RETRY_AFTER], seconds, "{path}");
+        *payload.pointer_mut(path).unwrap() = Value::Null;
+    }
+
+    payload["headers"] = json!({"Retry-After": null});
+    let terminal = event_terminal(&payload);
+    assert!(!terminal.headers.contains_key(RETRY_AFTER));
+    assert!(terminal.body_hint.retry_clock_for_account(true).is_none());
 }
 
 #[test]
@@ -456,6 +515,31 @@ fn websocket_missing_local_history_uses_the_client_full_request_recovery_code() 
 }
 
 #[test]
+fn fallback_retains_local_category_parameter_and_retry_deadline() {
+    let mut headers = HeaderMap::new();
+    headers.insert(RETRY_AFTER, "30".parse().unwrap());
+    let failure = GatewayFailure::local_http_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        crate::error_codes::UPSTREAM_QUOTA_EXHAUSTED,
+        ErrorOrigin::Account,
+        Some(br#"{"error":{"message":"Account: Usage limit reached","param":"model"}}"#),
+        &headers,
+    );
+    let event = super::super::failure::gateway_error_event(&failure, Some("relay-1"), None);
+    assert_eq!(event["error"]["code"], "insufficient_quota");
+    assert_eq!(event["error"]["param"], "model");
+    assert_eq!(event["error"]["message"], "Account: Usage limit reached");
+    assert_eq!(
+        event["error"]["zenith_relay"]["category"],
+        "upstream_quota_exhausted"
+    );
+    assert!(
+        event["retry_at_ms"].as_u64().unwrap()
+            > crate::unix_time_ms_at(std::time::SystemTime::now())
+    );
+}
+
+#[test]
 fn http_fallback_preserves_provider_and_account_error_origins() {
     let provider = Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
@@ -503,4 +587,48 @@ fn relayed_subscription_reset_does_not_become_a_websocket_retry_deadline() {
         ErrorOrigin::Account,
     );
     assert!(account.retry_at_ms.is_some());
+}
+#[test]
+fn websocket_terminal_request_refusals_keep_status_and_category() {
+    use crate::error_codes;
+    use crate::gateway::websocket::resolved_terminal_failure;
+
+    for (code, status, category) in [
+        (
+            "context_length_exceeded",
+            StatusCode::BAD_REQUEST,
+            error_codes::UPSTREAM_CONTEXT_TOO_LARGE,
+        ),
+        (
+            "context_length_exceeded",
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::UPSTREAM_UNAVAILABLE,
+        ),
+        (
+            "invalid_access_program",
+            StatusCode::BAD_REQUEST,
+            error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID,
+        ),
+        (
+            "access_program_not_enabled",
+            StatusCode::FORBIDDEN,
+            error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED,
+        ),
+    ] {
+        let payload = json!({"type":"error","status":status.as_u16(),"error":{"code":code}});
+        let terminal = event_terminal(&payload);
+        assert_eq!(terminal.outcome, Some(TerminalOutcome::Failure));
+        assert_eq!(resolved_terminal_failure(&terminal), (status, category));
+        let mut without_status = payload;
+        without_status.as_object_mut().unwrap().remove("status");
+        let terminal = event_terminal(&without_status);
+        assert_eq!(
+            terminal.error_category,
+            Some(if code == "context_length_exceeded" {
+                error_codes::UPSTREAM_CONTEXT_TOO_LARGE
+            } else {
+                category
+            })
+        );
+    }
 }

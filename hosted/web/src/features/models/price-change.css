@@ -1,0 +1,47 @@
+.price-change {
+  --change-muted: var(--secondary);
+  max-inline-size: 420px;
+  margin-block-start: var(--space-2);
+  font-size: 13px; font-weight: 400; line-height: 1.45; font-variant-numeric: tabular-nums;
+}
+.price-change-columns {
+  display: grid; grid-template-columns: minmax(0, 1fr) fit-content(36%);
+  column-gap: var(--space-2); row-gap: var(--space-1);
+  text-align: end; overflow-wrap: anywhere; align-items: baseline;
+}
+.price-change-columns[data-compare="true"] {
+  grid-template-columns: minmax(0, 1fr) fit-content(31%) fit-content(31%);
+}
+.price-change-heading, .price-change-range { color: var(--change-muted); font-size: 12px; }
+.price-change-heading, .price-change-band, .price-change-rate { display: contents; }
+.price-change-heading > span:first-child, .price-change-rate > span:first-child, .price-change-range { text-align: start; }
+.price-change-rate > span + span { color: var(--change-muted); }
+.price-change-rate strong { font-weight: 550; }
+.price-change-range { grid-column: 1 / -1; margin-block-start: var(--space-1); }
+.relay-app .price-change time {
+  display: flex; align-items: center; gap: var(--space-1); color: var(--change-muted);
+  margin-block-start: var(--space-2); font-size: 12px; text-align: start;
+}
+.price-change time svg { flex: none; inline-size: 14px; block-size: 14px; }
+.relay-app .price-breakdown-panel[data-detail]:has(.price-change) {
+  inline-size: min(342px, calc(100vw - 24px)); max-inline-size: calc(100vw - 24px);
+}
+.price-breakdown-panel .price-change { --change-muted: var(--tooltip-muted); margin: 0; }
+.price-breakdown-panel .price-change-columns[data-compare="true"] {
+  grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, 23%));
+  column-gap: clamp(var(--space-2), 10vw - 24px, var(--space-3)); row-gap: 6px;
+}
+.price-breakdown-panel .price-change-range {
+  grid-row: 1; margin: 0; color: inherit; font-size: 13px; font-weight: 550;
+}
+.price-breakdown-panel .price-change-rate[data-unchanged] strong { color: var(--change-muted); font-weight: inherit; }
+.price-breakdown-panel .price-change-rate[data-component="output"] + [data-component^="cache"]::before {
+  content: ""; grid-column: 1 / -1; border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+.price-breakdown-panel .price-change time {
+  border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  padding-block-start: var(--space-2);
+}
+.price-breakdown-panel .price-change time svg {
+  color: color-mix(in srgb, var(--warning) 70%, var(--tooltip-foreground));
+}

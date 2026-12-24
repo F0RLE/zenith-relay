@@ -1,3 +1,4 @@
+use super::super::connector::reset_credits::snapshot::summary_available_count;
 use crate::DefaultServiceTier;
 use crate::error_codes;
 use crate::quota::{
@@ -22,7 +23,7 @@ struct UsagePayload {
     #[serde(default)]
     additional_rate_limits: Option<Vec<AdditionalRateLimitStatus>>,
     #[serde(default)]
-    rate_limit_reset_credits: Option<ResetCreditsSummary>,
+    rate_limit_reset_credits: serde_json::Value,
     /// Provider ledgers are intentionally parsed from their explicit fields
     /// below. Malformed optional credit data must not fail a quota refresh.
     #[serde(default)]
@@ -37,13 +38,13 @@ struct RateLimitStatus {
     allowed: Option<bool>,
     #[serde(default)]
     limit_reached: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_window")]
     primary_window: Option<RateLimitWindow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_window")]
     secondary_window: Option<RateLimitWindow>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct RateLimitWindow {
     #[serde(default)]
     used_percent: Option<f64>,
@@ -55,11 +56,22 @@ struct RateLimitWindow {
     reset_at: Option<i64>,
 }
 
+fn deserialize_window<'de, D>(deserializer: D) -> Result<Option<RateLimitWindow>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    // A malformed observation belongs to this window, not its valid neighbors.
+    // Keep it present so a successful partial refresh replaces stale capacity
+    // with unknown rather than retaining it or inventing an empty/full window.
+    Ok(value.map(|value| serde_json::from_value(value).unwrap_or_default()))
+}
+
 #[derive(Deserialize)]
 struct SupplementalRateLimitStatus {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_window")]
     primary_window: Option<RateLimitWindow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_window")]
     secondary_window: Option<RateLimitWindow>,
 }
 
@@ -71,28 +83,6 @@ struct AdditionalRateLimitStatus {
     metered_feature: Option<String>,
     #[serde(default)]
     rate_limit: Option<SupplementalRateLimitStatus>,
-}
-
-#[derive(Deserialize)]
-struct ResetCreditsSummary {
-    #[serde(default, alias = "availableCount")]
-    available_count: Option<ResetCreditCount>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ResetCreditCount {
-    Integer(i64),
-    Text(String),
-}
-
-impl ResetCreditCount {
-    fn into_u32(self) -> Option<u32> {
-        match self {
-            Self::Integer(credit_count) => u32::try_from(credit_count).ok(),
-            Self::Text(credit_count_text) => credit_count_text.trim().parse().ok(),
-        }
-    }
 }
 
 pub fn parse_codex_usage(
@@ -118,18 +108,32 @@ pub fn parse_codex_usage(
                 _ => true,
             });
     let (primary, secondary, allowed, limit_reached) = match usage_payload.rate_limit {
-        Some(rate_limit) => (
-            rate_limit
-                .primary_window
-                .map(|window| map_window(window, QuotaWindowKind::Primary, observed_at_ms))
-                .transpose()?,
-            rate_limit
-                .secondary_window
-                .map(|window| map_window(window, QuotaWindowKind::Secondary, observed_at_ms))
-                .transpose()?,
-            rate_limit.allowed,
-            rate_limit.limit_reached,
-        ),
+        Some(rate_limit) => {
+            let primary = rate_limit.primary_window.map(|window| {
+                map_observed_window(window, QuotaWindowKind::Primary, observed_at_ms)
+            });
+            let secondary = rate_limit.secondary_window.map(|window| {
+                map_observed_window(window, QuotaWindowKind::Secondary, observed_at_ms)
+            });
+            let windows = [primary.as_ref(), secondary.as_ref()];
+            if windows.iter().any(Option::is_some)
+                && !windows
+                    .iter()
+                    .flatten()
+                    .any(|window| window.available_percent.is_some())
+            {
+                return Err(QuotaRefreshFailure::new(
+                    error_codes::QUOTA_INVALID_PERCENTAGE,
+                    false,
+                ));
+            }
+            (
+                primary,
+                secondary,
+                rate_limit.allowed,
+                rate_limit.limit_reached,
+            )
+        }
         None => (None, None, None, None),
     };
     let limit_reached = explicit_limit_reached.then_some(true).or(limit_reached);
@@ -150,10 +154,9 @@ pub fn parse_codex_usage(
             supplemental,
             limit_reached: limit_reached == Some(true),
             subscription,
-            reset_credits_available: usage_payload
-                .rate_limit_reset_credits
-                .and_then(|credits| credits.available_count)
-                .and_then(ResetCreditCount::into_u32),
+            reset_credits_available: summary_available_count(
+                &usage_payload.rate_limit_reset_credits,
+            ),
             available_credits_micro_units: provider_credits.micro_units,
             provider_credits_available: provider_credits.available,
             provider_credits_unlimited: provider_credits.unlimited,
@@ -353,15 +356,24 @@ fn append_supplemental_windows(
 fn supplemental_service_tier(label: &str) -> Option<DefaultServiceTier> {
     label
         .split(|character: char| !character.is_ascii_alphanumeric())
-        .find_map(|word| {
-            if word.eq_ignore_ascii_case("ultrafast") {
-                Some(DefaultServiceTier::Ultrafast)
-            } else if word.eq_ignore_ascii_case("priority") || word.eq_ignore_ascii_case("fast") {
-                Some(DefaultServiceTier::Fast)
-            } else {
-                None
-            }
-        })
+        .filter_map(DefaultServiceTier::parse_known_value)
+        .find(|tier| *tier != DefaultServiceTier::Standard)
+}
+
+fn map_observed_window(
+    window: RateLimitWindow,
+    kind: QuotaWindowKind,
+    observed_at_ms: u64,
+) -> QuotaWindowInput {
+    map_window(window, kind, observed_at_ms).unwrap_or(QuotaWindowInput {
+        kind,
+        available_percent: None,
+        explicitly_full: None,
+        reset: None,
+        window_minutes: None,
+        provider_cycle_id: None,
+        observed_at_ms,
+    })
 }
 
 fn map_window(

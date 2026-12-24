@@ -41,8 +41,13 @@ const OFFICIAL_CODEX_MODEL: &str = "gpt-5.6-terra";
 // Socket load scenarios share CI resources; their internal requests stay parallel.
 static LOCAL_SOCKET_LOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[path = "support/memory_affinity_store.rs"]
+mod memory_affinity_store;
 #[path = "support/usage_observations.rs"]
 mod usage_observations;
+#[path = "support/websocket_frames.rs"]
+mod websocket_frames;
+use websocket_frames::receive_websocket_data_with_timeout;
 
 fn reference_metadata_options() -> GatewayRuntimeOptions {
     use zenith_relay_core::model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogHandle};
@@ -68,50 +73,60 @@ fn reference_metadata_options() -> GatewayRuntimeOptions {
     }
 }
 
-#[path = "support/client_compatibility.rs"]
+#[path = "accounts/account_ownership.rs"]
+mod account_ownership;
+#[path = "accounts/client_compatibility.rs"]
 mod client_compatibility;
-#[path = "support/compaction.rs"]
+#[path = "accounts/compaction.rs"]
 mod compaction;
-#[path = "support/long_requests.rs"]
+#[path = "accounts/long_requests.rs"]
 mod long_requests;
-#[path = "support/memory_policy.rs"]
+#[path = "accounts/memory_policy.rs"]
 mod memory_policy;
-#[path = "support/request_timezone.rs"]
+#[path = "accounts/provider_backoff.rs"]
+mod provider_backoff;
+#[path = "accounts/request_timezone.rs"]
 mod request_timezone;
 #[path = "support/rotation_policy.rs"]
 mod rotation_policy;
+#[path = "accounts/runtime_policy.rs"]
+mod runtime_policy;
 
-#[path = "support/auth_refresh.rs"]
+#[path = "accounts/auth_refresh.rs"]
 mod auth_refresh;
-#[path = "support/catalog_projection.rs"]
+#[path = "accounts/catalog_projection.rs"]
 mod catalog_projection;
-#[path = "support/content_repair.rs"]
+#[path = "accounts/content_repair.rs"]
 mod content_repair;
-#[path = "support/continuation_replay.rs"]
+#[path = "accounts/continuation_replay.rs"]
 mod continuation_replay;
-#[path = "support/http_continuation.rs"]
+#[path = "accounts/http_continuation.rs"]
 mod http_continuation;
-#[path = "support/http_rejection.rs"]
+#[path = "accounts/http_rejection.rs"]
 mod http_rejection;
-#[path = "support/lite_and_wake.rs"]
+#[path = "accounts/lite_and_wake.rs"]
 mod lite_and_wake;
-#[path = "support/mixed_rotation.rs"]
+#[path = "accounts/mixed_rotation.rs"]
 mod mixed_rotation;
-#[path = "support/model_identity.rs"]
+#[path = "accounts/model_identity.rs"]
 mod model_identity;
-#[path = "support/native_images.rs"]
+#[path = "accounts/native_images.rs"]
 mod native_images;
-#[path = "support/route_capacity.rs"]
+#[path = "accounts/route_capacity.rs"]
 mod route_capacity;
-#[path = "support/route_fallback.rs"]
+#[path = "accounts/route_fallback.rs"]
 mod route_fallback;
-#[path = "support/transport_matrix.rs"]
+#[path = "accounts/transport_matrix.rs"]
 mod transport_matrix;
-#[path = "support/websocket_fallback.rs"]
+#[path = "accounts/websocket_continuation_guards.rs"]
+mod websocket_continuation_guards;
+#[path = "accounts/websocket_fallback.rs"]
 mod websocket_fallback;
-#[path = "support/websocket_retry.rs"]
+#[path = "accounts/websocket_queue.rs"]
+mod websocket_queue;
+#[path = "accounts/websocket_retry.rs"]
 mod websocket_retry;
-#[path = "support/websocket_session.rs"]
+#[path = "accounts/websocket_session.rs"]
 mod websocket_session;
 
 #[derive(Clone, Debug)]
@@ -182,6 +197,10 @@ enum WebSocketBehavior {
     Success,
     GatedSuccess(Arc<Barrier>),
     StopReadingAfterSuccess(Arc<Notify>),
+    Completed {
+        first_id: &'static str,
+        output: Value,
+    },
     Events(Arc<Vec<Value>>),
     Frames(Arc<Vec<AxumWsMessage>>),
     Sequence(Arc<Mutex<VecDeque<Vec<Value>>>>),
@@ -287,27 +306,19 @@ fn account(
         source_id: "openai-codex".to_string(),
         chatgpt_account_id: chatgpt_account_id.to_string(),
         chatgpt_user_id: None,
+        device_identity: zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(id),
         responses_url: format!("{}/v1/responses", server.base_url),
         basis_points_headers: None,
         models: vec![MODEL.to_string()],
-        enabled: true,
-        draining: false,
-        priority: 0,
-        weight: 1,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
+        policy: Default::default(),
         health: CandidateHealth::Healthy,
         quota: u64::try_from(quota_remaining_basis_points)
             .ok()
             .filter(|remaining| *remaining > 0)
             .map_or(CandidateQuota::Unknown, CandidateQuota::Available),
-        quota_updated_at_ms: None,
         quota_snapshot: Default::default(),
         subscription_plan_type: None,
-        subscription_expires_at_ms: None,
         last_used_at_ms: None,
-        cooldowns: Default::default(),
-        consecutive_failures: 0,
         proxy: None,
         proxy_timezone: None,
     }
@@ -326,13 +337,11 @@ fn source(id: &str, server: &TestServer, key: &str, priority: i32) -> RuntimeSou
         },
         protocol_config: Default::default(),
         protocol_bindings: Vec::new(),
-        enabled: true,
-        draining: false,
-        priority,
-        weight: 1,
+        policy: zenith_relay_core::RuntimeCandidatePolicy {
+            priority,
+            ..Default::default()
+        },
         recovery_delay_seconds: 0,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
         last_used_at_ms: None,
     }
 }
@@ -381,17 +390,17 @@ async fn register_ready(authority: &TokenAuthority, account_id: &str, access_tok
         .unwrap();
 }
 
-async fn spawn_mixed_gateway(
+async fn spawn_mixed_gateway<R: TokenRefreshAdapter + 'static>(
     sources: Vec<RuntimeSource>,
     accounts: Vec<RuntimeChatGptAccount>,
     keys: Vec<RuntimeMixedLocalKey>,
     authority: Arc<TokenAuthority>,
-    refresh: Arc<RefreshAdapter>,
+    refresh: Arc<R>,
     persistence: Arc<PersistenceAdapter>,
 ) -> (
     TestServer,
     Arc<Mutex<Vec<UsageEvent>>>,
-    Arc<RefreshAdapter>,
+    Arc<R>,
     Arc<PersistenceAdapter>,
 ) {
     spawn_mixed_gateway_with_options(
@@ -406,18 +415,18 @@ async fn spawn_mixed_gateway(
     .await
 }
 
-async fn spawn_mixed_gateway_with_options(
+async fn spawn_mixed_gateway_with_options<R: TokenRefreshAdapter + 'static>(
     sources: Vec<RuntimeSource>,
     accounts: Vec<RuntimeChatGptAccount>,
     keys: Vec<RuntimeMixedLocalKey>,
     authority: Arc<TokenAuthority>,
-    refresh: Arc<RefreshAdapter>,
+    refresh: Arc<R>,
     persistence: Arc<PersistenceAdapter>,
     options: GatewayRuntimeOptions,
 ) -> (
     TestServer,
     Arc<Mutex<Vec<UsageEvent>>>,
-    Arc<RefreshAdapter>,
+    Arc<R>,
     Arc<PersistenceAdapter>,
 ) {
     spawn_mixed_gateway_with_agent_identities_and_options(
@@ -461,19 +470,19 @@ async fn spawn_mixed_gateway_with_agent_identities(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_mixed_gateway_with_agent_identities_and_options(
+async fn spawn_mixed_gateway_with_agent_identities_and_options<R: TokenRefreshAdapter + 'static>(
     sources: Vec<RuntimeSource>,
     accounts: Vec<RuntimeChatGptAccount>,
     keys: Vec<RuntimeMixedLocalKey>,
     authority: Arc<TokenAuthority>,
-    refresh: Arc<RefreshAdapter>,
+    refresh: Arc<R>,
     persistence: Arc<PersistenceAdapter>,
     options: GatewayRuntimeOptions,
     agent_identities: HashMap<String, AgentIdentityCredential>,
 ) -> (
     TestServer,
     Arc<Mutex<Vec<UsageEvent>>>,
-    Arc<RefreshAdapter>,
+    Arc<R>,
     Arc<PersistenceAdapter>,
 ) {
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -568,13 +577,11 @@ async fn spawn_websocket_upstream() -> (TestServer, WebSocketUpstreamState) {
 }
 
 async fn spawn_replayable_websocket_upstream() -> (TestServer, WebSocketUpstreamState) {
-    spawn_websocket_upstream_with_behavior(WebSocketBehavior::Events(Arc::new(vec![
-        json!({"type":"response.completed","response":{
-            "id":"replayable-ws-response",
-            "status":"completed",
-            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]}]
-        }}),
-    ]))).await
+    spawn_websocket_upstream_with_behavior(WebSocketBehavior::Completed {
+        first_id: "replayable-ws-response",
+        output: json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]}]),
+    })
+    .await
 }
 
 async fn spawn_websocket_upstream_with_behavior(
@@ -624,6 +631,10 @@ async fn spawn_connection_affinity_upstream() -> (TestServer, ConnectionAffinity
     let app = Router::new()
         .route("/v1/responses", post(connection_affinity_upstream))
         .with_state(state.clone());
+    (spawn_with_peer(app).await, state)
+}
+
+async fn spawn_with_peer(app: Router) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -634,14 +645,11 @@ async fn spawn_connection_affinity_upstream() -> (TestServer, ConnectionAffinity
         .await
         .unwrap();
     });
-    (
-        TestServer {
-            base_url: format!("http://{address}"),
-            task,
-            runtime: None,
-        },
-        state,
-    )
+    TestServer {
+        base_url: format!("http://{address}"),
+        task,
+        runtime: None,
+    }
 }
 
 async fn spawn(app: Router) -> TestServer {
@@ -663,7 +671,7 @@ async fn upstream(
     uri: Uri,
     body: Bytes,
 ) -> Response<Body> {
-    let body_value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let body_value = zenith_relay_core::bounded_json::from_slice(&body).unwrap_or(Value::Null);
     state.requests.lock().unwrap().push(ObservedRequest {
         path: uri.path().to_string(),
         authorization: header(&headers, AUTHORIZATION.as_str()),
@@ -770,7 +778,7 @@ async fn held_stream_upstream(
         session_id: header(&headers, "x-session-id"),
         turn_state: header(&headers, "x-codex-turn-state"),
         image_turn_id: header(&headers, "x-codex-image-turn-id"),
-        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        body: zenith_relay_core::bounded_json::from_slice(&body).unwrap_or(Value::Null),
     });
     held_stream_response(state.release)
 }
@@ -792,7 +800,7 @@ async fn held_then_json_upstream(
             session_id: header(&headers, "x-session-id"),
             turn_state: header(&headers, "x-codex-turn-state"),
             image_turn_id: header(&headers, "x-codex-image-turn-id"),
-            body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+            body: zenith_relay_core::bounded_json::from_slice(&body).unwrap_or(Value::Null),
         });
         requests.len()
     };
@@ -905,8 +913,10 @@ async fn upstream_websocket(
     websocket.on_upgrade(move |mut socket| async move {
         while let Some(Ok(message)) = socket.recv().await {
             let request = match message {
-                AxumWsMessage::Text(text) => serde_json::from_slice(text.as_bytes()),
-                AxumWsMessage::Binary(bytes) => serde_json::from_slice(&bytes),
+                AxumWsMessage::Text(text) => {
+                    zenith_relay_core::bounded_json::from_slice(text.as_bytes())
+                }
+                AxumWsMessage::Binary(bytes) => zenith_relay_core::bounded_json::from_slice(&bytes),
                 AxumWsMessage::Close(_) => break,
                 AxumWsMessage::Ping(payload) => {
                     if socket.send(AxumWsMessage::Pong(payload)).await.is_err() {
@@ -919,7 +929,12 @@ async fn upstream_websocket(
             let Ok(request) = request else {
                 break;
             };
-            state.requests.lock().unwrap().push(request);
+            let index = {
+                let mut requests = state.requests.lock().unwrap();
+                let index = requests.len();
+                requests.push(request);
+                index
+            };
             if let WebSocketBehavior::GatedSuccess(barrier) = &state.behavior {
                 barrier.wait().await;
             }
@@ -938,7 +953,7 @@ async fn upstream_websocket(
                     json!({
                         "type": "response.completed",
                         "response": {
-                            "id": "ws-response",
+                            "id": fixture_response_id("ws-response", index),
                             "status": "completed",
                             "output": [],
                             "usage": {
@@ -972,6 +987,14 @@ async fn upstream_websocket(
                 WebSocketBehavior::SuccessThenSetupClose(_) => {
                     vec![json!({"type": "response.created", "response": {"id": "setup-only"}})]
                 }
+                WebSocketBehavior::Completed { first_id, output } => vec![json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": fixture_response_id(first_id, index),
+                        "status": "completed",
+                        "output": output
+                    }
+                })],
                 WebSocketBehavior::Events(events) => events.as_ref().clone(),
                 WebSocketBehavior::Frames(frames) => {
                     for frame in frames.iter() {
@@ -1000,7 +1023,7 @@ async fn upstream_websocket(
                     vec![json!({
                         "type": "response.completed",
                         "response": {
-                            "id": "ws-held-response",
+                            "id": fixture_response_id("ws-held-response", index),
                             "status": "completed",
                             "output": [],
                             "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
@@ -1040,6 +1063,14 @@ async fn upstream_websocket(
     })
 }
 
+fn fixture_response_id(first_id: &str, index: usize) -> String {
+    if index == 0 {
+        first_id.to_owned()
+    } else {
+        format!("{first_id}-{index}")
+    }
+}
+
 async fn upstream_websocket_models(
     State(state): State<WebSocketUpstreamState>,
     uri: Uri,
@@ -1064,16 +1095,11 @@ async fn receive_websocket_json_with_timeout(
     socket: &mut reqwest_websocket::WebSocket,
     timeout_duration: Duration,
 ) -> Value {
-    loop {
-        let message = tokio::time::timeout(timeout_duration, socket.next())
-            .await
-            .expect("websocket JSON message timed out")
-            .expect("websocket closed before a JSON message")
-            .expect("websocket message failed");
-        if let ClientWsMessage::Text(text) = message {
-            return serde_json::from_str(&text).unwrap();
-        }
-    }
+    let message = receive_websocket_data_with_timeout(socket, timeout_duration).await;
+    let ClientWsMessage::Text(text) = message else {
+        panic!("expected a text WebSocket JSON message, received {message:?}");
+    };
+    serde_json::from_str(&text).unwrap()
 }
 
 async fn receive_websocket_completion(socket: &mut reqwest_websocket::WebSocket) -> Value {

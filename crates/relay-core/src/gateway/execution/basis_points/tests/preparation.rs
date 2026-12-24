@@ -792,7 +792,7 @@ fn turn_restrictions_preserve_catalog_history_and_reject_disallowed_calls() {
 
 #[test]
 fn discovery_checkpoints_borrow_the_exact_prepared_catalog_with_instruction_offsets() {
-    use super::super::{catalog::client_tools, prepare};
+    use super::super::{catalog::client_tools, history::CatalogHistory, prepare};
 
     for instructions in [
         Value::Null,
@@ -807,7 +807,11 @@ fn discovery_checkpoints_borrow_the_exact_prepared_catalog_with_instruction_offs
         }));
         request["tool_choice"] = json!({"type":"function","name":"exec_command"});
         let upstream = prepare_request(&request).unwrap();
-        let expected = prepare::tool_instructions(&client_tools(&request).unwrap(), &request);
+        let expected = prepare::tool_instructions(
+            &client_tools(&request).unwrap(),
+            &request,
+            CatalogHistory::Absent,
+        );
         assert_eq!(
             prepare::prepared_tool_instructions(&request, &upstream),
             Some(expected.as_str())
@@ -819,15 +823,34 @@ fn discovery_checkpoints_borrow_the_exact_prepared_catalog_with_instruction_offs
 }
 
 #[test]
-fn malformed_structured_text_format_is_rejected_instead_of_dropped() {
+fn output_format_errors_agree_at_admission_and_preparation() {
     let mut request = request_with_tool();
-    request["text"] = json!({"format": {"type": "json_schema", "name": "answer"}});
-    assert_eq!(
-        prepare_request(&request).unwrap_err().parameter(),
-        Some("text.format.schema")
-    );
-    request["text"] = json!({"format": {"type": "text"}});
-    assert!(prepare_request(&request).is_ok());
+    for (text, expected) in [
+        (json!(false), Some("text")),
+        (
+            json!({"format":{"type":"text","extra":true}}),
+            Some("text.format"),
+        ),
+        (
+            json!({"format":{"type":"json_schema","name":"answer"}}),
+            Some("text.format.schema"),
+        ),
+        (
+            json!({"format":{"type":"json_schema","strict":true}}),
+            Some("text.format.strict"),
+        ),
+        (json!({"format":{"type":"text"}}), None),
+        (json!({"format":{"type":"json_object"}}), None),
+    ] {
+        request["text"] = text;
+        let admission = prepare::output_format_error(&request);
+        let preparation = prepare_request(&request).err();
+        assert_eq!(
+            admission.as_ref().and_then(|error| error.parameter()),
+            expected
+        );
+        assert_eq!(admission, preparation);
+    }
 }
 
 #[test]

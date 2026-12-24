@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configureNinjaEnvironment, prependPath, repoRoot, usesDefaultWindowsReleaseOutput } from "./tauri-env.mjs";
+import { configureNinjaEnvironment, configurePortableLibclang, prependPath, repoRoot, toolOnPath } from "./rust-env.mjs";
+import { usesDefaultWindowsReleaseOutput } from "./tauri-env.mjs";
 
 test("Ninja does not inherit Visual Studio generator arguments", () => {
   const env = {
@@ -15,19 +16,43 @@ test("Ninja does not inherit Visual Studio generator arguments", () => {
   expect(env).toEqual({ CMAKE_GENERATOR: "Ninja", CMAKE_MAKE_PROGRAM: "portable/ninja.exe", KEEP: "unchanged" });
 });
 
+test("portable bindgen setup selects only an installed DLL without replacing the compiler or an override", () => {
+  const root = mkdtempSync(join(tmpdir(), "relay-llvm-"));
+  try {
+    const bin = join(root, "tools", "llvm", "bin");
+    const env = { PATH: "msvc" };
+    configurePortableLibclang(env, root);
+    expect(env.LIBCLANG_PATH).toBeUndefined();
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "libclang.dll"), "");
+    configurePortableLibclang(env, root);
+    expect(env).toEqual({ PATH: "msvc", LIBCLANG_PATH: bin });
+    env.LIBCLANG_PATH = "custom";
+    configurePortableLibclang(env, root);
+    expect(env.LIBCLANG_PATH).toBe("custom");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(process.platform !== "win32")("Rust selection follows Relay's toolchain from outside the repository", () => {
   const expected = spawnSync("rustc", ["--print", "sysroot"], {
     cwd: repoRoot(), encoding: "utf8", shell: true, windowsHide: true,
   });
   expect(expected.status, expected.stderr).toBe(0);
-  const module = new URL("./tauri-env.mjs", import.meta.url).href;
+  const module = new URL("./rust-env.mjs", import.meta.url).href;
   const code = `import {withZenithRustEnv} from ${JSON.stringify(module)};
     import {spawnSync} from 'node:child_process';
-    const r=spawnSync('rustc',['--print','sysroot'],{env:withZenithRustEnv(),encoding:'utf8',shell:true,windowsHide:true});
-    process.stdout.write(r.stdout ?? ''); process.stderr.write(r.stderr ?? ''); process.exit(r.status ?? 1);`;
+    const env=withZenithRustEnv();
+    const r=spawnSync('rustc',['--print','sysroot'],{env,encoding:'utf8',shell:true,windowsHide:true});
+    process.stdout.write(JSON.stringify({sysroot:r.stdout?.trim(),temp:env.TEMP,tmp:env.TMP}));
+    process.stderr.write(r.stderr ?? ''); process.exit(r.status ?? 1);`;
   const actual = spawnSync(process.execPath, ["-e", code], { cwd: tmpdir(), encoding: "utf8", windowsHide: true });
   expect(actual.status, actual.stderr).toBe(0);
-  expect(actual.stdout.trim()).toBe(expected.stdout.trim());
+  const result = JSON.parse(actual.stdout);
+  expect(result.sysroot).toBe(expected.stdout.trim());
+  expect(result.temp).toBe(join(repoRoot(), ".build", "rust", "msbuild-temp"));
+  expect(result.tmp).toBe(result.temp);
 });
 
 test("only default Windows release output can receive the local production marker", () => {
@@ -78,6 +103,24 @@ test("tool paths precede the inherited PATH without duplicates or missing direct
       expect(env.Path.split(delimiter)).toEqual([tool, inherited]);
       expect(env.PATH).toBe(env.Path);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("standalone native tools follow absolute PATH order", () => {
+  const root = mkdtempSync(join(tmpdir(), "relay-native-path-test-"));
+  try {
+    const standalone = join(root, "standalone bin");
+    const bundled = join(root, "bundled bin");
+    mkdirSync(standalone);
+    mkdirSync(bundled);
+    const executable = join(standalone, "ninja.exe");
+    writeFileSync(executable, "");
+    writeFileSync(join(bundled, "ninja.exe"), "");
+    const env = { PATH: ["relative", join(root, "missing"), `"${standalone}"`, bundled].join(delimiter) };
+    expect(toolOnPath(env, "ninja.exe")).toBe(executable);
+    expect(toolOnPath(env, "cmake.exe")).toBe("");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

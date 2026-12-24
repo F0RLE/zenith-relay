@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hosted sign-in fixture</title>
+<script>
+  const workspace = section => chrome.webview.postMessage({
+    kind: "workspace", section, sections: ["overview", "connections"],
+  });
+  chrome.webview.addEventListener("message", event => { window.signInReply = event.data; });
+  window.addEventListener("relay-hosted-navigate", event => {
+    if (event.detail !== "/admin/connections") return;
+    event.preventDefault();
+    history.pushState(null, "", event.detail);
+    workspace("connections");
+  });
+  workspace("overview");
+</script>
+</html>

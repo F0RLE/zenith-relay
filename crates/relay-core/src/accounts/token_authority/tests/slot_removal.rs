@@ -9,6 +9,18 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
     }
 
     impl TokenRefreshAdapter for PausedRefresh {
+        fn refresh_fenced<'a>(
+            &'a self,
+            id: &'a str,
+            token: &'a str,
+            now: u64,
+            _: &'a TokenDispatchRevision,
+            renewal: &'a mut TokenRenewal,
+        ) -> BoxFuture<'a, Result<TokenRefresh, TokenRefreshFailure>> {
+            renewal.start(id, 1).unwrap();
+            self.refresh(id, token, now)
+        }
+
         fn refresh<'a>(
             &'a self,
             _account_id: &'a str,
@@ -45,6 +57,15 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
         .register("account", expired, AccountAuthState::Active)
         .await
         .unwrap();
+    assert_eq!(authority.renewing_generation("account"), None);
+    {
+        let mut cancelled = Box::pin(authority.prepare("account", 10, 0, adapter.as_ref()));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        adapter.entered.notified().await;
+        assert_eq!(authority.renewing_generation("account"), Some(1));
+        assert_eq!(authority.renewing_generation("other"), None);
+    }
+    assert_eq!(authority.renewing_generation("account"), None);
     let refresh_task = {
         let authority = authority.clone();
         let adapter = adapter.clone();
@@ -56,6 +77,7 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
         })
     };
     adapter.entered.notified().await;
+    assert_eq!(authority.renewing_generation("account"), Some(1));
     assert!(authority.remove("account"));
     authority
         .register(
@@ -65,6 +87,7 @@ async fn delayed_refresh_of_a_removed_slot_cannot_persist_or_authorize_the_readd
         )
         .await
         .unwrap();
+    assert_eq!(authority.renewing_generation("account"), None);
     adapter.release.notify_one();
     assert!(matches!(
         refresh_task.await.unwrap(),
@@ -253,8 +276,10 @@ async fn waiting_reads_cannot_return_credentials_from_a_removed_slot() {
     let held = initial_slot.lock().await;
     let mut tokens = Box::pin(authority.tokens("account"));
     let mut auth_state = Box::pin(authority.auth_state("account"));
+    let mut snapshot = Box::pin(authority.authorization_snapshot("account"));
     assert!(matches!(poll!(tokens.as_mut()), Poll::Pending));
     assert!(matches!(poll!(auth_state.as_mut()), Poll::Pending));
+    assert!(matches!(poll!(snapshot.as_mut()), Poll::Pending));
 
     assert!(authority.remove("account"));
     authority
@@ -269,12 +294,8 @@ async fn waiting_reads_cannot_return_credentials_from_a_removed_slot() {
 
     assert!(tokens.await.is_none());
     assert!(auth_state.await.is_none());
-    assert_eq!(
-        authority.tokens("account").await.unwrap().access_token(),
-        "new-access"
-    );
-    assert_eq!(
-        authority.auth_state("account").await,
-        Some(AccountAuthState::DegradedAccessOnly)
-    );
+    assert!(snapshot.await.is_none());
+    let snapshot = authority.authorization_snapshot("account").await.unwrap();
+    assert_eq!(snapshot.tokens.access_token(), "new-access");
+    assert_eq!(snapshot.auth_state, AccountAuthState::DegradedAccessOnly);
 }

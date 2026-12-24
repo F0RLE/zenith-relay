@@ -1,0 +1,50 @@
+.hosted-app .sidebar-feedback-space { flex: 1; min-height: 0; position: relative; }
+.hosted-app .sidebar-feedback-space .workspace-feedback { position: absolute; inset: auto 0 0; }
+.hosted-app .workspace-feedback .global-feedback {
+  min-height: 44px; padding: 0; margin: 0; border-radius: var(--radius-control);
+  font-size: 13px; font-weight: 550; line-height: 1.4;
+}
+.hosted-app .workspace-feedback .global-feedback-copy {
+  align-items: center; gap: var(--space-3); padding: 8px 12px; border-radius: inherit;
+}
+.hosted-app .workspace-feedback .global-feedback-copy > svg { width: 20px; height: 20px; flex: none; margin: 0; }
+.hosted-app .workspace-feedback .global-feedback-error-trigger { grid-column: 1 / -1; }
+.hosted-app .workspace-feedback .global-feedback-error-trigger > svg:last-child { width: 16px; height: 16px; margin-inline-start: auto; }
+.hosted-app .workspace-feedback .global-feedback-error-trigger:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--relay-error) 6%, var(--relay-error-soft));
+}
+.hosted-app .workspace-feedback .global-feedback .relay-icon-button {
+  align-self: center; margin-inline-end: 4px; background: transparent; border: 0; color: inherit;
+}
+.hosted-app:not([data-desktop-workspace]) .relay-sidebar .global-feedback.success {
+  background: color-mix(in srgb, var(--nav-muted) 13%, transparent); color: var(--nav-ink);
+}
+.hosted-app .workspace-dock:not([hidden]) {
+  position: fixed; z-index: 150; inset: auto 16px calc(16px + env(safe-area-inset-bottom));
+  display: grid; grid-template-columns: minmax(0, 1fr); pointer-events: none;
+}
+.hosted-app .workspace-dock > * { pointer-events: auto; }
+.hosted-app .workspace-dock .workspace-feedback { width: min(360px, 100%); justify-self: center; }
+.hosted-app .workspace-dock .global-feedback {
+  min-height: 48px; border-radius: var(--radius-panel); font-size: 14px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+.hosted-app .workspace-dock .relay-icon-button { opacity: 1; }
+.hosted-app:has(.workspace-dock .workspace-feedback) .relay-content { scroll-padding-bottom: 88px; }
+.hosted-app:has(.workspace-dock .workspace-feedback) .relay-page::after { content: ""; display: block; height: 72px; }
+.hosted-app .request-dialog.workspace-feedback-dialog { width: min(506px, calc(100% - 24px)); }
+.hosted-app .workspace-feedback-dialog > .dialog-body { padding: 20px 24px 14px; }
+.hosted-app .workspace-feedback-dialog .relay-problem {
+  padding: 0; border: 0; background: none; gap: 10px 18px; width: 100%; max-width: none;
+}
+.hosted-app .workspace-feedback-dialog .relay-problem-copy strong { display: block; overflow-wrap: anywhere; }
+.hosted-app .workspace-feedback-dialog .relay-problem-details dd { margin: 0; white-space: normal; }
+.hosted-app .workspace-feedback-dialog .dialog-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
+  gap: 8px; padding: 16px 24px; border-top: 1px solid var(--relay-border);
+}
+.hosted-app .workspace-feedback-dialog .dialog-footer .relay-button { min-height: 40px; }
+@media (max-width: 520px) {
+  .hosted-app .workspace-feedback-dialog > :is(.dialog-footer,.dialog-body,.dialog-header) { padding-inline: 16px; }
+  .hosted-app .workspace-feedback-dialog .dialog-footer .relay-button { min-height: 44px; flex: auto; }
+}

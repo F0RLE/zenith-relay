@@ -1,14 +1,17 @@
-use super::super::auth::{invalid_host, unauthorized, valid_local_host};
+use super::super::auth::authenticate_local_client;
+use super::super::catalog::{
+    OPENAI_CATALOG_PROTOCOLS, allowed_catalog_protocols, catalog_protocol, native_catalog,
+};
 use super::super::errors::api_error;
 use super::super::now_ms;
 use crate::catalog::{
-    apply_codex_ultra_from_official_model, normalize_codex_catalog_priorities,
-    normalize_native_codex_catalog_entry, set_codex_service_tiers,
+    MAX_MODEL_CATALOG_BYTES, apply_codex_ultra_from_official_model,
+    normalize_codex_catalog_priorities, normalize_native_codex_catalog_entry,
+    set_codex_service_tiers,
 };
 use crate::error_codes;
-use crate::protocol::ClientWireApi;
 use crate::providers::chatgpt::{configured_codex_client_version, valid_codex_client_version};
-use crate::runtime::{AuthenticatedKey, AuthorizationIdentityPolicy};
+use crate::runtime::AuthenticatedKey;
 use crate::{
     GatewayRuntime, WireApi, codex_model_is_picker_eligible_for, is_valid_model_id,
     routed_codex_catalog_entry,
@@ -16,7 +19,6 @@ use crate::{
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
 use futures_util::{StreamExt, stream};
@@ -25,50 +27,40 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_CODEX_MODELS_BODY_BYTES: usize = crate::transport::MAX_MODEL_CATALOG_BODY_BYTES;
 const CODEX_MODELS_FETCH_CONCURRENCY: usize = 4;
 const CODEX_MODELS_FETCH_BUDGET: Duration = Duration::from_secs(12);
 
 mod project;
 #[cfg(test)]
-use project::apply_model_reasoning_allowed_levels;
-#[cfg(test)]
 pub(in crate::gateway) use project::build_codex_models_response;
-use project::{
-    allowed_codex_model_protocols, allowed_openai_model_protocols,
-    build_codex_models_response_from_manifests, upstream_codex_models,
-};
+#[cfg(test)]
+use project::publish_reasoning_levels;
+use project::{build_codex_models_response_from_manifests, upstream_codex_models};
 
 pub(in crate::gateway) async fn models(
     State(runtime): State<Arc<GatewayRuntime>>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response<Body> {
-    if let Some(protocol) = crate::gateway::catalog::catalog_protocol(&headers) {
-        return crate::gateway::catalog::native_catalog(&runtime, &headers, protocol, None).await;
+    if let Some(protocol) = catalog_protocol(&headers) {
+        return native_catalog(&runtime, &headers, protocol, None).await;
     }
-    if !valid_local_host(&headers) {
-        return invalid_host();
-    }
-    let Some(key) = runtime.authenticate(headers.get(AUTHORIZATION)) else {
-        return unauthorized();
+    let key = match authenticate_local_client(&runtime, &headers, WireApi::Responses) {
+        Ok(key) => key,
+        Err(error) => return error.response(),
     };
     let client_version = uri.query().and_then(|query| {
         url::form_urlencoded::parse(query.as_bytes())
             .find(|(key, _)| key == "client_version")
             .map(|(_, query_value)| query_value.into_owned())
     });
-    let protocols = match client_version.as_deref() {
-        // Codex always executes selected models through /v1/responses.  Do
-        // not publish a model there merely because it is available through a
-        // different native endpoint: doing so creates a picker entry that can
-        // never complete its first request.
-        Some(_) => allowed_codex_model_protocols(&runtime, &key),
-        // The generic OpenAI-compatible list is shared by Responses and Chat
-        // Completions clients.  Anthropic Messages has its own native
-        // discovery contract and must not be presented as an OpenAI model.
-        None => allowed_openai_model_protocols(&runtime, &key),
+    let requested_protocols = if client_version.is_some() {
+        // Codex selects models for Responses, not Chat Completions.
+        &[WireApi::Responses]
+    } else {
+        OPENAI_CATALOG_PROTOCOLS
     };
+    let protocols = allowed_catalog_protocols(&key, requested_protocols);
     runtime.refresh_basis_points_access(&key).await;
     let models = runtime.visible_models(&key, &protocols, now_ms());
     if let Some(client_version) = client_version.as_deref() {
@@ -155,7 +147,6 @@ async fn codex_account_model_manifests(
     for (_, candidate_id, manifest) in completed {
         if let Some(manifest) = manifest {
             runtime.clear_candidate_capability_blocks(&candidate_id);
-            runtime.remember_codex_model_manifest(&candidate_id, manifest.clone(), now_ms);
             live_candidate_ids.insert(candidate_id.clone());
             live_manifests.push((candidate_id, manifest));
         }
@@ -188,26 +179,12 @@ async fn fetch_codex_account_manifest(
             .map(|access| access.manifest());
     }
     for client_version in client_versions {
+        let context = runtime.codex_model_manifest_context(candidate_id)?;
         url.query_pairs_mut()
             .clear()
             .append_pair("client_version", client_version);
-        let request = runtime
-            .request_client(candidate_id)
-            .get(url.clone())
-            .timeout(Duration::from_secs(10));
         let Ok(response) = runtime
-            .send_authorized_request(
-                candidate_id,
-                request,
-                crate::runtime::AuthorizationDispatch {
-                    client_version: Some(client_version.as_str()),
-                    identity_policy: AuthorizationIdentityPolicy::RelayCodex,
-                    turn_scope: None,
-                    budget: None,
-                    lease: None,
-                    usage_event: None,
-                },
-            )
+            .send_codex_model_manifest(candidate_id, url.clone(), client_version)
             .await
         else {
             continue;
@@ -215,15 +192,23 @@ async fn fetch_codex_account_manifest(
         if !response.response.status().is_success() {
             continue;
         }
+        let authorization = response.authorization_incarnation;
         let Ok(manifest_body) =
-            crate::transport::collect_limited(response.response, MAX_CODEX_MODELS_BODY_BYTES).await
+            crate::transport::collect_limited(response.response, MAX_MODEL_CATALOG_BYTES).await
         else {
             continue;
         };
         let Ok(manifest_document) = serde_json::from_slice::<Value>(&manifest_body) else {
             continue;
         };
-        if upstream_codex_models(&manifest_document).is_some() {
+        if upstream_codex_models(&manifest_document).is_some()
+            && runtime.remember_authorized_codex_model_manifest(
+                candidate_id,
+                manifest_document.clone(),
+                authorization,
+                context,
+            )
+        {
             return Some(manifest_document);
         }
     }

@@ -1,4 +1,5 @@
 use crate::error_codes;
+use crate::usage::ContinuationMismatch;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,11 +28,23 @@ struct SchemaDiagnostic {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SnapshotDiagnostic {
+    item_kind: &'static str,
+    reason: &'static str,
+    before: &'static str,
+    after: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AdapterDiagnostic {
+    Continuation(ContinuationMismatch),
+    NativeReplayMiss(crate::usage::NativeReplayMiss),
+    Reasoning(crate::usage::ReasoningRejection),
     Json(JsonParseDiagnostic),
     Shape(ShapeDiagnostic),
     Schema(SchemaDiagnostic),
     ToolIdentity(&'static str),
+    Snapshot(SnapshotDiagnostic),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +56,45 @@ pub struct AdapterError {
 }
 
 impl AdapterError {
+    pub(crate) const fn message_thread_settings_changed() -> Self {
+        Self {
+            code: error_codes::THREAD_FINGERPRINT_MISMATCH,
+            message: "keep anthropic-beta and cache_control unchanged when continuing a thread",
+            parameter: Some("thread"),
+            diagnostic: None,
+        }
+    }
+
+    pub(crate) const fn message_thread_unavailable(continuing: bool) -> Self {
+        use crate::protocol::message_threads::{NOT_FOUND, UNSUPPORTED};
+        let (code, message) = if continuing {
+            (
+                NOT_FOUND,
+                "message thread is unavailable; replay the full conversation",
+            )
+        } else {
+            (
+                UNSUPPORTED,
+                "no eligible native Messages route supports message threads",
+            )
+        };
+        Self {
+            code,
+            message,
+            parameter: Some("thread"),
+            diagnostic: None,
+        }
+    }
+
+    pub(crate) const fn upstream_protocol_unavailable() -> Self {
+        Self {
+            code: error_codes::UPSTREAM_PROTOCOL_UNAVAILABLE,
+            message: "no compatible route supports the application's selected upstream protocol",
+            parameter: Some("upstream_protocol"),
+            diagnostic: None,
+        }
+    }
+
     pub const fn code(self) -> &'static str {
         self.code
     }
@@ -84,6 +136,48 @@ impl AdapterError {
 
     pub(crate) const fn with_diagnostics_from(mut self, cause: Self) -> Self {
         self.diagnostic = cause.diagnostic;
+        self
+    }
+
+    pub(crate) fn with_snapshot_diagnostic(
+        mut self,
+        item: &serde_json::Value,
+        reason: &'static str,
+        before: Option<&serde_json::Value>,
+        after: Option<&serde_json::Value>,
+    ) -> Self {
+        let shape = |value: Option<&serde_json::Value>| match value {
+            None => "missing",
+            Some(serde_json::Value::Null) => "null",
+            Some(serde_json::Value::Bool(_)) => "boolean",
+            Some(serde_json::Value::Number(_)) => "number",
+            Some(serde_json::Value::String(_)) => "string",
+            Some(serde_json::Value::Array(_)) => "array",
+            Some(serde_json::Value::Object(_)) => "object",
+        };
+        let item_kind = match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("message") => "message",
+            Some("reasoning") => "reasoning",
+            Some("function_call") => "function_call",
+            Some("custom_tool_call") => "custom_tool_call",
+            Some("web_search_call") => "web_search_call",
+            Some("file_search_call") => "file_search_call",
+            Some("computer_call") => "computer_call",
+            Some("image_generation_call") => "image_generation_call",
+            Some("code_interpreter_call") => "code_interpreter_call",
+            Some("mcp_call") => "mcp_call",
+            Some("mcp_list_tools") => "mcp_list_tools",
+            Some("mcp_approval_request") => "mcp_approval_request",
+            Some("tool_search_call") => "tool_search_call",
+            Some("compaction") => "compaction",
+            _ => "other",
+        };
+        self.diagnostic = Some(AdapterDiagnostic::Snapshot(SnapshotDiagnostic {
+            item_kind,
+            reason,
+            before: shape(before),
+            after: shape(after),
+        }));
         self
     }
 
@@ -130,6 +224,13 @@ impl AdapterError {
         Self::parameter_unsupported().with_parameter(parameter)
     }
 
+    pub(crate) fn siwc_parameter_unsupported_for(parameter: &'static str) -> Self {
+        Self {
+            message: "Sign in with ChatGPT (SIWC) does not support this request parameter; remove it in the client or use a compatible pool route",
+            ..Self::parameter_unsupported_for(parameter)
+        }
+    }
+
     pub fn is_upstream_failure(self) -> bool {
         matches!(
             self.code,
@@ -158,12 +259,27 @@ impl AdapterError {
         }
     }
 
+    pub(crate) const fn foreign_compaction_requires_full_replay() -> Self {
+        Self {
+            message: "Continuing past the incompatible encrypted checkpoint needs full input without previous_response_id.",
+            parameter: Some("previous_response_id"),
+            ..Self::continuation_missing()
+        }
+    }
+
     pub(in crate::protocol::adapter) const fn compaction_unsupported() -> Self {
         Self {
             code: error_codes::ADAPTER_COMPACTION_UNSUPPORTED,
             message: "Responses compaction history requires a native Responses route",
             parameter: Some("input"),
             diagnostic: None,
+        }
+    }
+
+    pub(in crate::protocol::adapter) const fn foreign_compaction_unsupported() -> Self {
+        Self {
+            message: "This route cannot use the encrypted history from chat compaction. Return to the provider and account that compacted this chat.",
+            ..Self::compaction_unsupported()
         }
     }
 
@@ -185,6 +301,29 @@ impl AdapterError {
         }
     }
 
+    pub(crate) const fn private_continuation_unavailable() -> Self {
+        Self {
+            code: error_codes::RESPONSE_CONTINUATION_UNAVAILABLE,
+            message: "response continuation is unavailable; resume with its original owner and context or start a new conversation",
+            parameter: None,
+            diagnostic: None,
+        }
+    }
+
+    pub(crate) const fn replay_missing(reason: crate::usage::NativeReplayMiss) -> Self {
+        Self {
+            diagnostic: Some(AdapterDiagnostic::NativeReplayMiss(reason)),
+            ..Self::continuation_missing()
+        }
+    }
+
+    pub(crate) fn native_replay_miss(&self) -> Option<crate::usage::NativeReplayMiss> {
+        match self.diagnostic {
+            Some(AdapterDiagnostic::NativeReplayMiss(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn agent_message_unavailable() -> Self {
         Self {
             message: "encrypted agent history could not be authenticated with this Relay profile and local key; use the original profile and key, or start a new chat if the old key was lost; rebuilding Relay cannot recover a lost key",
@@ -194,11 +333,31 @@ impl AdapterError {
     }
 
     pub(crate) const fn continuation_mismatch() -> Self {
+        Self::mismatch(ContinuationMismatch::Other)
+    }
+
+    pub(crate) const fn mismatch(reason: ContinuationMismatch) -> Self {
         Self {
             code: error_codes::ADAPTER_CONTINUATION_MISMATCH,
             message: "the continuation belongs to a different model or source route",
             parameter: None,
-            diagnostic: None,
+            diagnostic: Some(AdapterDiagnostic::Continuation(reason)),
+        }
+    }
+
+    // Local usage only. Display and client-facing error envelopes stay generic.
+    pub(crate) fn mismatch_reason(&self) -> Option<ContinuationMismatch> {
+        match self.diagnostic {
+            Some(AdapterDiagnostic::Continuation(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub(in crate::protocol::adapter) const fn misplaced_continuation_reasoning() -> Self {
+        Self {
+            message: "reasoning after new input does not belong to the saved assistant turn",
+            parameter: Some("input"),
+            ..Self::invalid_request()
         }
     }
 
@@ -226,6 +385,28 @@ impl AdapterError {
             message: "the selected source adapter does not expose reasoning for this binding",
             parameter: None,
             diagnostic: None,
+        }
+    }
+
+    pub(crate) const fn persistent_clock_unavailable() -> Self {
+        Self {
+            message: "Persistent is temporarily unavailable: the provider rejected the clock tool. Select Max or refresh the model list.",
+            ..Self::reasoning_unsupported()
+        }
+    }
+
+    pub(crate) fn with_reasoning_rejection(
+        mut self,
+        detail: crate::usage::ReasoningRejection,
+    ) -> Self {
+        self.diagnostic = Some(AdapterDiagnostic::Reasoning(detail));
+        self
+    }
+
+    pub(crate) fn reasoning_rejection(&self) -> Option<crate::usage::ReasoningRejection> {
+        match self.diagnostic {
+            Some(AdapterDiagnostic::Reasoning(detail)) => Some(detail),
+            _ => None,
         }
     }
 
@@ -368,6 +549,13 @@ impl fmt::Display for AdapterError {
         }
         if let Some(AdapterDiagnostic::ToolIdentity(reason)) = self.diagnostic {
             write!(formatter, " (tool_identity_reason={reason})")?;
+        }
+        if let Some(AdapterDiagnostic::Snapshot(diagnostic)) = self.diagnostic {
+            write!(
+                formatter,
+                " (item_kind={}, snapshot_reason={}, before={}, after={})",
+                diagnostic.item_kind, diagnostic.reason, diagnostic.before, diagnostic.after
+            )?;
         }
         Ok(())
     }

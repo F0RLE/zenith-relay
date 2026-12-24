@@ -25,6 +25,29 @@ fn quota_window(
     }
 }
 
+#[test]
+fn linked_wake_reader_prefers_usable_evidence_before_connector() {
+    let unreported = QuotaSnapshot::default();
+    let reported = QuotaSnapshot {
+        primary: Some(quota_window(
+            QuotaWindowKind::Primary,
+            None,
+            Some(false),
+            None,
+            100,
+        )),
+        ..QuotaSnapshot::default()
+    };
+    let failed = QuotaSnapshot {
+        error: Some(crate::quota::QuotaErrorState::new("fixture", 100)),
+        ..reported.clone()
+    };
+
+    assert!(wake_quota_reader_rank(&reported, true) < wake_quota_reader_rank(&reported, false));
+    assert!(wake_quota_reader_rank(&reported, false) < wake_quota_reader_rank(&unreported, true));
+    assert!(wake_quota_reader_rank(&unreported, false) < wake_quota_reader_rank(&failed, true));
+}
+
 fn account() -> AccountRecord {
     AccountRecord {
         id: "account-1".into(),
@@ -43,6 +66,7 @@ fn account() -> AccountRecord {
         health: AccountHealthState::Healthy,
         source_id: "openai".into(),
         secret_refs: vec!["account:account-1".into()],
+        validation_url: None,
         subscription: Subscription::default(),
         quota: QuotaSnapshot {
             primary: Some(quota_window(
@@ -68,8 +92,8 @@ fn account() -> AccountRecord {
 
 fn task(max_attempts: u8, jitter_seconds: u32) -> WakeTask {
     WakeTask {
+        weekly_reset_remaining_basis_points: None,
         id: "task-1".into(),
-        name: "Primary wake".into(),
         enabled: true,
         account_selector: AccountSelector::AllEligible,
         window_kinds: [QuotaWindowKind::Primary].into(),
@@ -82,6 +106,24 @@ fn task(max_attempts: u8, jitter_seconds: u32) -> WakeTask {
         created_at_ms: 1,
         updated_at_ms: 1,
     }
+}
+
+#[test]
+fn saved_rule_with_legacy_name_loads_and_round_trips_without_it() {
+    let mut rule = task(2, 60);
+    rule.enabled = false;
+    rule.account_selector = AccountSelector::AccountIds(["account-1".into()].into());
+    rule.trigger = WakeTrigger::Weekly;
+    rule.window_kinds = [QuotaWindowKind::Secondary].into();
+    rule.weekly_reset_remaining_basis_points = Some(2_000);
+    let saved = serde_json::to_value(&rule).unwrap();
+    let mut legacy = saved.clone();
+    legacy["name"] = serde_json::json!("Custom weekly reset");
+
+    let loaded: WakeTask = serde_json::from_value(legacy).unwrap();
+    assert_eq!(loaded, rule);
+    assert_eq!(loaded.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
 }
 
 fn transition() -> QuotaTransition {
@@ -145,20 +187,30 @@ fn completion(outcome: WakeCompletionOutcome, completed_at_ms: u64) -> WakeCompl
 }
 
 #[test]
-fn retry_cap_allows_only_one_explicit_retry() {
+fn retry_cap_allows_only_one_proven_unsent_retry_and_respects_its_delay() {
     let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
     let schedule = schedule(&mut coordinator, &task(2, 0), 110);
     let first = coordinator.claim_due(schedule.due_at_ms, 1).pop().unwrap();
     assert_eq!(first.attempt, 1);
-    assert!(coordinator.complete(first, completion(WakeCompletionOutcome::Unconfirmed, 120)));
+    let reserved_at_ms = first.due_at_ms;
+    let unsent = WakeCompletionOutcome::RetryableBeforeDispatch {
+        retry_after_ms: 250,
+    };
+    assert!(coordinator.complete(first, completion(unsent, 120)));
 
     let retry = coordinator.pending().pop().unwrap();
+    assert!((reserved_at_ms + 250..=reserved_at_ms + 30_000).contains(&retry.due_at_ms));
+    assert!(
+        coordinator
+            .claim_due(retry.due_at_ms.saturating_sub(1), 1)
+            .is_empty()
+    );
     let second = coordinator.claim_due(retry.due_at_ms, 1).pop().unwrap();
     assert_eq!(second.attempt, 2);
-    assert!(coordinator.complete(second, completion(WakeCompletionOutcome::Failed, 130)));
+    assert!(coordinator.complete(second, completion(unsent, 390)));
     assert!(coordinator.pending().is_empty());
     assert_eq!(
-        coordinator.evaluate(&task(2, 0), &account(), &transition(), None, &policy(), 140),
+        coordinator.evaluate(&task(2, 0), &account(), &transition(), None, &policy(), 400),
         WakeDecision::Skipped(WakeOutcome::SkippedDuplicate)
     );
     assert_eq!(
@@ -168,7 +220,7 @@ fn retry_cap_allows_only_one_explicit_retry() {
             .iter()
             .map(|history_record| (history_record.attempt, history_record.outcome))
             .collect::<Vec<_>>(),
-        vec![(1, WakeOutcome::Unconfirmed), (2, WakeOutcome::Failed)]
+        vec![(1, WakeOutcome::Failed), (2, WakeOutcome::Failed)]
     );
 }
 
@@ -191,6 +243,41 @@ fn confirmed_attempt_permanently_completes_cycle() {
 }
 
 #[test]
+fn failures_without_proof_of_non_dispatch_never_retry_a_wake() {
+    for outcome in [
+        WakeCompletionOutcome::Unconfirmed,
+        WakeCompletionOutcome::Failed,
+    ] {
+        let task = task(2, 0);
+        let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+        let scheduled = schedule(&mut coordinator, &task, 110);
+        let permit = coordinator.claim_due(scheduled.due_at_ms, 1).pop().unwrap();
+        assert!(coordinator.complete(permit, completion(outcome, 120)));
+        assert!(coordinator.pending().is_empty(), "{outcome:?}");
+        assert_eq!(
+            coordinator.evaluate(&task, &account(), &transition(), None, &policy(), 140),
+            WakeDecision::Skipped(WakeOutcome::SkippedDuplicate)
+        );
+    }
+}
+
+#[test]
+fn interrupted_wake_keeps_its_cycle_protected_after_restart() {
+    let task = task(2, 0);
+    let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+    let scheduled = schedule(&mut coordinator, &task, 110);
+    assert_eq!(coordinator.claim_due(scheduled.due_at_ms, 1).len(), 1);
+    let serialized = serde_json::to_string(coordinator.state()).unwrap();
+    let state = serde_json::from_str(&serialized).unwrap();
+    let mut coordinator = WakeCoordinator::from_state(state).unwrap();
+    assert!(coordinator.claim_due(140, 1).is_empty());
+    assert_eq!(
+        coordinator.evaluate(&task, &account(), &transition(), None, &policy(), 150),
+        WakeDecision::Skipped(WakeOutcome::SkippedDuplicate)
+    );
+}
+
+#[test]
 fn pending_and_retry_due_times_survive_restart() {
     let task = task(2, 30);
     let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
@@ -208,14 +295,51 @@ fn pending_and_retry_due_times_survive_restart() {
     let first = coordinator.claim_due(schedule.due_at_ms, 1).pop().unwrap();
     assert!(coordinator.complete(
         first,
-        completion(WakeCompletionOutcome::Unconfirmed, schedule.due_at_ms + 10)
+        completion(
+            WakeCompletionOutcome::RetryableBeforeDispatch {
+                retry_after_ms: 60_000
+            },
+            schedule.due_at_ms + 10
+        )
     ));
     let retry = coordinator.pending().pop().unwrap();
+    assert_eq!(retry.due_at_ms, schedule.due_at_ms + 60_010);
     let serialized = serde_json::to_string(coordinator.state()).unwrap();
     let state: WakeAutomationState = serde_json::from_str(&serialized).unwrap();
     let mut coordinator = WakeCoordinator::from_state(state).unwrap();
     assert_eq!(coordinator.pending(), vec![retry.clone()]);
     assert_eq!(coordinator.claim_due(retry.due_at_ms, 1)[0].attempt, 2);
+}
+
+#[test]
+fn a_saved_legacy_retry_without_dispatch_evidence_stays_protected() {
+    let task = task(2, 0);
+    let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+    let scheduled = schedule(&mut coordinator, &task, 110);
+    let permit = coordinator.claim_due(scheduled.due_at_ms, 1).pop().unwrap();
+    assert!(coordinator.complete(
+        permit,
+        completion(
+            WakeCompletionOutcome::RetryableBeforeDispatch { retry_after_ms: 0 },
+            120,
+        ),
+    ));
+    let mut serialized = serde_json::to_value(coordinator.state()).unwrap();
+    assert_eq!(
+        serialized["cycles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("retryProvenUnsent"),
+        Some(serde_json::json!(true))
+    );
+    let mut coordinator =
+        WakeCoordinator::from_state(serde_json::from_value(serialized).unwrap()).unwrap();
+    assert!(coordinator.claim_due(130, 1).is_empty());
+    assert_eq!(coordinator.state().history().len(), 1);
+    assert_eq!(
+        coordinator.evaluate(&task, &account(), &transition(), None, &policy(), 140),
+        WakeDecision::Skipped(WakeOutcome::SkippedDuplicate)
+    );
 }
 
 #[test]
@@ -227,6 +351,31 @@ fn jitter_is_deterministic_and_bounded() {
     let second = schedule(&mut second, &task, 5_000);
     assert_eq!(first.due_at_ms, second.due_at_ms);
     assert!((5_000..=35_000).contains(&first.due_at_ms));
+}
+
+#[test]
+fn zero_configured_jitter_still_uses_stable_bounded_account_spread() {
+    let task = task(1, 0);
+    let mut second_account = account();
+    second_account.id = "account-2".into();
+    let transition = transition();
+
+    let mut first = WakeCoordinator::new(8, 8).unwrap();
+    let mut repeated = WakeCoordinator::new(8, 8).unwrap();
+    let mut second = WakeCoordinator::new(8, 8).unwrap();
+    let first_due = schedule(&mut first, &task, 5_000).due_at_ms;
+    let repeated_due = schedule(&mut repeated, &task, 5_000).due_at_ms;
+    let second_due =
+        schedule_for(&mut second, &task, &second_account, &transition, 5_000).due_at_ms;
+
+    assert_eq!(first_due, repeated_due);
+    assert!((5_000..=35_000).contains(&first_due));
+    assert!((5_000..=35_000).contains(&second_due));
+    assert_ne!(first_due, second_due);
+    assert_eq!(
+        first.state.cycles[0].jitter_seconds,
+        DEFAULT_WAKE_JITTER_SECONDS
+    );
 }
 
 #[test]
@@ -291,6 +440,37 @@ fn verification_confirms_only_consumption_or_advanced_countdown() {
         verify_wake_countdown(Some(&before), Some(&wrong_kind)),
         WakeVerificationOutcome::Unconfirmed
     );
+    for reset in [None, Some(75), Some(100)] {
+        let mut idle = before.clone();
+        idle.reset_at_ms = reset;
+        assert_eq!(
+            verify_wake_countdown(Some(&idle), Some(&advanced)),
+            WakeVerificationOutcome::ConfirmedCountdownAdvanced
+        );
+    }
+    let mut drifted = before.clone();
+    drifted.observed_at_ms += 5_000;
+    drifted.reset_at_ms = Some(15_000);
+    assert_eq!(
+        verify_wake_countdown(Some(&before), Some(&drifted)),
+        WakeVerificationOutcome::Unconfirmed
+    );
+}
+
+#[test]
+fn first_preflight_skip_releases_the_unsent_cycle() {
+    let task = task(1, 0);
+    let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+    schedule(&mut coordinator, &task, 110);
+    let permit = coordinator.claim_due_automatic(u64::MAX, 1).pop().unwrap();
+    assert!(coordinator.complete(permit, completion(WakeCompletionOutcome::Skipped, 120)));
+    assert!(coordinator.pending().is_empty());
+    assert_eq!(
+        coordinator.state().history().back().unwrap().outcome,
+        WakeOutcome::SkippedIneligible
+    );
+    schedule(&mut coordinator, &task, 130);
+    assert_eq!(coordinator.claim_due_automatic(u64::MAX, 1)[0].attempt, 1);
 }
 
 #[test]
@@ -315,6 +495,69 @@ fn natural_use_permanently_completes_pending_cycle() {
 }
 
 #[test]
+fn delayed_natural_use_only_settles_the_cycle_it_belongs_to() {
+    let member = account();
+    let reader = quota_window(
+        QuotaWindowKind::Primary,
+        Some(10_000),
+        Some(true),
+        Some(10_000),
+        120,
+    );
+    let transition = transition();
+    for reader_id in [member.id.as_str(), "linked-reader"] {
+        let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+        assert!(matches!(
+            coordinator.evaluate_with_quota(
+                &task(1, 0),
+                &member,
+                WakeQuotaObservation {
+                    reader_account_id: reader_id,
+                    window: Some(&reader),
+                    transition: &transition,
+                    last_natural_use_at_ms: None,
+                },
+                &policy(),
+                120,
+            ),
+            WakeDecision::Scheduled(_)
+        ));
+
+        let saved = serde_json::to_value(coordinator.state()).unwrap();
+        let mut coordinator =
+            WakeCoordinator::from_state(serde_json::from_value(saved).unwrap()).unwrap();
+        let permit = coordinator.claim_due_automatic(u64::MAX, 1).pop().unwrap();
+
+        assert_eq!(coordinator.mark_natural_use_for_account(&member.id, 99), 0);
+        assert_eq!(coordinator.mark_natural_use_for_account(reader_id, 99), 0);
+        assert_eq!(
+            coordinator.mark_natural_use_for_account("unrelated", 120),
+            0
+        );
+        assert!(coordinator.is_permit_active(&permit));
+        assert_eq!(coordinator.mark_natural_use_for_account(reader_id, 100), 1);
+        assert!(!coordinator.is_permit_active(&permit));
+        assert_eq!(coordinator.state().history().len(), 1);
+    }
+}
+
+#[test]
+fn legacy_pending_cycle_uses_its_saved_quota_observation_as_the_time_fence() {
+    let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+    schedule(&mut coordinator, &task(1, 0), 110);
+    let mut saved = serde_json::to_value(coordinator.state()).unwrap();
+    saved["cycles"][0]["verification"]
+        .as_object_mut()
+        .unwrap()
+        .remove("transitionedAtMs")
+        .unwrap();
+    let mut restored = WakeCoordinator::from_state(serde_json::from_value(saved).unwrap()).unwrap();
+    assert_eq!(restored.mark_natural_use_for_account("account-1", 99), 0);
+    assert_eq!(restored.mark_natural_use_for_account("account-1", 100), 1);
+    assert!(restored.pending().is_empty());
+}
+
+#[test]
 fn automatic_and_confirmation_claims_do_not_steal_each_other() {
     let automatic = task(1, 0);
     let mut confirmation = task(1, 0);
@@ -330,12 +573,13 @@ fn automatic_and_confirmation_claims_do_not_steal_each_other() {
         110,
     );
 
-    assert_eq!(coordinator.next_automatic_due(), Some(110));
-    let confirmations = coordinator.claim_due_confirmations(110, 8);
+    let automatic_due = coordinator.next_automatic_due().unwrap();
+    assert!((110..=30_110).contains(&automatic_due));
+    let confirmations = coordinator.claim_due_confirmations(u64::MAX, 8);
     assert_eq!(confirmations.len(), 1);
     assert_eq!(confirmations[0].task_id, confirmation.id);
-    assert_eq!(coordinator.next_automatic_due(), Some(110));
-    let automatic = coordinator.claim_due_automatic(110, 8);
+    assert_eq!(coordinator.next_automatic_due(), Some(automatic_due));
+    let automatic = coordinator.claim_due_automatic(automatic_due, 8);
     assert_eq!(automatic.len(), 1);
     assert_eq!(automatic[0].task_id, "task-1");
     assert_eq!(coordinator.next_automatic_due(), None);
@@ -383,7 +627,8 @@ fn tasks_share_one_global_account_window_cycle() {
         WakeDecision::Skipped(WakeOutcome::SkippedDuplicate)
     );
     assert_eq!(coordinator.pending().len(), 1);
-    assert_eq!(coordinator.claim_due_automatic(110, 8)[0].task_id, first.id);
+    let due = coordinator.next_automatic_due().unwrap();
+    assert_eq!(coordinator.claim_due_automatic(due, 8)[0].task_id, first.id);
 }
 
 #[test]
@@ -394,7 +639,8 @@ fn canceling_an_unclaimed_wake_does_not_block_the_same_quota_cycle() {
     assert_eq!(coordinator.remove_pending_for_task(&task.id, 120), 1);
     assert!(coordinator.pending().is_empty());
     schedule(&mut coordinator, &task, 130);
-    assert_eq!(coordinator.claim_due_automatic(130, 8).len(), 1);
+    let due = coordinator.next_automatic_due().unwrap();
+    assert_eq!(coordinator.claim_due_automatic(due, 8).len(), 1);
     assert_eq!(coordinator.state().history().len(), 1);
 }
 
@@ -403,14 +649,14 @@ fn canceling_a_claimed_wake_keeps_same_cycle_replay_protection() {
     let task = task(1, 0);
     let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
     schedule(&mut coordinator, &task, 110);
-    let permit = coordinator.claim_due_automatic(110, 1).pop().unwrap();
+    let permit = coordinator.claim_due_automatic(u64::MAX, 1).pop().unwrap();
     assert_eq!(coordinator.remove_pending_for_task(&task.id, 120), 1);
     assert!(!coordinator.is_permit_active(&permit));
     assert_eq!(
         coordinator.evaluate(&task, &account(), &transition(), None, &policy(), 130),
         WakeDecision::Skipped(WakeOutcome::SkippedDuplicate)
     );
-    assert!(coordinator.claim_due_automatic(130, 1).is_empty());
+    assert!(coordinator.claim_due_automatic(u64::MAX, 1).is_empty());
 }
 
 #[test]
@@ -437,7 +683,7 @@ fn task_and_account_cancellation_finish_pending_and_in_flight_cycles() {
         110,
     );
 
-    let first_permit = coordinator.claim_due_automatic(110, 1).pop().unwrap();
+    let first_permit = coordinator.claim_due_automatic(u64::MAX, 1).pop().unwrap();
     assert!(coordinator.is_permit_active(&first_permit));
     assert_eq!(coordinator.remove_pending_for_task(&first.id, 120), 1);
     assert!(!coordinator.is_permit_active(&first_permit));
@@ -447,7 +693,7 @@ fn task_and_account_cancellation_finish_pending_and_in_flight_cycles() {
     ));
     assert_eq!(coordinator.remove_pending_for_account("account-1", 122), 1);
     assert_eq!(coordinator.pending().len(), 1);
-    let permit = coordinator.claim_due_automatic(110, 1).pop().unwrap();
+    let permit = coordinator.claim_due_automatic(u64::MAX, 1).pop().unwrap();
     assert_eq!(permit.account_id, other_account.id);
     assert_eq!(coordinator.remove_pending_for_account("account-2", 123), 1);
     assert!(!coordinator.is_permit_active(&permit));
@@ -481,7 +727,7 @@ fn natural_use_completes_pending_and_in_flight_cycles_with_redacted_history() {
         110,
     );
     schedule_for(&mut coordinator, &first, &other_account, &transition(), 110);
-    let in_flight = coordinator.claim_due_automatic(110, 1).pop().unwrap();
+    let in_flight = coordinator.claim_due_automatic(u64::MAX, 1).pop().unwrap();
     assert!(coordinator.is_permit_active(&in_flight));
 
     assert_eq!(
@@ -567,7 +813,23 @@ fn unsupported_schedules_and_attempt_limits_are_rejected() {
 }
 
 #[test]
-fn lightest_model_rank_prefers_nano_then_mini() {
-    assert!(model_lightness_rank("gpt-nano", 9) < model_lightness_rank("gpt-mini", 1));
-    assert!(model_lightness_rank("gpt-mini", 9) < model_lightness_rank("gpt-large", 0));
+fn countdown_policy_preserves_window_scope_and_ranks_light_models_within_the_token_budget() {
+    let catalog = ["fixture-large", "first-mini", "fixture-nano", "second-mini"];
+    let policy = WakeAdapterPolicy::countdown([QuotaWindowKind::Primary].into(), catalog);
+    assert_eq!(
+        policy.windows_requiring_activity,
+        [QuotaWindowKind::Primary].into()
+    );
+    assert_eq!(policy.output_token_cap, 8);
+    assert_eq!(policy.verification_delay_ms, 5_000);
+    let mut models = policy.models;
+    models.sort_by_key(|model| model.lightness_rank);
+    assert!(models.iter().all(|model| model.wake_capable));
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fixture-nano", "first-mini", "second-mini", "fixture-large"]
+    );
 }

@@ -1,0 +1,58 @@
+.hosted-overview {
+  --overlay-lift: 0 12px 32px light-dark(#142d2029, #00000070);
+  --overview-control-size: 44px;
+  width: 100%;
+  min-width: 0;
+  container: hosted-overview / inline-size;
+}
+.hosted-app .overview-heading.page-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 12px;
+  min-block-size: 0;
+  padding-block: var(--space-5) var(--space-4);
+  padding-inline-end: var(--hosted-tools-space);
+  margin-block: 0 20px;
+}
+.hosted-app .overview-title {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin-inline-end: 16px;
+  inline-size: fit-content;
+  min-block-size: var(--overview-control-size);
+  align-content: center;
+  color: var(--text);
+}
+.overview-heading .overview-filters { display: contents; }
+.hosted-app .overview-period .report-refresh { border-color: transparent; background: transparent; }
+.hosted-app .overview-period .report-refresh:is(:hover, :focus-visible):not([aria-disabled="true"]) { background: var(--accent-soft); }
+.overview-reset-filters { margin-block-end: var(--space-3); }
+.overview-state {
+  display: grid;
+  place-items: center;
+  min-block-size: 160px;
+}
+
+@container hosted-overview (max-width: 900px) {
+  .hosted-app .overview-heading.page-heading { gap: 8px; }
+  .hosted-app .overview-title { margin-inline-end: 4px; }
+  .overview-heading .overview-filters { --overview-filter-width: 120px; }
+}
+@container hosted-overview (max-width: 690px) {
+  .hosted-app .overview-heading.page-heading { padding-inline-end: 0; }
+  .hosted-app .overview-title {
+    flex-basis: calc(100% - var(--hosted-tools-space));
+    margin-inline-end: var(--hosted-tools-space);
+  }
+}
+@media (max-width: 639px) {
+  .hosted-app .overview-heading.page-heading {
+    padding-block: var(--space-4) var(--space-3);
+    margin-block-end: 16px;
+  }
+  .hosted-app .hosted-overview .overview-title { flex-basis: auto; margin-inline-end: 0; }
+  .overview-heading .overview-filters > .option-menu, .overview-period .relay-tabs { flex: 1 1 0; }
+  .overview-period { flex-basis: 100%; }
+}

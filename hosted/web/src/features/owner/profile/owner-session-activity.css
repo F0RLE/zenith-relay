@@ -1,0 +1,20 @@
+.workspace-feedback + .owner-session-notice { margin-block-start: 8px; }
+.owner-session-notice {
+  justify-self: end;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  max-inline-size: min(440px, 100%);
+  padding: 10px 12px 10px 16px;
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: var(--overlay-lift);
+  font-size: 14px;
+}
+
+.owner-session-notice p { flex: 1 1 180px; margin: 0; }
+.hosted-app .owner-session-notice .button { min-block-size: 44px; }
+.owner-session-notice .button[aria-disabled="true"] { cursor: wait; }

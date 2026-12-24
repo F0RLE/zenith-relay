@@ -1,0 +1,84 @@
+.global-feedback {
+  position: relative;
+  z-index: 300;
+  width: 100%;
+  min-height: 36px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  padding: 4px 6px 4px 12px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.global-feedback-copy {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.global-feedback-error-trigger {
+  align-self: stretch;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.global-feedback-copy > svg {
+  width: 17px;
+  height: 17px;
+  margin-top: 1px;
+}
+
+/* Success notices stay below modal backdrops; errors stay above so their details remain reachable. */
+.global-feedback.success {
+  z-index: 50;
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+}
+
+.global-feedback.error {
+  background: var(--relay-error-soft);
+  color: var(--relay-error);
+}
+
+.global-feedback .relay-icon-button {
+  align-self: start;
+  width: 28px;
+  min-height: 28px;
+  border: 0;
+  background: transparent;
+  color: currentColor;
+  opacity: 0;
+  transition: opacity var(--motion-fast) ease;
+}
+
+.global-feedback:is(:hover, :focus-within) .relay-icon-button {
+  opacity: 1;
+}
+
+.global-feedback-dialog-actions {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.global-feedback-dialog-copy-state {
+  min-width: 0;
+  margin-right: auto;
+  color: var(--relay-muted);
+  font-size: 11px;
+}

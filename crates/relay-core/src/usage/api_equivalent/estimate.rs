@@ -4,11 +4,11 @@ use super::{
 use crate::{
     is_valid_model_id, model_id_key,
     pricing::{
-        PriceEvidence, PriceSource, PricingCatalog, PricingContext, PricingMetadata,
-        PricingSourceSummary, ResolvedPrice, TokenPrice, TokenRateSet,
+        PriceSource, PricingCatalog, PricingContext, PricingMetadata, PricingSourceSummary,
+        TokenPrice, TokenRateSet,
     },
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 impl ApiModelPriceOverride {
     pub fn from_optional_fields(
@@ -64,6 +64,8 @@ impl From<ApiModelPriceOverride> for TokenPrice {
             cache_read: price.cached_input_micro_usd_per_million,
             cache_write_5m: price.cache_write_5m_micro_usd_per_million,
             cache_write_1h: price.cache_write_1h_micro_usd_per_million,
+            cache_write_30m: price.cache_write_30m_micro_usd_per_million,
+            cache_write_12h: price.cache_write_12h_micro_usd_per_million,
             cache_write: price.cache_write_micro_usd_per_million,
             output: price.output_micro_usd_per_million,
             flex: price.flex,
@@ -85,6 +87,8 @@ impl From<TokenPrice> for ApiModelPriceOverride {
             cached_input_micro_usd_per_million: price.cache_read,
             cache_write_5m_micro_usd_per_million: price.cache_write_5m,
             cache_write_1h_micro_usd_per_million: price.cache_write_1h,
+            cache_write_30m_micro_usd_per_million: price.cache_write_30m,
+            cache_write_12h_micro_usd_per_million: price.cache_write_12h,
             cache_write_micro_usd_per_million: price.cache_write,
             output_micro_usd_per_million: price.output,
             flex: price.flex,
@@ -99,73 +103,59 @@ impl From<TokenPrice> for ApiModelPriceOverride {
     }
 }
 
-impl PricingContext {
-    /// Turns stored manual and per-source prices into the neutral context
-    /// both hosts use for usage estimates. Account families and source
-    /// metadata stay with the host because those records are not shared.
-    pub fn from_price_overrides(
-        price_overrides: &BTreeMap<String, ApiModelPriceOverride>,
-        source_price_overrides: &super::SourceModelPriceOverrides,
-    ) -> Self {
-        let source_evidence = source_price_overrides
-            .iter()
-            .map(|(source_id, models)| {
-                let evidence = models
-                    .iter()
-                    .map(|(model, prices)| {
-                        (
-                            model_id_key(model),
-                            PriceEvidence {
-                                provider: prices.provider.map(Into::into),
-                                manual: prices.manual.map(Into::into),
-                            },
-                        )
-                    })
-                    .collect();
-                (source_id.clone(), evidence)
-            })
-            .collect();
-        let global_manual_prices = price_overrides
-            .iter()
-            .map(|(model, price)| (model_id_key(model), (*price).into()))
-            .collect();
-        Self {
-            source_evidence,
-            global_manual_prices,
-            ..Self::default()
-        }
-    }
-}
-
 pub fn normalize_model_price_overrides(
     prices: BTreeMap<String, ApiModelPriceOverride>,
 ) -> Result<BTreeMap<String, ApiModelPriceOverride>, &'static str> {
-    let mut normalized = BTreeMap::new();
-    for (model_id, price_override) in prices {
-        let model_id = model_id.trim();
-        if !is_valid_model_id(model_id) || !price_override.is_valid() {
+    validate_model_price_overrides(&prices)?;
+    Ok(normalize_model_price_keys(prices))
+}
+
+pub fn validate_model_price_overrides(
+    prices: &BTreeMap<String, ApiModelPriceOverride>,
+) -> Result<(), &'static str> {
+    for (model_id, price) in prices {
+        if !is_valid_model_id(model_id.trim()) || !price.is_valid() {
             return Err("model price override is invalid");
         }
-        normalized.insert(model_id_key(model_id), price_override);
     }
-    Ok(normalized)
+    Ok(())
 }
 
-/// Estimates token usage from one complete quote. This is the single pure
-/// accounting path used by dynamic LiteLLM prices and compatibility overrides.
-/// Cache components remain independent: a missing cache tariff makes only the
-/// corresponding cache tokens unpriced instead of silently using input cost.
-pub fn estimate_api_equivalent_with_token_price(
-    usage: ApiEquivalentUsage,
-    quote: Option<TokenPrice>,
-) -> ApiEquivalentSummary {
-    estimate_api_equivalent_breakdown_with_token_price(usage, quote).0
+/// Rekeys stored prices separately from validation. The last entry in the
+/// original key order wins when legacy spellings collide.
+pub fn normalize_model_price_keys(
+    prices: BTreeMap<String, ApiModelPriceOverride>,
+) -> BTreeMap<String, ApiModelPriceOverride> {
+    let mut normalized = BTreeMap::new();
+    for (model_id, price) in prices {
+        normalized.insert(model_id_key(&model_id), price);
+    }
+    normalized
 }
 
-/// Uses the same component rounding and price selection for the total and detail.
-pub fn estimate_api_equivalent_breakdown_with_token_price(
+/// Computes the total and its components from one quote. A missing cache rate
+/// leaves only that component unpriced.
+pub(super) fn estimate_api_equivalent_breakdown_with_token_price(
     usage: ApiEquivalentUsage,
     quote: Option<TokenPrice>,
+) -> (ApiEquivalentSummary, ApiEquivalentBreakdown) {
+    let rates = quote
+        .map(|quote| quote.rates_for(usage.price_class, usage.context_band))
+        .unwrap_or_default();
+    estimate_with_rates(usage, rates)
+}
+
+impl ApiEquivalentUsage {
+    /// Value a private quote whose tier and context were already selected.
+    pub fn estimated_micro_usd(self, rates: TokenRateSet) -> Option<u64> {
+        let (summary, _) = estimate_with_rates(self, rates);
+        (summary.unpriced_tokens == 0 && summary.priced_tokens > 0).then_some(summary.micro_usd)
+    }
+}
+
+fn estimate_with_rates(
+    usage: ApiEquivalentUsage,
+    rates: TokenRateSet,
 ) -> (ApiEquivalentSummary, ApiEquivalentBreakdown) {
     let input_tokens = usage.input_tokens;
     let output_tokens = usage.output_tokens;
@@ -178,6 +168,8 @@ pub fn estimate_api_equivalent_breakdown_with_token_price(
     let write_buckets = [
         usage.cache_write_5m_tokens,
         usage.cache_write_1h_tokens,
+        usage.cache_write_30m_tokens,
+        usage.cache_write_12h_tokens,
         usage.unknown_cache_write_tokens,
     ];
     // All cache buckets share one remaining-input budget, in a stable order.
@@ -201,9 +193,6 @@ pub fn estimate_api_equivalent_breakdown_with_token_price(
         .unwrap_or(measured_tokens)
         .max(measured_tokens);
 
-    let rates = quote
-        .and_then(|quote| rates_for(quote, usage.price_class, usage.context_band))
-        .unwrap_or_default();
     let uncached_input = component_value(uncached_input_tokens, rates.input);
     let cache_read = component_value(
         usage.cached_input_tokens.map(|_| cache_read_tokens),
@@ -212,17 +201,24 @@ pub fn estimate_api_equivalent_breakdown_with_token_price(
     // A generic provider rate is not an inferred TTL. If the quote also has
     // window-specific alternatives, an unsplit write remains ambiguous.
     let unsplit_write_rate = rates.cache_write.filter(|generic| {
-        [rates.cache_write_5m, rates.cache_write_1h]
-            .into_iter()
-            .flatten()
-            .all(|rate| rate == *generic)
+        [
+            rates.cache_write_5m,
+            rates.cache_write_1h,
+            rates.cache_write_30m,
+            rates.cache_write_12h,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|rate| rate == *generic)
     });
     let write_rates = [
         rates.cache_write_5m.or(rates.cache_write),
         rates.cache_write_1h.or(rates.cache_write),
+        rates.cache_write_30m.or(rates.cache_write),
+        rates.cache_write_12h.or(rates.cache_write),
         unsplit_write_rate,
     ];
-    let cache_write = sum_component_values(std::array::from_fn::<_, 3, _>(|index| {
+    let cache_write = sum_component_values(std::array::from_fn::<_, 5, _>(|index| {
         component_value(
             write_buckets[index].map(|_| cache_write_tokens[index]),
             write_rates[index],
@@ -240,11 +236,15 @@ pub fn estimate_api_equivalent_breakdown_with_token_price(
             cache_read,
             cache_write,
             output,
+            image: None,
         },
     )
 }
 
-fn component_value(tokens: Option<u64>, rate: Option<u64>) -> Option<ApiEquivalentSummary> {
+pub(super) fn component_value(
+    tokens: Option<u64>,
+    rate: Option<u64>,
+) -> Option<ApiEquivalentSummary> {
     tokens.map(|tokens| match rate {
         Some(rate) => ApiEquivalentSummary {
             micro_usd: token_cost(tokens, rate),
@@ -258,7 +258,7 @@ fn component_value(tokens: Option<u64>, rate: Option<u64>) -> Option<ApiEquivale
     })
 }
 
-fn sum_component_values<const N: usize>(
+pub(super) fn sum_component_values<const N: usize>(
     values: [Option<ApiEquivalentSummary>; N],
 ) -> Option<ApiEquivalentSummary> {
     values.into_iter().flatten().reduce(|mut sum, value| {
@@ -267,86 +267,15 @@ fn sum_component_values<const N: usize>(
     })
 }
 
-/// Resolves a candidate's price against one immutable catalog snapshot.
-/// Account candidates are restricted to their declared official family;
-/// source candidates may use provider evidence, an exact LiteLLM record, an
-/// explicitly confirmed canonical family, and finally a manual source value.
-pub struct CandidatePriceQuery<'a> {
-    pub catalog: &'a PricingCatalog,
-    pub candidate_kind: &'a str,
-    pub model: Option<&'a str>,
-    pub provider_family: Option<&'a str>,
-    pub pricing_provider: Option<&'a str>,
-    pub provider_price: Option<ApiModelPriceOverride>,
-    pub manual_price: Option<ApiModelPriceOverride>,
-}
-
-pub fn resolve_candidate_price(query: CandidatePriceQuery<'_>) -> ResolvedPrice {
-    let CandidatePriceQuery {
-        catalog,
-        candidate_kind,
-        model,
-        provider_family,
-        pricing_provider,
-        provider_price,
-        manual_price,
-    } = query;
-    let Some(model) = model.filter(|model| !crate::runtime::is_image_model_id(model)) else {
-        return ResolvedPrice {
-            quote: None,
-            source: PriceSource::Unpriced,
-            catalog_revision: catalog.revision.clone(),
-            catalog_fetched_at_ms: catalog.fetched_at_ms,
-            stale: catalog.stale,
-        };
-    };
-    if candidate_kind.eq_ignore_ascii_case("account") {
-        return catalog.resolve_account(model, provider_family.or(Some("openai")));
-    }
-    catalog.resolve_source(
-        model,
-        pricing_provider,
-        provider_family,
-        provider_price.map(Into::into),
-        manual_price.map(Into::into),
-    )
-}
-
-pub fn estimate_api_equivalent_with_catalog(
-    query: CandidatePriceQuery<'_>,
-    usage: ApiEquivalentUsage,
-) -> (ApiEquivalentSummary, ResolvedPrice) {
-    let resolved = resolve_candidate_price(query);
-    let estimate = estimate_api_equivalent_with_token_price(usage, resolved.quote);
-    (estimate, resolved)
-}
-
-/// Resolves and prices a persisted candidate using the host-provided
-/// redacted identity context.  This is the preferred entry point for desktop
-/// and server usage queries; all rows in one query should share the same
-/// `PricingCatalog` snapshot.
-pub fn estimate_candidate_api_equivalent_with_catalog(
-    catalog: &PricingCatalog,
-    context: &PricingContext,
-    candidate_kind: &str,
-    candidate_id: &str,
-    model: Option<&str>,
-    usage: ApiEquivalentUsage,
-) -> (ApiEquivalentSummary, ResolvedPrice) {
-    let resolved = context.candidate_price(catalog, candidate_kind, candidate_id, model);
-    let estimate = estimate_api_equivalent_with_token_price(usage, resolved.quote);
-    (estimate, resolved)
-}
-
 /// Prices one usage query against one catalog snapshot.
 ///
 /// Desktop and server both keep their own SQL. This type owns only the shared
 /// decision: which catalog price applies, what that usage is worth, and which
 /// revision key invalidates a derived cache.
 pub struct CatalogPriceResolver<'a> {
-    catalog: &'a PricingCatalog,
-    context: &'a PricingContext,
-    revision: String,
+    pub(super) catalog: &'a PricingCatalog,
+    pub(super) context: &'a PricingContext,
+    revision: OnceLock<String>,
 }
 
 impl<'a> CatalogPriceResolver<'a> {
@@ -354,7 +283,7 @@ impl<'a> CatalogPriceResolver<'a> {
         Self {
             catalog,
             context,
-            revision: context.revision_key(catalog),
+            revision: OnceLock::new(),
         }
     }
 
@@ -365,26 +294,19 @@ impl<'a> CatalogPriceResolver<'a> {
         model: Option<&str>,
         usage: ApiEquivalentUsage,
     ) -> ApiEquivalentSummary {
-        estimate_candidate_api_equivalent_with_catalog(
-            self.catalog,
-            self.context,
-            candidate_kind,
-            candidate_id,
-            model,
-            usage,
-        )
-        .0
+        self.estimate_with_source(candidate_kind, candidate_id, model, usage)
+            .0
     }
 
-    pub fn source(
+    pub fn estimate_with_source(
         &self,
         candidate_kind: &str,
         candidate_id: &str,
         model: Option<&str>,
-    ) -> PriceSource {
-        self.context
-            .candidate_price(self.catalog, candidate_kind, candidate_id, model)
-            .source
+        usage: ApiEquivalentUsage,
+    ) -> (ApiEquivalentSummary, PriceSource) {
+        let (estimate, _, source) = self.estimate_text(candidate_kind, candidate_id, model, usage);
+        (estimate, source)
     }
 
     pub fn estimate_breakdown(
@@ -394,14 +316,30 @@ impl<'a> CatalogPriceResolver<'a> {
         model: Option<&str>,
         usage: ApiEquivalentUsage,
     ) -> (ApiEquivalentSummary, ApiEquivalentBreakdown) {
+        let (estimate, breakdown, _) =
+            self.estimate_text(candidate_kind, candidate_id, model, usage);
+        (estimate, breakdown)
+    }
+
+    fn estimate_text(
+        &self,
+        candidate_kind: &str,
+        candidate_id: &str,
+        model: Option<&str>,
+        usage: ApiEquivalentUsage,
+    ) -> (ApiEquivalentSummary, ApiEquivalentBreakdown, PriceSource) {
         let resolved =
             self.context
                 .candidate_price(self.catalog, candidate_kind, candidate_id, model);
-        estimate_api_equivalent_breakdown_with_token_price(usage, resolved.quote)
+        let (estimate, breakdown) =
+            estimate_api_equivalent_breakdown_with_token_price(usage, resolved.quote);
+        (estimate, breakdown, resolved.source)
     }
 
+    /// Only derived caches need a fingerprint of the entire pricing context.
     pub fn revision_key(&self) -> &str {
-        &self.revision
+        self.revision
+            .get_or_init(|| self.context.revision_key(self.catalog))
     }
 
     pub fn pricing_metadata(
@@ -424,61 +362,37 @@ fn token_cost(tokens: u64, micro_usd_per_million: u64) -> u64 {
     u64::try_from(numerator / 1_000_000).unwrap_or(u64::MAX)
 }
 
-/// Picks the published schedule for one tier and prompt band.
-///
-/// Missing tier prices stay unpriced. Long-context fields overlay that tier's
-/// base fields; the highest published threshold exceeded by the request wins.
-fn rates_for(
-    quote: TokenPrice,
-    class: super::UsagePriceClass,
-    band: super::UsageContextBand,
-) -> Option<TokenRateSet> {
-    use super::UsagePriceClass;
-    let mut rates = match class {
-        UsagePriceClass::Standard => TokenRateSet {
-            input: Some(quote.input),
-            cache_read: quote.cache_read,
-            cache_write_5m: quote.cache_write_5m,
-            cache_write_1h: quote.cache_write_1h,
-            cache_write: quote.cache_write,
-            output: Some(quote.output),
-        },
-        UsagePriceClass::Flex => quote.flex,
-        UsagePriceClass::Priority => quote.priority,
-        UsagePriceClass::Ultrafast => quote.ultrafast,
-        UsagePriceClass::Unknown => return None,
-    };
-    let above = context_rates(quote, band, class);
-    if let Some(above) = above {
-        rates = rates.overlay(above);
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+
+    #[test]
+    fn per_event_pricing_does_not_hash_the_context() {
+        let catalog = PricingCatalog::empty();
+        let context = PricingContext {
+            global_manual_prices: BTreeMap::from([(
+                "synthetic".into(),
+                TokenPrice {
+                    input: 1_000_000,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let resolver = CatalogPriceResolver::new(&catalog, &context);
+        let usage =
+            ApiEquivalentUsage::from_reported_tokens(Some(4), None, None, None, None, Some(4));
+        let (total, _) =
+            resolver.estimate_breakdown("source", "synthetic", Some("synthetic"), usage);
+        let (estimate, source) =
+            resolver.estimate_with_source("source", "synthetic", Some("synthetic"), usage);
+        assert_eq!(total.micro_usd, 4);
+        assert_eq!(estimate, total);
+        assert_eq!(source, PriceSource::Manual);
+        assert!(resolver.revision.get().is_none());
+
+        let revision = context.revision_key(&catalog);
+        assert_eq!(resolver.revision_key(), revision);
+        assert_eq!(resolver.revision.get(), Some(&revision));
     }
-    (!rates.is_empty()).then_some(rates)
-}
-
-fn context_rates(
-    quote: TokenPrice,
-    band: super::UsageContextBand,
-    class: super::UsagePriceClass,
-) -> Option<TokenRateSet> {
-    quote
-        .context_rates()
-        .into_iter()
-        .rev()
-        .filter(|(threshold, _)| *threshold <= band.threshold())
-        .find_map(|(_, rates)| band_rates(rates, class))
-}
-
-fn band_rates(
-    rates: crate::pricing::LongContextRates,
-    class: super::UsagePriceClass,
-) -> Option<TokenRateSet> {
-    use super::UsagePriceClass;
-    let rates = match class {
-        UsagePriceClass::Standard => rates.standard,
-        UsagePriceClass::Flex => rates.flex,
-        UsagePriceClass::Priority => rates.priority,
-        UsagePriceClass::Ultrafast => rates.ultrafast,
-        UsagePriceClass::Unknown => return None,
-    };
-    (!rates.is_empty()).then_some(rates)
 }

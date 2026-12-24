@@ -8,6 +8,8 @@ pub enum Error {
     Upstream(reqwest::Error),
     ManagementHttpUnavailable,
     UpstreamStatus(u16),
+    MultipleCatalogFailures,
+    CatalogRefusal { status: u16, category: &'static str },
     InvalidUpstreamResponse(&'static str),
 }
 
@@ -25,8 +27,11 @@ impl fmt::Display for Error {
             Self::ManagementHttpUnavailable => {
                 formatter.write_str("management HTTP request could not be admitted or sent")
             }
-            Self::UpstreamStatus(status) => {
+            Self::UpstreamStatus(status) | Self::CatalogRefusal { status, .. } => {
                 write!(formatter, "upstream model discovery failed (HTTP {status})")
+            }
+            Self::MultipleCatalogFailures => {
+                formatter.write_str("source catalog reads failed for different reasons")
             }
             Self::InvalidUpstreamResponse(message) => formatter.write_str(message),
         }

@@ -1,16 +1,96 @@
 use crate::{Error, Result};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use std::time::Duration;
 
-pub(crate) const MAX_MODEL_CATALOG_BODY_BYTES: usize = 4 * 1024 * 1024;
+mod headers;
+pub(crate) mod websocket;
+
+/// One HTTP exchange on an installation-approved path. The host owns the
+/// connection, not admission, retries, redirects or terminal interpretation.
+pub trait HostedTransport: Send + Sync {
+    fn exchange(
+        &self,
+        request: reqwest::Request,
+    ) -> BoxFuture<'_, std::io::Result<reqwest::Response>>;
+}
+
+#[cfg(test)]
+pub(crate) use headers::parse_bearer;
+pub use headers::{InferenceKeyHeaders, single_header};
+pub(crate) use headers::{
+    content_media_type, has_event_stream_content_type, has_identity_content_encoding,
+    is_connection_header, is_credential_header, is_event_stream_media_type, media_type,
+    retry_after_ms,
+};
+
+#[cfg(test)]
+mod header_tests;
+#[cfg(test)]
+mod limited_body_tests;
+
+/// A missing, slow or ambiguous error body must not hide an observed HTTP status.
+pub(crate) async fn read_error_body(reply: reqwest::Response) -> Option<serde_json::Value> {
+    let bytes = tokio::time::timeout(
+        Duration::from_millis(500),
+        collect_limited(reply, 16 * 1024),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    crate::strict_json::parse_slice(&bytes).ok()
+}
 
 /// Optional native HTTP deadline from connect through response headers.
-pub(crate) fn http_headers_timeout() -> Option<Duration> {
-    parse_http_headers_timeout(
+pub(crate) fn http_headers_timeout(image_generation: bool) -> Option<Duration> {
+    let general = parse_http_headers_timeout(
         std::env::var("ZENITH_RELAY_HTTP_HEADERS_TIMEOUT_SECONDS")
             .ok()
             .as_deref(),
+    );
+    if !image_generation || general.is_none() {
+        return general;
+    }
+    image_headers_timeout(
+        general,
+        std::env::var("ZENITH_RELAY_IMAGE_HEADERS_TIMEOUT_SECONDS")
+            .ok()
+            .as_deref(),
     )
+}
+
+fn image_headers_timeout(general: Option<Duration>, image: Option<&str>) -> Option<Duration> {
+    general.map(|general| {
+        parse_http_headers_timeout(image).map_or(general, |image| image.max(general))
+    })
+}
+
+/// Classify the prepared upstream tool contract, never model names or user text.
+pub(crate) fn permits_image_generation(request: &serde_json::Value) -> bool {
+    let image_tool = |tool: &serde_json::Value| {
+        tool.get("type").and_then(serde_json::Value::as_str) == Some("image_generation")
+    };
+    if !request
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tools| tools.iter().any(image_tool))
+    {
+        return false;
+    }
+    match request.get("tool_choice") {
+        Some(serde_json::Value::String(choice)) => choice == "auto" || choice == "required",
+        Some(serde_json::Value::Object(choice)) => {
+            match choice.get("type").and_then(serde_json::Value::as_str) {
+                Some("image_generation") => true,
+                Some("allowed_tools") => choice
+                    .get("tools")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|tools| tools.iter().any(image_tool)),
+                _ => false,
+            }
+        }
+        None => true,
+        _ => false,
+    }
 }
 
 fn parse_http_headers_timeout(value: Option<&str>) -> Option<Duration> {
@@ -50,6 +130,8 @@ pub(crate) fn basis_points_progress_timeout() -> Option<Duration> {
 pub(crate) struct BodyReadFailure {
     pub(crate) bytes: Vec<u8>,
     pub(crate) timed_out: bool,
+    /// A retained prefix is not evidence of a complete provider rejection.
+    pub(crate) limited: bool,
 }
 
 #[derive(Default)]
@@ -80,6 +162,7 @@ impl SseProgress {
 /// Count only time waiting for upstream bytes. SSE heartbeats do not reset the
 /// budget; fragmented data does. Dropping this future drops the upstream body.
 /// The caller owns terminal interpretation and safe retry classification.
+#[cfg(test)]
 pub(crate) async fn collect_with_progress(
     response: reqwest::Response,
     idle_timeout: Option<Duration>,
@@ -92,23 +175,34 @@ pub(crate) async fn collect_with_progress_limit(
     response: reqwest::Response,
     idle_timeout: Option<Duration>,
     max_bytes: usize,
-    mut stop_at_event: impl FnMut(&[u8]) -> bool,
+    stop_at_event: impl FnMut(&[u8]) -> bool,
 ) -> std::result::Result<Vec<u8>, BodyReadFailure> {
-    let sse = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
+    collect_with_sink(
+        response,
+        idle_timeout,
+        max_bytes,
+        stop_at_event,
+        |bytes, chunk| {
+            bytes.extend_from_slice(chunk);
+            true
+        },
+    )
+    .await
+}
+
+pub(crate) async fn collect_with_sink(
+    response: reqwest::Response,
+    idle_timeout: Option<Duration>,
+    max_bytes: usize,
+    mut stop_at_event: impl FnMut(&[u8]) -> bool,
+    mut append: impl FnMut(&mut Vec<u8>, &[u8]) -> bool,
+) -> std::result::Result<Vec<u8>, BodyReadFailure> {
+    let sse = has_event_stream_content_type(response.headers());
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     let mut progress = SseProgress::default();
     let mut remaining = idle_timeout;
-    let mut inspected = 0;
+    let mut frames = crate::protocol::sse::EventCursor::default();
     loop {
         let started = tokio::time::Instant::now();
         let chunk = match remaining {
@@ -118,6 +212,7 @@ pub(crate) async fn collect_with_progress_limit(
                     return Err(BodyReadFailure {
                         bytes,
                         timed_out: true,
+                        limited: false,
                     });
                 }
             },
@@ -132,6 +227,7 @@ pub(crate) async fn collect_with_progress_limit(
                 return Err(BodyReadFailure {
                     bytes,
                     timed_out: false,
+                    limited: false,
                 });
             }
         };
@@ -149,19 +245,17 @@ pub(crate) async fn collect_with_progress_limit(
         } else {
             remaining.map(|time| time.saturating_sub(started.elapsed()))
         };
-        // The old incomplete frame has already been scanned. Revisit only its
-        // final byte for a split CRLF instead of rescanning its whole prefix.
-        let mut scan_from = bytes.len().saturating_sub(inspected).saturating_sub(1);
-        bytes.extend_from_slice(retained);
+        if !append(&mut bytes, retained) {
+            return Err(BodyReadFailure {
+                bytes,
+                timed_out: false,
+                limited: true,
+            });
+        }
         if sse {
-            while let Some(end) =
-                crate::protocol::sse::event_end_from(&bytes[inspected..], scan_from)
-            {
-                let terminal = stop_at_event(&bytes[inspected..inspected + end]);
-                inspected += end;
-                scan_from = 0;
-                if terminal {
-                    bytes.truncate(inspected);
+            while let Some(frame) = frames.next(&bytes) {
+                if stop_at_event(frame) {
+                    bytes.truncate(frames.consumed());
                     return Ok(bytes);
                 }
             }
@@ -170,58 +264,72 @@ pub(crate) async fn collect_with_progress_limit(
             return Err(BodyReadFailure {
                 bytes,
                 timed_out: false,
+                limited: true,
             });
         }
     }
 }
 
-/// A relative floor measured at receipt. Consumers must preserve the floor
-/// when converting it to a monotonic deadline; do not cap a long provider hint
-/// to a shorter polling interval.
-pub(crate) fn retry_after_ms(
-    headers: &reqwest::header::HeaderMap,
-    now: std::time::SystemTime,
-) -> Option<u64> {
-    let retry_after_header = headers.get("retry-after")?.to_str().ok()?.trim();
-    if let Ok(seconds) = retry_after_header.parse::<u64>() {
-        return Some(seconds.saturating_mul(1_000));
-    }
-    Some(
-        httpdate::parse_http_date(retry_after_header)
-            .ok()?
-            .duration_since(now)
-            .ok()?
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64,
-    )
-}
-
-pub(crate) async fn collect(response: reqwest::Response) -> Result<Vec<u8>> {
-    let mut response_bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        response_bytes.extend_from_slice(&chunk?);
-    }
-    Ok(response_bytes)
-}
-
 pub async fn collect_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    collect_limited_into(response, limit, &mut bytes).await?;
+    Ok(bytes)
+}
+
+/// Marker for a complete but malformed envelope rejected by a streaming
+/// protocol adapter. Never include the upstream frame or a provider message.
+#[derive(Debug)]
+pub(crate) struct InvalidAdapterResponse;
+
+impl std::fmt::Display for InvalidAdapterResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid upstream response")
+    }
+}
+
+impl std::error::Error for InvalidAdapterResponse {}
+
+/// Append at most `limit` new bytes. A caller-owned buffer may retain partial
+/// data on error; the caller also owns status and content-type validation.
+pub async fn collect_limited_into(
+    response: reqwest::Response,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
         return Err(Error::UpstreamBodyTooLarge);
     }
-    let mut response_bytes = Vec::new();
+    append_limited_stream(response, limit, bytes).await
+}
+
+/// Limit actual bytes read so a timeout or truncation before the cap remains a
+/// transport error, even if the advertised length exceeds the cap.
+pub(crate) async fn collect_stream_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    append_limited_stream(response, limit, &mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn append_limited_stream(
+    response: reqwest::Response,
+    mut remaining: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if response_bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(Error::UpstreamBodyTooLarge);
-        }
-        response_bytes.extend_from_slice(&chunk);
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .ok_or(Error::UpstreamBodyTooLarge)?;
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(response_bytes)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -242,6 +350,52 @@ mod progress_tests {
             parse_http_headers_timeout(Some("1800")),
             Some(Duration::from_secs(1800))
         );
+    }
+
+    #[test]
+    fn image_header_wait_only_extends_an_enabled_general_guard() {
+        let general = Some(Duration::from_secs(30));
+        assert_eq!(image_headers_timeout(None, Some("180")), None);
+        assert_eq!(
+            image_headers_timeout(general, Some("180")),
+            Some(Duration::from_secs(180))
+        );
+        for value in [None, Some("0"), Some("invalid"), Some("1801"), Some("10")] {
+            assert_eq!(image_headers_timeout(general, value), general);
+        }
+    }
+
+    #[test]
+    fn image_header_policy_follows_current_tools_and_tool_choice() {
+        use serde_json::json;
+        let mut request = json!({"tools": [{"type": "image_generation"}]});
+        assert!(permits_image_generation(&request));
+        for choice in [
+            json!("auto"),
+            json!("required"),
+            json!({"type": "image_generation"}),
+            json!({"type": "allowed_tools", "tools": [{"type": "image_generation"}]}),
+        ] {
+            request["tool_choice"] = choice;
+            assert!(permits_image_generation(&request));
+        }
+        for choice in [
+            json!("none"),
+            json!({"type": "function", "name": "lookup"}),
+            json!({"type": "allowed_tools", "tools": [{"type": "function", "name": "lookup"}]}),
+        ] {
+            request["tool_choice"] = choice;
+            assert!(!permits_image_generation(&request));
+        }
+        assert!(!permits_image_generation(
+            &json!({"model": "image_generation", "input": "image_generation"})
+        ));
+        assert!(!permits_image_generation(
+            &json!({"tools": [{"type": "function", "name": "image_generation"}]})
+        ));
+        assert!(!permits_image_generation(
+            &json!({"input": [{"type": "additional_tools", "tools": [{"type": "image_generation"}]}]})
+        ));
     }
 
     async fn headers_request(

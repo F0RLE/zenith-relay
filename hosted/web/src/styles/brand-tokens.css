@@ -1,0 +1,14 @@
+/* Web-only brand: shared by the public landing and Hosted workspaces. */
+:root { --control-border: light-dark(#819087, #767e78); }
+.landing, .hosted-app {
+  --font-body: var(--relay-sans);
+  --font-display: var(--font-body);
+  --font-code: var(--relay-mono);
+  --control-bg: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  --control-edge: color-mix(in srgb, var(--accent) 18%, var(--border));
+  --accent-ink: var(--relay-on-accent);
+  --accent-hover: var(--relay-accent-hover);
+  --pine: light-dark(#164c3c, #173f32);
+  --pine-ink: #f0f2dc;
+  --pine-secondary: #ccdec6;
+}

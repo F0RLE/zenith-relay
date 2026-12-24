@@ -1,6 +1,125 @@
 use super::*;
 
 #[test]
+fn fresh_zero_fences_pending_dispatch_even_with_a_stale_week() {
+    use crate::quota::{QuotaSnapshot, QuotaWindow, QuotaWindowKind};
+    use crate::scheduler::rotation::DispatchStartError;
+    use crate::{CandidateQuotaState, QUOTA_STALE_AFTER_MS};
+    const NOW: u64 = 10_000_000;
+    let window = |kind, minutes, age| QuotaWindow {
+        kind,
+        provider_cycle_id: None,
+        window_start_ms: None,
+        available_basis_points: Some(6_000),
+        explicitly_full: None,
+        reset_at_ms: Some(NOW + 3_600_000),
+        window_minutes: Some(minutes),
+        observed_at_ms: NOW - age,
+        full_transition_fingerprint: None,
+        exhaustion_transition_fingerprint: None,
+    };
+    let mut quota = QuotaSnapshot {
+        primary: Some(window(QuotaWindowKind::Primary, 300, 60_000)),
+        secondary: Some(window(QuotaWindowKind::Secondary, 10_080, 1_800_000)),
+        ..Default::default()
+    };
+    let state =
+        |q: &QuotaSnapshot| CandidateQuotaState::from_snapshot(q, NOW, QUOTA_STALE_AFTER_MS);
+    assert_eq!(state(&quota).quota, CandidateQuota::Stale);
+    let mut pool = PoolScheduler::new();
+    pool.upsert(oauth_candidate("account"));
+    pool.upsert(candidate("paid"));
+    pool.set_pool_routing(pool.migrated_pool_routing()).unwrap();
+    assert!(pool.update_candidate_quota_at("account", state(&quota)));
+    let lease = pool
+        .reserve_request("account", "gpt-5", NOW, false)
+        .unwrap();
+    let mut budget = RotationRequestBudget::default_for(pool.rotation_leases[&lease].request_id);
+    assert!(quota.note_reported_window_exhaustion(NOW));
+    assert!(!quota.limit_reached);
+    assert_eq!(state(&quota).quota, CandidateQuota::Exhausted);
+    assert!(pool.update_candidate_quota_at("account", state(&quota)));
+    assert_eq!(
+        pool.begin_rotation_dispatch(lease, &mut budget, NOW, GenerationOnly),
+        Err(DispatchStartError::CandidateChanged)
+    );
+    assert_eq!(budget.dispatches(), 0);
+    assert!(pool.release_reservation(lease));
+    let rows = pool.runtime_order(NOW);
+    assert!(rows.iter().all(|row| !row.available));
+    assert!(
+        rows.iter()
+            .any(|row| row.candidate_id == "account" && row.quota_wait)
+    );
+    quota.primary = Some(window(QuotaWindowKind::Primary, 300, 0));
+    quota.secondary = Some(window(QuotaWindowKind::Secondary, 10_080, 0));
+    assert_eq!(state(&quota).quota, CandidateQuota::Available(6_000));
+    assert!(pool.update_candidate_quota_at("account", state(&quota)));
+    assert_eq!(rotation::dispatch(&mut pool, NOW, None), "account");
+}
+
+#[test]
+fn busy_image_lane_does_not_offer_an_immediate_retry_or_block_text() {
+    let mut scheduler = PoolScheduler::new();
+    let mut account = oauth_candidate("account");
+    account.models.insert("gpt-image-2".into());
+    scheduler.upsert(account);
+    let lease = scheduler
+        .reserve_request("account", "gpt-image-2", 100, true)
+        .unwrap();
+    let scope = CandidateScope::default();
+    let tried = HashSet::new();
+    let request = |model| {
+        SelectionQuery::from(SelectionRequest {
+            model,
+            allowed_protocols: &[WireApi::Responses],
+            scope: &scope,
+            tried: &tried,
+            response_affinity_key: None,
+            prompt_affinity_key: None,
+            now_ms: 100,
+        })
+    };
+    let image = RotationOperation::Image;
+    let image_retry =
+        |pool: &mut PoolScheduler| pool.recovery_retry_at_for(request("gpt-image-2"), image);
+    let capacity = AdmissionMiss::Capacity { retry_at_ms: None };
+    assert_eq!(image_retry(&mut scheduler), None);
+    assert_eq!(
+        scheduler.capacity_wait_for(request("gpt-image-2"), image, false),
+        capacity
+    );
+    assert!(!scheduler.admission_ready_for(request("gpt-image-2"), image));
+    assert_eq!(
+        scheduler.capacity_wait_for(request("gpt-image-2"), image, true),
+        capacity
+    );
+    assert_eq!(
+        scheduler.recovery_retry_at_for(request("gpt-5"), RotationOperation::Text),
+        Some(100)
+    );
+    scheduler.set_cooldown("account", "gpt-image-2", 300);
+    assert_eq!(image_retry(&mut scheduler), Some(300));
+    assert_eq!(
+        scheduler.capacity_wait_for(request("gpt-image-2"), image, true),
+        AdmissionMiss::Unavailable
+    );
+    assert!(scheduler.release_reservation(lease));
+    assert_eq!(image_retry(&mut scheduler), Some(300));
+    scheduler.clear_cooldown("account", "gpt-image-2");
+    assert_eq!(image_retry(&mut scheduler), Some(100));
+    assert!(scheduler.admission_ready_for(request("gpt-image-2"), image));
+    assert_eq!(
+        scheduler.capacity_wait_for(request("gpt-image-2"), image, false),
+        AdmissionMiss::Unavailable
+    );
+    assert_eq!(
+        scheduler.capacity_wait_for(request("gpt-image-2"), image, true),
+        capacity
+    );
+}
+
+#[test]
 fn image_lane_is_separate_from_text_load_and_caps_each_oauth_account() {
     let mut first = oauth_candidate("first");
     first.models.insert("gpt-image-2".to_string());
@@ -26,6 +145,133 @@ fn image_lane_is_separate_from_text_load_and_caps_each_oauth_account() {
     assert!(scheduler.release_for("first", Some("gpt-5")));
 }
 #[test]
+fn conservative_policy_projects_single_flight_and_internal_quota_ceiling_for_accounts_only() {
+    use crate::quota::{
+        AccountQuotaWindow, CONSERVATIVE_QUOTA_LIMIT_BASIS_POINTS, FULL_QUOTA_BASIS_POINTS,
+    };
+    let mut scheduler = PoolScheduler::new();
+    scheduler.upsert(oauth_candidate("account"));
+    scheduler.upsert(candidate("source"));
+    let mut limits = AccountQuotaLimits::default();
+    limits
+        .set_basis_points(AccountQuotaWindow::FiveHours, 5_000)
+        .unwrap();
+    assert!(
+        scheduler.set_account_scheduling_resources(AccountSchedulingResources {
+            quota_limits: BTreeMap::from([("account".into(), limits)]),
+            ..Default::default()
+        })
+    );
+    let mut policy = scheduler.migrated_pool_routing();
+    for member in &mut policy.members {
+        member.max_concurrency = 4;
+    }
+    policy.conservative = true;
+    scheduler.set_pool_routing(policy).unwrap();
+    scheduler.sync_all_rotation_candidates();
+
+    let account = scheduler.rotation.candidate("account").unwrap();
+    assert_eq!(account.capacity_limit, 1);
+    assert_eq!(
+        account
+            .quota_limits
+            .basis_points(AccountQuotaWindow::FiveHours),
+        5_000
+    );
+    assert_eq!(
+        account.quota_limits.basis_points(AccountQuotaWindow::Week),
+        CONSERVATIVE_QUOTA_LIMIT_BASIS_POINTS
+    );
+    let source = scheduler.rotation.candidate("source").unwrap();
+    assert_eq!(source.capacity_limit, 4);
+    assert!(source.quota_limits.is_unlimited());
+
+    // Leaving conservative mode restores the configured member capacity.
+    let mut policy = scheduler.pool_routing.clone().unwrap();
+    policy.conservative = false;
+    scheduler.set_pool_routing(policy).unwrap();
+    scheduler.sync_all_rotation_candidates();
+    let account = scheduler.rotation.candidate("account").unwrap();
+    assert_eq!(account.capacity_limit, 4);
+    assert_eq!(
+        account
+            .quota_limits
+            .basis_points(AccountQuotaWindow::FiveHours),
+        5_000
+    );
+    assert!(!account.quota_limits.is_unlimited());
+    assert_eq!(
+        account.quota_limits.basis_points(AccountQuotaWindow::Week),
+        FULL_QUOTA_BASIS_POINTS
+    );
+}
+
+#[test]
+fn conservative_policy_makes_accounts_single_flight_and_waits_when_both_are_busy() {
+    use crate::quota::{QuotaSnapshot, QuotaWindow, QuotaWindowKind};
+    let mut scheduler = PoolScheduler::new();
+    scheduler.upsert(oauth_candidate("first"));
+    scheduler.upsert(oauth_candidate("second"));
+    let window = |kind, minutes| QuotaWindow {
+        kind,
+        provider_cycle_id: None,
+        window_start_ms: None,
+        available_basis_points: Some(8_000),
+        explicitly_full: None,
+        reset_at_ms: Some(100 + 3_600_000),
+        window_minutes: Some(minutes),
+        observed_at_ms: 100,
+        full_transition_fingerprint: None,
+        exhaustion_transition_fingerprint: None,
+    };
+    let state = CandidateQuotaState::from_snapshot(
+        &QuotaSnapshot {
+            primary: Some(window(QuotaWindowKind::Primary, 300)),
+            secondary: Some(window(QuotaWindowKind::Secondary, 10_080)),
+            ..Default::default()
+        },
+        100,
+        QUOTA_STALE_AFTER_MS,
+    );
+    assert!(scheduler.update_candidate_quota_at("first", state));
+    assert!(scheduler.update_candidate_quota_at("second", state));
+    let mut policy = scheduler.migrated_pool_routing();
+    policy.conservative = true;
+    scheduler.set_pool_routing(policy).unwrap();
+
+    assert!(scheduler.reserve_for("first", "gpt-5", 100));
+    assert!(
+        !scheduler.reserve_for("first", "gpt-5", 100),
+        "a single-flight account rejects its second request"
+    );
+    let selected = select(&mut scheduler, &HashSet::new()).unwrap();
+    assert_eq!(selected.candidate_id, "second");
+    assert!(scheduler.reserve_for("second", "gpt-5", 100));
+    assert!(select(&mut scheduler, &HashSet::new()).is_none());
+
+    let scope = CandidateScope::default();
+    let tried = HashSet::new();
+    let query = SelectionQuery::from(SelectionRequest {
+        model: "gpt-5",
+        allowed_protocols: &[WireApi::Responses],
+        scope: &scope,
+        tried: &tried,
+        response_affinity_key: None,
+        prompt_affinity_key: None,
+        now_ms: 100,
+    });
+    assert_eq!(
+        scheduler.capacity_wait_for(query, RotationOperation::Text, false),
+        AdmissionMiss::Capacity { retry_at_ms: None }
+    );
+
+    assert!(scheduler.release_for("first", Some("gpt-5")));
+    let next = select(&mut scheduler, &HashSet::new()).unwrap();
+    assert_eq!(next.candidate_id, "first");
+    assert!(scheduler.reserve_for("first", "gpt-5", 100));
+}
+
+#[test]
 fn oauth_text_leases_allow_parallel_account_requests() {
     let mut scheduler = PoolScheduler::new();
     scheduler.upsert(oauth_candidate("oauth"));
@@ -40,7 +286,7 @@ fn oauth_text_leases_allow_parallel_account_requests() {
         select(&mut scheduler, &HashSet::new())
             .unwrap()
             .candidate_id,
-        "api"
+        "oauth"
     );
     assert!(scheduler.release_for("oauth", Some("gpt-5")));
     assert!(scheduler.release_for("oauth", Some("gpt-5")));
@@ -115,6 +361,13 @@ fn concurrent_requests_spread_across_least_loaded_quota_accounts() {
         scheduler.upsert(account);
     }
 
+    // Leave enough room for the entire batch on any one card so that only
+    // the load comparison, not slot exhaustion, determines the distribution.
+    let mut policy = scheduler.migrated_pool_routing();
+    for member in &mut policy.members {
+        member.max_concurrency = 200;
+    }
+    scheduler.set_pool_routing(policy).unwrap();
     let mut counts = BTreeMap::new();
     for _ in 0..200 {
         let selected = select(&mut scheduler, &HashSet::new()).unwrap();

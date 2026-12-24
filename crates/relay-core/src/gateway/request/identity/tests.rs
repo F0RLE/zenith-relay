@@ -3,6 +3,81 @@ use axum::http::HeaderValue;
 use serde_json::json;
 
 #[test]
+fn replay_identity_never_uses_a_shared_prompt_key_or_affinity_fallback() {
+    let body = json!({"prompt_cache_key":"shared","input":"same"});
+    let mut headers = HeaderMap::new();
+    let scope = |headers: &HeaderMap| {
+        let id = client_request_identity(headers, &body).with_history_fallback("key", &body);
+        let explicit = id.context_id.as_deref().filter(|_| id.explicit_dialog);
+        crate::conversation::LogicalConversation::desktop("key", explicit)?
+            .bind(
+                "s",
+                Some(crate::providers::partner::AuthorizationRevision([1; 16])),
+                "m",
+                "endpoint",
+            )?
+            .digest_for("endpoint")
+    };
+    assert!(scope(&headers).is_none());
+    for hint in [
+        "x-codex-installation-id",
+        "x-codex-window-id",
+        "x-codex-parent-thread-id",
+    ] {
+        headers.insert(hint, HeaderValue::from_static("shared"));
+        assert!(scope(&headers).is_none());
+    }
+    headers.insert("x-session-id", HeaderValue::from_static("one"));
+    let parent = scope(&headers).unwrap();
+    headers.insert("thread-id", HeaderValue::from_static("child-1"));
+    let child = scope(&headers).unwrap();
+    headers.insert("thread-id", HeaderValue::from_static("child-2"));
+    let sibling = scope(&headers).unwrap();
+    headers.remove("thread-id");
+    headers.insert("x-session-id", HeaderValue::from_static("two"));
+    let other = scope(&headers).unwrap();
+    assert_eq!(
+        std::collections::HashSet::from([parent, child, sibling, other]).len(),
+        4
+    );
+}
+
+#[test]
+fn siwc_probe_selects_the_chat_not_its_shared_cache_key_or_child_threads() {
+    let session = "synthetic-siwc-probe-session";
+    let targets = siwc_probe_contexts(session);
+    let matches = |headers: &HeaderMap, body: &Value| {
+        client_request_identity(headers, body)
+            .context_id
+            .is_some_and(|id| targets.contains(&id))
+    };
+    let cache_only = json!({"prompt_cache_key":session});
+    assert!(!matches(&HeaderMap::new(), &cache_only));
+    for header in [
+        "x-session-id",
+        "session_id",
+        "thread-id",
+        "x-codex-session-id",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header, HeaderValue::from_static(session));
+        assert!(matches(&headers, &Value::Null));
+        assert!(matches(&headers, &json!({"prompt_cache_key":"unrelated"})));
+        headers.insert(header, HeaderValue::from_static("another-synthetic-chat"));
+        assert!(!matches(&headers, &cache_only));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-window-id", HeaderValue::from_static(session));
+    assert!(!matches(&headers, &cache_only));
+    let metadata = |thread| json!({"client_metadata":{"session_id":session,"thread_id":thread}});
+    assert!(matches(&headers, &metadata(session)));
+    assert!(!matches(&headers, &metadata("different-thread")));
+    for invalid in ["", "*", "selected,another", "test session not an id"] {
+        assert!(siwc_probe_contexts(invalid).is_empty());
+    }
+}
+
+#[test]
 fn sibling_threads_share_root_affinity_but_not_context() {
     let headers = HeaderMap::new();
     let first = client_request_identity(
@@ -180,6 +255,10 @@ fn claude_child_sessions_share_only_parent_affinity_and_keep_their_own_context()
         HeaderValue::from_static("parent"),
     );
     let parent = client_request_identity(&headers, &Value::Null);
+    let metadata = json!({"metadata":{"user_id":r#"{"session_id":"parent"}"#}});
+    let compacted = client_request_identity(&HeaderMap::new(), &metadata);
+    assert_eq!(compacted.affinity_id, parent.affinity_id);
+    assert_eq!(compacted.context_id, parent.context_id);
     headers.insert(
         "x-claude-code-session-id",
         HeaderValue::from_static("child"),
@@ -187,6 +266,10 @@ fn claude_child_sessions_share_only_parent_affinity_and_keep_their_own_context()
     let request =
         json!({"metadata":{"user_id":r#"{"session_id":"child","parent_session_id":"parent"}"#}});
     let child = client_request_identity(&headers, &request);
+    assert_ne!(
+        client_request_identity(&headers, &metadata).affinity_id,
+        parent.affinity_id
+    );
     assert_eq!(child.affinity_id, parent.affinity_id);
     assert_ne!(child.context_id, parent.context_id);
     headers.insert(

@@ -1,0 +1,13 @@
+.usage-page .usage-scope-controls {
+  --usage-scope-columns: 160px 124px repeat(2, minmax(0, 1fr));
+}
+
+.usage-range-menu {
+  width: 156px;
+  max-width: 100%;
+}
+
+.usage-range-menu .relay-option-trigger {
+  width: 100%;
+  min-width: 0;
+}

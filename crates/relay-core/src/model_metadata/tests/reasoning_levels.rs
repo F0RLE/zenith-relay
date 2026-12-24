@@ -6,6 +6,27 @@ fn catalog(raw: &str) -> ModelMetadataCatalog {
 }
 
 #[test]
+fn reference_effort_enums_keep_known_aliases_and_ignore_scalar_fallback() {
+    let catalog = catalog(
+        r#"{"vendor/test":{"reasoning":{
+            "supportedEfforts":{"enum":[" high ","very-high","vendor-custom"]},
+            "values":["LOW","ultra","xhigh"],
+            "effort":"max",
+            "default_effort":"extra-high"
+        }}}"#,
+    );
+    let capabilities = &catalog.resolve("vendor/test").unwrap().capabilities;
+    assert_eq!(
+        capabilities.reasoning_effort_levels,
+        ["low", "high", "xhigh", "ultra"]
+    );
+    assert_eq!(
+        capabilities.default_reasoning_effort.as_deref(),
+        Some("xhigh")
+    );
+}
+
+#[test]
 fn equivalent_reference_records_publish_reasoning_without_merging_identity() {
     use serde_json::json;
 
@@ -142,7 +163,8 @@ fn complete_scoped_effort_enum_wins_over_partial_litellm_flags() {
         Some(details),
         None,
         Some(litellm),
-    );
+    )
+    .unwrap();
     let metadata = catalog(&merged.to_string());
     assert_eq!(
         metadata.reasoning_levels_for("provider/synthetic"),
@@ -229,7 +251,8 @@ fn scalar_effort_is_not_an_exhaustive_enum() {
         Some(details),
         None,
         Some(litellm),
-    );
+    )
+    .unwrap();
     assert_eq!(
         catalog(&merged.to_string()).reasoning_levels_for("provider/synthetic"),
         ["low", "medium", "high"]
@@ -291,10 +314,9 @@ fn parses_reasoning_method_and_filters_unrecognized_efforts() {
         "supported_parameters": ["reasoning"]
     }]});
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, Some(&openrouter), None),
+        enrich_reasoning_metadata(&models, Some(&openrouter), None),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let capabilities = catalog.capabilities_for("openrouter/provider/model");
@@ -370,7 +392,8 @@ fn enriches_models_dev_records_from_nested_api_details() {
         Some(details),
         None,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(
         merged["xai/grok-4.6"]["reasoning_effort_levels"],
         serde_json::json!(["low", "medium", "high", "xhigh"])
@@ -407,7 +430,8 @@ fn preserves_details_reasoning_levels_when_options_describe_another_control() {
         Some(details),
         None,
         None,
-    );
+    )
+    .unwrap();
 
     assert_eq!(
         merged["vendor/model"]["reasoning_effort_levels"],
@@ -427,10 +451,9 @@ fn recognizes_litellm_camel_case_effort_flags_without_openrouter() {
         "supportsMaxReasoningEffort": false
     }});
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, None, Some(&litellm)),
+        enrich_reasoning_metadata(&models, None, Some(&litellm)),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let capabilities = catalog.capabilities_for("provider/model");
@@ -439,6 +462,37 @@ fn recognizes_litellm_camel_case_effort_flags_without_openrouter() {
         capabilities.reasoning_effort_levels,
         ["low", "high", "xhigh"]
     );
+}
+
+#[test]
+fn explicit_controls_beat_version_hints_and_are_not_copied_to_regional_or_batch_ids() {
+    let primary = serde_json::json!({
+        "openrouter/maker/model-2-1":{"reasoning":true,"reasoning_effort_levels":["high"]},
+        "openrouter/eu/maker/model-2.1":{"reasoning":true},
+        "openrouter/maker/model-2.1:batch":{"reasoning":true}
+    });
+    let router = serde_json::json!({"data":[{
+        "id":"maker/model-2.1", "reasoning":{"supported_efforts":["low","max"],"max_budget_tokens":100}
+    }]});
+    let snapshot = ModelMetadataCatalog::from_metadata_payload(
+        enrich_reasoning_metadata(&primary, Some(&router), None),
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot.reasoning_levels_for("openrouter/maker/model-2-1"),
+        ["high"]
+    );
+    for id in [
+        "openrouter/eu/maker/model-2.1",
+        "openrouter/maker/model-2.1:batch",
+    ] {
+        let c = snapshot.capabilities_for(id);
+        assert_eq!(c.reasoning, Some(true));
+        assert!(c.reasoning_effort_levels.is_empty());
+        assert_eq!(c.reasoning_budget_max_tokens, None);
+    }
 }
 
 #[test]
@@ -470,10 +524,9 @@ fn matches_decimal_and_dashed_model_versions_before_litellm_fallback() {
     });
 
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, Some(&openrouter), Some(&litellm)),
+        enrich_reasoning_metadata(&models, Some(&openrouter), Some(&litellm)),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
 

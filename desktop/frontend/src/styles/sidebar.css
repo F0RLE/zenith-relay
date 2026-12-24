@@ -1,0 +1,197 @@
+.relay-shell {
+  --sidebar-expanded-width: 204px;
+}
+
+.relay-sidebar {
+  --sidebar-inset: 10px;
+  --sidebar-row: 38px;
+  --sidebar-hover: color-mix(in srgb, var(--relay-text) 6%, transparent);
+  container: sidebar / inline-size;
+  border-inline-end-color: transparent;
+}
+
+.sidebar-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 0 var(--desktop-page-header-height);
+  padding-inline: var(--sidebar-inset);
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.mode-picker-trigger {
+  min-height: 40px;
+  gap: var(--space-2);
+}
+
+.mode-picker-trigger > svg:last-child {
+  margin-inline-start: auto;
+  color: var(--relay-muted);
+  transition: transform var(--motion-toggle) ease;
+}
+
+.mode-picker-trigger[aria-expanded="true"] > svg:last-child {
+  transform: rotate(180deg);
+}
+
+.mode-menu button:is(:hover, :focus-visible),
+.sidebar-update:is(:hover, :focus-visible) {
+  background: var(--relay-subtle);
+  color: var(--relay-text);
+}
+
+.sidebar-grip {
+  --desktop-focus-outline: none;
+  color: color-mix(in srgb, var(--relay-accent) 60%, var(--relay-border));
+}
+
+.sidebar-grip::before {
+  /* Align the stroke with the divider, inside the native Hosted pane boundary. */
+  inset-inline-start: 7px;
+  inline-size: 2px;
+  block-size: 100%;
+  border-inline-start: 0;
+  border-inline-end-width: 1px;
+  border-radius: 0;
+  opacity: 0;
+  /* Cancel any pending hover delay when a drag starts. */
+  transition: none;
+}
+
+.sidebar-grip:is(:active, :focus-visible)::before {
+  border-inline-end-width: 2px;
+  color: var(--relay-accent);
+  opacity: 1;
+  outline: none;
+}
+
+@media (forced-colors: active) {
+  .sidebar-grip:is(:active, :focus-visible)::before { border-color: Highlight; }
+}
+
+.relay-sidebar .sidebar-navigation {
+  padding: var(--space-3) var(--sidebar-inset) var(--space-2);
+}
+
+.sidebar-bottom-actions {
+  margin-inline: var(--sidebar-inset);
+  padding: 10px 0 12px;
+  border-top: 1px solid var(--relay-border);
+}
+
+.sidebar-link {
+  min-height: var(--sidebar-row);
+}
+
+.sidebar-link > svg {
+  color: var(--relay-muted);
+}
+
+:is(.sidebar-link, .mode-picker-trigger) > svg:first-child {
+  width: 18px;
+  height: 18px;
+}
+
+.mode-picker-trigger[aria-expanded="true"],
+:is(.sidebar-link, .mode-picker-trigger):is(:hover, :focus-visible) {
+  background: var(--sidebar-hover);
+}
+
+.sidebar-link[aria-current="page"] {
+  background: var(--relay-accent);
+  color: var(--relay-on-accent);
+  font-weight: 600;
+}
+
+.sidebar-link:is(:hover, :focus-visible, [aria-current="page"]) > svg {
+  color: inherit;
+}
+
+/* Preview the rail at the actual drag width, before the choice is committed. */
+@container sidebar (width < 112px) {
+  .relay-sidebar > * { --sidebar-inset: var(--space-2); }
+
+  .mode-picker-label,
+  .mode-picker-trigger > svg:last-child,
+  .mode-menu button :is(span, .mode-check),
+  .sidebar-link > span,
+  .sidebar-update > span {
+    display: none;
+  }
+
+  .mode-picker-trigger,
+  .mode-menu button,
+  .sidebar-link,
+  .sidebar-update {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .mode-menu { padding: 2px; }
+  .sidebar-update { width: 38px; }
+  .sidebar-update-row,
+  .sidebar-feedback {
+    justify-items: center;
+    padding-inline: 0;
+  }
+
+  .global-feedback,
+  .global-feedback .relay-icon-button {
+    width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 8px;
+  }
+
+  .global-feedback {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .global-feedback-copy {
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .global-feedback-copy > svg {
+    width: 18px;
+    height: 18px;
+    margin-top: 0;
+    transition: opacity var(--motion-fast) ease;
+  }
+
+  .global-feedback-message {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .global-feedback.success:is(:hover, :focus-within) .global-feedback-copy > svg { opacity: 0; }
+  .global-feedback .relay-icon-button {
+    position: absolute;
+    inset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.sidebar-link, .mode-picker-trigger) {
+    transition: background-color var(--motion-fast) var(--ease-arrive), color var(--motion-fast) var(--ease-arrive);
+  }
+  .global-feedback { animation: relay-surface-in var(--motion-control) var(--ease-arrive); }
+}
+
+@media (max-height: 600px) {
+  .relay-sidebar { --sidebar-row: 34px; }
+  .sidebar-bottom-actions { padding-block: 8px; }
+}
+
+@media (forced-colors: active) {
+  .sidebar-link[aria-current="page"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+}

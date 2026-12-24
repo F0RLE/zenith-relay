@@ -1,76 +1,28 @@
 use super::{
-    CatalogRefreshDeadline, CatalogRefreshKind, PRICING_REFRESH_INTERVAL_SECONDS,
+    CatalogRefreshDeadline, CatalogRefreshOutcome, CatalogStatus, PRICING_REFRESH_INTERVAL_SECONDS,
     PricingCacheEnvelope, PricingCatalog, PricingCatalogHandle, PricingError,
 };
+use crate::catalog::refresh::{RefreshSchedule, cache_is_stale, http};
+use crate::unix_time_ms as now_ms;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, RwLock},
 };
 
 pub const DEFAULT_CATALOG_MAX_AGE_MS: u64 = PRICING_REFRESH_INTERVAL_SECONDS * 1_000;
 pub const MAX_CATALOG_RESPONSE_BYTES: usize = super::MAX_CACHE_BYTES;
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
-const FIRST_RETRY_DELAY_MS: u64 = 5 * 60 * 1_000;
-const SECOND_RETRY_DELAY_MS: u64 = 30 * 60 * 1_000;
-const SUBSEQUENT_RETRY_DELAY_MS: u64 = 2 * 60 * 60 * 1_000;
 
 mod refresh;
 mod store;
 pub use store::PricingCacheStore;
 type RetainedPricingEnvelope = PricingCacheEnvelope<Arc<serde_json::value::RawValue>>;
 
-/// The externally visible state of the local catalog. The state is
-/// deliberately independent from the current snapshot: a stale snapshot is
-/// still useful while a refresh is unavailable.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CatalogStatus {
-    Current,
-    Stale,
-    Updating,
-    #[default]
-    Unloaded,
-    Error,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-pub enum CatalogRefreshOutcome {
-    Updated { revision: String },
-    NotModified { revision: String },
-    Skipped,
-}
-
-/// Volatile retry state intentionally does not survive a restart. A stale
-/// cache is safe to use immediately, and a fresh process gets one asynchronous
-/// conditional validation instead of carrying forward an arbitrary delay.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct RefreshRetryState {
-    consecutive_failures: u32,
-    next_retry_at_ms: Option<u64>,
-}
-
-impl RefreshRetryState {
-    fn allows_attempt(self, now_ms: u64) -> bool {
-        self.next_retry_at_ms
-            .is_none_or(|retry_at| now_ms >= retry_at)
-    }
-
-    fn record_failure(&mut self, now_ms: u64) {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.next_retry_at_ms =
-            Some(now_ms.saturating_add(retry_delay_ms(self.consecutive_failures)));
-    }
-
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
+struct PricingRefreshState {
+    envelope: Option<RetainedPricingEnvelope>,
+    status: CatalogStatus,
+    last_error: Option<PricingError>,
+    schedule: RefreshSchedule,
 }
 
 /// A refreshable immutable catalog. Construction only reads the local cache;
@@ -81,12 +33,8 @@ pub struct PricingCatalogLoader {
     store: PricingCacheStore,
     client: Client,
     handle: PricingCatalogHandle,
-    envelope: Arc<RwLock<Option<RetainedPricingEnvelope>>>,
-    status: Arc<RwLock<CatalogStatus>>,
-    last_error: Arc<RwLock<Option<PricingError>>>,
-    retry_state: Arc<RwLock<RefreshRetryState>>,
+    state: Arc<RwLock<PricingRefreshState>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
-    startup_refresh_pending: Arc<AtomicBool>,
     schedule_changed: Arc<tokio::sync::Notify>,
     max_age_ms: u64,
 }
@@ -118,22 +66,18 @@ impl PricingCatalogLoader {
                 CatalogStatus::Error,
             ),
         };
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(REFRESH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| PricingError::Network)?;
+        let client = http::client().map_err(|_| PricingError::Network)?;
         Ok(Self {
             store,
             client,
             handle: catalog.handle(),
-            envelope: Arc::new(RwLock::new(envelope)),
-            status: Arc::new(RwLock::new(status)),
-            last_error: Arc::new(RwLock::new(initial_error)),
-            retry_state: Arc::new(RwLock::new(RefreshRetryState::default())),
+            state: Arc::new(RwLock::new(PricingRefreshState {
+                envelope,
+                status,
+                last_error: initial_error,
+                schedule: RefreshSchedule::default(),
+            })),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            startup_refresh_pending: Arc::new(AtomicBool::new(true)),
             schedule_changed: Arc::new(tokio::sync::Notify::new()),
             max_age_ms,
         })
@@ -144,21 +88,28 @@ impl PricingCatalogLoader {
     }
 
     pub fn source_memory_diagnostics(&self) -> Option<(usize, usize)> {
-        let envelope = self.envelope.try_read().ok()?;
+        let state = self.state.try_read().ok()?;
         Some((
             self.snapshot().entries.len(),
-            envelope
+            state
+                .envelope
                 .as_ref()
                 .map_or(0, |value| value.payload.get().len()),
         ))
     }
 
     pub fn status(&self) -> CatalogStatus {
-        *self.status.read().expect("pricing status lock poisoned")
+        self.state
+            .read()
+            .expect("pricing state lock poisoned")
+            .status
     }
 
     pub fn last_error(&self) -> Option<PricingError> {
-        *self.last_error.read().expect("pricing error lock poisoned")
+        self.state
+            .read()
+            .expect("pricing state lock poisoned")
+            .last_error
     }
 
     pub fn cache_path(&self) -> &Path {
@@ -166,14 +117,7 @@ impl PricingCatalogLoader {
     }
 
     pub fn refresh_due(&self, now_ms: u64) -> bool {
-        let catalog_due = self
-            .envelope
-            .read()
-            .expect("pricing envelope lock poisoned")
-            .as_ref()
-            .is_none_or(|envelope| envelope_is_stale(envelope, now_ms, self.max_age_ms));
-        let startup_due = self.startup_refresh_pending.load(Ordering::Acquire);
-        (startup_due || catalog_due) && self.retry_allows_attempt(now_ms)
+        self.next_refresh_deadline(now_ms).at_ms <= now_ms
     }
 
     /// Returns the next reason and wall-clock deadline for a background
@@ -181,44 +125,16 @@ impl PricingCatalogLoader {
     /// the persisted cache is still fresh; after that, the cache TTL controls
     /// normal checks and the retry deadline takes precedence after failures.
     pub fn next_refresh_deadline(&self, now_ms: u64) -> CatalogRefreshDeadline {
-        if let Some(next_retry_at_ms) = self
-            .retry_state
-            .read()
-            .expect("pricing retry lock poisoned")
-            .next_retry_at_ms
-        {
-            return CatalogRefreshDeadline {
-                at_ms: next_retry_at_ms,
-                kind: CatalogRefreshKind::Retry,
-            };
-        }
-        if self.startup_refresh_pending.load(Ordering::Acquire) {
-            return CatalogRefreshDeadline {
-                at_ms: now_ms,
-                kind: CatalogRefreshKind::Startup,
-            };
-        }
-
-        let envelope = self
-            .envelope
-            .read()
-            .expect("pricing envelope lock poisoned");
-        let Some(envelope) = envelope.as_ref() else {
-            return CatalogRefreshDeadline {
-                at_ms: now_ms,
-                kind: CatalogRefreshKind::Scheduled,
-            };
-        };
-        if envelope_is_stale(envelope, now_ms, self.max_age_ms) {
-            return CatalogRefreshDeadline {
-                at_ms: now_ms,
-                kind: CatalogRefreshKind::Scheduled,
-            };
-        }
-        CatalogRefreshDeadline {
-            at_ms: envelope.fetched_at_ms.saturating_add(self.max_age_ms),
-            kind: CatalogRefreshKind::Scheduled,
-        }
+        let state = self.state.read().expect("pricing state lock poisoned");
+        state.schedule.deadline(now_ms, || {
+            state
+                .envelope
+                .as_ref()
+                .filter(|envelope| !envelope_is_stale(envelope, now_ms, self.max_age_ms))
+                .map_or(now_ms, |envelope| {
+                    envelope.fetched_at_ms.saturating_add(self.max_age_ms)
+                })
+        })
     }
 
     /// Wakes a background scheduler when a manual refresh or a completed
@@ -227,58 +143,17 @@ impl PricingCatalogLoader {
         self.schedule_changed.notified().await;
     }
 
-    fn set_status(&self, status: CatalogStatus, error: Option<PricingError>) {
-        *self.status.write().expect("pricing status lock poisoned") = status;
-        *self
-            .last_error
-            .write()
-            .expect("pricing error lock poisoned") = error;
-    }
-
-    fn retry_allows_attempt(&self, now_ms: u64) -> bool {
-        self.retry_state
+    fn cached_envelope(&self) -> Option<RetainedPricingEnvelope> {
+        self.state
             .read()
-            .expect("pricing retry lock poisoned")
-            .allows_attempt(now_ms)
+            .expect("pricing state lock poisoned")
+            .envelope
+            .clone()
     }
-
-    fn record_refresh_failure(&self, now_ms: u64) {
-        self.startup_refresh_pending.store(false, Ordering::Release);
-        self.retry_state
-            .write()
-            .expect("pricing retry lock poisoned")
-            .record_failure(now_ms);
-    }
-
-    fn record_refresh_success(&self) {
-        self.startup_refresh_pending.store(false, Ordering::Release);
-        self.retry_state
-            .write()
-            .expect("pricing retry lock poisoned")
-            .reset();
-        self.schedule_changed.notify_one();
-    }
-}
-
-fn now_ms() -> u64 {
-    crate::unix_time_ms()
-}
-
-fn is_stale(fetched_at_ms: u64, now_ms: u64, max_age_ms: u64) -> bool {
-    fetched_at_ms == 0 || now_ms.saturating_sub(fetched_at_ms) >= max_age_ms
 }
 
 fn envelope_is_stale<P>(envelope: &PricingCacheEnvelope<P>, now_ms: u64, max_age_ms: u64) -> bool {
-    envelope.stale || is_stale(envelope.fetched_at_ms, now_ms, max_age_ms)
-}
-
-const fn retry_delay_ms(consecutive_failures: u32) -> u64 {
-    match consecutive_failures {
-        0 => 0,
-        1 => FIRST_RETRY_DELAY_MS,
-        2 => SECOND_RETRY_DELAY_MS,
-        _ => SUBSEQUENT_RETRY_DELAY_MS,
-    }
+    cache_is_stale(envelope.fetched_at_ms, envelope.stale, now_ms, max_age_ms)
 }
 
 #[cfg(test)]

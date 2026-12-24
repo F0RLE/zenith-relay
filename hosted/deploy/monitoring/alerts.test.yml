@@ -1,0 +1,77 @@
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: transient failure, sustained outage, lost exporter, and recovery
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_edge",instance="site"}'
+        values: '1x16'
+      - series: 'probe_success{job="relay_hosted_edge",instance="site"}'
+        values: '1x16'
+      - series: 'up{job="relay_hosted_edge",instance="control"}'
+        values: '1x11 0x1 1x2'
+      - series: 'probe_success{job="relay_hosted_edge",instance="control"}'
+        values: '1 0 1 0x8 stale _ _ 1x1'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: &control_alert
+          - exp_labels: { instance: control, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted control HTTPS check unverified'
+              runbook: 'Relay Hosted server guide: Off-host outage alerts'
+      - eval_time: 3m
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: *control_alert
+      - eval_time: 3m30s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: *control_alert
+      - eval_time: 3m45s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: []
+
+  - name: missing target cannot appear healthy
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_edge",instance="control"}'
+        values: '1x8'
+      - series: 'probe_success{job="relay_hosted_edge",instance="control"}'
+        values: '1x8'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: RelayHostedMonitorHeartbeat
+        exp_alerts:
+          - exp_labels: { severity: heartbeat }
+      - eval_time: 2m
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: &site_alert
+          - exp_labels: { instance: site, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted site HTTPS check unverified'
+              runbook: 'Relay Hosted server guide: Off-host outage alerts'
+
+  - name: a historic success without fresh samples expires
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_edge",instance="site"}'
+        values: '1x11'
+      - series: 'probe_success{job="relay_hosted_edge",instance="site"}'
+        values: '1 _x11'
+      - series: 'up{job="relay_hosted_edge",instance="control"}'
+        values: '1x11'
+      - series: 'probe_success{job="relay_hosted_edge",instance="control"}'
+        values: '1x11'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: RelayHostedEdgeUnverified
+        exp_alerts: *site_alert

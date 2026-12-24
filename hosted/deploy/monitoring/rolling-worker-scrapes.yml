@@ -1,0 +1,20 @@
+scrape_configs:
+  - job_name: relay_hosted_workers
+    scrape_timeout: 2s
+    follow_redirects: false
+    sample_limit: 16
+    body_size_limit: 8KiB
+    target_limit: 2
+    static_configs:
+      - targets: ['127.0.0.1:1450']
+        labels: { instance: control }
+      - targets: ['127.0.0.1:1450']
+        labels: { instance: transfers }
+    relabel_configs:
+      - source_labels: [instance]
+        target_label: __metrics_path__
+        replacement: /$1/metrics
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        action: keep
+        regex: 'relay_hosted_(storage_ready|job_state)'

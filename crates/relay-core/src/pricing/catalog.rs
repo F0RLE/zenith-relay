@@ -1,6 +1,6 @@
 use super::{CACHE_FORMAT, CACHE_SCHEMA_VERSION, LITELLM_SOURCE_URL, PricingCatalog, PricingError};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, value::RawValue};
+use serde_json::{Map, Value, value::RawValue};
 use std::sync::Arc;
 
 pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -57,12 +57,27 @@ impl PricingCacheEnvelope {
         revision: String,
         fetched_at_ms: u64,
     ) -> Result<Self, PricingError> {
-        let payload_sha256 = payload_hash(&pricing_payload)?;
+        Self::with_revision(pricing_payload, Some(revision), fetched_at_ms)
+    }
+
+    pub(super) fn from_download(
+        pricing_payload: Value,
+        fetched_at_ms: u64,
+    ) -> Result<Self, PricingError> {
+        Self::with_revision(pricing_payload, None, fetched_at_ms)
+    }
+
+    fn with_revision(
+        pricing_payload: Value,
+        revision: Option<String>,
+        fetched_at_ms: u64,
+    ) -> Result<Self, PricingError> {
+        let (payload_sha256, payload_bytes) = payload_fingerprint(&pricing_payload)?;
         let envelope = Self {
             format: CACHE_FORMAT.to_string(),
             schema_version: CACHE_SCHEMA_VERSION,
             source_url: LITELLM_SOURCE_URL.to_string(),
-            revision,
+            revision: revision.unwrap_or_else(|| payload_sha256.clone()),
             etag: None,
             last_modified: None,
             fetched_at_ms,
@@ -70,44 +85,32 @@ impl PricingCacheEnvelope {
             stale: false,
             payload: pricing_payload,
         };
-        envelope.validate()?;
+        envelope.validate_header()?;
+        validate_cache_payload(&envelope.payload, payload_bytes)?;
         Ok(envelope)
     }
 
     pub fn validate(&self) -> Result<(), PricingError> {
+        self.validated_records().map(|_| ())
+    }
+
+    fn validated_records(&self) -> Result<&Map<String, Value>, PricingError> {
         self.validate_header()?;
-        let (hash, bytes) = crate::catalog_io::json_fingerprint(&self.payload)
-            .map_err(|_| PricingError::InvalidCache)?;
-        if bytes > MAX_CACHE_BYTES {
-            return Err(PricingError::CacheTooLarge);
-        }
-        if !self.payload.is_object() {
-            return Err(PricingError::InvalidCache);
-        }
-        let pricing_records = self.payload.as_object().ok_or(PricingError::InvalidCache)?;
-        if pricing_records.len() > MAX_CACHE_RECORDS {
-            return Err(PricingError::CacheTooLarge);
-        }
-        if pricing_records
-            .keys()
-            .any(|key| key.is_empty() || key.len() > MAX_CACHE_STRING_LENGTH)
-        {
-            return Err(PricingError::InvalidCache);
-        }
+        let (hash, bytes) = payload_fingerprint(&self.payload)?;
+        let records = validate_cache_payload(&self.payload, bytes)?;
         if hash != self.payload_sha256 {
             return Err(PricingError::InvalidCache);
         }
-        Ok(())
+        Ok(records)
     }
 
     pub fn catalog(&self) -> Result<PricingCatalog, PricingError> {
-        self.validate()?;
-        PricingCatalog::from_litellm_payload(
-            &self.payload,
+        Ok(PricingCatalog::from_records(
+            self.validated_records()?,
             Some(self.revision.clone()),
             Some(self.fetched_at_ms),
             self.stale,
-        )
+        ))
     }
 
     // Called only after validation. Retain the wire-compatible source bytes,
@@ -131,16 +134,30 @@ impl PricingCacheEnvelope {
     }
 }
 
-pub fn payload_hash(pricing_payload: &Value) -> Result<String, PricingError> {
-    crate::catalog_io::json_fingerprint(pricing_payload)
-        .map(|(hash, _)| hash)
-        .map_err(|_| PricingError::InvalidCache)
+fn payload_fingerprint(payload: &Value) -> Result<(String, usize), PricingError> {
+    crate::catalog_io::json_fingerprint(payload).map_err(|_| PricingError::InvalidCache)
 }
 
-/// Returns a deterministic object containing only LiteLLM model records.
-pub fn validate_litellm_payload(
+pub fn payload_hash(pricing_payload: &Value) -> Result<String, PricingError> {
+    payload_fingerprint(pricing_payload).map(|(hash, _)| hash)
+}
+
+fn validate_cache_payload(
+    payload: &Value,
+    bytes: usize,
+) -> Result<&Map<String, Value>, PricingError> {
+    if bytes > MAX_CACHE_BYTES {
+        return Err(PricingError::CacheTooLarge);
+    }
+    validate_litellm_payload(payload).map_err(|error| match error {
+        PricingError::InvalidCatalog => PricingError::InvalidCache,
+        error => error,
+    })
+}
+
+pub(super) fn validate_litellm_payload(
     pricing_payload: &Value,
-) -> Result<&serde_json::Map<String, Value>, PricingError> {
+) -> Result<&Map<String, Value>, PricingError> {
     let pricing_records = pricing_payload
         .as_object()
         .ok_or(PricingError::InvalidCatalog)?;
@@ -172,12 +189,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_object_and_oversized_metadata() {
-        let payload = json!([]);
-        assert_eq!(
-            PricingCacheEnvelope::new(payload, "revision".into(), 1),
-            Err(PricingError::InvalidCache)
-        );
+    fn rejects_invalid_payload_shapes_and_keys() {
+        let oversized_id = "x".repeat(MAX_CACHE_STRING_LENGTH + 1);
+        for payload in [json!([]), json!({"": {}}), json!({(oversized_id): {}})] {
+            assert_eq!(
+                PricingCatalog::from_litellm_payload(&payload, None, None, false),
+                Err(PricingError::InvalidCatalog)
+            );
+            assert_eq!(
+                PricingCacheEnvelope::new(payload, "revision".into(), 1),
+                Err(PricingError::InvalidCache)
+            );
+        }
     }
 
     #[test]

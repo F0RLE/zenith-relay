@@ -1,0 +1,36 @@
+[Unit]
+Description=Relay Hosted HTTPS edge
+Wants=network-online.target
+After=network-online.target
+PartOf=relay-hosted.target
+
+[Service]
+Type=exec
+User=relay-hosted-edge
+SupplementaryGroups=relay-hosted-setup
+Environment=RELAY_HOSTED_SITE=@SITE@
+Environment="RELAY_HOSTED_BIND=@BIND@"
+Environment=RELAY_HOSTED_EDGE_STORAGE=@DATA@/edge
+Environment=RELAY_HOSTED_EDGE_ID=@ID@
+Environment=RELAY_HOSTED_EDGE_ADMIN=unix//run/relay-hosted-edge/admin.sock
+Environment=RELAY_HOSTED_EDGE_ROUTE=/opt/relay-hosted/rollout/active.caddy
+Environment=XDG_CONFIG_HOME=@DATA@/edge
+ExecStartPre=/opt/relay-hosted/caddy validate --adapter caddyfile --config /opt/relay-hosted/rollout/Caddyfile
+ExecStart=/opt/relay-hosted/caddy run --adapter caddyfile --config /opt/relay-hosted/rollout/Caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=@DATA@/edge
+RuntimeDirectory=relay-hosted-edge
+RuntimeDirectoryMode=0700
+InaccessiblePaths=-/etc/relay-hosted
+UMask=0077
+TimeoutStopSec=65s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=relay-hosted.target

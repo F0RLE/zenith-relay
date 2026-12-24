@@ -1,9 +1,9 @@
+use crate::usage::UsageWorkload;
 use crate::{
-    ApiEquivalentSummary, DefaultServiceTier, ErrorOrigin, ObservedServiceTier, PriceSource,
-    PricingMetadata, RoutingDiagnostics, ToolUseDiagnostics, UsageTransport, WireApi,
+    ApiEquivalentSummary, DefaultServiceTier, ErrorOrigin, ObservedServiceTier, PricingMetadata,
+    RoutingDiagnostics, ToolUseDiagnostics, UsageTransport, WireApi,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 define_usage_request_contract! {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -71,6 +71,11 @@ pub struct UsageTotals {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub cached_input_samples: u64,
+    /// Paired physical-send measurements used for the observed cache-hit rate.
+    #[serde(default)]
+    pub cache_rate_input_tokens: u64,
+    #[serde(default)]
+    pub cache_rate_cached_input_tokens: u64,
     #[serde(default)]
     pub cache_write_input_tokens: u64,
     #[serde(default)]
@@ -89,8 +94,8 @@ impl UsageTotals {
     /// successes, latency, time to first token and its sample count,
     /// generation time, generation samples, generation output, input, cached
     /// input and its samples, cache writes and their samples, reasoning,
-    /// output, total, speed output, and speed duration. A negative SQL count
-    /// becomes zero.
+    /// output, total, speed output, speed duration, and paired cache-rate input
+    /// and cached input. A negative SQL count becomes zero.
     pub fn from_sql_counts<E>(mut count: impl FnMut(usize) -> Result<i64, E>) -> Result<Self, E> {
         use crate::usage::sql_count_u64 as nonnegative;
         Ok(Self {
@@ -112,6 +117,8 @@ impl UsageTotals {
             total_tokens: nonnegative(count(15)?),
             speed_output_tokens: nonnegative(count(16)?),
             speed_duration_ms: nonnegative(count(17)?),
+            cache_rate_input_tokens: nonnegative(count(18)?),
+            cache_rate_cached_input_tokens: nonnegative(count(19)?),
             api_equivalent: ApiEquivalentSummary::default(),
         })
     }
@@ -131,19 +138,6 @@ pub struct UsageGroup {
 pub struct UsageBucket {
     pub start_ms: u64,
     pub totals: UsageTotals,
-}
-
-/// Merges model estimates after each store has decoded its own SQL rows.
-pub fn merge_model_equivalents(
-    rows: impl IntoIterator<Item = (String, ApiEquivalentSummary, PriceSource)>,
-) -> (HashMap<String, ApiEquivalentSummary>, Vec<PriceSource>) {
-    let mut equivalents = HashMap::<String, ApiEquivalentSummary>::new();
-    let mut sources = Vec::new();
-    for (model, estimate, source) in rows {
-        equivalents.entry(model).or_default().merge(estimate);
-        sources.push(source);
-    }
-    (equivalents, sources)
 }
 
 /// Usage totals for one time bucket.
@@ -174,15 +168,6 @@ pub enum UsageRange {
     Weekly,
     Monthly,
     Custom,
-}
-
-/// Report scopes use explicit Codex task markers, never model-name heuristics.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsageWorkload {
-    Conversation,
-    Memory,
-    Background,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -301,8 +286,7 @@ impl UsageQuery {
 
 #[cfg(test)]
 mod tests {
-    use super::{UsageQuery, UsageRange, UsageTotals, merge_model_equivalents};
-    use crate::{ApiEquivalentSummary, PriceSource};
+    use super::{UsageQuery, UsageRange, UsageTotals};
 
     #[test]
     fn daily_usage_uses_a_rolling_24_hour_window() {
@@ -412,38 +396,13 @@ mod tests {
         assert_eq!(totals.total_tokens, 16);
         assert_eq!(totals.speed_output_tokens, 17);
         assert_eq!(totals.speed_duration_ms, 18);
+        assert_eq!(totals.cache_rate_input_tokens, 19);
+        assert_eq!(totals.cache_rate_cached_input_tokens, 20);
         assert_eq!(
             UsageTotals::from_sql_counts(|index| Ok::<i64, ()>(if index == 3 { -1 } else { 0 }))
                 .unwrap()
                 .ttft_ms,
             0
         );
-    }
-
-    #[test]
-    fn equivalent_rows_merge_by_model() {
-        let (models, sources) = merge_model_equivalents([
-            ("gpt".to_string(), summary(2, 3), PriceSource::Provider),
-            ("gpt".to_string(), summary(4, 0), PriceSource::Manual),
-            ("opus".to_string(), summary(1, 1), PriceSource::Unpriced),
-        ]);
-        assert_eq!(models["gpt"], summary(6, 3));
-        assert_eq!(models["opus"], summary(1, 1));
-        assert_eq!(
-            sources,
-            vec![
-                PriceSource::Provider,
-                PriceSource::Manual,
-                PriceSource::Unpriced
-            ]
-        );
-    }
-
-    fn summary(micro_usd: u64, priced_tokens: u64) -> ApiEquivalentSummary {
-        ApiEquivalentSummary {
-            micro_usd,
-            priced_tokens,
-            unpriced_tokens: 0,
-        }
     }
 }

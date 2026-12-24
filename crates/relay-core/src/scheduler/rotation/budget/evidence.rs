@@ -9,15 +9,6 @@ pub struct RetryEvidence {
 }
 
 impl RetryEvidence {
-    pub const fn pre_execution() -> Self {
-        Self {
-            input_repeatable: true,
-            execution: ExecutionEvidence::RejectedBeforeExecution,
-            target_portable: true,
-            idempotency: IdempotencyContract::None,
-        }
-    }
-
     pub const fn unknown() -> Self {
         Self {
             input_repeatable: false,

@@ -1,59 +1,37 @@
+use super::super::basis_points::{PreparedClientRequest, synthetic_stream};
+use super::super::rejection::{adapter_error_response, adapter_error_response_for_origin};
 use super::prelude::requested_reasoning_effort;
-use super::recovery::{
-    adapter_error_response, adapter_error_response_for_origin,
-    should_wait_for_candidate_availability,
+use super::recovery::should_wait_for_candidate_availability;
+use super::translate::{
+    ClientRendering, ClientWireBody, CompletedClientResponse, translate_completed_response,
 };
-use super::translate::translate_basis_points_completed;
+use crate::gateway::continuation::ContinuationOwnership;
 use crate::gateway::errors::AttemptFailure;
 use crate::{
     AdapterError, AdapterRequestContext, CacheWriteTtl, ErrorOrigin, MessagesReasoningMode,
-    SourceAdapter, WireApi,
+    PreparedAdapterRequest, SourceAdapter, WireApi,
 };
 use axum::{body::to_bytes, http::StatusCode};
-use serde_json::json;
-
-#[test]
-fn attempt_state_preserves_offset_and_opaque_continuation_ownership() {
-    let state = super::state::AttemptState::new(
-        7,
-        Some("response-owner".into()),
-        true,
-        &json!({
-            "previous_response_id": "response-owner",
-            "input": [{"type": "function_call_output", "call_id": "call-test", "output": "ok"}]
-        }),
-    );
-    assert_eq!(state.retry.attempt, 7);
-    assert_eq!(state.retry.last_failure_origin, ErrorOrigin::Relay);
-    assert!(state.retry.last_failure.is_none());
-    assert!(!state.retry.window_expired);
-    assert_eq!(
-        state.continuation.response_affinity_key.as_deref(),
-        Some("response-owner")
-    );
-    assert!(state.continuation.requires_affinity_owner);
-    assert!(state.continuation.has_unpaired_tool_output);
-    assert!(!state.continuation.confirmed_response_missing);
-}
+use serde_json::{Value, json};
 
 #[test]
 fn materializing_continuation_keeps_retry_history_and_preparation_exclusions() {
-    let mut state = super::state::AttemptState::new(
-        3,
-        Some("response-owner".into()),
-        true,
-        &json!({"input": [{"type": "function_call_output", "call_id": "call-test", "output": "ok"}]}),
-    );
+    let mut state = super::super::state::AttemptState::from_prepared(ContinuationOwnership {
+        affinity_key: Some("response-owner".into()),
+        requires_owner: true,
+        has_unpaired_tool_output: true,
+    });
+    state.retry.attempt = 3;
     state.retry.tried.insert("dispatched-route".into());
     state
         .retry
         .preparation_exclusions
         .insert("unprepared-route".into());
-    let continuation = &mut state.continuation;
-    continuation.clear_materialized();
-    assert!(continuation.response_affinity_key.is_none());
-    assert!(!continuation.requires_affinity_owner);
-    assert!(!continuation.has_unpaired_tool_output);
+    state.continuation.ownership.clear_materialized();
+    assert_eq!(
+        state.continuation.ownership,
+        ContinuationOwnership::default()
+    );
     assert_eq!(state.retry.attempt, 3);
     assert!(state.retry.tried.contains("dispatched-route"));
     assert!(
@@ -65,14 +43,150 @@ fn materializing_continuation_keeps_retry_history_and_preparation_exclusions() {
 }
 
 #[test]
+fn native_buffered_json_keeps_the_exact_upstream_bytes() {
+    let original = br#"{ "status": "completed", "output": [], "extension": {"z": 123456789012345678901, "a": true} }"#;
+    let upstream = serde_json::from_slice(original).unwrap();
+    let result = translate_completed_response(
+        PreparedAdapterRequest::Native {
+            upstream_body: Value::Null,
+        },
+        upstream,
+        Some(original.to_vec()),
+        None,
+        ClientRendering::Json,
+    )
+    .unwrap();
+    assert_eq!(result.json()["extension"]["a"], true);
+    assert!(result.translation().is_none());
+    let ClientWireBody::Json(bytes) = result.wire else {
+        panic!("expected native JSON");
+    };
+    assert_eq!(bytes, original);
+}
+
+#[test]
+fn buffered_adapted_summary_keeps_checkpoint_and_original_turn_separate() {
+    let upstream = json!({
+        "id":"chatcmpl_summary", "model":"test",
+        "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Synthetic summary"}}],
+        "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}
+    });
+    let request = json!({"model":"test","input":"Summarize"});
+    for stream in [false, true] {
+        let prepared = SourceAdapter::between(WireApi::Responses, WireApi::ChatCompletions)
+            .unwrap()
+            .prepare_request(AdapterRequestContext {
+                client_wire_api: WireApi::Responses,
+                request: &request,
+                model: "test",
+                stream: false,
+                reasoning_mode: MessagesReasoningMode::Adaptive,
+                cache_write_ttl: CacheWriteTtl::Provider,
+                previous: None,
+                response_scope: "test-account",
+                response_id_seed: "test-compact-request",
+            })
+            .unwrap();
+        let completed = translate_completed_response(
+            prepared,
+            upstream.clone(),
+            None,
+            None,
+            ClientRendering::Compact { stream },
+        )
+        .unwrap();
+        let delivered = completed.json();
+        let turn = &completed.translation().unwrap().response_body;
+        assert_eq!(delivered["id"], turn["id"]);
+        assert_eq!(delivered["output"][0]["type"], "compaction");
+        assert_eq!(delivered["usage"]["input_tokens"], 12);
+        assert_eq!(turn["output"][0]["content"][0]["text"], "Synthetic summary");
+        match (&completed.wire, stream) {
+            (ClientWireBody::Json(bytes), false) => {
+                assert_eq!(&serde_json::from_slice::<Value>(bytes).unwrap(), delivered);
+            }
+            (ClientWireBody::CompactStream(bytes), true) => {
+                let terminal = std::str::from_utf8(bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .find(|event| event["type"] == "response.completed")
+                    .unwrap();
+                assert_eq!(&terminal["response"], delivered);
+            }
+            _ => panic!("unexpected compaction response format"),
+        }
+    }
+}
+
+fn complete_basis_points(
+    prepared: PreparedAdapterRequest,
+    upstream: &Value,
+    stream: bool,
+) -> CompletedClientResponse {
+    let responses_request = PreparedClientRequest::from(prepared.upstream_body().clone());
+    let result = translate_completed_response(
+        prepared.clone(),
+        upstream.clone(),
+        None,
+        Some(&responses_request),
+        if stream {
+            ClientRendering::ResponsesStream
+        } else {
+            ClientRendering::Json
+        },
+    )
+    .unwrap();
+    if stream {
+        let ClientWireBody::ResponsesStream(wire) = &result.wire else {
+            panic!("expected client stream");
+        };
+        let responses = responses_request.translate_value(upstream.clone()).unwrap();
+        let frames = synthetic_stream(&responses).unwrap();
+        if let Some(mut reference) = prepared.into_stream_bridge() {
+            reference.push(&frames);
+            reference.finish();
+            let expected: Vec<u8> = std::iter::from_fn(|| reference.pop_output())
+                .flatten()
+                .collect();
+            assert_eq!(wire, &expected);
+            let expected = reference.take_completed().unwrap();
+            let actual = result.translation().unwrap();
+            assert_eq!(actual.response_id, expected.response_id);
+            assert_eq!(actual.response_body, expected.response_body);
+            assert_eq!(actual.continuation, expected.continuation);
+        } else {
+            assert_eq!(wire, &frames);
+            assert_eq!(result.json(), &responses);
+            assert!(result.translation().is_none());
+        }
+    }
+    result
+}
+
+fn rendered_events(result: &CompletedClientResponse, stream: bool) -> Option<&str> {
+    match (&result.wire, stream) {
+        (ClientWireBody::ResponsesStream(bytes), true) => Some(std::str::from_utf8(bytes).unwrap()),
+        (ClientWireBody::Json(bytes), false) => {
+            assert_eq!(
+                &serde_json::from_slice::<Value>(bytes).unwrap(),
+                result.json()
+            );
+            None
+        }
+        _ => panic!("unexpected client response format"),
+    }
+}
+
+#[test]
 fn basis_points_completed_json_and_stream_use_the_client_protocol() {
-    let upstream = serde_json::to_vec(&json!({
+    let upstream = json!({
         "id": "resp_1", "model": "test", "status": "completed",
         "output": [{"type":"message","id":"msg_1","role":"assistant","status":"completed",
             "content":[{"type":"output_text","text":"Hello","annotations":[]}]}],
         "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
-    }))
-    .unwrap();
+    });
     for client in WireApi::ALL {
         let input = match client {
             WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
@@ -100,12 +214,9 @@ fn basis_points_completed_json_and_stream_use_the_client_protocol() {
                     response_id_seed: "test-request",
                 })
                 .unwrap();
-            let responses_request = prepared.upstream_body().clone().into();
-            let result =
-                translate_basis_points_completed(prepared, &upstream, &responses_request, stream)
-                    .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&result.bytes).unwrap();
-            let events = result.stream.map(|bytes| String::from_utf8(bytes).unwrap());
+            let result = complete_basis_points(prepared, &upstream, stream);
+            let body = result.json();
+            let events = rendered_events(&result, stream);
             match client {
                 WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
                 WireApi::Responses => {
@@ -141,95 +252,109 @@ fn basis_points_completed_json_and_stream_use_the_client_protocol() {
 }
 
 #[test]
-fn basis_points_messages_tool_call_is_unwrapped_before_protocol_translation() {
+fn basis_points_messages_tool_roundtrip_keeps_output_and_call_link() {
     let input = json!({
         "model": "test", "max_tokens": 64,
+        "thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
         "messages": [{"role":"user","content":"Find it"}],
         "tools": [{"name":"lookup","description":"Lookup","input_schema":{
             "type":"object","properties":{"q":{"type":"string"}}
         }}]
     });
     let code = json!({"tool":"lookup","args":{"q":"needle"}}).to_string();
-    let upstream = serde_json::to_vec(&json!({
+    let upstream = json!({
         "id": "resp_1", "model": "test", "status": "completed",
-        "output": [{"type":"function_call","id":"fc_outer","call_id":"call_1",
-            "name":"run_officejs","arguments":json!({"code":code}).to_string()}],
+        "output": [
+            {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"Ищу.\n\"Тест\"","annotations":[]}]},
+            {"type":"reasoning","id":"rs_1","encrypted_content":"synthetic-opaque",
+                "summary":[{"type":"summary_text","text":"Check the result."}]},
+            {"type":"function_call","id":"fc_outer","call_id":"call_1",
+                "name":"run_officejs","arguments":json!({"code":code}).to_string()}
+        ],
         "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
-    }))
-    .unwrap();
-    for stream in [false, true] {
-        let prepared = SourceAdapter::MessagesToResponses
+    });
+    let prepare = |request: &Value, stream, previous, response_id_seed| {
+        SourceAdapter::MessagesToResponses
             .prepare_request(AdapterRequestContext {
                 client_wire_api: WireApi::Messages,
-                request: &input,
+                request,
                 model: "test",
                 stream,
                 reasoning_mode: MessagesReasoningMode::Adaptive,
                 cache_write_ttl: CacheWriteTtl::Provider,
-                previous: None,
+                previous,
                 response_scope: "test-account",
-                response_id_seed: "test-request",
+                response_id_seed,
             })
-            .unwrap();
-        let responses_request = prepared.upstream_body().clone().into();
-        let result =
-            translate_basis_points_completed(prepared, &upstream, &responses_request, stream)
-                .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&result.bytes).unwrap();
-        assert_eq!(body["content"][0]["type"], "tool_use");
-        assert_eq!(body["content"][0]["name"], "lookup");
-        assert_eq!(body["content"][0]["input"]["q"], "needle");
-        if let Some(events) = result.stream {
-            let events = String::from_utf8(events).unwrap();
+            .unwrap()
+    };
+    for stream in [false, true] {
+        let prepared = prepare(&input, stream, None, "test-request");
+        let result = complete_basis_points(prepared, &upstream, stream);
+        let body = result.json();
+        assert_eq!(body["content"][0]["type"], "text");
+        assert_eq!(body["content"][1]["type"], "thinking");
+        let call = &body["content"][2];
+        assert_eq!(call["type"], "tool_use");
+        assert_eq!(call["id"], "call_1");
+        assert_eq!(call["name"], "lookup");
+        assert_eq!(call["input"]["q"], "needle");
+        if let Some(events) = rendered_events(&result, stream) {
             assert!(events.contains("tool_use"));
-            assert!(events.contains("message_stop"));
+            assert_eq!(events.matches("event: message_stop\n").count(), 1);
+            assert!(!events.contains("synthetic-opaque"));
         }
-    }
-}
+        let mut next = input.clone();
+        next["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":body["content"]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call["id"],"content":"Found"}]}),
+        ]);
+        let continued = prepare(
+            &next,
+            stream,
+            Some(result.translation().unwrap().continuation.clone()),
+            "test-next",
+        );
+        let basis_points =
+            super::super::basis_points::prepare_request(continued.upstream_body()).unwrap();
+        let items = basis_points["input"].as_array().unwrap();
+        assert!(items.iter().any(|item| {
+            item["type"] == "reasoning" && item["encrypted_content"] == "synthetic-opaque"
+        }));
+        assert!(items.iter().any(|item| {
+            item["type"] == "function_call"
+                && item["name"] == "run_officejs"
+                && item["call_id"] == "call_1"
+        }));
+        assert!(items.iter().any(|item| {
+            item["type"] == "function_call_output"
+                && item["call_id"] == "call_1"
+                && item["output"] == "Found"
+        }));
 
-#[test]
-fn basis_points_messages_tool_result_keeps_the_call_link() {
-    let input = json!({
-        "model":"test", "max_tokens":64,
-        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
-        "messages":[
-            {"role":"user","content":"Find it"},
-            {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"needle"}}]},
-            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"Found"}]}
-        ]
-    });
-    let prepared = SourceAdapter::MessagesToResponses
-        .prepare_request_with_capabilities(
-            AdapterRequestContext {
-                client_wire_api: WireApi::Messages,
-                request: &input,
-                model: "test",
-                stream: false,
-                reasoning_mode: MessagesReasoningMode::Adaptive,
-                cache_write_ttl: CacheWriteTtl::Provider,
-                previous: None,
-                response_scope: "test-account",
-                response_id_seed: "test-request",
-            },
-            &crate::model_metadata::ModelCapabilities {
-                reasoning: Some(false),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let basis_points =
-        super::super::basis_points::prepare_request(prepared.upstream_body()).unwrap();
-    let items = basis_points["input"].as_array().unwrap();
-    assert!(items.iter().any(|item| {
-        item["type"] == "function_call"
-            && item["name"] == "run_officejs"
-            && item["call_id"] == "call_1"
-    }));
-    assert!(items.iter().any(|item| {
-        item["type"] == "function_call_output"
-            && item["call_id"] == "call_1"
-            && item["output"] == "Found"
-    }));
+        let mut followup = upstream.clone();
+        followup["id"] = json!("resp_next");
+        followup["output"] = json!([{
+            "type":"message","id":"msg_next","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"Found it.","annotations":[]}]
+        }]);
+        let final_answer = complete_basis_points(continued, &followup, stream);
+        assert_eq!(final_answer.json()["content"][0]["text"], "Found it.");
+
+        let mut incomplete = upstream.clone();
+        incomplete["status"] = json!("incomplete");
+        incomplete["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        let partial = complete_basis_points(
+            prepare(&input, stream, None, "test-partial"),
+            &incomplete,
+            stream,
+        );
+        assert_eq!(partial.json()["stop_reason"], "max_tokens");
+        assert_eq!(partial.json()["usage"]["input_tokens"], 3);
+        assert_eq!(partial.json()["content"].as_array().unwrap().len(), 2);
+        assert!(!partial.translation().unwrap().continuation.is_reusable());
+    }
 }
 
 #[tokio::test]

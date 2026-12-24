@@ -7,11 +7,19 @@ const MAX_OBSERVATIONS: usize = 4096;
 const MIN_BACKOFF_MS: u64 = 5_000;
 const MAX_BACKOFF_MS: u64 = 60_000;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SharedRatePause {
+    pub(crate) repeated: bool,
+    pub(crate) retry_at_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct RateLimitObservation {
     bucket: [u8; 32],
     observed_at_ms: u64,
     retry_at_ms: u64,
+    /// Evidence for this exact bucket, separate from other limits on the model.
+    provider_clock: Option<ProviderClock>,
     backoff_ms: u64,
 }
 
@@ -22,22 +30,39 @@ impl PoolScheduler {
         bucket: [u8; 32],
         mut request: CooldownRequest<'_>,
         now_ms: u64,
-    ) {
+    ) -> Option<SharedRatePause> {
         if !self.candidates.contains_key(candidate_id)
             || self.retired_candidates.contains(candidate_id)
         {
-            return;
+            return None;
         }
         self.shared_rate_limits.retain(|_, observation| {
             now_ms.saturating_sub(observation.observed_at_ms) < OBSERVATION_TTL_MS
         });
         let model = request.scope.to_ascii_lowercase();
-        let previous = self
+        let matching = self
             .shared_rate_limits
             .iter()
-            .filter(|((_, scope), observation)| *scope == model && observation.bucket == bucket)
+            .filter(|((_, scope), observation)| *scope == model && observation.bucket == bucket);
+        let previous = matching
+            .clone()
             .map(|(_, observation)| observation)
             .max_by_key(|observation| observation.retry_at_ms);
+        let repeated = previous.is_some_and(|observation| observation.backoff_ms > 0);
+        let provider_clock = ProviderClock::latest(
+            request
+                .provider_clock
+                .filter(|clock| {
+                    clock.not_before_ms <= request.retry_at_ms && clock.not_before_ms > now_ms
+                })
+                .into_iter()
+                .chain(matching.filter_map(|(_, observation)| {
+                    observation
+                        .provider_clock
+                        .filter(|clock| clock.not_before_ms > now_ms)
+                })),
+        );
+        request.provider_clock = provider_clock;
         let backoff_ms = previous.map_or(MIN_BACKOFF_MS, |observation| {
             if observation.retry_at_ms <= now_ms {
                 observation.backoff_ms.saturating_mul(2)
@@ -67,6 +92,7 @@ impl PoolScheduler {
                 bucket,
                 observed_at_ms: now_ms,
                 retry_at_ms: request.retry_at_ms,
+                provider_clock,
                 backoff_ms,
             },
         );
@@ -74,6 +100,7 @@ impl PoolScheduler {
         for ((member, scope), observation) in &mut self.shared_rate_limits {
             if *scope == model && observation.bucket == bucket {
                 observation.retry_at_ms = request.retry_at_ms;
+                observation.provider_clock = provider_clock;
                 observation.backoff_ms = backoff_ms;
                 members.push(member.clone());
             }
@@ -82,6 +109,10 @@ impl PoolScheduler {
         for member in members {
             self.set_cooldown_with_reason_for_model_at(&member, request);
         }
+        Some(SharedRatePause {
+            repeated,
+            retry_at_ms: request.retry_at_ms,
+        })
     }
 
     pub(crate) fn reset_shared_rate_limit_backoff(

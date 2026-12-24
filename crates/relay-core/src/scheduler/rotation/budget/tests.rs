@@ -54,6 +54,18 @@ fn wire_and_work_budgets_are_independent_but_bounded() {
 }
 
 #[test]
+fn http_dispatch_does_not_spend_a_wire_attempt_after_the_generation_limit() {
+    let mut budget = RequestBudget::with_limits(RequestId(79), 1, 2).unwrap();
+    let charge = DispatchCharge::GenerationAndWire;
+    assert_eq!(
+        budget.start_dispatch_with_charge(charge),
+        Some(AttemptId(1))
+    );
+    assert_eq!(budget.start_dispatch_with_charge(charge), None);
+    assert_eq!((budget.dispatches(), budget.wire_attempts()), (1, 1));
+}
+
+#[test]
 fn accepted_work_needs_all_four_retry_proofs() {
     let budget = RequestBudget::default_for(RequestId(77));
     let accepted = RetryEvidence {

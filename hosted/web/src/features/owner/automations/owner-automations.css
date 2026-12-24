@@ -1,0 +1,60 @@
+.hosted-app .owner-automations:not([hidden]), .hosted-app .owner-automation-list {
+  display: grid;
+  gap: var(--space-3);
+}
+.hosted-app .owner-automations > .form-note { margin: 0; }
+.hosted-app .owner-automation-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.hosted-app .owner-automation-card > header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-block-end: 1px solid var(--border);
+}
+.hosted-app .owner-automation-card h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-automation-card dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(178px, 100%), 1fr));
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-3);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-automation-card dt { margin-block-end: var(--space-1); color: var(--muted); }
+.hosted-app .owner-automation-card dd { margin: 0; }
+.hosted-app .owner-automation-card > .form-note { margin: 0 var(--space-3) var(--space-3); }
+
+.hosted-app .request-dialog.automation-dialog {
+  width: min(580px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+.hosted-app .automation-dialog[open] { display: grid; }
+.hosted-app .automation-dialog > .dialog-header {
+  min-height: 64px;
+  padding: 18px 20px 8px 24px;
+  border-block-end: 0;
+}
+.hosted-app .automation-dialog > .dialog-header h2 { font-weight: 600; overflow-wrap: anywhere; }
+.automation-dialog > .dialog-footer > .relay-button.secondary:not(:hover) { background: var(--relay-subtle); border-color: transparent; }
+.automation-dialog .automation-form .field-option-menu > .option-trigger:not([aria-expanded="true"]),
+.hosted-app .automation-dialog .automation-threshold-field > input { border-color: transparent; }
+.hosted-app .automation-dialog .automation-threshold-field > input { background: var(--relay-subtle); }
+@media (max-width: 480px) {
+  .hosted-app .automation-dialog > :is(.dialog-header, .dialog-body, .dialog-footer) { padding-inline: 16px; }
+}
+@media (pointer: coarse) {
+  .automation-dialog .automation-form .field-option-menu > .option-trigger { min-height: 44px; }
+}

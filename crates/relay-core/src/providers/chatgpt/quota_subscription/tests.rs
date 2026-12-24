@@ -20,6 +20,7 @@ use std::sync::{
 use url::Url;
 
 mod authorization_probe;
+mod failures;
 mod partial;
 mod probe;
 mod transport;
@@ -292,6 +293,35 @@ async fn transient_subscription_failure_is_retried_once() {
 }
 
 #[tokio::test]
+async fn account_check_uses_only_the_calling_clients_proxy_timezone() {
+    for (zone, offset) in [("Asia/Kathmandu", -345), ("America/Phoenix", 420)] {
+        let router = Router::new().route(
+            "/backend-api/accounts/check/v4-2023-04-27",
+            get(move |request: Request| async move {
+                assert_eq!(
+                    request.uri().query().unwrap(),
+                    format!("timezone_offset_min={offset}")
+                );
+                Json(json!({"accounts": [{
+                    "account": {"id": "account-target"},
+                    "entitlement": {"expires_at": "2026-09-10T00:00:00Z"}
+                }]}))
+            }),
+        );
+        let (client, server) = check_client(router).await;
+        client
+            .with_proxy_timezone(Some(crate::request_timezone::ProxyTimezone {
+                timezone: zone.into(),
+                observed_at_ms: crate::unix_time_ms(),
+            }))
+            .fetch("synthetic", "account-target", 1_700_000_000_000)
+            .await
+            .unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn subscription_retry_after_prevents_an_early_nested_retry() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let router = Router::new()
@@ -323,6 +353,10 @@ async fn account_check(headers: HeaderMap, request: Request) -> impl IntoRespons
         .and_then(|query| query.strip_prefix("timezone_offset_min="))
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap();
+    assert_eq!(
+        timezone_offset, 0,
+        "without fresh proxy evidence subscription checks use neutral UTC"
+    );
     assert!((-24 * 60..=24 * 60).contains(&timezone_offset));
     assert_eq!(
         headers

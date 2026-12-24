@@ -1,0 +1,54 @@
+.relay-model-group-head {
+  display: flex;
+  align-items: stretch;
+  min-inline-size: 0;
+}
+
+.relay-model-group-head > .relay-model-group-disclosure {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.relay-model-group-disclosure > strong {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-model-group-disclosure > span {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.relay-model-group-disclosure > svg {
+  flex: none;
+  inline-size: 14px;
+  block-size: 14px;
+}
+
+.relay-model-group-disclosure[aria-expanded="false"] > svg { transform: rotate(-90deg); }
+.relay-model-group-disclosure[aria-expanded="false"]:dir(rtl) > svg { transform: rotate(90deg); }
+.relay-model-group-head > .relay-model-group-disclosure:has(+ .relay-model-group-selection) { padding-inline-end: 0; }
+
+.relay-model-group-selection {
+  display: grid;
+  flex: none;
+  place-items: center;
+  min-inline-size: 60px;
+  cursor: pointer;
+}
+
+.relay-model-group-selection:has(input:disabled) { cursor: default; }

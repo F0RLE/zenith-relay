@@ -1,6 +1,22 @@
 use std::collections::HashMap;
 
 const MAX_WARM_ALTERNATIVES: usize = 4;
+const READ_EVIDENCE_MS: u64 = 5 * 60 * 1_000;
+
+#[derive(Clone, Debug)]
+struct WarmAlternative {
+    candidate_id: String,
+    expires_at: u64,
+    read: Option<(u64, u32)>,
+}
+
+fn fresh_units(read: Option<(u64, u32)>, now: u64) -> u32 {
+    read.filter(|(at, _)| {
+        now.checked_sub(*at)
+            .is_some_and(|age| age < READ_EVIDENCE_MS)
+    })
+    .map_or(0, |(_, units)| units)
+}
 
 #[derive(Clone, Debug)]
 struct Binding {
@@ -10,7 +26,9 @@ struct Binding {
     expires_at: u64,
     last_touched_at: u64,
     // Successful spillovers are only local hints, never additional owners.
-    alternatives: Vec<(String, u64)>,
+    alternatives: Vec<WarmAlternative>,
+    // This observation belongs only to this incarnation. Never persisted.
+    read: Option<(u64, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -19,6 +37,7 @@ pub struct AffinityCache {
     next_revision: u64,
     max_entries: usize,
     ttl_ms: u64,
+    earliest_expiry: u64,
 }
 
 impl AffinityCache {
@@ -28,6 +47,7 @@ impl AffinityCache {
             next_revision: 0,
             max_entries,
             ttl_ms,
+            earliest_expiry: u64::MAX,
         }
     }
 
@@ -47,6 +67,37 @@ impl AffinityCache {
             .get(key)
             .filter(|binding| binding.expires_at > now_ms)
             .map(|binding| (binding.candidate_id.as_str(), binding.expires_at))
+    }
+
+    pub(crate) fn record_read(&mut self, key: &str, id: &str, observed: u64, units: u32) {
+        let Some(binding) = self
+            .bindings
+            .get_mut(key)
+            .filter(|b| b.expires_at > observed)
+        else {
+            return;
+        };
+        let read = if binding.candidate_id == id {
+            &mut binding.read
+        } else if let Some(alt) = binding
+            .alternatives
+            .iter_mut()
+            .find(|a| a.candidate_id == id && a.expires_at > observed)
+        {
+            &mut alt.read
+        } else {
+            return;
+        };
+        if read.is_none_or(|(at, _)| observed >= at) {
+            *read = Some((observed, units));
+        }
+    }
+
+    pub(crate) fn read_units(&self, key: &str, owner: &str, now: u64) -> u32 {
+        self.bindings
+            .get(key)
+            .filter(|b| b.candidate_id == owner && b.expires_at > now)
+            .map_or(0, |b| fresh_units(b.read, now))
     }
 
     pub fn refresh(&mut self, key: &str, now_ms: u64) -> bool {
@@ -119,40 +170,49 @@ impl AffinityCache {
         if binding.candidate_id == candidate_id || binding.ttl_ms == 0 {
             return;
         }
-        binding
-            .alternatives
-            .retain(|(_, expires_at)| *expires_at > now_ms);
+        binding.alternatives.retain(|a| a.expires_at > now_ms);
         let expires_at = now_ms.saturating_add(binding.ttl_ms);
-        if let Some((_, existing_expiry)) = binding
+        let read = if let Some(index) = binding
             .alternatives
-            .iter_mut()
-            .find(|(id, _)| id == candidate_id)
+            .iter()
+            .position(|a| a.candidate_id == candidate_id)
         {
-            *existing_expiry = (*existing_expiry).max(expires_at);
+            if binding.alternatives[index].expires_at > expires_at {
+                return;
+            }
+            binding.alternatives.remove(index).read
         } else {
-            binding
-                .alternatives
-                .push((candidate_id.to_owned(), expires_at));
-        }
-        binding.alternatives.sort_unstable_by(|left, right| {
-            right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
-        });
+            None
+        };
+        // A new completion wins a same-millisecond tie, including at the eviction boundary.
+        let index = binding
+            .alternatives
+            .partition_point(|a| a.expires_at > expires_at);
+        binding.alternatives.insert(
+            index,
+            WarmAlternative {
+                candidate_id: candidate_id.to_owned(),
+                expires_at,
+                read,
+            },
+        );
         binding.alternatives.truncate(MAX_WARM_ALTERNATIVES);
     }
 
-    pub(crate) fn alternatives(&self, key: &str, now_ms: u64) -> Vec<String> {
-        let Some(binding) = self
-            .bindings
+    pub(crate) fn warm_reads(&self, key: &str, now_ms: u64) -> impl Iterator<Item = (&str, u32)> {
+        self.bindings
             .get(key)
             .filter(|binding| binding.expires_at > now_ms)
-        else {
-            return Vec::new();
-        };
-        binding
-            .alternatives
-            .iter()
-            .filter(|(_, expires_at)| *expires_at > now_ms)
-            .map(|(id, _)| id.clone())
+            .into_iter()
+            .flat_map(|b| &b.alternatives)
+            .filter(move |a| a.expires_at > now_ms)
+            .map(move |a| (a.candidate_id.as_str(), fresh_units(a.read, now_ms)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alternatives(&self, key: &str, now_ms: u64) -> Vec<String> {
+        self.warm_reads(key, now_ms)
+            .map(|(id, _)| id.to_owned())
             .collect()
     }
 
@@ -193,7 +253,9 @@ impl AffinityCache {
             return self.invalidate(key);
         }
         if let Some(binding) = self.bindings.get_mut(key) {
-            binding.alternatives.retain(|(id, _)| id != candidate_id);
+            binding
+                .alternatives
+                .retain(|a| a.candidate_id != candidate_id);
         }
         false
     }
@@ -201,7 +263,9 @@ impl AffinityCache {
     pub fn invalidate_candidate(&mut self, candidate_id: &str) -> usize {
         let previous_len = self.bindings.len();
         self.bindings.retain(|_, binding| {
-            binding.alternatives.retain(|(id, _)| id != candidate_id);
+            binding
+                .alternatives
+                .retain(|a| a.candidate_id != candidate_id);
             binding.candidate_id != candidate_id
         });
         previous_len - self.bindings.len()
@@ -220,8 +284,17 @@ impl AffinityCache {
     }
 
     fn prune(&mut self, now_ms: u64) {
-        self.bindings
-            .retain(|_, binding| binding.expires_at > now_ms);
+        if now_ms < self.earliest_expiry {
+            return;
+        }
+        self.earliest_expiry = u64::MAX;
+        self.bindings.retain(|_, binding| {
+            if binding.expires_at <= now_ms {
+                return false;
+            }
+            self.earliest_expiry = self.earliest_expiry.min(binding.expires_at);
+            true
+        });
     }
 
     fn insert_binding(
@@ -240,6 +313,7 @@ impl AffinityCache {
             .next_revision
             .checked_add(1)
             .expect("affinity revision exhausted");
+        self.earliest_expiry = self.earliest_expiry.min(expires_at);
         self.bindings.insert(
             key,
             Binding {
@@ -249,6 +323,7 @@ impl AffinityCache {
                 expires_at,
                 last_touched_at: now_ms,
                 alternatives: Vec::new(),
+                read: None,
             },
         );
     }
@@ -272,6 +347,55 @@ impl AffinityCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_are_short_lived_exact_and_never_restored_with_an_owner() {
+        let mut cache = AffinityCache::new(2, READ_EVIDENCE_MS * 2);
+        cache.bind("k", "a", 0);
+        cache.record_read("k", "a", 10, 4);
+        assert_eq!(cache.read_units("k", "a", 9), 0);
+        assert_eq!(cache.read_units("k", "b", 10), 0);
+        assert_eq!(cache.read_units("k", "a", 11), 4);
+        assert_eq!(cache.read_units("k", "a", 10 + READ_EVIDENCE_MS), 0);
+        cache.record_read("k", "a", 11, 0);
+        cache.record_read("k", "a", 10, 4);
+        assert_eq!(cache.read_units("k", "a", 12), 0);
+        cache.record_read("k", "a", 13, 5);
+        cache.restore("k", "a", 100, 14);
+        assert_eq!(cache.read_units("k", "a", 15), 0);
+        assert!(!cache.contains("k", 100));
+    }
+
+    #[test]
+    fn spare_reads_follow_only_the_exact_live_hint_and_its_latest_observation() {
+        let mut cache = AffinityCache::new(1, READ_EVIDENCE_MS * 2);
+        cache.bind("k", "primary", 0);
+        cache.record_read("k", "primary", 1, 8);
+        cache.record_read("k", "unbound", 1, 8);
+        for id in ["b", "c"] {
+            cache.remember_alternative("k", id, 2);
+        }
+        cache.record_read("k", "b", 3, 4);
+        cache.remember_alternative("k", "b", 4);
+        let reads = |cache: &AffinityCache, now| {
+            cache
+                .warm_reads("k", now)
+                .map(|(_, units)| units)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reads(&cache, 2), [0, 0]);
+        assert_eq!(reads(&cache, 4), [4, 0]);
+        assert_eq!(reads(&cache, 3 + READ_EVIDENCE_MS), [0, 0]);
+        cache.record_read("k", "b", 5, 0);
+        cache.record_read("k", "b", 4, 8);
+        assert_eq!(reads(&cache, 6), [0, 0]);
+        cache.record_read("k", "b", 7, 5);
+        assert!(!cache.invalidate_if_owner("k", "b"));
+        cache.remember_alternative("k", "b", 8);
+        assert_eq!(reads(&cache, 9), [0, 0]);
+        assert_eq!(cache.read_units("k", "primary", 9), 8);
+        assert_eq!(cache.read_units("k", "b", 9), 0);
+    }
 
     #[test]
     fn warm_alternatives_are_bounded_expire_and_do_not_refresh_the_owner() {
@@ -304,6 +428,21 @@ mod tests {
         cache.remember_alternative("thread", "warm-again", 140);
         assert!(cache.alternatives("thread", 150).is_empty());
         assert_eq!(cache.get("thread", 150), None);
+    }
+
+    #[test]
+    fn simultaneous_spillovers_keep_the_latest_success_not_the_lowest_id() {
+        let mut cache = AffinityCache::new(1, 100);
+        cache.bind("chat", "owner", 0);
+        for id in ["a", "b", "c", "d", "z"] {
+            cache.remember_alternative("chat", id, 10);
+        }
+        assert_eq!(cache.alternatives("chat", 10), ["z", "d", "c", "b"]);
+        cache.remember_alternative("chat", "b", 9);
+        assert_eq!(cache.alternatives("chat", 10), ["z", "d", "c", "b"]);
+        cache.remember_alternative("chat", "c", 10);
+        assert_eq!(cache.alternatives("chat", 10), ["c", "z", "d", "b"]);
+        assert_eq!(cache.get_with_expiry("chat", 10), Some(("owner", 100)));
     }
 
     #[test]

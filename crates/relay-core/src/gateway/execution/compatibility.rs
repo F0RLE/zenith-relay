@@ -1,8 +1,11 @@
-use crate::gateway::request::{ServiceTierPolicy, candidate_protocols, requested_reasoning_effort};
-use crate::runtime::{AccountTransport, AuthenticatedKey, DefaultServiceTier, ExecutorRoute};
-use crate::{
-    AdapterError, AdapterRequestContext, CapabilityStatus, GatewayRuntime, ProtocolFeature, WireApi,
+use crate::gateway::request::{
+    ServiceTierPolicy, candidate_protocols, codex_turn_mode, requested_reasoning_effort,
 };
+use crate::protocol::message_threads::MessageThread;
+use crate::protocol::request_controls::explicit_reasoning_effort;
+use crate::runtime::{AccountTransport, AuthenticatedKey, DefaultServiceTier, ExecutorRoute};
+use crate::usage::{ReasoningConstraint, ReasoningLevel, ReasoningRejection};
+use crate::{AdapterError, AdapterRequestContext, GatewayRuntime, ProtocolFeature, WireApi};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -13,12 +16,37 @@ pub(in crate::gateway) struct RouteCompatibility<'a> {
     pub(in crate::gateway) model: &'a str,
     pub(in crate::gateway) client: WireApi,
     pub(in crate::gateway) request: &'a Value,
+    pub(in crate::gateway) dialog: Option<&'a str>,
+    pub(in crate::gateway) message_thread: Option<&'a MessageThread>,
     pub(in crate::gateway) stream: bool,
     pub(in crate::gateway) tier_policy: &'a ServiceTierPolicy,
     pub(in crate::gateway) now_ms: u64,
 }
 
-pub(in crate::gateway) fn incompatible_routes(
+pub(in crate::gateway) fn compatible_request_routes(
+    input: RouteCompatibility<'_>,
+    budget: &crate::scheduler::rotation::SharedRequestBudget,
+) -> (
+    HashSet<String>,
+    BTreeMap<String, ExecutorRoute>,
+    Option<AdapterError>,
+) {
+    let runtime = input.runtime;
+    let (mut excluded, admitted, error) = incompatible_routes(input);
+    // Both HTTP and WebSocket recovery must wait for SIWC rather than reserve
+    // a linked reader that the dispatch fence will reject.
+    if budget.with_budget(|budget| budget.siwc_handoff()) {
+        excluded.extend(
+            admitted
+                .keys()
+                .filter(|id| !runtime.is_siwc_account(id))
+                .cloned(),
+        );
+    }
+    (excluded, admitted, error)
+}
+
+fn incompatible_routes(
     input: RouteCompatibility<'_>,
 ) -> (
     HashSet<String>,
@@ -31,6 +59,8 @@ pub(in crate::gateway) fn incompatible_routes(
         model,
         client,
         request,
+        dialog,
+        message_thread,
         stream,
         tier_policy,
         now_ms,
@@ -38,42 +68,112 @@ pub(in crate::gateway) fn incompatible_routes(
     let mut excluded = HashSet::new();
     let mut admitted = BTreeMap::new();
     let mut last_error = None;
+    let thread_previous = message_thread.and_then(MessageThread::previous);
+    let thread_owner = thread_previous.and_then(|id| runtime.message_thread_owner(id, now_ms));
+    if thread_previous.is_some() && thread_owner.is_none() {
+        return (
+            excluded,
+            admitted,
+            Some(AdapterError::message_thread_unavailable(true)),
+        );
+    }
+    let mut has_thread_route = false;
     let features = requested_features(request, stream);
     let effort = requested_reasoning_effort(request, client);
+    let codex_mode = if client == WireApi::Responses {
+        codex_turn_mode(request)
+    } else {
+        None
+    };
+    let siwc_compaction = std::cell::OnceCell::new();
+    let siwc_request = std::cell::OnceCell::new();
+    let mut validate_continuation = runtime.continuation_validator(&key.id, request, now_ms);
     // A picker is not an enforcement boundary. Check the same model policy
     // for every client, including Desktop's single opaque model entry.
-    let effort_denied_by_pool = effort.as_ref().is_some_and(|effort| {
-        runtime
-            .model_reasoning_policy_levels(model)
-            .is_some_and(|levels| {
+    let reasoning_policy = if effort.is_some() || codex_mode.is_some() {
+        runtime.model_reasoning_policy_levels(model)
+    } else {
+        None
+    };
+    let effort_denied_by_pool = codex_mode.is_none()
+        && effort.as_deref().is_some_and(|effort| {
+            reasoning_policy.as_ref().is_some_and(|levels| {
                 !levels
                     .iter()
                     .any(|level| level.eq_ignore_ascii_case(effort))
             })
-    });
-    for route in runtime.configured_executor_routes(key, model, candidate_protocols(client), stream)
-    {
+        });
+    let rejected_effort = std::cell::OnceCell::new();
+    for mut route in runtime.configured_executor_routes_unfiltered(
+        key,
+        model,
+        candidate_protocols(client),
+        stream,
+    ) {
         if admitted.contains_key(&route.candidate_id) {
             continue;
         }
-        let validate = || {
+        // Admission and the selected attempt must see the same private
+        // conversation. Never promote a routing fallback to a dialog.
+        if !route.adapter.is_passthrough()
+            && let Some(dialog) = dialog
+        {
+            route.attempt.explicit_dialog = true;
+            route.attempt.client_context_id = Some(dialog.to_owned());
+        }
+        if let Some(thread) = message_thread {
+            if !route.supports_message_threads() {
+                excluded.insert(route.candidate_id);
+                continue;
+            }
+            route.message_thread = Some(thread.clone());
+            let allowed = match thread_owner.as_deref() {
+                None => key.upstream_protocol.allows(WireApi::Messages),
+                Some(owner) => match runtime.message_thread_route_matches(&route, owner) {
+                    Ok(matches) => matches,
+                    Err(error) => return (excluded, admitted, Some(error)),
+                },
+            };
+            if !allowed {
+                excluded.insert(route.candidate_id);
+                continue;
+            }
+            has_thread_route = true;
+        }
+        let mut constraint = ReasoningConstraint::Adapter;
+        let mut validate = || {
             if effort_denied_by_pool {
+                constraint = ReasoningConstraint::PoolPolicy;
                 return Err(AdapterError::reasoning_unsupported());
             }
-            runtime.validate_continuation_route(&route, &key.id, request, now_ms)?;
-            let capability = runtime
-                .model_capabilities(&route.source_model)
-                .for_route(route.route_capability.as_ref());
+            // The scoped predecessor, not a global hint from an unrelated tool
+            // call ID, determines where a native thread result may be sent.
+            if thread_previous.is_none() {
+                validate_continuation(&route)?;
+                runtime.validate_key_upstream_protocol(key, &route, request, now_ms)?;
+            }
+            if client == WireApi::Responses && route.account_transport == AccountTransport::Siwc {
+                (*siwc_compaction
+                    .get_or_init(|| crate::protocol::reject_foreign_compaction(request)))?;
+            }
+            let projection = route.projection(runtime.reference_catalog_snapshot().as_deref());
+            let adjusted = route.profile_request(request)?;
+            let changed_features;
+            let features = if matches!(adjusted, std::borrow::Cow::Owned(_)) {
+                changed_features = requested_features(&adjusted, stream);
+                &changed_features
+            } else {
+                &features
+            };
+            let request = adjusted.as_ref();
+            let capability = &projection.capabilities;
             route
                 .adapter
-                .validate_model_controls(client, request, &capability)?;
-            let selected = tier_policy.selected_tier();
-            if !GatewayRuntime::route_supports_service_tier(&route, selected) {
-                return Err(AdapterError::parameter_unsupported_for("service_tier"));
-            }
+                .validate_model_controls(client, request, capability)?;
+            let selected = tier_policy.validate_route(&route)?;
             if route.account_transport == AccountTransport::ExcelBasisPoints
                 && let Some(error) =
-                    basis_points_route_error(request, stream, tier_policy, selected)
+                    basis_points_admission_error(request, tier_policy, selected, false)
             {
                 return Err(error);
             }
@@ -84,10 +184,10 @@ pub(in crate::gateway) fn incompatible_routes(
             {
                 if capability.temperature == Some(false)
                     && request
-                        .pointer(if client == WireApi::Gemini {
-                            "/generationConfig/temperature"
-                        } else {
-                            "/temperature"
+                        .pointer(match client {
+                            WireApi::Gemini => "/generationConfig/temperature",
+                            WireApi::GeminiInteractions => "/generation_config/temperature",
+                            _ => "/temperature",
                         })
                         .is_some_and(|value| !value.is_null())
                 {
@@ -96,11 +196,21 @@ pub(in crate::gateway) fn incompatible_routes(
                 // Allowing parallel calls does not require the model to
                 // produce them. The adapter owns representation of this
                 // permission and enforcement of an explicit single-call limit.
-                let supported =
-                    capability.protocol_features_for_route(route.route_capability.as_ref());
+                if client == WireApi::Messages
+                    && route.adapter.is_passthrough()
+                    && capability.interleaved_system == Some(false)
+                    && request
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .is_some_and(|messages| {
+                            messages.iter().any(|message| message["role"] == "system")
+                        })
+                {
+                    return Err(AdapterError::parameter_unsupported_for("messages[].role"));
+                }
                 if let Some(feature) = features
                     .iter()
-                    .find(|feature| supported.get(feature) == Some(&CapabilityStatus::Unsupported))
+                    .find(|&&feature| projection.is_unsupported(feature))
                 {
                     return Err(AdapterError::parameter_unsupported_for(match feature {
                         ProtocolFeature::Streaming => "stream",
@@ -109,10 +219,39 @@ pub(in crate::gateway) fn incompatible_routes(
                         ProtocolFeature::StructuredOutput => "response_format",
                         ProtocolFeature::Reasoning => "reasoning",
                         ProtocolFeature::Images => "input.image",
+                        ProtocolFeature::OtherModalities => "input.media",
                         _ => "input",
                     }));
                 }
-                if effort.as_ref().is_some_and(|effort| {
+                if let Some(mode) = codex_mode {
+                    if !stream {
+                        constraint = ReasoningConstraint::StreamingRequired;
+                        return Err(AdapterError::reasoning_unsupported());
+                    }
+                    if !mode.allowed_on(
+                        runtime,
+                        &route,
+                        capability,
+                        reasoning_policy.as_deref(),
+                        effort.as_deref(),
+                    ) {
+                        constraint = if reasoning_policy
+                            .as_ref()
+                            .is_some_and(|levels| !levels.iter().any(|e| e == "max"))
+                        {
+                            ReasoningConstraint::PoolPolicy
+                        } else {
+                            ReasoningConstraint::CodexRoute
+                        };
+                        if constraint == ReasoningConstraint::CodexRoute
+                            && mode.diagnostic_level() == ReasoningLevel::Persistent
+                            && runtime.siwc_clock_refused(&route)
+                        {
+                            return Err(AdapterError::persistent_clock_unavailable());
+                        }
+                        return Err(AdapterError::reasoning_unsupported());
+                    }
+                } else if effort.as_ref().is_some_and(|effort| {
                     let levels = &capability.reasoning_effort_levels;
                     !(effort == "none" && capability.reasoning == Some(false))
                         && !levels.is_empty()
@@ -120,6 +259,7 @@ pub(in crate::gateway) fn incompatible_routes(
                             .iter()
                             .any(|level| level.eq_ignore_ascii_case(effort))
                 }) {
+                    constraint = ReasoningConstraint::ModelLevels;
                     return Err(AdapterError::reasoning_unsupported());
                 }
             }
@@ -128,7 +268,14 @@ pub(in crate::gateway) fn incompatible_routes(
             // request during preparation. Avoid cloning a large request for
             // every candidate; execution still prepares it after reservation.
             // Messages must validate its configured cache TTL before admission.
-            if route.adapter.is_passthrough() && client != WireApi::Messages {
+            if route.adapter.is_passthrough()
+                && (client != WireApi::Messages || message_thread.is_some())
+            {
+                if route.account_transport == AccountTransport::Siwc {
+                    (*siwc_request.get_or_init(|| {
+                        crate::providers::chatgpt::validate_siwc_client_request(request)
+                    }))?;
+                }
                 return route
                     .adapter
                     .validate(client, route.reasoning_mode)
@@ -138,11 +285,7 @@ pub(in crate::gateway) fn incompatible_routes(
             let continuation_state =
                 runtime.load_adapter_continuation(&route, &key.id, request, now_ms)?;
             let mut candidate_request = request.clone();
-            tier_policy.prepare_for_candidate(
-                &mut candidate_request,
-                tier_policy.selected_tier(),
-                client,
-            );
+            tier_policy.prepare_for_candidate(&mut candidate_request, selected, client);
             let prepared = route.adapter.prepare_request_with_capabilities(
                 AdapterRequestContext {
                     client_wire_api: client,
@@ -155,8 +298,11 @@ pub(in crate::gateway) fn incompatible_routes(
                     response_scope: &route.candidate_id,
                     response_id_seed: "admission",
                 },
-                &capability,
+                capability,
             )?;
+            if route.account_transport == AccountTransport::Siwc {
+                crate::providers::chatgpt::validate_siwc_client_request(prepared.upstream_body())?;
+            }
             if route.account_transport == AccountTransport::ExcelBasisPoints
                 && let Some(error) =
                     super::basis_points::output_format_error(prepared.upstream_body())
@@ -166,9 +312,22 @@ pub(in crate::gateway) fn incompatible_routes(
             Ok(())
         };
         match validate() {
-            Err(error) => {
+            Err(mut error) => {
                 excluded.insert(route.candidate_id);
-                last_error = Some(error);
+                if error.code() == crate::error_codes::ADAPTER_REASONING_UNSUPPORTED {
+                    error = error.with_reasoning_rejection(ReasoningRejection {
+                        reason: constraint,
+                        effort: *rejected_effort.get_or_init(|| {
+                            explicit_reasoning_effort(request, client).map(ReasoningLevel::observed)
+                        }),
+                        codex_mode: codex_mode.map(|mode| mode.diagnostic_level()),
+                    });
+                }
+                if error.code() != crate::error_codes::UPSTREAM_PROTOCOL_UNAVAILABLE
+                    || last_error.is_none()
+                {
+                    last_error = Some(error);
+                }
             }
             Ok(()) => {
                 excluded.remove(&route.candidate_id);
@@ -176,112 +335,17 @@ pub(in crate::gateway) fn incompatible_routes(
             }
         }
     }
+    if message_thread.is_some() && !has_thread_route {
+        last_error = Some(AdapterError::message_thread_unavailable(
+            thread_previous.is_some(),
+        ));
+    }
     (excluded, admitted, last_error)
 }
 
-pub(in crate::gateway) struct AdapterRejection<'a> {
-    pub request_id: &'a str,
-    pub attempt: u16,
-    pub local_key_id: &'a str,
-    pub requested_model: &'a str,
-    pub resolved_model: &'a str,
-    pub client_context_id: Option<&'a str>,
-    pub wire_api: WireApi,
-    pub transport: crate::UsageTransport,
-    pub service_tier: DefaultServiceTier,
-}
-
-/// Preparation can fail before a route is reserved. Record the logical request
-/// without inventing a provider attempt, tokens, or a health/quota failure.
-pub(in crate::gateway) fn record_adapter_rejection(
-    runtime: &GatewayRuntime,
-    request: AdapterRejection<'_>,
-    error: &AdapterError,
-    latency_ms: u64,
-) {
-    let http_status = if error.is_upstream_failure() {
-        502
-    } else {
-        400
-    };
-    let message = error
-        .parameter()
-        .map(|parameter| format!("{error} (parameter: {parameter})"))
-        .unwrap_or_else(|| error.to_string());
-    let event = crate::UsageEvent {
-        request_id: request.request_id.to_owned(),
-        attempt: request.attempt,
-        local_key_id: request.local_key_id.to_owned(),
-        source_id: "relay".to_owned(),
-        candidate_id: None,
-        account_id: None,
-        account_token_generation: None,
-        client_context_id: request.client_context_id.map(str::to_owned),
-        routing: None,
-        requested_model: Some(request.requested_model.to_owned()),
-        resolved_model: Some(request.resolved_model.to_owned()),
-        requested_reasoning_effort: None,
-        effective_reasoning_effort: None,
-        wire_api: request.wire_api,
-        transport: request.transport,
-        service_tier: request.service_tier,
-        applied_service_tier: None,
-        success: false,
-        http_status,
-        error_category: Some(error.code().to_owned()),
-        tool_use: Default::default(),
-        cooldown_scope: None,
-        retry_at_ms: None,
-        consecutive_failures: None,
-        latency_ms,
-        ttft_ms: None,
-        generation_ms: None,
-        input_tokens: None,
-        cached_input_tokens: None,
-        cache_write_input_tokens: None,
-        cache_write_ttl: None,
-        reasoning_tokens: None,
-        output_tokens: None,
-        total_tokens: None,
-        // Reuse the bounded, redacted error envelope for local diagnostics.
-        // Source remains Relay; no request values or provider attempt are added.
-        upstream_error: Some(crate::usage::UpstreamErrorDetails::from_value(
-            Some(http_status),
-            &serde_json::json!({"error": {
-                "code": error.code(), "type": "relay_adapter", "message": message,
-                "param": error.parameter()
-            }}),
-        )),
-        quota_snapshot: None,
-        image_usage: None,
-    };
-    crate::gateway::response::emit_usage(runtime, event);
-}
-
-pub(super) fn basis_points_route_error(
-    request: &Value,
-    _stream: bool,
-    tier_policy: &ServiceTierPolicy,
-    selected_tier: DefaultServiceTier,
-) -> Option<AdapterError> {
-    if tier_policy.rejects_basis_points_client_speed()
-        || selected_tier != DefaultServiceTier::Standard
-    {
-        return Some(AdapterError::parameter_unsupported_for("service_tier"));
-    }
-    super::basis_points::output_format_error(request)
-}
-
-/// Shared pre-dispatch rejection for a Basis Points account.
-///
-/// An unsupported account endpoint wins over a request the transport cannot
-/// carry. The Basis Points adapter translates the Responses Lite item-level
-/// tool catalog locally; callers keep that body normalization but do not
-/// forward the Lite transport header. Callers still decide whether to skip
-/// the candidate or stop the request.
+/// Reject an unsupported account endpoint before checking the request shape.
 pub(super) fn basis_points_admission_error(
     request: &Value,
-    stream: bool,
     tier_policy: &ServiceTierPolicy,
     selected_tier: DefaultServiceTier,
     rejected_endpoint: bool,
@@ -289,7 +353,12 @@ pub(super) fn basis_points_admission_error(
     if rejected_endpoint {
         return Some(AdapterError::parameter_unsupported_for("endpoint"));
     }
-    basis_points_route_error(request, stream, tier_policy, selected_tier)
+    if tier_policy.rejects_basis_points_client_speed()
+        || selected_tier != DefaultServiceTier::Standard
+    {
+        return Some(AdapterError::parameter_unsupported_for("service_tier"));
+    }
+    super::basis_points::output_format_error(request)
 }
 
 fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
@@ -309,13 +378,22 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
     }
     let present =
         |field_value: Option<&Value>| field_value.is_some_and(|field_value| !field_value.is_null());
-    if present(request.get("tool_choice")) || present(request.get("toolConfig")) {
+    if present(request.get("tool_choice"))
+        || present(request.get("toolConfig"))
+        || present(request.pointer("/generation_config/tool_choice"))
+    {
         requested_features.push(ProtocolFeature::ToolChoice);
     }
-    let structured = |format_value: Option<&Value>| {
-        format_value.is_some_and(|format_value| {
-            !format_value.is_null()
-                && format_value.get("type").and_then(Value::as_str) != Some("text")
+    let structured_format = |value: &Value| {
+        !value.is_null()
+            && (value["type"] != "text"
+                || value["mime_type"] == "application/json"
+                || present(value.get("schema")))
+    };
+    let structured = |format: Option<&Value>| {
+        format.is_some_and(|value| match value.as_array() {
+            Some(formats) => formats.iter().any(structured_format),
+            None => structured_format(value),
         })
     };
     if structured(request.get("response_format"))
@@ -325,6 +403,11 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
             .pointer("/generationConfig/responseMimeType")
             .is_some_and(|response_mime_type| {
                 !response_mime_type.is_null() && response_mime_type != "text/plain"
+            })
+        || request
+            .pointer("/generationConfig/responseFormat/text")
+            .is_some_and(|text| {
+                text["mimeType"] == "APPLICATION_JSON" || present(text.get("schema"))
             })
     {
         requested_features.push(ProtocolFeature::StructuredOutput);
@@ -339,6 +422,11 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
     };
     if active_effort(request.pointer("/reasoning/effort"))
         || active_effort(request.get("reasoning_effort"))
+        || active_effort(request.pointer("/generation_config/thinking_level"))
+        || request
+            .pointer("/generation_config/thinking_summaries")
+            .and_then(Value::as_str)
+            == Some("auto")
         || request.get("thinking").is_some_and(|thinking| {
             !thinking.is_null() && thinking.get("type").and_then(Value::as_str) != Some("disabled")
         })
@@ -351,11 +439,17 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
     {
         requested_features.push(ProtocolFeature::Reasoning);
     }
-    if ["input", "messages", "contents"]
-        .iter()
-        .any(|field_name| request.get(field_name).is_some_and(has_image))
-    {
+    let mut media = InputMedia::default();
+    for field in ["input", "messages", "contents"] {
+        if let Some(items) = request.get(field) {
+            media.observe(items);
+        }
+    }
+    if media.image {
         requested_features.push(ProtocolFeature::Images);
+    }
+    if media.other {
+        requested_features.push(ProtocolFeature::OtherModalities);
     }
     requested_features
 }
@@ -370,7 +464,13 @@ fn has_tool(request_value: &Value) -> bool {
                 || request_object.get("role").and_then(Value::as_str) == Some("tool")
                 || matches!(
                     request_object.get("type").and_then(Value::as_str),
-                    Some("function_call" | "function_call_output" | "tool_use" | "tool_result")
+                    Some(
+                        "function_call"
+                            | "function_call_output"
+                            | "function_result"
+                            | "tool_use"
+                            | "tool_result"
+                    )
                 )
                 || ["content", "parts"]
                     .iter()
@@ -380,24 +480,59 @@ fn has_tool(request_value: &Value) -> bool {
     }
 }
 
-fn has_image(request_value: &Value) -> bool {
-    match request_value {
-        Value::Array(request_items) => request_items.iter().any(has_image),
-        Value::Object(request_object) => {
-            ["inlineData", "fileData"].iter().any(|field| {
-                request_object
-                    .get(*field)
-                    .and_then(|media| media.get("mimeType"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|mime| mime.starts_with("image/"))
-            }) || matches!(
-                request_object.get("type").and_then(Value::as_str),
-                Some("input_image" | "image_url" | "image")
-            ) || ["content", "parts"]
-                .iter()
-                .any(|field_name| request_object.get(*field_name).is_some_and(has_image))
+#[derive(Default)]
+struct InputMedia {
+    image: bool,
+    other: bool,
+}
+
+impl InputMedia {
+    fn observe(&mut self, value: &Value) {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                self.observe(item);
+            }
+            return;
         }
-        _ => false,
+        let Some(item) = value.as_object() else {
+            return;
+        };
+        for field in ["inlineData", "fileData"] {
+            if let Some(mime) = item
+                .get(field)
+                .and_then(|media| media.get("mimeType"))
+                .and_then(Value::as_str)
+            {
+                self.image |= mime.starts_with("image/");
+                self.other |= !mime.starts_with("image/");
+            }
+        }
+        let kind = item.get("type").and_then(Value::as_str);
+        match kind {
+            Some("input_image" | "image_url" | "image") => self.image = true,
+            Some(
+                "input_file" | "file" | "document" | "input_audio" | "audio" | "input_video"
+                | "video",
+            ) => self.other = true,
+            _ => (),
+        }
+        let result = match kind {
+            Some("function_result") => item.get("result"),
+            Some("function_call_output" | "custom_tool_call_output") => item.get("output"),
+            _ => None,
+        };
+        // Arbitrary JSON returned by a function isn't a list of media parts.
+        for parts in [
+            item.get("content"),
+            item.get("parts"),
+            item.get("functionResponse").and_then(|v| v.get("parts")),
+            result.filter(|parts| parts.is_array()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.observe(parts);
+        }
     }
 }
 
@@ -456,6 +591,8 @@ mod tests {
                     model: "temperature-test",
                     client: WireApi::Gemini,
                     request: &request,
+                    dialog: None,
+                    message_thread: None,
                     stream: false,
                     tier_policy: &tier_policy,
                     now_ms: 1,
@@ -477,6 +614,7 @@ mod tests {
             json!({"reasoning":null,"tool_choice":null,"text":{"format":{"type":"text"}}}),
             json!({"reasoning":{},"response_format":{"type":"text"}}),
             json!({"generationConfig":{"responseMimeType":"text/plain","thinkingConfig":null}}),
+            json!({"generationConfig":{"responseFormat":{"text":{"mimeType":"TEXT_PLAIN"}}}}),
             json!({"reasoning":{"effort":"none"}}),
             json!({"reasoning_effort":"NONE"}),
             json!({"thinking":{"type":"disabled"}}),
@@ -494,58 +632,89 @@ mod tests {
         assert!(features.contains(&ProtocolFeature::StructuredOutput));
         assert!(features.contains(&ProtocolFeature::Reasoning));
         assert!(features.contains(&ProtocolFeature::Streaming));
+        assert_eq!(
+            requested_features(
+                &json!({"generationConfig":{"responseFormat":{"text":{"mimeType":"APPLICATION_JSON"}}}}),
+                false,
+            ),
+            [ProtocolFeature::Text, ProtocolFeature::StructuredOutput]
+        );
+    }
+
+    #[test]
+    fn image_support_does_not_imply_document_or_audio_support() {
+        for part in [
+            json!({"type":"input_file"}),
+            json!({"type":"input_audio"}),
+            json!({"type":"document"}),
+            json!({"inlineData":{"mimeType":"video/mp4"}}),
+        ] {
+            let request = json!({"input":[{"content":[{"type":"input_image"},part]}]});
+            assert_eq!(
+                requested_features(&request, false),
+                [
+                    ProtocolFeature::Text,
+                    ProtocolFeature::Images,
+                    ProtocolFeature::OtherModalities
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_images_require_image_capability_without_scanning_json_objects() {
+        for request in [
+            json!({"input":[{"type":"function_call_output","output":[{"type":"input_image"}]}]}),
+            json!({"input":[{"type":"function_result","result":[{"type":"image"}]}]}),
+            json!({"contents":[{"parts":[{"functionResponse":{"parts":[
+                {"inlineData":{"mimeType":"image/png"}}
+            ]}}]}]}),
+        ] {
+            assert!(requested_features(&request, false).contains(&ProtocolFeature::Images));
+        }
+        let request = json!({"input":[{"type":"function_result","result":{"type":"image"}}]});
+        assert!(!requested_features(&request, false).contains(&ProtocolFeature::Images));
     }
 
     #[test]
     fn basis_points_output_format_is_checked_before_admission() {
         let tier = ServiceTierPolicy::pool_owned(&json!({}));
-        for stream in [false, true] {
-            assert!(
-                basis_points_route_error(
-                    &json!({"text":{"format":{"type":"json_object"}}}),
-                    stream,
-                    &tier,
-                    DefaultServiceTier::Standard,
-                )
-                .is_none()
-            );
-        }
+        let check = |request: &Value| {
+            basis_points_admission_error(request, &tier, DefaultServiceTier::Standard, false)
+        };
+        assert!(check(&json!({"text":{"format":{"type":"json_object"}}})).is_none());
         let mut request = json!({"text":{"format":{
             "type":"json_schema","name":"command_review","strict":false,
             "schema":{"type":"object","properties":{"approved":{"type":"boolean"}},
                 "required":["approved"],"additionalProperties":false}
         }}});
-        for stream in [false, true] {
-            assert!(
-                basis_points_route_error(&request, stream, &tier, DefaultServiceTier::Standard)
-                    .is_none()
-            );
-        }
+        assert!(check(&request).is_none());
         request["relay_bps_output_validation"] = json!(false);
         assert_eq!(
-            basis_points_route_error(&request, false, &tier, DefaultServiceTier::Standard)
-                .and_then(|error| error.parameter()),
+            check(&request).and_then(|error| error.parameter()),
             Some("text.format")
         );
         request["relay_bps_output_validation"] = json!(true);
-        assert!(
-            basis_points_route_error(&request, false, &tier, DefaultServiceTier::Standard)
-                .is_none()
-        );
+        assert!(check(&request).is_none());
         request["text"]["format"]["strict"] = json!(true);
         assert_eq!(
-            basis_points_route_error(&request, false, &tier, DefaultServiceTier::Standard)
-                .and_then(|error| error.parameter()),
+            check(&request).and_then(|error| error.parameter()),
             Some("text.format.strict")
         );
-        assert!(
-            basis_points_route_error(
-                &json!({"text":{"format":{"type":"text"}}}),
-                false,
-                &tier,
-                DefaultServiceTier::Standard,
-            )
-            .is_none()
+        assert!(check(&json!({"text":{"format":{"type":"text"}}})).is_none());
+    }
+
+    #[test]
+    fn basis_points_checks_the_endpoint_before_speed_and_format() {
+        let request = json!({
+            "service_tier": "priority",
+            "text": {"format": {"type": "unsupported"}}
+        });
+        let tier = ServiceTierPolicy::pool_owned(&request);
+        assert_eq!(
+            basis_points_admission_error(&request, &tier, DefaultServiceTier::Fast, true)
+                .and_then(|error| error.parameter()),
+            Some("endpoint")
         );
     }
 
@@ -553,22 +722,22 @@ mod tests {
     fn basis_points_rejects_unverified_speed_but_keeps_images_and_tool_bridge_eligible() {
         let implicit = ServiceTierPolicy::pool_owned(&json!({}));
         assert!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"input": "hello"}),
-                false,
                 &implicit,
                 DefaultServiceTier::Standard,
+                false,
             )
             .is_none()
         );
         for tier in ["auto", "default", "standard"] {
             let ordinary = ServiceTierPolicy::pool_owned(&json!({"service_tier": tier}));
             assert!(
-                basis_points_route_error(
+                basis_points_admission_error(
                     &json!({"input": "hello"}),
-                    false,
                     &ordinary,
                     DefaultServiceTier::Standard,
+                    false,
                 )
                 .is_none(),
                 "{tier}"
@@ -577,40 +746,40 @@ mod tests {
 
         let explicit_speed = ServiceTierPolicy::pool_owned(&json!({"service_tier": "priority"}));
         assert_eq!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"input": "hello"}),
-                false,
                 &explicit_speed,
                 DefaultServiceTier::Standard,
+                false,
             )
             .and_then(|error| error.parameter()),
             Some("service_tier")
         );
         assert_eq!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"input": "hello"}),
-                false,
                 &implicit,
                 DefaultServiceTier::Fast,
+                false,
             )
             .and_then(|error| error.parameter()),
             Some("service_tier")
         );
-        assert!(basis_points_route_error(
+        assert!(basis_points_admission_error(
             &json!({
                 "input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]
             }),
-            false,
             &implicit,
             DefaultServiceTier::Standard,
+            false,
         )
         .is_none());
         assert!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"tools": [{"type": "function", "name": "lookup"}]}),
-                false,
                 &implicit,
                 DefaultServiceTier::Standard,
+                false,
             )
             .is_none()
         );

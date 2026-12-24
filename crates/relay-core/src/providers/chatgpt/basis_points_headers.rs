@@ -242,14 +242,19 @@ fn canonical_header_name(name: &str) -> Option<&'static str> {
         .map(|(_, canonical)| *canonical)
 }
 
-pub(crate) fn basis_points_headers(
+/// Build the observed Office identity envelope without adding authorization.
+pub fn basis_points_headers(
     account_id: &str,
     account_user_id: Option<&str>,
     captured_headers: Option<&BasisPointsCapturedHeaders>,
+    device_identity: Option<&super::AccountDeviceIdentity>,
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Some(captured_headers) = captured_headers {
         captured_headers.apply(&mut headers);
+    }
+    if let Some(device_identity) = device_identity {
+        device_identity.apply_browser_headers(&mut headers);
     }
     for (header_name, header_value) in [
         ("user-agent", "Mozilla/5.0"),

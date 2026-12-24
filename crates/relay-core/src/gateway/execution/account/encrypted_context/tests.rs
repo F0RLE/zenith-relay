@@ -135,6 +135,10 @@ fn rejected_ciphertext_is_removed_without_losing_visible_or_ordinary_history() {
             {"type": "function_call_output", "call_id": "call_1", "output": "done"}
         ]
     });
+    let visible_summary = request["input"][0]["summary"][0]["text"]
+        .as_str()
+        .unwrap()
+        .as_ptr();
 
     assert!(drop_rejected_encrypted_context(&mut request));
     assert!(!drop_rejected_encrypted_context(&mut request));
@@ -145,6 +149,10 @@ fn rejected_ciphertext_is_removed_without_losing_visible_or_ordinary_history() {
         .find(|item| item.pointer("/summary/0/text") == Some(&json!("visible reasoning")))
         .expect("visible reasoning summary should remain");
     assert_eq!(reasoning["type"], "reasoning");
+    assert_eq!(
+        reasoning["summary"][0]["text"].as_str().unwrap().as_ptr(),
+        visible_summary
+    );
     assert!(reasoning.get("encrypted_content").is_none());
     assert!(reasoning.get("id").is_none());
 

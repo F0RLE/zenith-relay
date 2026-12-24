@@ -70,7 +70,15 @@ fn tool_affinity_extracts_all_bounded_output_ids() {
             {"type": "custom_tool_call_output", "call_id": "   "}
         ]
     });
-    assert_eq!(tool_call_output_ids(&request), vec!["ctc_old", "function"]);
+    let history = ResponsesToolHistory::inspect(&request);
+    assert_eq!(
+        history.output_ids().collect::<Vec<_>>(),
+        ["ctc_old", "function"]
+    );
+    assert_eq!(
+        history.unpaired_output_ids().collect::<Vec<_>>(),
+        ["ctc_old", "function"]
+    );
 
     let response = json!({
         "id": "resp_old",
@@ -102,7 +110,45 @@ fn tool_affinity_extracts_all_bounded_output_ids() {
         response_tool_call_ids(&paired),
         vec!["computer_call", "computer_item"]
     );
-    assert_eq!(tool_call_output_ids(&paired), vec!["computer_call"]);
+    let history = ResponsesToolHistory::inspect(&paired);
+    assert_eq!(history.output_ids().collect::<Vec<_>>(), ["computer_call"]);
+    assert!(history.unpaired_output_ids().next().is_none());
+}
+
+#[test]
+fn responses_history_keeps_result_order_and_ignores_links_inside_payloads() {
+    let too_long = "x".repeat(257);
+    let limit = "x".repeat(256);
+    let request = json!({
+        "input": [
+            {"type":"tool_search_output", "call_id":" search "},
+            {"type":"function_call_output", "call_id":"later"},
+            {"type":"function_call_output", "call_id":"orphan", "output":[
+                {"type":"function_call", "call_id":"orphan"},
+                {"type":"function_call_output", "call_id":"payload-output"}
+            ]},
+            {"type":"computer_call_output", "call_id":"legacy_item"},
+            {"type":"computer_call", "id":"legacy_item", "call_id":"separate"},
+            {"type":"function_call_output", "call_id":"search"},
+            {"type":"function_call_output", "call_id":too_long},
+            {"type":"function_call_output", "call_id":limit},
+            {"type":"function_call", "call_id":"later"}
+        ]
+    });
+    let history = ResponsesToolHistory::inspect(&request);
+    assert_eq!(
+        history.output_ids().collect::<Vec<_>>(),
+        ["search", "later", "orphan", "legacy_item", limit.as_str()]
+    );
+    assert_eq!(
+        history.unpaired_output_ids().collect::<Vec<_>>(),
+        ["search", "orphan", limit.as_str()]
+    );
+    assert!(has_unpaired_responses_output(&request));
+
+    let malformed = json!({"input":[{"type":"tool_search_output", "call_id":null}]});
+    assert!(contains_tool_call_output(&malformed));
+    assert!(!has_unpaired_responses_output(&malformed));
 }
 #[test]
 fn legacy_responses_call_id_repair_preserves_items_and_tool_namespaces() {

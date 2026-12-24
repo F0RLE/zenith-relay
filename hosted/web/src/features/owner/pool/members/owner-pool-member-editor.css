@@ -1,0 +1,43 @@
+@import "../../../../components/owner-switch.css";
+
+.owner-member-models { display: grid; gap: 12px; min-width: 0; }
+.owner-member-model-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; }
+.owner-member-model-heading > span, .owner-member-model-group .relay-model-group-disclosure > span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.owner-member-search { display: flex; align-items: center; gap: 8px; padding-inline: 10px; border: 1px solid var(--control-border); border-radius: 6px; }
+.owner-member-search > svg { width: 16px; height: 16px; flex: none; color: var(--muted); }
+.hosted-app .owner-member-search input { min-width: 0; width: 100%; border: 0; background: transparent; }
+.owner-member-model-group { border: 1px solid var(--border); border-radius: 8px; overflow: clip; }
+.owner-member-model-group > .relay-model-group-head { background: var(--subtle); }
+.owner-member-model-group .relay-model-group-disclosure > strong { font-size: 12px; }
+.owner-member-model-group .relay-model-group-disclosure > svg { color: var(--muted); }
+.relay-app.hosted-app .owner-member-model-group .relay-model-group-disclosure:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.relay-app.hosted-app .owner-member-model-group .relay-model-group-selection > input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.owner-member-model-group ul { list-style: none; margin: 0; padding: 0; }
+.owner-member-model-group li:not(:last-child) { border-bottom: 1px solid var(--border); }
+.owner-member-model-group li > label { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 46px; padding: 10px 12px; cursor: pointer; }
+.owner-member-model-group code { min-width: 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
+.owner-member-model-group li[data-enabled="false"] code { color: var(--muted); }
+.owner-member-readonly-model { display: block; padding: 10px 12px; }
+.owner-provider-models label:has(input:disabled) { cursor: default; }
+.owner-provider-models label:has(input:focus-visible) { background: var(--accent-soft); }
+.owner-member-settings { display: grid; }
+.owner-member-setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; min-height: 72px; padding: 14px 0; font-size: 13px; }
+.owner-member-setting + .owner-member-setting { border-top: 1px solid var(--border); }
+.owner-member-setting-label { display: flex; align-items: center; gap: 12px; font-weight: 600; min-width: 0; }
+.owner-member-setting-label > svg { box-sizing: content-box; flex: none; width: 16px; height: 16px; padding: 8px; color: var(--muted); border-radius: 6px; background: var(--subtle); }
+.owner-member-setting[data-member-setting="cost"] { grid-template-columns: minmax(0, 1fr) 140px; }
+.owner-member-cost { display: flex; align-items: center; gap: 6px; min-width: 0; padding-left: 10px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); }
+.owner-member-cost > span { color: var(--muted); }
+.hosted-app .owner-member-cost > input { width: 100%; min-width: 0; height: 36px; padding: 6px 8px 6px 0; border: 0; background: transparent; font-variant-numeric: tabular-nums; }
+.owner-member-cost:has([aria-invalid="true"]) { border-color: var(--error); }
+.owner-member-error { color: var(--error); margin: 0; font-size: 12px; }
+.owner-member-empty { padding-block: 16px; margin: 0; color: var(--muted); text-align: center; }
+.owner-member-footer { display: flex; justify-content: flex-end; flex-shrink: 0; gap: 8px; padding: 10px var(--sheet-inset, 20px); border-top: 1px solid var(--border); }
+.owner-member-footer button[aria-disabled="true"] { cursor: wait; opacity: .65; }
+@media (hover: hover) { .owner-member-model-group li:hover { background: var(--subtle); } }
+.owner-member-model-group li:focus-within { background: var(--subtle); }
+@media (max-width: 480px) {
+  .owner-member-setting { gap: 12px; padding: 12px 0; }
+  .owner-member-setting[data-member-setting="cost"] { grid-template-columns: minmax(0, 1fr) 108px; }
+  .owner-member-setting-label { gap: 8px; }
+}

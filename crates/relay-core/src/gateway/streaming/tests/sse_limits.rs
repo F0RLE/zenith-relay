@@ -19,16 +19,26 @@ async fn oversized_native_events_fail_once_and_retain_known_usage() {
             .sse_pending
             .resize(crate::protocol::sse::MAX_EVENT_BYTES, b'x');
 
-        let output = stream.next().await;
+        let output = stream.next().await.unwrap().unwrap();
+        let failure = parse_sse_event(&output);
+        assert_eq!(failure.outcome, Some(TerminalOutcome::Failure));
         if protocol == WireApi::Responses {
-            let failure = parse_sse_event(&output.unwrap().unwrap());
-            assert_eq!(failure.outcome, Some(TerminalOutcome::Failure));
             assert_eq!(
                 failure.error_category,
                 Some(error_codes::STREAM_EVENT_TOO_LARGE)
             );
         } else {
-            assert!(output.is_none());
+            let payload = failure.event_payload.unwrap();
+            let error = &payload["error"];
+            assert!(error["message"].as_str().unwrap().contains("size limit"));
+            match protocol {
+                WireApi::Gemini => assert_eq!(error["code"], 502),
+                WireApi::Messages => {
+                    assert_eq!(error["details"]["error_code"], "stream_event_too_large")
+                }
+                WireApi::ChatCompletions => assert_eq!(error["code"], "stream_event_too_large"),
+                _ => unreachable!(),
+            }
         }
         assert!(stream.terminated);
         assert!(stream.sse_pending.is_empty());

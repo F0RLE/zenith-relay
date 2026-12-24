@@ -1,0 +1,238 @@
+
+.settings-page {
+  min-height: 100%;
+}
+
+.settings-groups {
+  width: 100%;
+  max-width: 1040px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.settings-group {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--relay-border);
+  border-radius: 10px;
+  background: var(--relay-surface);
+  box-shadow: var(--relay-shadow-soft);
+}
+
+.settings-group > header {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 20px 12px;
+}
+
+.settings-group > header svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: var(--relay-accent);
+}
+
+.settings-group > header h2 {
+  margin: 0;
+  color: var(--relay-text);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 18px;
+}
+
+.settings-group-body {
+  min-width: 0;
+  border-top: 1px solid var(--relay-border);
+}
+
+.settings-control-row,
+.settings-group-body .setting-toggle {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.settings-control-row:last-child {
+  border-bottom: 0;
+}
+
+.settings-control-row > div:first-child,
+.settings-group-body .setting-toggle > span {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.settings-control-row strong,
+.settings-group-body .setting-toggle strong {
+  color: var(--relay-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.settings-control-row small,
+.settings-group-body .setting-toggle small {
+  display: block;
+  max-inline-size: 80ch;
+  color: var(--relay-secondary);
+  text-wrap: pretty;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-control-row small code {
+  display: block;
+  overflow: hidden;
+  color: var(--relay-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-control-row > .relay-button {
+  flex: 0 0 auto;
+  min-height: 32px;
+  white-space: nowrap;
+}
+
+.settings-version-meta {
+  min-height: 18px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.settings-version-meta > span:first-child {
+  color: var(--relay-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-version-meta .relay-status {
+  font-size: 11px;
+}
+
+.settings-path-row > div:first-child {
+  flex: 1;
+  overflow: hidden;
+}
+
+.settings-danger-row {
+  background: color-mix(in srgb, var(--relay-error) 3%, var(--relay-surface));
+}
+
+.settings-danger-row strong {
+  color: var(--relay-error);
+}
+
+.settings-group-body .setting-toggle,
+.settings-group-body .setting-toggle:has(input:checked) {
+  border: none;
+  border-bottom: 1px solid var(--relay-border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings-group-body .setting-toggle:hover,
+.settings-group-body .setting-toggle:has(input:checked):hover {
+  border-color: transparent;
+  border-bottom-color: var(--relay-border);
+  background: color-mix(in srgb, var(--relay-subtle) 72%, transparent);
+}
+
+.codex-text-risk-dialog {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.codex-text-risk-copy {
+  display: grid;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.codex-text-risk-copy p {
+  margin: 0;
+}
+
+.codex-text-risk-dialog > header h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.codex-text-risk-dialog > header h2 svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  color: var(--relay-error);
+}
+
+.codex-text-risk-dialog .relay-button.danger {
+  color: var(--relay-surface);
+  background: var(--relay-error);
+  border-color: var(--relay-error);
+}
+
+.codex-text-risk-dialog .relay-button.danger:not(:disabled):hover {
+  filter: brightness(0.92);
+}
+
+@media (max-width: 760px) {
+  .settings-group > header {
+    padding-inline: 16px;
+  }
+}
+
+.profile-recovery-page {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.profile-recovery-page > .relay-empty {
+  flex: 1;
+}
+
+.profile-recovery {
+  max-inline-size: 1040px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.profile-recovery-panel {
+  display: grid;
+  gap: var(--space-4);
+  padding: 20px;
+}
+
+.profile-recovery-panel,
+.profile-snapshot-table {
+  border: 1px solid var(--relay-border);
+  border-radius: var(--radius-panel);
+  background: var(--relay-surface);
+}
+
+.profile-snapshot-create {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.profile-snapshot-create .relay-field {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+}
+
+.profile-snapshot-create .relay-field input {
+  width: 100%;
+}

@@ -45,6 +45,67 @@ fn tool_events(call: &Value) -> Vec<Value> {
 }
 
 #[test]
+fn responses_mixed_tool_kinds_keep_item_and_call_identity_in_json_and_sse() {
+    let client = WireApi::ChatCompletions;
+    let mut request = tool_request(client);
+    request["tools"].as_array_mut().unwrap().push(json!({
+        "type":"function","function":{"name":"raw","parameters":{"type":"object"}}
+    }));
+    let raw = "{\"text\":\"Синтетический ввод\"}\n";
+    let reasoning = json!({"type":"reasoning","id":"rs_synthetic","summary":[]});
+    let function = tool_call();
+    let custom = json!({"type":"custom_tool_call","id":"ctc_item","call_id":"call_raw",
+        "name":"raw","input":raw,"status":"completed"});
+    let response = json!({"id":"resp_synthetic_tools","status":"completed",
+        "output":[reasoning,function,custom]});
+    let expected_calls = json!([
+        {"id":function["call_id"],"type":"function",
+            "function":{"name":"lookup","arguments":function["arguments"]}},
+        {"id":custom["call_id"],"type":"function",
+            "function":{"name":"raw","arguments":json!({"input":raw}).to_string()}}
+    ]);
+    let completed = prepare(client, WireApi::Responses, &request, false)
+        .translate_response_bytes(&serde_json::to_vec(&response).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        completed.response_body()["choices"][0]["message"]["tool_calls"],
+        expected_calls
+    );
+
+    let function_events = tool_events(&function);
+    let mut opening_custom = custom.clone();
+    opening_custom["input"] = "".into();
+    opening_custom["status"] = "in_progress".into();
+    let mut bridge = prepare(client, WireApi::Responses, &request, true)
+        .into_stream_bridge()
+        .unwrap();
+    // The summary-free reasoning item uses a wire index but no portable block.
+    for event in [
+        json!({"type":"response.output_item.added","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.added","output_index":1,"item":function_events[1]["item"]}),
+        json!({"type":"response.output_item.added","output_index":2,"item":opening_custom}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":function["id"],"delta":"{\"value\":"}),
+        json!({"type":"response.custom_tool_call_input.delta","output_index":2,"item_id":custom["id"],"delta":raw}),
+        json!({"type":"response.function_call_arguments.done","output_index":1,"item_id":function["id"],"arguments":function["arguments"]}),
+        json!({"type":"response.output_item.done","output_index":1,"item":function}),
+        // An item.done can finalize a custom input without its own input.done.
+        json!({"type":"response.output_item.done","output_index":2,"item":custom}),
+        json!({"type":"response.completed","response":response}),
+    ] {
+        for bytes in format!("data: {event}\n\n").as_bytes().chunks(3) {
+            bridge.push(bytes);
+        }
+    }
+    bridge.finish();
+    assert_eq!(
+        bridge.completed().unwrap().response_body["choices"][0]["message"]["tool_calls"],
+        expected_calls
+    );
+}
+
+#[test]
 fn responses_tool_execution_controls_are_not_silently_dropped() {
     for (extension, parameter) in [
         (json!({"async":true}), "tool_calls.async"),

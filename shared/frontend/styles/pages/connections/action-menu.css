@@ -1,0 +1,43 @@
+.relay-action-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.relay-action-menu summary {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--relay-surface);
+  color: var(--relay-text);
+  cursor: pointer;
+  list-style: none;
+}
+
+.relay-action-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.relay-action-menu summary:hover,
+.relay-action-menu[open] summary {
+  border-color: transparent;
+  background: var(--relay-subtle);
+}
+
+.relay-action-menu > div {
+  position: absolute;
+  overflow-y: auto;
+  z-index: 30;
+  top: 38px;
+  right: 0;
+  width: min(240px, calc(100vw - 16px));
+  max-height: min(360px, calc(100dvh - 52px));
+  padding: var(--relay-popover-padding);
+  overscroll-behavior: contain;
+}
+
+.account-row-menu > div {
+  width: 220px;
+}

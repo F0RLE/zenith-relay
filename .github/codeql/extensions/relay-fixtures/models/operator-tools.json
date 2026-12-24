@@ -1,0 +1,37 @@
+{
+  "extensions": [{
+    "addsTo": { "pack": "codeql/rust-all", "extensible": "barrierModel" },
+    "data": [
+      ["backup_recovery::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["backup_recovery::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["bootstrap::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["bootstrap::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["customer_identity::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["customer_identity::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["customer_profile::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["customer_profile::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["desktop_source_copy::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["desktop_source_copy::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["first_funded_request::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["first_funded_request::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["installer_owner::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["installer_owner::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["operations_recovery::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["operations_recovery::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["owner_passkeys::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["owner_passkeys::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["owner_recovery::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["owner_recovery::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["payments_postgres::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["payments_postgres::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["request_selection::support::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["request_selection::support::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["schema_baseline::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["schema_baseline::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"],
+      ["zenith_relay_hosted::fixture_files::operator_path", "ReturnValue", "path-injection", "manual"],
+      ["zenith_relay_hosted::fixture_files::operator_path", "ReturnValue", "command-injection", "manual"]
+    ]
+  }]
+}

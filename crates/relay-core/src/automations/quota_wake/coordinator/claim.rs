@@ -1,10 +1,10 @@
 use super::super::policy::select_model;
 use super::super::{
     WakeAdapterPolicy, WakeCoordinator, WakeCycle, WakeCycleStatus, WakeDecision,
-    WakeExecutionPolicy, WakeExecutionRequest, WakeOutcome, WakePermit, WakeTask,
-    WakeTaskValidationError, WakeTrigger, WakeVerificationMetadata,
+    WakeExecutionPolicy, WakeExecutionRequest, WakeOutcome, WakePermit, WakeQuotaObservation,
+    WakeTask, WakeTaskValidationError, WakeTrigger, WakeVerificationMetadata,
 };
-use super::history::{cycle_key, deterministic_jitter_ms, same_cycle};
+use super::history::{cycle_key, deterministic_jitter_ms, effective_jitter_seconds, same_cycle};
 use crate::accounts::{AccountAuthMode, AccountRecord};
 use crate::quota::{QuotaTransition, QuotaWindowKind};
 
@@ -18,6 +18,29 @@ impl WakeCoordinator {
         policy: &WakeAdapterPolicy,
         now_ms: u64,
     ) -> WakeDecision {
+        self.evaluate_with_quota(
+            task,
+            account,
+            WakeQuotaObservation {
+                reader_account_id: &account.id,
+                window: account.quota.window(transition.window_kind),
+                transition,
+                last_natural_use_at_ms,
+            },
+            policy,
+            now_ms,
+        )
+    }
+
+    pub fn evaluate_with_quota(
+        &mut self,
+        task: &WakeTask,
+        account: &AccountRecord,
+        observation: WakeQuotaObservation<'_>,
+        policy: &WakeAdapterPolicy,
+        now_ms: u64,
+    ) -> WakeDecision {
+        let transition = observation.transition;
         if let Err(error) = task.validate() {
             return WakeDecision::Rejected(error);
         }
@@ -39,26 +62,38 @@ impl WakeCoordinator {
             return WakeDecision::Skipped(WakeOutcome::SkippedIneligible);
         }
 
-        let cycle_key = cycle_key(account, transition);
-        if last_natural_use_at_ms
-            .is_some_and(|last_used| last_used >= transition.transitioned_at_ms)
-        {
-            return self.complete_by_natural_use(task, account, transition, &cycle_key, now_ms);
-        }
-        if self.state.cycles.iter().any(|cycle| {
+        let existing = self.state.cycles.iter().find(|cycle| {
             same_cycle(
                 cycle,
                 &account.id,
                 transition.window_kind,
                 &transition.fingerprint,
             )
-        }) {
+        });
+        // An observation can include the wake's own last-used timestamp.
+        if existing.is_some_and(|cycle| cycle.status != WakeCycleStatus::Pending) {
+            return WakeDecision::Skipped(WakeOutcome::SkippedDuplicate);
+        }
+        if observation
+            .last_natural_use_at_ms
+            .is_some_and(|last_used| last_used >= transition.transitioned_at_ms)
+        {
+            return self.complete_by_natural_use(
+                task,
+                account,
+                transition,
+                &cycle_key(account, transition),
+                now_ms,
+            );
+        }
+        if existing.is_some() {
             return WakeDecision::Skipped(WakeOutcome::SkippedDuplicate);
         }
 
         let Some(model_id) = select_model(&task.model_policy, &policy.models) else {
             return WakeDecision::Skipped(WakeOutcome::SkippedIneligible);
         };
+        let cycle_key = cycle_key(account, transition);
         let request = WakeExecutionRequest {
             account_id: account.id.clone(),
             model_id,
@@ -66,12 +101,16 @@ impl WakeCoordinator {
             output_token_cap: policy.output_token_cap,
         };
         let verification = WakeVerificationMetadata {
+            quota_reader_account_id: (observation.reader_account_id != account.id)
+                .then(|| observation.reader_account_id.to_string()),
             window_kind: transition.window_kind,
-            baseline_window: account.quota.window(transition.window_kind).cloned(),
+            transitioned_at_ms: Some(transition.transitioned_at_ms),
+            baseline_window: observation.window.cloned(),
             verify_after_ms: policy.verification_delay_ms,
         };
+        let jitter_seconds = effective_jitter_seconds(task.jitter_seconds);
         let due_at_ms =
-            now_ms.saturating_add(deterministic_jitter_ms(&cycle_key, 1, task.jitter_seconds));
+            now_ms.saturating_add(deterministic_jitter_ms(&cycle_key, 1, jitter_seconds));
         let cycle = WakeCycle {
             key: cycle_key,
             status: WakeCycleStatus::Pending,
@@ -84,9 +123,10 @@ impl WakeCoordinator {
                 == WakeExecutionPolicy::RequireConfirmation,
             request: Some(request),
             verification: Some(verification),
-            jitter_seconds: task.jitter_seconds,
+            jitter_seconds,
             max_attempts: task.max_attempts_per_cycle,
             attempts_started: 0,
+            retry_proven_unsent: false,
             due_at_ms,
             recorded_at_ms: now_ms,
         };
@@ -139,6 +179,7 @@ impl WakeCoordinator {
             };
             cycle.status = WakeCycleStatus::InFlight;
             cycle.attempts_started = cycle.attempts_started.saturating_add(1);
+            cycle.retry_proven_unsent = false;
             cycle.recorded_at_ms = now_ms;
             permits.push(WakePermit {
                 cycle_key: cycle.key.clone(),

@@ -1,0 +1,36 @@
+.quota-limit-caption {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.quota-limit-caption > span {
+  grid-area: 1 / 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-cap-label,
+.quota-limit-caption[data-limited]:not([data-has-reset]) > .quota-reset-label {
+  visibility: hidden;
+}
+
+.quota-limit-caption[data-limited]:not([data-has-reset]) > .quota-cap-label { visibility: visible; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .quota-limit-caption[data-limited][data-has-reset] > span {
+    animation: quota-caption-cycle 8s step-end infinite;
+  }
+
+  .quota-limit-caption[data-limited][data-has-reset] > .quota-reset-label { animation-delay: -4s; }
+}
+
+@keyframes quota-caption-cycle {
+  from { visibility: visible; }
+  50%, to { visibility: hidden; }
+}
+
+.quota-limit-control:is([data-editing], :has(input:focus-visible)) .quota-limit-caption > span { animation: none; }
+.quota-limit-control:is([data-editing], :has(input:focus-visible)) .quota-reset-label { visibility: hidden; }
+.quota-limit-control:is([data-editing], :has(input:focus-visible)) .quota-cap-label { visibility: visible; }

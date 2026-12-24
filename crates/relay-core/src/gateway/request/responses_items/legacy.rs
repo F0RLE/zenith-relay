@@ -1,4 +1,10 @@
-use super::*;
+use super::super::{
+    MAX_LEGACY_RESPONSES_NAME_CHARS, MAX_LEGACY_RESPONSES_PENDING_CALLS,
+    MAX_LEGACY_RESPONSES_REPAIR_ITEMS,
+};
+use super::bounded_tool_call_id;
+use serde_json::Value;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LegacyResponsesCallFamily {
@@ -152,18 +158,7 @@ fn missing_responses_tool_call_identity(
         .then_some(("function_call", None))
 }
 
-fn legacy_responses_call_id(input_item: &Value) -> Option<&str> {
-    input_item
-        .get("call_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|call_id| !call_id.is_empty() && call_id.len() <= 256)
-}
-
-fn next_legacy_responses_call_id(
-    index: usize,
-    used: &mut std::collections::HashSet<String>,
-) -> String {
+fn next_legacy_responses_call_id(index: usize, used: &mut HashSet<String>) -> String {
     let base = format!("call_missing_{index}");
     if used.insert(base.clone()) {
         return base;
@@ -221,11 +216,11 @@ pub(in crate::gateway) fn repair_legacy_responses_call_ids(request: &mut Value) 
         return false;
     }
 
-    let mut used = std::collections::HashSet::with_capacity(relevant_count);
+    let mut used = HashSet::with_capacity(relevant_count);
     for input_item in input_items {
         for field in ["call_id", "id"] {
-            if let Some(item_identifier) = super::bounded_tool_call_id(input_item.get(field)) {
-                used.insert(item_identifier);
+            if let Some(item_identifier) = bounded_tool_call_id(input_item.get(field)) {
+                used.insert(item_identifier.to_owned());
             }
         }
     }
@@ -265,7 +260,7 @@ pub(in crate::gateway) fn repair_legacy_responses_call_ids(request: &mut Value) 
             continue;
         }
 
-        let existing_id = legacy_responses_call_id(input_item).map(str::to_owned);
+        let existing_id = bounded_tool_call_id(input_object.get("call_id")).map(str::to_owned);
         let tool_name = input_object
             .get("name")
             .and_then(Value::as_str)
@@ -290,7 +285,7 @@ pub(in crate::gateway) fn repair_legacy_responses_call_ids(request: &mut Value) 
             pending.push(PendingLegacyResponsesCall {
                 index,
                 call_id: existing_id,
-                item_id: super::bounded_tool_call_id(input_object.get("id")),
+                item_id: bounded_tool_call_id(input_object.get("id")).map(str::to_owned),
                 tool_name,
                 namespace,
                 family,

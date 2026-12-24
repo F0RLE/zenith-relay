@@ -1,3 +1,4 @@
+mod account_sale;
 mod catalog;
 mod decimal;
 mod litellm_parser;
@@ -8,6 +9,10 @@ mod schedule;
 
 pub(crate) use decimal::decimal_to_scaled_allow_zero;
 
+pub use crate::catalog::refresh::{
+    CatalogRefreshDeadline, CatalogRefreshKind, CatalogRefreshOutcome, CatalogStatus,
+};
+pub use account_sale::{AccountModelPrice, AccountSalePricing, PoolSaleDiscounts, SalePriceTier};
 pub use catalog::{
     MAX_CACHE_BYTES, MAX_CACHE_RECORDS, MAX_CACHE_STRING_LENGTH, PricingCacheEnvelope, payload_hash,
 };
@@ -15,12 +20,11 @@ pub use decimal::{
     usd_per_request_to_micro_usd, usd_per_token_to_micro_usd_per_million, usd_to_micro,
 };
 pub use loader::{
-    CatalogRefreshOutcome, CatalogStatus, DEFAULT_CATALOG_MAX_AGE_MS, MAX_CATALOG_RESPONSE_BYTES,
-    PricingCacheStore, PricingCatalogLoader,
+    DEFAULT_CATALOG_MAX_AGE_MS, MAX_CATALOG_RESPONSE_BYTES, PricingCacheStore, PricingCatalogLoader,
 };
 pub use schedule::{
-    CatalogRefreshDeadline, CatalogRefreshKind, PRICING_REFRESH_INTERVAL_SECONDS,
-    PRICING_REFRESH_JITTER_MAX_SECONDS, pricing_refresh_delay, pricing_refresh_jitter_seconds,
+    PRICING_REFRESH_INTERVAL_SECONDS, PRICING_REFRESH_JITTER_MAX_SECONDS, pricing_refresh_delay,
+    pricing_refresh_jitter_seconds,
 };
 
 pub const LITELLM_SOURCE_URL: &str =
@@ -29,7 +33,9 @@ pub const CACHE_FORMAT: &str = "zenith-relay-litellm-cache";
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MODEL_PRICE_MICRO_USD_PER_MILLION: u64 = 1_000_000_000_000;
 
+mod compact_price;
 mod context;
+pub(crate) mod context_band;
 mod memory;
 mod quote;
 mod snapshot;
