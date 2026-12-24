@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "../../bun-playwright";
+import { expect, test, type Page } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 
 const applications = [
@@ -24,11 +24,110 @@ async function openPoolPicker(page: Page) {
   return dialog;
 }
 
+const autoStartHint = "The local API will start automatically.";
+
+type ApiStartHost = Window & {
+  __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
+  __REJECT_START__?: () => void;
+};
+
+test("a pending API start blocks duplicate connections and cancelling a failure leaves the app alone", async ({ page }) => {
+  await installTauriMock(page, { locale: "en", populated: true, gatewayRunning: false });
+  await page.goto("/");
+  await page.evaluate(() => {
+    const host = window as ApiStartHost;
+    const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
+    host.__TAURI_INTERNALS__.invoke = (command, args, options) => {
+      if (command !== "start_local_gateway") return invoke(command, args, options);
+      return new Promise((_, reject) => {
+        host.__REJECT_START__ = () => reject({ code: "secret_store_unavailable", message: "Synthetic storage error" });
+      });
+    };
+  });
+  const picker = await openPoolPicker(page);
+  await picker.getByRole("button", { name: "Claude Desktop" }).click();
+  const connect = page.locator('[data-action="pool-connect"]');
+  await expect(connect).toBeDisabled();
+  await expect(connect.locator(".spin")).toBeVisible();
+  expect(await commands(page)).not.toContain("connect_claude_desktop");
+  await page.evaluate(() => (window as ApiStartHost).__REJECT_START__!());
+  const error = page.getByRole("dialog", { name: "Could not start the local API" });
+  await expect(error).toContainText("Protected storage is unavailable. Check your system sign-in and permissions.");
+  await expect(error).not.toContainText("Synthetic storage error");
+  await error.getByRole("button", { name: "Cancel" }).click();
+  await expect(connect).toBeEnabled();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(await commands(page)).not.toContain("connect_claude_desktop");
+  expect(await commands(page)).not.toContain("launch_claude_desktop");
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Start API", exact: true })).toBeVisible();
+});
+
+test("a failed API start can retry the selected app without touching its profile first", async ({ page }, testInfo) => {
+  await installTauriMock(page, { locale: "ru", populated: true, gatewayRunning: false, theme: "light" });
+  await page.setViewportSize({ width: 488, height: 348 });
+  await page.goto("/");
+  await page.evaluate(() => {
+    const host = window as ApiStartHost;
+    const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
+    let failStart = true;
+    host.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+      if (command === "start_local_gateway" && failStart) {
+        failStart = false;
+        throw { code: "gateway_unavailable", message: "Synthetic bind error" };
+      }
+      return invoke(command, args, options);
+    };
+  });
+  await page.getByRole("button", { name: "Пул", exact: true }).click();
+  await page.getByRole("button", { name: "Подключить", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Подключить приложение" });
+  await expect(dialog).toContainText("Локальный API запустится автоматически.");
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole("button", { name: "OpenCode" })).toBeInViewport({ ratio: 1 });
+  await dialog.screenshot({ path: testInfo.outputPath("pool-connect-ru.png"), animations: "disabled" });
+  await dialog.getByRole("button", { name: "OpenCode" }).press("Enter");
+  const error = page.getByRole("dialog", { name: "Не удалось запустить локальный API" });
+  await expect(error).toContainText("Проверьте порт");
+  await expect(error).not.toContainText(/gateway_unavailable|Synthetic bind error/);
+  await expect(page.locator(".global-feedback")).toHaveCount(0);
+  expect(await commands(page)).not.toContain("connect_opencode_to_local_gateway");
+  expect(await commands(page)).not.toContain("restart_opencode_app");
+  await error.screenshot({ path: testInfo.outputPath("pool-start-retry-ru.png"), animations: "disabled" });
+  await error.getByRole("button", { name: "Повторить", exact: true }).press("Enter");
+  await expect(page.locator(".global-feedback.success")).toBeVisible();
+  const steps = ["start_local_gateway", "connect_opencode_to_local_gateway", "restart_opencode_app"];
+  expect((await commands(page)).filter(command => steps.includes(command))).toEqual(steps);
+});
+
 for (const application of applications) {
+  test(`pool starts the API only on choosing ${application.name}`, async ({ page }) => {
+    await installTauriMock(page, { locale: "en", populated: true, gatewayRunning: false, theme: "dark" });
+    await page.goto("/");
+    const picker = await openPoolPicker(page);
+    await expect(picker).toContainText(autoStartHint);
+    await page.keyboard.press("Escape");
+    await expect(picker).toHaveCount(0);
+    expect(await commands(page)).not.toContain("start_local_gateway");
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await picker.getByRole("button", { name: application.name, exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.locator(".global-feedback.success")).toContainText(application.feedback);
+    const calls = await commands(page);
+    const steps = ["start_local_gateway", application.connect, application.launch];
+    expect(calls.filter(command => steps.includes(command))).toEqual(steps);
+    expect(calls.slice(calls.indexOf("start_local_gateway"), calls.indexOf(application.launch)))
+      .not.toContain("get_local_runtime_state");
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(picker).toBeVisible();
+    await expect(picker).not.toContainText(autoStartHint);
+  });
+
   test(`pool connects and launches ${application.name} by default`, async ({ page }) => {
     await installTauriMock(page, { mode: "local", locale: "en", populated: true, gatewayRunning: true });
     await page.goto("/");
     const picker = await openPoolPicker(page);
+    await expect(picker).not.toContainText(autoStartHint);
     await picker.getByRole("button", { name: application.name, exact: true }).click();
     await expect(picker).toHaveCount(0);
     await expect(page.locator(".global-feedback.success")).toContainText(application.feedback);
@@ -55,7 +154,9 @@ for (const application of applications) {
 
     const picker = await openPoolPicker(page);
     await picker.getByRole("button", { name: application.name, exact: true }).click();
-    await expect(page.locator(".global-feedback.success")).toBeVisible();
+    const feedback = page.locator(".global-feedback.success");
+    await expect(feedback).toBeVisible();
+    if (application.id === "chatgpt") await expect(feedback).toHaveText("Profile attached.");
     const calls = await commands(page);
     expect(calls).toContain(application.connect);
     expect(calls).not.toContain(application.launch);
@@ -268,8 +369,7 @@ test("source picker explains unavailable ChatGPT and leaves OpenCode usable", as
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources", exact: true }).click();
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.locator(".account-row-menu summary").click();
-  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
+  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
   const picker = page.getByRole("dialog", { name: "Where do you want to launch this source?" });
   const chatgpt = picker.getByRole("button", { name: "ChatGPT", exact: true });
   await expect(chatgpt).toBeDisabled();

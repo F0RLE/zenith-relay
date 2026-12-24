@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
-import type { ProxyPoolSummary, RuntimeSnapshot } from "../../../src/features/relay/api/types";
-import { expect, test } from "../../bun-playwright";
+import type { ProxyPoolSummary, RuntimeSnapshot } from "@/features/relay/api/types";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 
 async function openProxies(page: Page) {
@@ -25,6 +25,28 @@ function storedEntries(pool: ProxyPoolSummary) {
   return pool.entries.map(({ id, endpoint, assignedAccountIds }) => ({ id, endpoint, assignedAccountIds }));
 }
 
+for (const common of [false, true]) {
+  test(`proxy deletion names only the bindings that block it, common=${common}`, async ({ page }) => {
+    const id = "proxy_synthetic_2";
+    await installTauriMock(page, {
+      locale: "ru", mode: "local", populated: true, proxyCount: 3, sourceProxyId: id,
+      commonProxyId: common ? id : null,
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Подключения", exact: true }).click();
+    await page.getByRole("tab", { name: "Прокси", exact: true }).click();
+    const before = await proxyState(page);
+    const row = page.locator(".proxy-storage-row").filter({ hasText: "proxy-2.example.test" });
+    await row.locator("summary").click();
+    await row.getByRole("menuitem", { name: "Удалить", exact: true }).click();
+    await expect(page.locator(".proxy-storage-error").getByRole("alert")).toHaveText(common
+      ? "Перед удалением сбросьте общий прокси и замените его у связанных API-источников."
+      : "Перед удалением замените прокси у связанных API-источников.");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(storedEntries((await proxyState(page)).pool)).toEqual(storedEntries(before.pool));
+  });
+}
+
 for (const required of [false, true]) {
   test(`clearing the common proxy is confirmed and preserves explicit routes with required=${required}`, async ({ page }, testInfo) => {
     if (required) await page.setViewportSize({ width: 840, height: 720 });
@@ -44,7 +66,7 @@ for (const required of [false, true]) {
     const common = page.locator(".proxy-storage-row").filter({ hasText: "proxy-2.example.test" });
     await common.locator("summary").click();
     await common.getByRole("menuitem", { name: "Delete", exact: true }).click();
-    await expect(page.locator(".proxy-storage-error")).toContainText("clear the common proxy here");
+    await expect(page.locator(".proxy-storage-error").getByRole("alert")).toHaveText("Clear the common proxy before deleting it.");
 
     await clear.click();
     const confirmation = page.getByRole("dialog", { name: "Confirm action" });
@@ -127,7 +149,8 @@ test("a rejected common proxy change keeps the saved configuration and entries",
   await expect(feedback).toBeVisible();
   await feedback.getByRole("button", { name: "Show details", exact: true }).click();
   const details = page.getByRole("dialog", { name: "Error details" });
-  await expect(details.locator("pre")).toContainText("Synthetic common proxy write failed");
+  await details.locator("summary").press("Enter");
+  await expect(details.locator("dl")).toContainText("Synthetic common proxy write failed");
   await details.locator("footer").getByRole("button", { name: "Close", exact: true }).click();
   await expect(clear).toBeEnabled();
   const after = await proxyState(page);

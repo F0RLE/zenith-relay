@@ -1,4 +1,5 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
+import { checkUsageSummary } from "@shared/test-fixtures/usageSummary";
 import { installTauriMock } from "../tauri-mock";
 import { viewports, expectTopLevelEmptyCentered } from "./fixtures";
 for (const [theme, width, height] of [["dark", 1440, 900], ["light", 840, 560]] as const) {
@@ -230,11 +231,8 @@ for (const scenario of [
     await page.getByRole("button", { name: scenario.locale === "ru" ? "Использование" : "Usage", exact: true }).click();
 
     await expect(page.getByRole("columnheader", { name: scenario.label })).toBeVisible();
-    expect(await page.locator(".usage-metrics").evaluate((grid) => getComputedStyle(grid).gridTemplateColumns.split(" ").length)).toBe(scenario.width === 840 ? 2 : 4);
-    if (scenario.width === 1160) {
-      expect(await page.locator(".usage-metrics > div").evaluateAll((cards) => new Set(cards.map((card) => Math.round(card.getBoundingClientRect().top))).size)).toBe(1);
-    }
-    expect(await page.locator(".usage-metrics > div").evaluateAll((cards) => cards.every((card) => card.scrollWidth <= card.clientWidth))).toBe(true);
+    await checkUsageSummary(page.locator(".usage-overview"), expect);
+    expect((await page.locator(".usage-overview").boundingBox())!.height).toBeLessThanOrEqual(136);
     expect(await page.locator(".usage-metrics strong").evaluateAll((values) => new Set(values.map((value) => getComputedStyle(value).fontSize)).size)).toBe(1);
     const primarySize = await page.locator(".usage-metrics strong").first().evaluate((value) => parseFloat(getComputedStyle(value).fontSize));
     const secondarySize = await page.locator(".usage-secondary-metrics strong").first().evaluate((value) => parseFloat(getComputedStyle(value).fontSize));

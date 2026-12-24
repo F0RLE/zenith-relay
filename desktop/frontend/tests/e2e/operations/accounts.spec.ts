@@ -1,7 +1,27 @@
-import { expect, test } from "../../bun-playwright";
-import type { RuntimeSnapshot } from "../../../src/features/relay/api/types";
+import { expect, test } from "../../support/bun-playwright";
+import { accountConnectorCases } from "@shared/test-fixtures/accountConnectors";
+import { exportOptions, openAllAccountsExport } from "../account-selection";
+import type { RuntimeSnapshot } from "@/features/relay/api/types";
 import { emitTauriEvent, installTauriMock } from "../tauri-mock";
 import { chooseOption, settleConfirmation } from "./helpers";
+
+for (const { catalog, methods } of accountConnectorCases.slice(0, 4)) {
+  test(`account connector inventory only offers compatible methods: ${methods.join(",") || "none"}`, async ({ page }) => {
+    await installTauriMock(page, { mode: "local", locale: "en", accountConnectors: catalog });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Connections", exact: true }).click();
+    const signIn = page.getByRole("button", { name: "Sign in", exact: true });
+    if (!methods.length) {
+      await expect(signIn).toBeDisabled();
+      await expect(page.getByRole("alert")).toContainText("No compatible sign-in methods");
+      return;
+    }
+    await signIn.click();
+    const choices = page.locator(".oauth-client-choice input");
+    await expect(choices).toHaveCount(methods.length);
+    expect(await choices.evaluateAll(elements => elements.map(el => el.getAttribute("value")))).toEqual([...methods]);
+  });
+}
 
 test("recovery and export controls call the Rust-owned operations", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
@@ -11,8 +31,8 @@ test("recovery and export controls call the Rust-owned operations", async ({ pag
   await page.getByLabel("Actions").click();
   await page.getByRole("menuitem", { name: "Export", exact: true }).click();
   await expect(page.getByText("Redacted export created.")).toBeVisible();
-  const usageExport = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { rows?: Array<{ reasoningTokens?: number }> } }> }).__TAURI_TEST_INVOKES__.findLast((call) => call.command === "export_usage"));
-  expect(usageExport?.args.rows?.[0]?.reasoningTokens).toBe(5);
+  const usageExport = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: unknown }> }).__TAURI_TEST_INVOKES__.findLast((call) => call.command === "export_usage"));
+  expect(usageExport?.args).toEqual({ input: {} });
 
   await page.getByRole("button", { name: "Recovery", exact: true }).click();
   await page.getByRole("button", { name: "Open backups folder" }).click();
@@ -52,9 +72,16 @@ test("diagnostic debug mode is opt-in and persisted by the native settings comma
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.filter((call) => call.command === "set_diagnostic_debug_mode").length)).toBe(2);
 });
 
-test("profile switch reminder can cancel a switch and be disabled", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true, profileSwitchBackupPrompt: true });
+test("profile switching skips confirmation by default and remembers both settings", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
   await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const toggle = page.getByLabel("Switch ChatGPT profiles without confirmation");
+  expect(await page.evaluate(() => localStorage.getItem("relay.profileSwitchBackupPrompt"))).toBeNull();
+  await expect(toggle).toBeChecked();
+  await toggle.uncheck();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("relay.profileSwitchBackupPrompt"))).toBe("1");
+  await page.reload();
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
   const launch = page.getByRole("button", { name: "Launch in ChatGPT" });
@@ -69,9 +96,8 @@ test("profile switch reminder can cancel a switch and be disabled", async ({ pag
   await expect(page.getByText("Client launched.")).toBeVisible();
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  const toggle = page.getByLabel("Remind me about the restore point");
-  await expect(toggle).toBeChecked();
-  await toggle.uncheck();
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
   await expect.poll(() => page.evaluate(() => localStorage.getItem("relay.profileSwitchBackupPrompt"))).toBe("0");
 
   await page.getByRole("button", { name: "Connections", exact: true }).click();
@@ -80,7 +106,7 @@ test("profile switch reminder can cancel a switch and be disabled", async ({ pag
 
   await page.reload();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect(page.getByLabel("Remind me about the restore point")).not.toBeChecked();
+  await expect(toggle).toBeChecked();
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("button", { name: "Launch in ChatGPT" }).click();
   await expect(reminder).toHaveCount(0);
@@ -94,12 +120,37 @@ test("ChatGPT recovery restores a selected manual snapshot", async ({ page }) =>
   await page.getByRole("button", { name: "Recovery", exact: true }).click();
 
   await expect(page.getByRole("button", { name: "Restore Before switch" })).toBeVisible();
+  await expect(page.locator(".profile-snapshot-connection")).toHaveText("ChatGPT account");
   await page.getByRole("button", { name: "Restore Before switch" }).click();
   const restoreDialog = page.getByRole("dialog", { name: "Restore snapshot" });
+  await expect(restoreDialog).toContainText("ChatGPT account");
   await restoreDialog.getByRole("button", { name: "Yes" }).click();
   await expect(restoreDialog).toHaveCount(0);
   const commands = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.map((call) => call.command));
   expect(commands).toContain("restore_full_codex_profile_snapshot");
+});
+
+test("ChatGPT snapshots show their connection and survive restore until explicitly deleted", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, profileSnapshots: true });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  const panel = page.locator(".profile-recovery");
+  const name = "R".repeat(80);
+  await panel.getByLabel("Snapshot name").fill(name);
+  await panel.getByRole("button", { name: "Create snapshot" }).click();
+  const row = panel.getByRole("row").filter({ hasText: name });
+  await expect(row).toContainText("Local Relay pool");
+  await expect(panel).not.toContainText("C:\\Users");
+  expect(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await row.getByRole("button", { name: `Restore ${name}` }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Yes" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: `Delete ${name}` }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Yes" }).click();
+  await expect(row).toHaveCount(0);
+  await expect(panel.getByText("Before switch")).toBeVisible();
 });
 
 test("Overview launches OpenCode without attaching or restarting it", async ({ page }) => {
@@ -127,12 +178,35 @@ test("confirmed local reset delegates protected restoration to Rust", async ({ p
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.some((call) => call.command === "reset_local_pool_data"))).toBe(true);
 });
 
+test("a failed restart after a confirmed reset never suggests a second reset", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.evaluate(() => {
+    const native = (window as unknown as { __TAURI_INTERNALS__: { invoke: (name: string, ...args: unknown[]) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invoke = native.invoke;
+    native.invoke = async (name, ...args) => {
+      if (name === "plugin:process|restart") throw new Error("Simulated restart failure");
+      return invoke(name, ...args);
+    };
+  });
+  await page.locator(".settings-group").filter({ hasText: "Pool data" }).getByRole("button", { name: "Reset" }).click();
+  await settleConfirmation(page);
+  await expect(page.locator(".global-feedback.error")).toContainText("Local data was reset.");
+  await page.locator(".global-feedback-error-trigger").click();
+  await expect(page.getByRole("dialog")).toContainText("Reopen Relay without repeating the reset.");
+  expect(await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> })
+    .__TAURI_TEST_INVOKES__.filter(call => call.command === "reset_local_pool_data").length)).toBe(1);
+});
+
 test("local pool reset is hidden outside Computer mode", async ({ page }) => {
   await installTauriMock(page, { mode: "hosted", locale: "en", populated: true });
   await page.goto("/");
-  await page.getByRole("button", { name: "Open settings", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Review server" })).toBeDisabled();
-  await expect(page.getByText("Reset local pool data", { exact: true })).toHaveCount(0);
+  const connection = page.getByRole("region", { name: "Sign in to server" });
+  await expect(connection.getByRole("textbox", { name: "Server address" })).toBeVisible();
+  await expect(connection.getByRole("button", { name: "Sign in" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reset", exact: true })).toHaveCount(0);
 });
 
 test("connection search and request ID filters change visible rows", async ({ page }) => {
@@ -155,11 +229,15 @@ test("connection search and request ID filters change visible rows", async ({ pa
   await expect(page.getByRole("button", { name: "Request details: req_synthetic_local", exact: true })).toBeVisible();
 });
 
-test("usage pagination follows the failed-status filter", async ({ page }) => {
+test("usage export keeps the active filters, not the selected page", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, usageFailure: true, usageTotalPages: 3 });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
+  await chooseOption(page, page, "Range", "weekly");
   await chooseOption(page, page, "Status", "failed");
+  await page.getByRole("button", { name: "More filters" }).click();
+  await page.getByRole("textbox", { name: "Request ID" }).fill(" req_synthetic ");
+  await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
 
   const pagination = page.getByRole("navigation", { name: "Usage pages" });
   await expect(pagination.locator('[aria-current="page"]')).toHaveText("1");
@@ -168,6 +246,12 @@ test("usage pagination follows the failed-status filter", async ({ page }) => {
   await expect(page.locator(".relay-table-wrap + .usage-pagination")).toBeVisible();
   await pagination.getByRole("button", { name: "Page 2", exact: true }).click();
   await expect(pagination.locator('[aria-current="page"]')).toHaveText("2");
+  await page.getByLabel("Actions", { exact: true }).click();
+  await page.getByRole("menuitem", { name: "Export", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as {
+    __TAURI_TEST_INVOKES__: Array<{ command: string; args: unknown }>;
+  }).__TAURI_TEST_INVOKES__.findLast(({ command }) => command === "export_usage")?.args))
+    .toEqual({ input: { range: "weekly", success: false, requestIdQuery: "req_synthetic" } });
 });
 
 for (const mode of ["local"] as const) {
@@ -256,33 +340,36 @@ test("dense status rows use accessible icons without repeated labels", async ({ 
 });
 
 test("account export supports bulk copy and per-account download", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
+  await installTauriMock(page, { exportProtection: false, mode: "local", locale: "en", populated: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
-  await page.locator(".account-bulk-menu summary").click();
-  await page.getByRole("menuitem", { name: "Export all" }).click();
+  await openAllAccountsExport(page);
   let dialog = page.getByRole("dialog", { name: "Export accounts" });
+  await exportOptions(dialog).click();
   await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
   await expect(page.getByRole("option")).toHaveCount(8);
   await expect(page.getByRole("option", { name: "Zenith" })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Escape");
-  await expect(dialog.getByRole("button", { name: "Copy JSON" })).toBeEnabled();
-  await expect(dialog).toContainText("This copy contains sign-in credentials");
+  const copy = dialog.getByRole("button", { name: "Copy JSON" });
+  await expect(copy).toBeEnabled();
+  await expect(copy).toHaveAccessibleDescription("This copy contains sign-in credentials.");
   await expect(dialog.getByRole("checkbox", { name: "Codex", exact: true })).toBeChecked();
   await expect(dialog.getByRole("checkbox", { name: "Include account proxies" })).not.toBeChecked();
   await dialog.getByText("Package description", { exact: true }).click();
   const markdownDescription = "# Seller package\n\n- Two Business accounts";
   await dialog.locator('input[type="file"][accept*=".md"]').setInputFiles({ name: "offer.md", mimeType: "text/markdown", buffer: Buffer.from(markdownDescription) });
   await expect(dialog.getByRole("heading", { name: "Seller package" })).toBeVisible();
-  await dialog.getByRole("button", { name: "Copy JSON" }).click();
+  await copy.click();
   await expect(page.getByText("Account export copied.")).toBeVisible();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("synthetic-export-token");
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("# Seller package");
 
   await page.locator(".account-card .account-row-menu summary").click();
   await page.getByRole("menuitem", { name: "Export" }).click();
+  await page.getByRole("menuitem", { name: "Options", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "Export accounts" });
+  await exportOptions(dialog).click();
   await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
   await page.getByRole("option", { name: "9router" }).click();
   await dialog.getByRole("button", { name: "Download JSON" }).click();
@@ -295,7 +382,7 @@ test("account export supports bulk copy and per-account download", async ({ page
   ]);
 });
 
-for (const [kind, badge] of [["codex", "Codex"], ["siwc", "SIWC"], ["excel_bps", "Excel / BPS"]] as const) {
+for (const [kind, badge] of [["codex", "Codex"], ["siwc", "SIWC"], ["excel_bps", "Excel"]] as const) {
   test(`connection and pool cards distinguish the ${kind} issuing client`, async ({ page }) => {
     await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountOAuthClientKind: kind });
     await page.goto("/");
@@ -327,7 +414,7 @@ for (const locale of ["en", "ru"] as const) {
     ] as const) {
       await page.getByRole("button", { name: pageName, exact: true }).click();
       const card = page.locator(selector).first();
-      await expect(card.locator(".account-plan-badge")).toHaveText(russian ? "Тариф не передан" : "Plan not provided");
+      await expect(card.locator(".account-plan-badge")).toHaveCount(0);
       const signIn = card.getByRole("group", { name: russian ? "Войти для квоты" : "Sign in to see quota" });
       await expect(signIn.getByRole("button")).toHaveCount(2);
       await expect(card.locator(".quota-meter")).toHaveCount(0);
@@ -335,19 +422,19 @@ for (const locale of ["en", "ru"] as const) {
   });
 
   test(`SIWC exports only its registration-preserving format (${locale})`, async ({ page }) => {
-    await installTauriMock(page, { mode: "local", locale, populated: true, accountOAuthClientKind: "siwc" });
+    await installTauriMock(page, { exportProtection: false, mode: "local", locale, populated: true, accountOAuthClientKind: "siwc" });
     await page.goto("/");
     await page.getByRole("button", { name: locale === "en" ? "Connections" : "Подключения", exact: true }).click();
-    await page.locator(".account-bulk-menu summary").click();
-    await page.getByRole("menuitem", { name: locale === "en" ? "Export all" : "Экспортировать все", exact: true }).click();
+    await openAllAccountsExport(page, locale);
     const dialog = page.getByRole("dialog", { name: locale === "en" ? "Export accounts" : "Экспорт аккаунтов" });
-    await expect(dialog.getByRole("alert")).toContainText(locale === "en" ? "Sign in to SIWC again after import" : "После импорта SIWC войдите заново");
-    await expect(dialog.getByRole("alert")).toContainText(locale === "en"
-      ? "This copy contains sign-in credentials"
-      : "Копия содержит данные для входа");
+    const download = dialog.getByRole("button", { name: locale === "en" ? "Download JSON" : "Скачать JSON", exact: true });
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await expect(download).toHaveAccessibleDescription(locale === "en"
+      ? "This copy contains sign-in credentials."
+      : "Копия содержит данные для входа.");
     await expect(dialog.locator('[aria-haspopup="listbox"]')).toHaveCount(0);
-    await expect(dialog.getByText("Zenith", { exact: true })).toBeVisible();
-    await dialog.getByRole("button", { name: locale === "en" ? "Download JSON" : "Скачать JSON", exact: true }).click();
+    await expect(exportOptions(dialog, locale).getByText("Zenith", { exact: true })).toBeVisible();
+    await download.click();
     const exports = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input: unknown } }> }).__TAURI_TEST_INVOKES__.filter((call) => call.command === "export_local_accounts"));
     expect(exports).toHaveLength(1);
     expect(exports[0].args.input).toEqual({ accountIds: ["account_synthetic"], format: "zenith", destination: "download" });
@@ -355,13 +442,13 @@ for (const locale of ["en", "ru"] as const) {
 }
 
 test("Zenith package descriptions render Markdown without active content", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
+  await installTauriMock(page, { exportProtection: false, mode: "local", locale: "en", populated: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
-  await page.locator(".account-bulk-menu summary").click();
-  await page.getByRole("menuitem", { name: "Export all" }).click();
+  await openAllAccountsExport(page);
 
   const dialog = page.getByRole("dialog", { name: "Export accounts" });
+  await exportOptions(dialog).click();
   await dialog.getByText("Package description", { exact: true }).click();
   await dialog.getByLabel("Markdown description").fill([
     "## Safe package",
@@ -381,12 +468,12 @@ test("Zenith package descriptions render Markdown without active content", async
 });
 
 test("bulk account export only offers formats that support one JSON document", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 3 });
+  await installTauriMock(page, { exportProtection: false, mode: "local", locale: "en", populated: true, accountCount: 3 });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
-  await page.locator(".account-bulk-menu summary").click();
-  await page.getByRole("menuitem", { name: "Export all" }).click();
+  await openAllAccountsExport(page);
   const dialog = page.getByRole("dialog", { name: "Export accounts" });
+  await exportOptions(dialog).click();
   await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
   await expect(page.getByRole("listbox", { name: "Export format" }).getByRole("option")).toHaveText([
     "Zenith", "sub2api", "Cockpit Tools", "9router", "Bulk JSON",
@@ -402,6 +489,7 @@ test("frequent account actions use full-width zones and secondary actions stay i
   expect(await actions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual([
     "Remove from pool",
     "Refresh",
+    "Pool member policy",
     "Launch in ChatGPT",
   ]);
   await page.locator(".account-card .account-row-menu summary").click();
@@ -444,7 +532,7 @@ test("plan filters keep unavailable accounts visible with typed errors", async (
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
-  const filters = page.locator(".account-filter-stack");
+  const filters = page.locator(".connection-command-filters");
   await expect(filters.locator(".account-filter-menu")).toHaveCount(3);
   await expect(filters.getByRole("button", { name: /^Filter by sign-in method:/ })).toBeVisible();
   await chooseOption(page, filters, "Filter by plan", "business");
@@ -452,14 +540,21 @@ test("plan filters keep unavailable accounts visible with typed errors", async (
   await expect(page.locator(".account-card")).toContainText("Business Workspace");
   await expect(page.locator(".account-filter-summary")).toContainText("Showing 1 of 3 accounts");
 
-  await chooseOption(page, filters, "Filter by plan", "errors");
+  const errors = page.locator(".connections-account-summary").getByRole("button", { name: /With errors/ });
+  await errors.click();
+  await expect(page.locator(".account-card")).toHaveCount(0);
+  await expect(filters.getByRole("button", { name: /Filter by plan: Business/ })).toBeVisible();
+  await chooseOption(page, filters, "Filter by plan", "all");
   await expect(page.locator(".account-card")).toHaveCount(2);
   const invalidGrantAccount = page.locator(".account-card").filter({ hasText: "Personal Plus" });
-  await expect(invalidGrantAccount.locator(".account-status-button")).toHaveAttribute("aria-label", "Signed out or account changed");
   await expect(invalidGrantAccount).not.toContainText("quota_transport");
-  await invalidGrantAccount.locator(".account-status-button").click();
-  const errorDialog = page.getByRole("dialog", { name: "Technical error details" });
-  const errorJson = JSON.parse(await errorDialog.locator("pre").innerText()) as Record<string, unknown>;
+  await invalidGrantAccount.getByRole("button", { name: "Signed out or account changed", exact: true }).click();
+  const errorDialog = page.getByRole("dialog", { name: "Error details" });
+  await errorDialog.getByText("Technical data").click();
+  await expect(errorDialog.locator("dd")).toHaveText(["auth_invalid_grant"]);
+  await errorDialog.getByRole("button", { name: "Copy diagnostics" }).click();
+  await expect(errorDialog.getByRole("status")).toHaveText("Copied");
+  const errorJson = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())) as Record<string, unknown>;
   expect(errorJson).toMatchObject({ code: "auth_invalid_grant", message: "Signed out or account changed", connection_kind: "codex", health: "healthy", auth_state: "requires_reauth", subscription_status: "active", observed_at: null });
   expect(errorJson).not.toHaveProperty("account");
   await expect(errorDialog).not.toContainText("Personal Plus");
@@ -476,7 +571,7 @@ test("connections and pool share the current account status", async ({ page }) =
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
   const account = page.locator(".account-card").filter({ hasText: "Personal Plus" });
-  await expect(account.locator(".account-status-button")).toHaveCount(0);
+  await expect(account.locator("button.connection-card-indicator")).toHaveCount(0);
   await expect(account.locator('.relay-status-icon[aria-label="In rotation"]')).toBeVisible();
 
   await page.getByRole("button", { name: "Pool", exact: true }).click();
@@ -546,7 +641,7 @@ test("connections and pool show the same exhausted quota state", async ({ page }
 
   const connection = page.locator(".account-card").filter({ hasText: "Personal Plus" });
   await expect(connection.locator('.relay-status-icon[aria-label="Waiting for quota"]')).toBeVisible();
-  await expect(connection.locator(".account-status-button")).toHaveCount(0);
+  await expect(connection.locator("button.connection-card-indicator")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Pool", exact: true }).click();
   const member = page.locator('[data-member-label="Personal Plus"]');
@@ -559,7 +654,7 @@ test("terminal authentication overrides an exhausted quota state", async ({ page
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
   const connection = page.locator(".account-card").filter({ hasText: "Personal Plus" });
-  await expect(connection.locator(".account-status-button")).toHaveAttribute("aria-label", "Sign-in revoked");
+  await expect(connection.getByRole("button", { name: "Sign-in revoked", exact: true })).toBeVisible();
   await expect(connection.getByText("Waiting for quota", { exact: true })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Pool", exact: true }).click();
@@ -621,9 +716,9 @@ test("pool source errors use one status indicator without duplicate card text", 
   await expect(source.locator('.pool-member-kind-icon[data-status="error"]')).toBeVisible();
   await expect(source.locator(".account-runtime-line")).toHaveCount(0);
   await expect(source).not.toHaveAttribute("title", /upstream model discovery failed/);
-  await expect(source.locator('.pool-member-kind-icon[data-status="error"]')).toHaveAttribute("aria-label", "Error: upstream model discovery failed");
+  await expect(source.locator('.pool-member-kind-icon[data-status="error"]')).toHaveAttribute("aria-label", "Could not load models");
   await source.locator(".pool-member-kind-icon").hover();
-  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await expect(page.getByRole("tooltip")).toHaveText("Could not load models");
 });
 
 test("accounts use cards as the only layout", async ({ page }) => {
@@ -643,14 +738,12 @@ test("quota refresh is visible without a destructive bulk cleanup action", async
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
-  const refreshAll = page.locator(".account-command-actions").getByRole("button", { name: "Refresh", exact: true });
+  const refreshAll = page.locator(".connections-account-controls").getByRole("button", { name: "Refresh", exact: true });
   await expect(refreshAll).toBeVisible();
   await refreshAll.click();
   await expect(page.getByText("Updated: 1 · Errors: 0", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Refresh and delete non-working accounts" })).toHaveCount(0);
-  await page.locator(".account-bulk-menu summary").click();
-  await expect(page.getByRole("menuitem", { name: "Refresh", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("menuitem", { name: "Refresh and delete non-working accounts" })).toHaveCount(0);
+  await expect(page.locator(".connections-account-controls summary")).toHaveCount(0);
 });
 
 test("accounts without quota show the automatic refresh state", async ({ page }) => {
@@ -699,7 +792,7 @@ test("plan filters and pool controls exclude a selected account without deleting
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 3, accountOAuthClientKind: "siwc" });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
-  const filters = page.locator(".account-filter-stack");
+  const filters = page.locator(".connection-command-filters");
   await chooseOption(page, filters, "Filter by plan", "free");
   await expect(page.locator(".account-card")).toHaveCount(1);
   await page.getByLabel("Select all accounts").check();
@@ -794,13 +887,14 @@ test("bulk account actions stay compact and delete the selected records", async 
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByLabel("Select all accounts").check();
 
-  const actions = page.locator(".account-command-bar > div:last-child");
-  await expect(actions.locator(".relay-button")).toHaveCount(0);
+  const actions = page.locator(".connection-command-selection .connection-command-actions");
+  await expect(actions.locator(".relay-button")).toHaveText(["Export · 3"]);
   await expect(actions.locator(".relay-icon-button")).toHaveCount(4);
   await expect(actions.getByRole("button", { name: "Move to server", exact: true })).toHaveCount(0);
   await expect(actions.getByRole("button", { name: "Add selected to pool" })).toHaveCount(0);
   await expect(actions.getByRole("button", { name: "Remove selected from pool" })).toBeVisible();
   await expect(actions.getByRole("button", { name: "Export selected (3)" })).toBeVisible();
+  await expect(actions.getByRole("button", { name: "Assign proxies", exact: true })).toBeVisible();
 
   await actions.getByRole("button", { name: "Delete selected accounts" }).click();
   await expect(page.getByText("No accounts", { exact: true })).toBeVisible();
@@ -858,12 +952,11 @@ test("bulk deletion only removes accounts selected by the active filter", async 
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
-  const personalSelection = page.locator(".account-card").filter({ hasText: "Personal Plus" }).locator(".account-select-button");
-  await expect(personalSelection).toHaveAttribute("aria-pressed", "false");
-  await personalSelection.click();
-  await expect(personalSelection).toHaveAttribute("aria-pressed", "true");
+  const personalSelection = page.locator(".account-card").getByRole("checkbox", { name: "Select Personal Plus", exact: true });
+  await expect(personalSelection).not.toBeChecked();
+  await personalSelection.check();
   await page.getByRole("button", { name: "Clear selection" }).click();
-  await chooseOption(page, page.locator(".account-filter-stack"), "Filter by plan", "free");
+  await chooseOption(page, page.locator(".connection-command-filters"), "Filter by plan", "free");
   await page.getByLabel("Select all accounts").check();
   await page.getByRole("button", { name: "Delete selected accounts" }).click();
 
@@ -877,7 +970,7 @@ test("icon actions explain themselves and scrollbars follow the active theme", a
   await page.goto("/");
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
 
-  const refreshAll = page.locator(".account-command-actions").getByRole("button", { name: "Обновить", exact: true });
+  const refreshAll = page.locator(".connections-account-controls").getByRole("button", { name: "Обновить", exact: true });
   await refreshAll.hover();
   const tooltip = page.getByRole("tooltip");
   await expect(tooltip).toHaveText("Обновить");
@@ -927,7 +1020,7 @@ test("pool summary shows routing states and current errors", async ({ page }) =>
   const summary = page.locator(".pool-summary");
   await expect(summary.locator("div")).toHaveCount(4);
   await expect(summary.locator("strong")).toHaveText(["3", "1", "1", "0"]);
-  await expect(summary.locator("span")).toHaveCount(0);
+  await expect(summary.locator("span:visible")).toHaveText(["In rotation", "Waiting", "With errors", "Disabled"]);
   expect(await summary.locator("div").evaluateAll((cells) => cells.map((cell) => cell.getAttribute("aria-label"))))
     .toEqual(["In rotation", "Waiting", "With errors", "Disabled"]);
   await summary.locator("div").first().focus();
@@ -936,18 +1029,19 @@ test("pool summary shows routing states and current errors", async ({ page }) =>
   await expect(page.getByRole("tooltip")).toHaveText("In rotation");
   for (let index = 0; index < 4; index += 1) await page.keyboard.press("Tab");
   await expect(page.locator('.pool-economics [data-metric="api-used"]')).toBeFocused();
-  await expect(page.getByRole("tooltip")).toContainText("API equiv. used");
+  await expect(page.getByRole("tooltip")).toContainText("Lifetime API equivalent");
 });
 
 test("pool economics follows membership and leaves Overview unchanged", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, quotaAvailable: true });
   await page.goto("/");
-  await expect(page.locator(".overview-metrics > div")).toHaveCount(4);
+  await expect(page.locator(".overview-metrics > div")).toHaveCount(3);
   await expect(page.locator(".pool-economics")).toHaveCount(0);
   await page.getByRole("button", { name: "Pool", exact: true }).click();
   const economics = page.locator(".pool-economics");
   // The shared weekly fixture is $10 at 64% remaining, not per-account extrapolation.
   await expect(economics.locator("strong")).toHaveText(["≈$14.11", "≈$6.4", "78%"]);
+  await expect(economics.locator('[data-metric="api-used"] svg')).toHaveAttribute("data-icon", "requests");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   const account = page.locator(".account-card").first();
   await account.getByRole("button", { name: "Remove from pool", exact: true }).click();
@@ -956,5 +1050,5 @@ test("pool economics follows membership and leaves Overview unchanged", async ({
   await expect(page.locator(".pool-member-card")).toHaveCount(1);
   await expect(economics.locator("strong")).toHaveText(["≈$0.01", "—", "—"]);
   await page.getByRole("button", { name: "Overview", exact: true }).click();
-  await expect(page.locator(".overview-metrics > div")).toHaveCount(4);
+  await expect(page.locator(".overview-metrics > div")).toHaveCount(3);
 });

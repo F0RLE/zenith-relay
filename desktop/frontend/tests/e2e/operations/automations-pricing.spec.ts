@@ -1,4 +1,6 @@
-import { expect, test, type Page } from "../../bun-playwright";
+import { expect, test, type Page } from "../../support/bun-playwright";
+import { checkUnavailableAutomation } from "@shared/test-fixtures/accountActions";
+import { editSource } from "../source-actions";
 import { installTauriMock } from "../tauri-mock";
 
 function lastAutomationArgs(page: Page, command: string) {
@@ -70,6 +72,16 @@ test("changing a rule to weekly reset sends only editable settings", async ({ pa
     maxAttemptsPerCycle: 1,
   });
   await expect(page.getByRole("table", { name: "Automations" }).getByText("Reset weekly quota", { exact: true })).toBeVisible();
+});
+
+test("automatic model selection without any usable model warns in both list and editor", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountModels: [] });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.getByRole("tab", { name: "Automations" }).click();
+  await checkUnavailableAutomation(page.getByRole("table", { name: "Automations" }), {
+    edit: "Edit", save: "Save", warning: "No pool model is available.",
+  }, expect);
 });
 
 test("automation rule keeps an unavailable model warning visible without hovering", async ({ page }) => {
@@ -152,8 +164,8 @@ for (const mode of ["local"] as const) {
     const rule = table.getByText("Сбросить недельную квоту", { exact: true });
     await expect(rule).toBeVisible();
     await rule.hover();
-    await expect(page.getByRole("tooltip")).toHaveText("При исчерпании недельной квоты Relay может использовать сохранённый сброс.");
-    await expect(table.getByText("Подтверждено", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("tooltip")).toContainText("Лимит на 5 часов сброс не запускает.");
+    await expect(table.locator("time")).toHaveCount(0);
     await expect(page.getByPlaceholder("Поиск", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Обновить", exact: true })).toHaveCount(0);
     await expect(table.locator("tbody").getByRole("row")).toHaveCount(1);
@@ -183,21 +195,32 @@ for (const mode of ["local"] as const) {
     await expect(dialog.getByText("Quota at selection", { exact: true })).toHaveCount(0);
   });
 
-  test(`usage distinguishes the client model from the routed model in ${mode} mode`, async ({ page }) => {
-    await installTauriMock(page, {
-      mode, locale: "en", populated: true,
-      usageRequestedModel: "public-alias", usageResolvedModel: "provider/model",
+  const model = "provider/model";
+  for (const routed of [model, `zenith/${Buffer.from(model).toString("base64url")}`]) {
+    test(`usage distinguishes the client alias from ${routed} in ${mode} mode`, async ({ page }) => {
+      await installTauriMock(page, {
+        mode, locale: "en", populated: true,
+        usageRequestedModel: "public-alias", usageResolvedModel: routed,
+      });
+      await page.goto("/");
+      await page.getByRole("button", { name: "Usage", exact: true }).click();
+      await page.getByRole("button", { name: `Request details: req_synthetic_${mode}`, exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Request details" });
+      await expect(dialog.getByRole("heading", { name: model, exact: true })).toBeVisible();
+      const details = dialog.locator(".request-technical-details");
+      await details.locator("summary").click();
+      await expect(details.getByText("Requested model", { exact: true })).toBeVisible();
+      await expect(details.getByText("public-alias", { exact: true })).toBeVisible();
+      const sent = details.getByText("Sent to source", { exact: true });
+      if (routed === model) {
+        await expect(sent).toHaveCount(0);
+        await expect(details.getByText(routed, { exact: true })).toHaveCount(0);
+      } else {
+        await expect(sent).toBeVisible();
+        await expect(details.getByText(routed, { exact: true })).toBeVisible();
+      }
     });
-    await page.goto("/");
-    await page.getByRole("button", { name: "Usage", exact: true }).click();
-    await page.getByRole("button", { name: new RegExp(`Request details: req_synthetic_${mode}`) }).click();
-    const dialog = page.getByRole("dialog", { name: "Request details" });
-    await dialog.locator(".request-technical-details > summary").click();
-    await expect(dialog.getByText("Requested model", { exact: true })).toBeVisible();
-    await expect(dialog.getByText("Sent to source", { exact: true })).toBeVisible();
-    await expect(dialog.getByText("public-alias", { exact: true })).toBeVisible();
-    await expect(dialog.locator("dl").getByText("provider/model", { exact: true })).toBeVisible();
-  });
+  }
 }
 
 for (const mode of ["local"] as const) {
@@ -258,7 +281,7 @@ test("API pricing shows cache-write TTL fields for Messages routes without inven
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Edit" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }));
   const dialog = page.getByRole("dialog", { name: "Edit source" });
   await dialog.getByRole("tab", { name: "Pricing" }).click();
   await expect(dialog.locator(".source-price-group > summary")).toHaveText([
@@ -297,6 +320,12 @@ test("explicit cache-write prices remain visible without a Messages route", asyn
     },
     sourceProtocolBindings: [{ wireApi: "responses", adapter: "native", reasoningMode: "disabled", modelIds: ["gpt-5.4", "claude-opus-4-8", "claude-no-cache"] }],
     sourceDetectedModelPrices: {
+      "gpt-5.4": {
+        inputMicroUsdPerMillion: 1_000_000,
+        outputMicroUsdPerMillion: 3_000_000,
+        cacheWrite30mMicroUsdPerMillion: 0,
+        cacheWrite12hMicroUsdPerMillion: 2_750_000,
+      },
       "claude-opus-4-8": {
         inputMicroUsdPerMillion: 1_400_000,
         outputMicroUsdPerMillion: 7_000_000,
@@ -308,7 +337,7 @@ test("explicit cache-write prices remain visible without a Messages route", asyn
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Edit" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }));
   const dialog = page.getByRole("dialog", { name: "Edit source" });
   await dialog.getByRole("tab", { name: "Pricing" }).click();
   await dialog.locator(".source-price-group > summary").filter({ hasText: "Anthropic" }).click();
@@ -318,6 +347,11 @@ test("explicit cache-write prices remain visible without a Messages route", asyn
   await expect(group.getByRole("textbox", { name: "Cached input token price for claude-opus-4-8" })).toHaveAttribute("placeholder", "—");
   await expect(group.getByRole("textbox", { name: /cache write price for claude-no-cache/i })).toHaveCount(0);
   await expect(group.locator(".source-price-row").filter({ hasText: "claude-no-cache" }).locator(".source-price-empty")).toHaveCount(2);
+  const openai = dialog.locator(".source-price-group").filter({ hasText: "OpenAI" });
+  await openai.locator("summary").click();
+  await expect(openai.getByRole("textbox", { name: "30-minute cache write price for gpt-5.4" })).toHaveAttribute("placeholder", "0");
+  await expect(openai.getByRole("textbox", { name: "12-hour cache write price for gpt-5.4" })).toHaveAttribute("placeholder", "2.75");
+  await expect(openai.getByRole("textbox", { name: /^(5-minute|1-hour) cache write/ })).toHaveCount(0);
   await dialog.screenshot({ path: "output/playwright/source-cache-write-prices-light.png" });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await dialog.locator(".relay-dialog-body").evaluate((body) => body.scrollWidth <= body.clientWidth)).toBe(true);
@@ -350,7 +384,7 @@ test("generic cache-write price does not invent a retention window", async ({ pa
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Edit" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }));
   const dialog = page.getByRole("dialog", { name: "Edit source" });
   await dialog.getByRole("tab", { name: "Pricing" }).click();
 
@@ -388,10 +422,10 @@ test("API-reported source prices are hints, not manual overrides", async ({ page
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Edit" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }));
   const dialog = page.getByRole("dialog", { name: "Edit source" });
   await dialog.getByRole("tab", { name: "Pricing" }).click();
-  await dialog.locator(".source-price-group > summary").filter({ hasText: "OpenAI" }).click();
+  await expect(dialog.locator(".source-price-group")).toHaveAttribute("open", "");
 
   const input = dialog.getByRole("textbox", { name: "Input token price for gpt-5.4", exact: true });
   const cached = dialog.getByRole("textbox", { name: "Cached input token price for gpt-5.4", exact: true });

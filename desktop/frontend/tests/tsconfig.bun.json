@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "react-i18next": ["../src/i18n/useTranslation.ts"],
+      "@/*": ["../src/*"],
+      "@shared/*": ["../../../shared/frontend/*"],
+      "@relay/request-recovery": ["../../../crates/relay-core/src/usage/request-recovery.json"],
+      "react": ["../node_modules/react"],
+      "react/*": ["../node_modules/react/*"]
+    }
+  }
+}

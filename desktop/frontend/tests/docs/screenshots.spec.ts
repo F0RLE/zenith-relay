@@ -1,9 +1,8 @@
-import { expect, test, type Page } from "../bun-playwright";
+import { expect, test, type Page } from "../support/bun-playwright";
 import { installTauriMock, type MockOptions } from "../e2e/tauri-mock";
 
-// Regenerates the README screenshots from the mocked desktop shell so the
-// documentation always shows the shipped light theme and the current
-// navigation labels. Run with `bun run screenshots`.
+// `bun run screenshots` refreshes the standalone PNGs from the mocked
+// desktop shell. The README tour is rendered separately from Desktop captures.
 const shots: Array<{ file: string; nav: string; mock: MockOptions; prepare?: (page: Page) => Promise<void> }> = [
   {
     file: "overview.png",

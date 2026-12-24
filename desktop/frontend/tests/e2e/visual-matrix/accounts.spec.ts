@@ -1,4 +1,4 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 import { modes, themes, locales, viewports } from "./fixtures";
 
@@ -18,9 +18,9 @@ test("connection account actions use full-width zones and centered dates", async
     const label = item.querySelector("span")!.getBoundingClientRect();
     return label.left >= value.right;
   }))).toBe(true);
-  await expect(actions).toHaveCount(3);
+  await expect(actions).toHaveCount(4);
   expect(await actions.evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual([
-    "Убрать из пула", "Обновить", "Запустить в ChatGPT",
+    "Убрать из пула", "Обновить", "Правила участника пула", "Запустить в ChatGPT",
   ]);
   const [cardBox, dateBox, actionBoxes] = await Promise.all([
     card.boundingBox(),
@@ -81,29 +81,37 @@ for (const locale of locales) {
     for (const theme of themes) {
       for (const viewport of viewports) {
     test(`${locale} ${mode} account import ${theme} ${viewport.width}x${viewport.height}`, async ({ page }) => {
-      await installTauriMock(page, { locale: "ru", mode: "local", theme, populated: true, importPreviewDelayMs: 500, importDescription: "## Состав пакета\n\n- Два Business-аккаунта\n- Подписка активна до августа" });
+      const ru = locale === "ru";
+      const title = ru ? "Импорт аккаунтов" : "Import accounts";
+      const description = ru ? "Описание пакета" : "Package description";
+      const file = `${locale}-${theme}-${viewport.width}x${viewport.height}.png`;
+      await installTauriMock(page, { locale, mode, theme, populated: true, importPreviewDelayMs: 500, importDescription: "## Состав пакета\n\n- Два Business-аккаунта\n- Подписка активна до августа" });
       await page.setViewportSize(viewport);
       await page.goto("/");
-      await page.getByRole("button", { name: "Подключения", exact: true }).click();
-      await page.getByRole("button", { name: "Импорт", exact: true }).click();
+      await page.getByRole("button", { name: ru ? "Подключения" : "Connections", exact: true }).click();
+      await page.getByRole("button", { name: ru ? "Импорт" : "Import", exact: true }).click();
 
-      const dialog = page.getByRole("dialog", { name: "Импорт аккаунтов" });
-      await expect(dialog).toBeVisible();
-      expect(await dialog.evaluate((element) => {
+      const menu = page.getByRole("menu", { name: title });
+      await expect(menu).toBeVisible();
+      expect(await menu.evaluate((element) => {
         const rect = element.getBoundingClientRect();
         return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 36 && rect.bottom <= innerHeight;
       })).toBe(true);
-      expect(await dialog.locator("button span").evaluateAll((items) => items.every((item) => item.scrollWidth <= item.clientWidth))).toBe(true);
-      await page.screenshot({ path: `output/playwright/account-import-empty-ru-${theme}-${viewport.width}x${viewport.height}.png` });
+      expect(await menu.locator("button span").evaluateAll((items) => items.every((item) => item.scrollWidth <= item.clientWidth))).toBe(true);
+      await page.screenshot({ path: `output/playwright/account-import-empty-${file}` });
 
-      await dialog.getByRole("button", { name: "Выбрать файлы" }).click();
-      await expect(dialog.getByText("Подготавливаем импорт", { exact: true })).toBeVisible();
-      await page.screenshot({ path: `output/playwright/account-import-loading-ru-${theme}-${viewport.width}x${viewport.height}.png` });
-      await expect(dialog.getByLabel("Выбрать Imported account для импорта")).toBeChecked();
-      await expect(dialog.getByLabel("Выбрать Second imported account для импорта")).toBeChecked();
-      await expect(dialog.getByLabel("Выбрать все записи")).toHaveJSProperty("indeterminate", true);
-      await expect(dialog.getByText("Описание пакета", { exact: true })).toBeVisible();
-      await dialog.getByText("Описание пакета", { exact: true }).click();
+      await menu.getByRole("menuitem", { name: ru ? "Выбрать файлы" : "Choose account files" }).click();
+      const dialog = page.getByRole("dialog", { name: title });
+      await expect(dialog.getByText(ru ? "Подготавливаем импорт" : "Preparing import", { exact: true })).toBeVisible();
+      await page.screenshot({ path: `output/playwright/account-import-loading-${file}` });
+      await expect(dialog.getByRole("heading", { name: title })).toBeVisible();
+      await expect(dialog.getByRole("button", { name: ru ? "Добавить 2 аккаунта" : "Add 2 accounts" })).toBeEnabled();
+      await expect(dialog.getByLabel(ru ? "Выбрать Imported account для импорта" : "Select Imported account for import")).toBeChecked();
+      await expect(dialog.getByLabel(ru ? "Выбрать Second imported account для импорта" : "Select Second imported account for import")).toBeChecked();
+      await expect(dialog.getByLabel(ru ? "Выбрать все записи" : "Select all records")).toHaveJSProperty("indeterminate", true);
+      await dialog.getByRole("button", { name: ru ? "Параметры" : "Options" }).click();
+      await expect(dialog.getByText(description, { exact: true })).toBeVisible();
+      await dialog.getByText(description, { exact: true }).click();
       await expect(dialog.getByRole("heading", { name: "Состав пакета" })).toBeVisible();
       await expect(dialog.locator('.account-plan-badge[data-plan="k12"]')).toHaveCount(3);
       expect(await dialog.locator(".relay-dialog-body").evaluate((body) => {
@@ -115,7 +123,7 @@ for (const locale of locales) {
           list: list.scrollWidth - list.clientWidth,
         };
       })).toEqual({ body: 0, preview: 0, list: 0 });
-      await page.screenshot({ path: `output/playwright/account-import-preview-ru-${theme}-${viewport.width}x${viewport.height}.png` });
+      await page.screenshot({ path: `output/playwright/account-import-preview-${file}` });
     });
   }
 }

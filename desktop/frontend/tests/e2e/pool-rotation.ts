@@ -1,4 +1,4 @@
-import type { Page } from "../bun-playwright";
+import type { Page } from "../support/bun-playwright";
 
 export async function openPoolRotation(page: Page) {
   await page.getByRole("button", { name: "Pool", exact: true }).click();

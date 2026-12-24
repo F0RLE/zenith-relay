@@ -1,8 +1,9 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
+import { openAccountImport, selectAllAccounts } from "../account-selection";
 import { emitTauriEvent, installTauriMock } from "../tauri-mock";
 import { connectPoolToChatGPT } from "./helpers";
 
-test("global errors expose sanitized details and a copy confirmation", async ({ page }) => {
+test("global errors expose sanitized details and a copy confirmation", async ({ page }, info) => {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://127.0.0.1:1420" });
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, gatewayRunning: true, profileSwitchError: true });
   await page.goto("/");
@@ -10,17 +11,23 @@ test("global errors expose sanitized details and a copy confirmation", async ({ 
   await connectPoolToChatGPT(page);
 
   const feedback = page.locator(".global-feedback.error");
-  await expect(feedback.locator(".global-feedback-actions .relay-icon-button")).toHaveCount(0);
+  await expect(feedback.locator(".relay-icon-button")).toHaveCount(0);
   await feedback.locator(".global-feedback-error-trigger").click();
   const details = page.getByRole("dialog", { name: "Error details" });
-  await expect(details).toContainText('"code": "profile_restore_blocked"');
-  await expect(details).toContainText('"message": "Synthetic profile conflict"');
+  await expect(details.locator(".global-feedback-dialog-summary")).toContainText("Check its current settings and recovery point");
+  await expect(details.locator("pre")).toHaveCount(0);
+  await expect(details.locator("dl")).toBeHidden();
+  await details.screenshot({ path: info.outputPath("profile-error.png"), animations: "disabled" });
+  await details.getByText("Technical data", { exact: true }).click();
+  await expect(details.locator("dl")).toBeVisible();
+  await expect(details.locator("dd")).toHaveText(["profile_restore_blocked", "Synthetic profile conflict"]);
+  await details.screenshot({ path: info.outputPath("profile-diagnostics.png"), animations: "disabled" });
   await expect(details.locator(".global-feedback-dialog-summary code")).toHaveCount(0);
   await expect(details.locator(".relay-dialog-body > .form-note")).toHaveCount(0);
   await expect(page.locator(".global-feedback")).toHaveCount(0);
   await expect(page.locator(".global-feedback-error-trigger")).toHaveCount(0);
 
-  await details.getByRole("button", { name: "Copy error JSON" }).click();
+  await details.getByRole("button", { name: "Copy diagnostics" }).click();
   await expect(details.locator(".global-feedback-dialog-copy-state")).toHaveText("Copied");
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('"profile_restore_blocked"');
   await details.locator("header .relay-icon-button").click();
@@ -264,7 +271,9 @@ test("open send details never adopt a later physical send of the same request", 
   const dialog = page.getByRole("dialog", { name: "Request details" });
   const error = dialog.locator(".request-details-error");
   await expect(dialog.getByText("Failed", { exact: true })).toBeVisible();
-  await expect(error.locator(".request-outcome-heading > code")).toHaveText("HTTP 502");
+  await expect(error).not.toContainText("502");
+  await dialog.locator(".request-technical-details > summary").click();
+  await expect(dialog.locator(".request-error-fields").getByText("502", { exact: true })).toBeVisible();
 
   await page.evaluate(() => {
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
@@ -284,7 +293,7 @@ test("open send details never adopt a later physical send of the same request", 
   // send 1, even though both sends share the same client request ID.
   await expect(page.getByRole("row").filter({ has: page.getByRole("button", { name: "Request details: req_synthetic_local" }) }).locator('td[data-column="timing"]')).toHaveText("128 ms / 16.2 s");
   await expect(dialog.getByText("Failed", { exact: true })).toBeVisible();
-  await expect(error.locator(".request-outcome-heading > code")).toHaveText("HTTP 502");
+  await expect(dialog.locator(".request-error-fields").getByText("502", { exact: true })).toBeVisible();
   await expect(dialog.getByText("428 ms", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Request details: req_synthetic_local" }).click();
@@ -310,7 +319,7 @@ test("switching modes ignores a late failure from the previous mode", async ({ p
 
   await expect.poll(() => page.evaluate(() => localStorage.getItem("relay.mode"))).toBe("hosted");
   await page.waitForTimeout(250);
-  await expect(page.getByText("The requested record was not found.", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".global-feedback.error")).toHaveCount(0);
 });
 
 test("startup records theme, i18n, first-frame, and interactive timings", async ({ page }) => {
@@ -393,8 +402,8 @@ test("stored account proxy controls keep saved addresses hidden", async ({ page 
   await expect(page.getByRole("menuitem", { name: "Proxy: Per-account", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
 
-  await page.locator(".account-bulk-menu summary").click();
-  await page.getByRole("menuitem", { name: "Assign proxies" }).click();
+  const controls = await selectAllAccounts(page);
+  await controls.getByRole("button", { name: "Assign proxies", exact: true }).click();
   const bulkDialog = page.getByRole("dialog", { name: "Assign account proxies" });
   await bulkDialog.getByRole("button", { name: "Assign automatically" }).click();
   await expect(bulkDialog.getByRole("status")).toContainText("Assigned 0; unchanged 1; unavailable 0.");
@@ -413,9 +422,8 @@ test("account import preview selects all rows and exposes partial selection", as
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
-  await page.getByRole("button", { name: "Import", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "Import accounts" });
-  await dialog.getByRole("button", { name: "Choose account files" }).click();
+  const dialog = await openAccountImport(page, "files");
+  await expect(dialog.getByRole("button", { name: "Add 2 accounts", exact: true })).toBeEnabled();
 
   const selectAll = dialog.getByLabel("Select all records");
   const imported = dialog.getByLabel("Select Imported account for import");
@@ -441,15 +449,14 @@ test("account import preview selects all rows and exposes partial selection", as
   await expect(imported).not.toBeChecked();
   await expect(secondImported).not.toBeChecked();
   await expect(existing).not.toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Add", exact: true })).toBeDisabled();
 });
 
 test("account import can include an existing record but never submits an invalid row", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, importPreviewError: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
-  await page.getByRole("button", { name: "Import", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "Import accounts" });
-  await dialog.getByRole("button", { name: "Choose account files" }).click();
+  const dialog = await openAccountImport(page, "files");
 
   const selectAll = dialog.getByLabel("Select all records");
   const imported = dialog.getByLabel("Select Imported account for import");
@@ -459,7 +466,7 @@ test("account import can include an existing record but never submits an invalid
 
   await expect(existing).toBeEnabled();
   await expect(invalid).toBeDisabled();
-  await expect(dialog.getByRole("button", { name: "Import 2", exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Add 2 accounts", exact: true })).toBeVisible();
 
   await selectAll.check();
   await expect(imported).toBeChecked();
@@ -482,49 +489,50 @@ test("account import can include an existing record but never submits an invalid
 test("overview presents time-based usage analytics for the local relay", async ({ page }) => {
   await installTauriMock(page, { locale: "en", mode: "local", theme: "light", populated: true });
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Usage over time" })).toBeVisible();
-  await expect(page.getByText("Requests", { exact: true })).toHaveCount(2);
+  await expect(page.getByRole("region", { name: "Usage over time" })).toBeVisible();
+  await expect(page.getByText("Requests", { exact: true })).toHaveCount(1);
   await expect(page.locator(".overview-chart.requests .overview-chart-summary")).toHaveText("1");
   await expect(page.getByText("Token usage", { exact: true })).toBeVisible();
   await expect(page.getByText("API equivalent", { exact: true })).toBeVisible();
   await expect(page.locator(".overview-chart.cost .overview-chart-summary")).toHaveText("≈$0.000148");
   const performance = page.locator(".overview-chart.performance");
-  const generation = performance.getByRole("button", { name: "Generation speed", exact: true });
-  const withWait = performance.getByRole("button", { name: "Including wait time", exact: true });
+  const average = performance.getByRole("button", { name: "Average speed", exact: true });
+  const output = performance.getByRole("button", { name: "Output speed", exact: true });
   const canvas = performance.locator(".overview-chart-canvas");
   await expect(performance.locator(".overview-chart-title")).toHaveText("Performance");
-  await expect(performance.locator(".overview-chart-summary")).toHaveText(["6.7 tok/s"]);
-  await expect(generation).toHaveAttribute("aria-pressed", "true");
-  await expect(withWait).toHaveAttribute("aria-pressed", "true");
+  await expect(performance.locator(".overview-chart-summary")).toHaveText(["18.7 tok/s"]);
+  await expect(average).toHaveAttribute("aria-pressed", "true");
+  await expect(output).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator(".overview-chart.speed, .overview-chart.e2e-speed")).toHaveCount(0);
   await canvas.press("End");
-  await expect(performance.getByRole("tooltip").locator("dd")).toHaveText(["6.7 tok/s", "18.7 tok/s"]);
-  await withWait.press("Space");
-  await expect(withWait).toHaveAttribute("aria-pressed", "false");
+  await expect(performance.getByRole("tooltip").locator("dd")).toHaveText(["18.7 tok/s", "6.7 tok/s"]);
+  await average.press("Space");
+  await expect(average).toHaveAttribute("aria-pressed", "false");
   await expect(performance.locator(".overview-chart-dot.is-e2e-speed")).toHaveCount(0);
   await canvas.press("End");
   await expect(performance.getByRole("tooltip").locator("dd")).toHaveText(["6.7 tok/s"]);
-  await generation.press("Space");
+  await output.press("Space");
   await expect(canvas).toContainText("Choose a metric");
   await expect(canvas).not.toHaveAttribute("tabindex");
-  await withWait.press("Space");
-  await expect(withWait).toHaveAttribute("aria-pressed", "true");
+  await average.press("Space");
+  await expect(average).toHaveAttribute("aria-pressed", "true");
   await canvas.press("End");
   await expect(performance.getByRole("tooltip").locator("dd")).toHaveText(["18.7 tok/s"]);
   await canvas.press("Escape");
-  await expect(page.locator(".overview-analytics-header p")).toHaveCount(0);
+  await expect(page.locator(".overview-analytics-header")).toHaveCount(0);
   await expect(page.locator(".overview-chart-title small")).toHaveCount(0);
   await expect(page.locator(".activity-section")).toHaveCount(0);
   await expect(page.getByText("Runtime", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Connections and capacity", { exact: true })).toHaveCount(0);
-  await page.getByRole("tab", { name: "Week" }).click();
-  await expect(page.getByRole("tab", { name: "Week" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "24 hours" }).press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "7 days" })).toBeFocused();
+  await expect(page.getByRole("tab", { name: "7 days" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("overview asks the runtime for one aggregated series per selected period", async ({ page }) => {
   await installTauriMock(page, { locale: "en", mode: "local", theme: "light", populated: true });
   await page.goto("/");
-  await page.getByRole("tab", { name: "Month" }).click();
+  await page.getByRole("tab", { name: "30 days" }).click();
   await expect.poll(() => page.evaluate(() => {
     const calls = (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { range?: string; bucketMs?: number; fromMs?: number; toMs?: number } } }> }).__TAURI_TEST_INVOKES__;
     return calls.findLast((call) => call.command === "get_local_usage_page" && call.args.input?.bucketMs === 86_400_000)?.args.input;

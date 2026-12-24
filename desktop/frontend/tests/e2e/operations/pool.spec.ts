@@ -1,4 +1,4 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { emitTauriEvent, installTauriMock } from "../tauri-mock";
 import { chooseOption, openGatewayApplication } from "./helpers";
 
@@ -52,9 +52,10 @@ test("pool account avatar opens the shared error details", async ({ page }) => {
 
   const member = page.locator('[data-member-label="Backup account"]');
   await member.getByRole("button", { name: "Could not connect to refresh quota", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "Technical error details" });
+  const dialog = page.getByRole("dialog", { name: "Error details" });
   await expect(dialog).toBeVisible();
-  await expect(dialog.locator("pre")).toContainText('"code": "quota_transport"');
+  await dialog.locator("summary").press("Enter");
+  await expect(dialog.locator("dd")).toHaveText(["quota_transport"]);
 });
 
 test("pool places idle unavailable accounts after ready members", async ({ page }) => {
@@ -76,9 +77,18 @@ test("pool sign-in status starts reauthentication for that account", async ({ pa
   const signIn = member.getByRole("button", { name: "Sign-in required", exact: true });
   await expect(signIn).toBeVisible();
   await signIn.click();
-  await expect(page.getByRole("dialog", { name: "Sign in" }).getByRole("region", { name: "Sign-in page" })).toBeVisible();
-  const oauthStart = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((call) => call.command === "start_codex_oauth"));
-  expect(oauthStart?.args).toEqual({ presentation: { openWindow: false, embedded: true }, accountId: "account_synthetic" });
+  const dialog = page.getByRole("dialog", { name: "Sign in", exact: true });
+  const open = dialog.getByRole("button", { name: "Continue with Codex via proxy", exact: true });
+  const pane = dialog.getByRole("region", { name: "Sign-in page" });
+  await expect(open).toBeEnabled();
+  await expect(pane).toHaveCount(0);
+  await open.click();
+  await expect(pane).toBeVisible();
+  const commands = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__);
+  expect(commands.filter(({ command }) => command === "start_codex_oauth").map(({ args }) => args))
+    .toEqual([{ presentation: { openWindow: false, embedded: true }, accountId: "account_synthetic", clientKind: "codex" }]);
+  expect(commands.filter(({ command }) => command === "resume_codex_oauth").map(({ args }) => args))
+    .toEqual([{ loginId: "oauth_synthetic", embedded: true }]);
 });
 
 test("connections show the same sign-in action instead of stale quota data", async ({ page }) => {
@@ -94,7 +104,7 @@ test("connections show the same sign-in action instead of stale quota data", asy
   await signIn.click();
   await expect(page.getByRole("dialog", { name: "Sign in" })).toBeVisible();
   const oauthStart = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((call) => call.command === "start_codex_oauth"));
-  expect(oauthStart?.args).toEqual({ presentation: { openWindow: false, embedded: true }, accountId: "account_synthetic" });
+  expect(oauthStart?.args).toEqual({ presentation: { openWindow: false, embedded: true }, accountId: "account_synthetic", clientKind: "codex" });
 });
 
 test("connections stay outside the pool until the user adds selected members", async ({ page }) => {
@@ -124,6 +134,36 @@ test("connections stay outside the pool until the user adds selected members", a
     { input: { accountIds: ["account_synthetic_2"], sourceIds: [], inPool: true } },
     { input: { accountIds: ["account_synthetic_2"], sourceIds: [], inPool: false } },
   ]);
+});
+
+test("pool bulk removal sends only checked members", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 2, sourceCount: 1 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Pool", exact: true }).click();
+
+  const members = page.locator(".pool-member-card");
+  const checked = members.getByRole("checkbox", { checked: true });
+  const selectAll = page.getByRole("checkbox", { name: "Select all pool members" });
+  const selectApi = page.getByRole("checkbox", { name: "Select Example compatible API", exact: true });
+  await expect(members).toHaveCount(3);
+  await selectApi.check();
+  await expect(selectAll).toHaveJSProperty("indeterminate", true);
+  await selectAll.check();
+  await expect(checked).toHaveCount(3);
+  await selectAll.uncheck();
+  await expect(checked).toHaveCount(0);
+  await selectApi.check();
+
+  await page.locator(".pool-selection-actions").getByRole("button", { name: "Remove from pool", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "Confirm action" });
+  await expect(confirmation).toContainText("Remove selected members (1) from the pool?");
+  await confirmation.getByRole("button", { name: "Remove from pool", exact: true }).click();
+  await expect(members).toHaveCount(2);
+  await expect(checked).toHaveCount(0);
+  const calls = await page.evaluate(() => (window as unknown as {
+    __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }>;
+  }).__TAURI_TEST_INVOKES__.filter(call => call.command === "set_local_pool_membership").map(call => call.args));
+  expect(calls).toEqual([{ input: { accountIds: [], sourceIds: ["source_synthetic"], inPool: false } }]);
 });
 
 test("pool member removal on right click skips confirmation", async ({ page }) => {
@@ -161,12 +201,11 @@ for (const mode of ["local"] as const) {
     ]);
   });
 
-  test(`${mode} pool creates an API source through the shared picker and applies shared rotation modes`, async ({ page }) => {
+  test(`${mode} pool creates an API source from the toolbar and applies shared rotation modes`, async ({ page }) => {
     await installTauriMock(page, { mode, locale: "en", populated: false, gatewayRunning: false });
     await page.goto("/");
     await page.getByRole("button", { name: "Pool", exact: true }).click();
-    await page.getByRole("button", { name: "Add member", exact: true }).first().click();
-    await page.getByRole("dialog", { name: "Add connections to pool" }).getByRole("button", { name: "Add API source" }).click();
+    await page.getByRole("button", { name: "New provider", exact: true }).click();
 
     const sourceDialog = page.getByRole("dialog", { name: "Add API source" });
     await sourceDialog.getByRole("radio", { name: /Custom API/ }).click();
@@ -211,7 +250,6 @@ test("pool ranks fresh resources within availability groups and marks the active
   await page.getByRole("button", { name: "Pool", exact: true }).click();
   await expect(page.locator(".pool-sort-menu")).toHaveCount(0);
   const priority = page.locator(".pool-controls");
-  await expect(priority).toContainText("Request distribution");
   await expect(priority).toContainText("Active now: Pro account");
   await expect(priority.locator("[data-active-models]")).toHaveAttribute("data-active-models", "gpt-5.4:1");
   await expect(priority.locator("[data-active-models]")).toHaveText("Active now (1): gpt-5.4");
@@ -280,6 +318,7 @@ test("pool reflects active models from the live runtime order", async ({ page })
     (window as unknown as { __TAURI_TEST_EMIT__: (event: string, payload: unknown) => void }).__TAURI_TEST_EMIT__("zenith-runtime-activity", {
       revision: 1,
       candidateId: "account_synthetic",
+      memberKey: "account:account_synthetic",
       inFlight: 3,
       activeRequestCount: 3,
       activeModels: [
@@ -321,6 +360,7 @@ test("pool refreshes the active member immediately on a runtime activity event",
     (window as unknown as { __TAURI_TEST_EMIT__: (event: string, payload: unknown) => void }).__TAURI_TEST_EMIT__("zenith-runtime-activity", {
       revision: 1,
       candidateId: "account_synthetic",
+      memberKey: "account:account_synthetic",
       inFlight: 1,
       activeRequestCount: 1,
       activeModels: [{ model: "gpt-5.4", requestCount: 1 }],
@@ -335,6 +375,7 @@ test("pool refreshes the active member immediately on a runtime activity event",
     (window as unknown as { __TAURI_TEST_EMIT__: (event: string, payload: unknown) => void }).__TAURI_TEST_EMIT__("zenith-runtime-activity", {
       revision: 2,
       candidateId: "account_synthetic",
+      memberKey: "account:account_synthetic",
       inFlight: 0,
       activeRequestCount: 0,
       activeModels: [],
@@ -349,9 +390,7 @@ test("pool keeps the last completed route visible after its lease is released", 
   await page.goto("/");
   await page.getByRole("button", { name: "Pool", exact: true }).click();
   const priority = page.locator(".pool-controls");
-  await expect(priority).toContainText("Request distribution");
-  await expect(priority).toContainText("Last request: Pro account");
-  await expect(priority.getByRole("group", { name: "Next candidate" })).toContainText("Example compatible API");
+  await expect(priority.locator(".pool-runtime-strip")).toHaveText("Last request: Pro account");
   await expect(priority.locator("[data-ready-route]")).toHaveCount(0);
   await expect(page.locator('.pool-member-card[data-member-label="Pro account"]')).toHaveAttribute("data-last-used", "true");
   await expect(page.locator(".pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
@@ -364,7 +403,7 @@ test("pool waits for actual requests without predicting an account or models", a
     locale: "en",
     populated: true,
     mixedModels: true,
-    nextCandidateId: null,
+    nextCandidateId: "source_synthetic",
     quotaAvailable: true,
     usagePresent: false,
     usageActive: false,
@@ -373,8 +412,7 @@ test("pool waits for actual requests without predicting an account or models", a
   await page.getByRole("button", { name: "Pool", exact: true }).click();
 
   const priority = page.locator(".pool-controls");
-  await expect(priority).toContainText("Waiting for the first request");
-  await expect(priority).not.toContainText("Next candidate");
+  await expect(priority.locator(".pool-runtime-strip")).toHaveText("Waiting for the first request");
   await expect(page.locator(".pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
   await expect(priority.locator("[data-ready-route]")).toHaveCount(0);
   await expect(priority).not.toContainText("gpt-5.4");
@@ -396,7 +434,8 @@ test("pool follows a lower-priority stabilizer reported by runtime activity", as
 
   await emitTauriEvent(page, "zenith-runtime-activity", {
     revision: 1,
-    candidateId: "source_synthetic",
+    candidateId: "opaque-route-not-in-snapshot",
+    memberKey: "source:source_synthetic",
     inFlight: 1,
     activeRequestCount: 1,
     activeModels: [{ model: "claude-opus-4-8", requestCount: 1 }],
@@ -414,7 +453,8 @@ test("pool follows a lower-priority stabilizer reported by runtime activity", as
 
   await emitTauriEvent(page, "zenith-runtime-activity", {
     revision: 2,
-    candidateId: "source_synthetic",
+    candidateId: "opaque-route-not-in-snapshot",
+    memberKey: "source:source_synthetic",
     inFlight: 0,
     activeRequestCount: 0,
     activeModels: [],
@@ -434,11 +474,10 @@ test("pool member picker lists individual accounts instead of subscription group
   const accountRows = dialog.getByRole("region", { name: "Accounts", exact: true }).locator(":scope > label");
   await expect(accountRows).toHaveCount(4);
   await expect(accountRows.locator("strong")).toHaveText(["Pro account", "Business Workspace", "Personal Plus", "Backup account"]);
-  // One account per row with its own routing status. A subscription group would
-  // instead add a second, unnamed line describing the group.
-  await expect(accountRows.locator("small")).toHaveCount(4);
-  await expect(accountRows.locator("small.pool-picker-status")).toHaveCount(4);
-  await expect(accountRows.nth(2).locator("small.pool-picker-status")).toContainText("Waiting for quota");
+  await expect(accountRows.locator("small")).toHaveCount(0);
+  await expect(accountRows.nth(2).locator(".pool-picker-state")).toHaveAttribute("data-status", "warning");
+  await expect(dialog.getByRole("checkbox", { name: "Personal Plus", exact: true })).toHaveAccessibleDescription(/Waiting for quota/);
+  await expect(dialog.getByRole("checkbox", { name: "Pro account", exact: true })).toHaveAccessibleDescription("Ready for requests");
   await expect(accountRows.locator(".account-plan-badge")).toHaveText(["Pro 200", "Business", "Plus", "Free"]);
 
   await dialog.getByRole("navigation").getByRole("button", { name: "Accounts", exact: true }).click();
@@ -494,7 +533,8 @@ test("local pool refreshes all account quotas without an interval setting", asyn
   await expect(freeMember.locator(".relay-status-icon")).toHaveAttribute("aria-label", "In rotation");
 
   const calls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__);
-  expect(calls.some((call) => call.command === "refresh_all_local_account_quotas")).toBe(true);
+  expect(calls.filter(call => call.command === "refresh_local_account_quotas").map(call => call.args.poolAccountIds))
+    .toEqual([["account_synthetic", "account_synthetic_2", "account_synthetic_3"]]);
 });
 
 test("local pool saves adaptive distribution without chat pinning", async ({ page }) => {
@@ -592,37 +632,6 @@ test("closing mixed rotation retains the immediately applied order", async ({ pa
   expect(await ids()).toEqual(reordered);
 });
 
-
-
-test("local configuration presets require preview before an explicit apply", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
-  await page.goto("/");
-  await page.getByRole("button", { name: "Pool", exact: true }).click();
-  const snapshotReads = () => page.evaluate(() => (window as unknown as {
-    __TAURI_TEST_INVOKES__: Array<{ command: string }>;
-  }).__TAURI_TEST_INVOKES__.filter(({ command }) => command === "get_local_runtime_state").length);
-  const before = await snapshotReads();
-
-  await page.locator(".pool-preset-menu summary").click();
-  await page.getByRole("menuitem", { name: "Save preset", exact: true }).click();
-  await page.locator(".pool-preset-menu summary").click();
-  await page.getByRole("menuitem", { name: "Apply preset", exact: true }).click();
-
-  const dialog = page.getByRole("dialog", { name: "Configuration preset" });
-  await expect(dialog.getByText("Changes: 1", { exact: true })).toBeVisible();
-  expect(await snapshotReads()).toBe(before);
-  await dialog.getByRole("button", { name: "Apply changes" }).click();
-  await expect(dialog).toBeHidden();
-  await expect.poll(snapshotReads).toBeGreaterThan(before);
-
-  const calls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__);
-  expect(calls.some((call) => call.command === "export_local_configuration_preset")).toBe(true);
-  expect(calls.some((call) => call.command === "preview_local_configuration_preset")).toBe(true);
-  expect(calls.findLast((call) => call.command === "apply_local_configuration_preset")?.args).toMatchObject({ input: { baseRevision: "cfg_synthetic_current" } });
-});
-
-
-
 test("connections route Free accounts like other pool members", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 3, freeAccountHealthy: true });
   await page.goto("/");
@@ -685,7 +694,7 @@ test("invalid OAuth grants keep the account and explain the required action", as
 
   await expect(page.locator(".account-card")).toHaveCount(1);
   await expect(page.locator(".account-card")).toContainText("Personal Plus");
-  await expect(page.locator(".account-status-button")).toHaveAttribute("aria-label", "Signed out or account changed");
+  await expect(page.locator(".account-card").getByRole("button", { name: "Signed out or account changed", exact: true })).toBeVisible();
   await expect(page.locator(".account-card")).not.toContainText("auth_invalid_grant");
 
   await page.getByRole("button", { name: "Pool", exact: true }).click();
@@ -701,9 +710,9 @@ test("source and automation rows keep rare actions in consistent menus", async (
 
   await page.getByRole("tab", { name: "Sources" }).click();
   let actions = page.locator(".source-card .account-card-actions");
-  expect(await actions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Edit"]);
+  expect(await actions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Launch"]);
   await page.locator(".source-card .account-row-menu summary").click();
-  await expect(page.getByRole("menuitem")).toHaveText(["Launch", "Disable", "Delete"]);
+  await expect(page.getByRole("menuitem")).toHaveText(["Edit", "Disable", "Delete"]);
   await page.keyboard.press("Escape");
 
   await page.getByRole("tab", { name: "Automations" }).click();
@@ -722,8 +731,9 @@ test("source toolbar refresh discovers API data instead of only reloading the sn
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources" }).click();
 
-  await page.locator(".source-command-bar").getByRole("button", { name: "Refresh API data", exact: true }).click();
-  await expect(page.locator(".source-command-bar").getByRole("button", { name: "Refresh API data", exact: true })).toBeEnabled();
+  const refresh = page.locator(".sources-controls").getByRole("button", { name: "Refresh API data", exact: true });
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
   await expect(page.locator(".connection-toolbar-result")).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { sourceId?: string } }> }
@@ -747,7 +757,7 @@ test("empty connection views keep the page header as the single action area", as
   await expect(page.getByPlaceholder("Search")).toHaveCount(0);
 });
 
-test("ChatGPT client setup combines account selection, fixed reserve, and forced switching", async ({ page }) => {
+test("ChatGPT client setup switches with or without a selected account", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 2, gatewayRunning: true, historyRepairChanges: false });
   await page.goto("/");
   await openGatewayApplication(page);
@@ -757,12 +767,8 @@ test("ChatGPT client setup combines account selection, fixed reserve, and forced
   expect(await page.evaluate(() => localStorage.getItem("relay.codexPoolOauthSelection"))).toBe("none");
   await chooseOption(page, setup, "Account", "account_synthetic");
   await expect(accountMenu).toHaveAttribute("data-value", "account_synthetic");
-  const reserve = setup.getByRole("checkbox", { name: "Keep 1% reserved" });
-  await expect(reserve).toBeChecked();
-  await reserve.uncheck();
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "update_chatgpt_interface_quota_reserve")?.args)).toEqual({ input: { reserveBasisPoints: 0 } });
-  await reserve.check();
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "update_chatgpt_interface_quota_reserve")?.args)).toEqual({ input: { reserveBasisPoints: 100 } });
+  await expect(setup.locator("p")).toHaveText("Codex signs in with the selected ChatGPT account. Model requests go through the pool.");
+  await expect(setup.getByRole("checkbox")).toHaveCount(0);
   await expect(setup).not.toContainText("Generated configuration");
   const selectionMatchesTheme = await setup.evaluate((element) => {
     const probe = document.createElement("span");
@@ -775,19 +781,79 @@ test("ChatGPT client setup combines account selection, fixed reserve, and forced
   expect(selectionMatchesTheme).toBe(true);
 
   await chooseOption(page, setup, "Account", "none");
-  await expect(setup.getByRole("checkbox", { name: "Keep 1% reserved" })).toHaveCount(0);
+  await expect(setup.getByRole("checkbox")).toHaveCount(0);
   expect(await page.evaluate(() => localStorage.getItem("relay.codexPoolOauthSelection"))).toBe("none");
-  await setup.getByRole("button", { name: "Switch", exact: true }).click();
+  await setup.getByRole("button", { name: "Connect", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.filter((item) => item.command === "attach_codex_to_local_gateway").length)).toBe(1);
   let call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "attach_codex_to_local_gateway"));
   expect(call?.args).toEqual({ boundOauthAccountId: null, disableOauthBinding: true });
 
   await chooseOption(page, page, "Account", "account_synthetic_2");
   expect(await page.evaluate(() => localStorage.getItem("relay.codexPoolOauthSelection"))).toBe("account_synthetic_2");
-  await setup.getByRole("button", { name: "Switch", exact: true }).click();
+  await setup.getByRole("button", { name: "Connect", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.filter((item) => item.command === "attach_codex_to_local_gateway").length)).toBe(2);
   call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "attach_codex_to_local_gateway"));
   expect(call?.args).toEqual({ boundOauthAccountId: "account_synthetic_2" });
+});
+
+test("ChatGPT client setup keeps the current login independently of saved accounts", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, gatewayRunning: true, accountCount: 0 });
+  await page.goto("/");
+  await openGatewayApplication(page);
+  const setup = page.locator(".client-setup");
+  await chooseOption(page, setup, "Account", "current");
+  await expect(setup.locator("p")).toHaveText("Codex keeps your ChatGPT sign-in. Model requests go through the pool.");
+  await setup.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: unknown }> }).__TAURI_TEST_INVOKES__.findLast(item => item.command === "attach_codex_to_local_gateway")?.args)).toEqual({ boundOauthAccountId: null, preserveCurrentLogin: true });
+  expect(await page.evaluate(() => localStorage.getItem("relay.codexPoolOauthSelection"))).toBe("current");
+});
+
+test("ChatGPT client setup reuses an exact native sign-in for a partial import", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, gatewayRunning: true,
+    gatewayBindingAvailable: false, codexLoginMatchesImport: true,
+    accountCredentialDiagnostics: { status: "not_expired", expiresAtMs: null, hasRefreshToken: false, recovery: "none" } });
+  await page.goto("/");
+  await openGatewayApplication(page);
+  const setup = page.locator(".client-setup");
+  await chooseOption(page, setup, "Account", "account_synthetic");
+  await expect(setup.locator("p")).toContainText("keeps your ChatGPT sign-in");
+  await setup.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.locator(".global-feedback.success")).toBeVisible();
+  const calls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: unknown }> }).__TAURI_TEST_INVOKES__);
+  expect(calls.find(item => item.command === "codex_login_matches_import")?.args).toEqual({ accountId: "account_synthetic" });
+  expect(calls.find(item => item.command === "attach_codex_to_local_gateway")?.args).toEqual({
+    boundOauthAccountId: null, preserveCurrentLogin: true, matchingImportId: "account_synthetic",
+  });
+  expect(calls.some(item => item.command === "start_codex_oauth")).toBe(false);
+});
+
+test("ChatGPT connects a renewable partial import without substituting the current login", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, gatewayRunning: true,
+    gatewayBindingAvailable: false, codexLoginMatchesImport: false,
+    accountCredentialDiagnostics: { status: "not_expired", expiresAtMs: null, hasRefreshToken: true, recovery: "none" } });
+  await page.goto("/");
+  await openGatewayApplication(page);
+  const setup = page.locator(".client-setup");
+  await chooseOption(page, setup, "Account", "account_synthetic");
+  await setup.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.locator(".global-feedback.success")).toBeVisible();
+  const calls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: unknown }> }).__TAURI_TEST_INVOKES__);
+  expect(calls.find(item => item.command === "attach_codex_to_local_gateway")?.args).toEqual({ boundOauthAccountId: "account_synthetic" });
+  expect(calls.some(item => item.command === "start_codex_oauth")).toBe(false);
+});
+
+test("ChatGPT client setup keeps a direct-only account selectable alongside no login", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, gatewayRunning: true, gatewayBindingAvailable: false,
+    accountCredentialDiagnostics: { status: "not_expired", expiresAtMs: null, hasRefreshToken: false, recovery: "none" } });
+  await page.goto("/");
+  await openGatewayApplication(page);
+  const setup = page.locator(".client-setup");
+  await chooseOption(page, setup, "Account", "account_synthetic");
+  await expect(setup.getByRole("button", { name: "Sign in again", exact: true })).toBeEnabled();
+  await expect(setup.locator("p")).toContainText("Relay can’t refresh the selected account");
+  await chooseOption(page, setup, "Account", "none");
+  await expect(setup.locator("p")).toHaveText("Codex uses the Relay API key without signing in to ChatGPT. Model requests go through the pool.");
+  await expect(setup.getByRole("button", { name: "Connect", exact: true })).toBeEnabled();
 });
 
 test("ChatGPT pool identity migrates the previous stored account selection", async ({ page }) => {
@@ -809,7 +875,7 @@ test("ChatGPT account picker includes quota-wait and Free pool accounts", async 
   await expect(page.locator('[role="option"][data-value="account_synthetic_2"]')).toContainText("Business Workspace");
   await expect(page.locator('[role="option"][data-value="account_synthetic_3"]')).toContainText("Backup account");
   await page.locator('[role="option"][data-value="account_synthetic"]').click();
-  await setup.getByRole("button", { name: "Switch", exact: true }).click();
+  await setup.getByRole("button", { name: "Connect", exact: true }).click();
 
   const call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "attach_codex_to_local_gateway"));
   expect(call?.args).toEqual({ boundOauthAccountId: "account_synthetic" });
@@ -825,7 +891,8 @@ test("ChatGPT account picker displays a linked plan without offering the linked 
   await openGatewayApplication(page);
   await page.locator(".client-setup").getByRole("button", { name: /^Account:/ }).click();
   const options = page.getByRole("option");
-  await expect(options).toHaveCount(2);
+  await expect(options).toHaveCount(3);
+  await expect(page.getByRole("option", { name: "Current Codex account", exact: true })).toHaveAttribute("data-value", "current");
   await expect(page.getByRole("option", { name: "Synthetic account · Plus", exact: true })).toHaveAttribute("data-value", "account_synthetic_1");
   await expect(page.getByRole("option", { name: "Without account", exact: true })).toHaveAttribute("data-value", "none");
 });

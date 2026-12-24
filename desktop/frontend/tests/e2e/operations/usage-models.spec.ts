@@ -1,7 +1,30 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { receiptCacheShare } from "../request-details-fixture";
 import { emitTauriEvent, installTauriMock } from "../tauri-mock";
 import { chooseOption } from "./helpers";
+
+test("Russian request headings keep whole words when the sidebar changes width", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "ru", populated: true, theme: "dark" });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Использование", exact: true }).click();
+  const table = page.locator(".usage-request-table");
+  const labels = table.locator('th:is([data-column="status"], [data-column="reasoning"]) .usage-column-heading > span');
+  await expect(labels).toHaveCount(2);
+  const check = async () => {
+    await expect.poll(() => labels.evaluateAll(items => items.every(item =>
+      item.clientHeight === parseFloat(getComputedStyle(item).lineHeight) && item.scrollWidth <= item.clientWidth
+    ))).toBe(true);
+    expect(await table.evaluate(el => el.parentElement!.scrollWidth <= el.parentElement!.clientWidth)).toBe(true);
+  };
+  for (const width of [840, 960, 1080, 1024]) {
+    await page.setViewportSize({ width, height: 768 });
+    await check();
+  }
+  for (const name of ["Свернуть боковую панель", "Развернуть боковую панель"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    await check();
+  }
+});
 
 for (const narrow of [false, true]) {
   test(`usage shows the upstream model declaration without rewriting requested identity at ${narrow ? "mobile" : "desktop"} width`, async ({ page }) => {
@@ -18,12 +41,13 @@ for (const narrow of [false, true]) {
     await dialog.locator(".request-technical-details > summary").click();
     for (const [label, model] of [
       ["Requested model", "synthetic-requested"],
-      ["Sent to source", "synthetic-routed"],
       ["Model declared by upstream", "synthetic-declared-snapshot"],
     ]) {
-      await expect(dialog.locator(".request-id-list > div").filter({ has: page.getByText(label, { exact: true }) }).locator("dd")).toHaveText(model);
+      await expect(dialog.locator(".request-route-fields > div").filter({ has: page.getByText(label, { exact: true }) }).locator("dd")).toHaveText(model);
     }
-    await expect(dialog.locator(".request-id-list dt")).toContainText(["Requested model", "Sent to source", "Model declared by upstream"]);
+    await expect(dialog.locator(".request-details-model h3")).toHaveText("synthetic-routed");
+    await expect(dialog.getByText("synthetic-routed", { exact: true })).toHaveCount(1);
+    await expect(dialog.locator(".request-route-fields dt")).toContainText(["Requested model", "Model declared by upstream"]);
     expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   });
 }
@@ -111,22 +135,23 @@ test("usage request columns reorder, fit automatically, and open details only fr
   const table = page.locator(".usage-request-table");
   const row = table.getByRole("row").filter({ has: page.getByRole("button", { name: "Request details: req_synthetic_local" }) });
   const requestCell = row.locator('td[data-column="request"]');
-  const requestLink = requestCell.getByRole("button", { name: "Request details: req_synthetic_local" });
-  await expect(requestLink).toHaveText("Details");
+  const detailsButton = requestCell.getByRole("button", { name: "Request details: req_synthetic_local" });
+  await expect(detailsButton).toHaveText("");
+  await expect(detailsButton.locator('svg[aria-hidden="true"]')).toBeVisible();
   await expect(row).not.toContainText("req_synthetic_local");
-  const [cellBounds, linkWidth] = await Promise.all([requestCell.boundingBox(), requestLink.evaluate((element) => element.getBoundingClientRect().width)]);
+  const [cellBounds, buttonWidth] = await Promise.all([requestCell.boundingBox(), detailsButton.evaluate((element) => element.getBoundingClientRect().width)]);
   expect(cellBounds).not.toBeNull();
   const cellWidth = cellBounds!.width;
-  expect(linkWidth).toBeLessThan(cellWidth);
+  expect(buttonWidth).toBeLessThan(cellWidth);
   await requestCell.click({ position: { x: cellWidth - 2, y: cellBounds!.height / 2 } });
   await expect(page.getByRole("dialog", { name: "Request details" })).toHaveCount(0);
-  await requestLink.click();
+  await detailsButton.click();
   const details = page.getByRole("dialog", { name: "Request details" });
   await expect(details).toBeVisible();
   await expect(details.getByRole("tab")).toHaveCount(0);
   await expect(details.locator(".request-technical-details")).not.toHaveAttribute("open");
   await expect(details.getByText("Error origin", { exact: true })).toHaveCount(0);
-  await expect(details.getByText("6.7 tok/s", { exact: true })).not.toHaveAttribute("data-tone");
+  await expect(details.getByText("18.7 tok/s", { exact: true })).not.toHaveAttribute("data-tone");
   await page.locator(".relay-modal-backdrop").click({ position: { x: 2, y: 2 } });
   await expect(details).toHaveCount(0);
 
@@ -152,12 +177,17 @@ test("usage request columns reorder, fit automatically, and open details only fr
   await page.reload();
   await page.getByRole("button", { name: "Usage", exact: true }).click();
   await expect(page.locator(".usage-request-table thead th").first()).toHaveAttribute("data-column", "status");
+  const detailsHeading = table.getByRole("button", { name: /^Move the Details column/ });
+  await expect(detailsHeading).toHaveText("");
+  await detailsHeading.focus();
+  await page.keyboard.press("Alt+ArrowLeft");
+  await expect(table.locator('thead th[data-column="request"] + th')).toHaveAttribute("data-column", "equivalent");
   await expect(table).toHaveCSS("table-layout", "auto");
   await page.setViewportSize({ width: 840, height: 560 });
   expect(await table.evaluate((element) => element.parentElement!.scrollWidth <= element.parentElement!.clientWidth + 1)).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
-  await requestLink.scrollIntoViewIfNeeded();
-  await expect(requestLink).toBeInViewport();
+  await detailsButton.scrollIntoViewIfNeeded();
+  await expect(detailsButton).toBeInViewport();
 });
 
 test("usage shows request speed while keeping protocol, service tier and identifiers in details", async ({ page }) => {
@@ -166,10 +196,10 @@ test("usage shows request speed while keeping protocol, service tier and identif
   await page.getByRole("button", { name: "Usage", exact: true }).click();
 
   await expect(page.locator('.usage-request-table [data-column="protocol"], .usage-request-table [data-column="tier"]')).toHaveCount(0);
-  await expect(page.locator('.usage-request-table tbody [data-column="speed"]')).toHaveText("6.7 tok/s");
+  await expect(page.locator('.usage-request-table tbody [data-column="speed"]')).toHaveText("18.7 tok/s");
   await page.getByRole("button", { name: "Request details: req_synthetic_local" }).click();
   const details = page.getByRole("dialog", { name: "Request details" });
-  await expect(details).toContainText("Generation speed6.7 tok/s");
+  await expect(details).toContainText("Average speed18.7 tok/s");
   await expect(details.locator(".request-technical-details")).not.toHaveAttribute("open");
   await details.locator(".request-technical-details > summary").click();
   await expect(details.locator(".request-details-parameters > div").filter({ hasText: "Protocol" })).toHaveText("ProtocolResponses");
@@ -292,11 +322,10 @@ test("usage attributes API token totals to the selected account", async ({ page 
   await expect(page.locator('.usage-request-table td[data-column="connection"]')).toHaveText(["Personal Plus"]);
   await expect(page.locator(".usage-token-totals dd")).toHaveText(["20", "8", "12", "4"]);
   await expect(page.locator(".usage-token-metric strong")).toHaveText("28");
-  await expect(page.locator(".usage-secondary-metrics")).toContainText("Generation speed6.7 tok/s");
-  await expect(page.locator(".usage-secondary-metrics")).toContainText("E2E speed18.7 tok/s");
+  await expect(page.locator(".usage-secondary-metrics .usage-metric")).toHaveText(["Average speed18.7 tok/s", "Output speed6.7 tok/s"]);
   await page.getByRole("button", { name: "Request details: req_synthetic_local" }).click();
   const details = page.getByRole("dialog", { name: "Request details" });
-  await expect(details).toContainText("Generation speed6.7 tok/s");
+  await expect(details).toContainText("Average speed18.7 tok/s");
   await expect(details).toContainText("Response time428 ms");
   await expect(details.locator(".request-details-metrics > div")).toHaveCount(4);
   await expect(details.getByText("Input tokens", { exact: true })).toBeVisible();
@@ -305,7 +334,8 @@ test("usage attributes API token totals to the selected account", async ({ page 
   await expect(details).toContainText("Cache reads12");
   await expect(details).toContainText("Cache writes4");
   await expect(details).toContainText("Reasoning tokens5");
-  await expect(details.locator(".request-ledger tfoot td")).toHaveText(["28", "≈$0.000148"]);
+  await expect(details.locator(".request-token-total")).toHaveText("28");
+  await expect(details.locator('.request-amount[data-kind="estimate"] dd')).toHaveText("≈$0.000148");
   await details.locator(".request-technical-details > summary").click();
   await expect(receiptCacheShare(details).locator("dd")).toHaveText("60%");
   await expect(details).not.toContainText("Quota at selection");
@@ -337,7 +367,7 @@ test("OAuth member policy hides manual routing controls", async ({ page }) => {
   await expect(dialog.getByRole("tab", { name: "Models", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(dialog.locator("[data-member-model-id]")).toHaveCount(2);
   await dialog.getByRole("tab", { name: "Settings", exact: true }).click();
-  await expect(dialog.getByRole("switch", { name: "Drain", exact: true })).toBeVisible();
+  await expect(dialog.getByRole("switch", { name: "Assign new requests", exact: true })).toBeChecked();
   await expect(dialog.getByRole("button", { name: "Remove from pool" })).toHaveCount(0);
 });
 
@@ -356,11 +386,12 @@ for (const mode of ["local"] as const) {
     const firstGroup = page.locator(".model-rules tbody").first();
     const groupModels = firstGroup.locator("tr[data-model-id]");
     const groupModelCount = await groupModels.count();
-    await firstGroup.locator(".model-group-toggle").click();
-    await expect(firstGroup.locator(".model-group-toggle")).toHaveAttribute("aria-expanded", "false");
+    const groupToggle = firstGroup.locator(".model-group-toggle[aria-expanded]");
+    await groupToggle.click();
+    await expect(groupToggle).toHaveAttribute("aria-expanded", "false");
     await expect(groupModels).toHaveCount(0);
-    await firstGroup.locator(".model-group-toggle").click();
-    await expect(firstGroup.locator(".model-group-toggle")).toHaveAttribute("aria-expanded", "true");
+    await groupToggle.click();
+    await expect(groupToggle).toHaveAttribute("aria-expanded", "true");
     await expect(groupModels).toHaveCount(groupModelCount);
     await expect(rows.first().locator("[data-column='availability']")).toHaveCount(0);
     await expect(page.locator('.model-rules [data-column="price"]')).toHaveCount(0);
@@ -394,7 +425,7 @@ for (const mode of ["local"] as const) {
       populated: true,
       mixedModels: true,
       modelSpeed: { "gpt-5.4": "standard" },
-      modelContext: { "gpt-5.4": { configurable: true } },
+      modelContext: { "gpt-5.4": {} },
       modelReasoning: { "gpt-5.4": ["low", "medium", "high"] },
     });
     await page.goto("/");
@@ -449,7 +480,7 @@ test("local model reasoning defaults are compact and use backend modes", async (
   const claude = page.locator('.model-rules tbody tr[data-model-id="claude-opus-4-8"]');
   await claude.getByRole("button", { name: "Set reasoning modes for claude-opus-4-8" }).click();
   const dialog = page.getByRole("dialog", { name: "Reasoning modes" });
-  await expect(dialog.locator(".model-reasoning-model")).toHaveText("claude-opus-4-8");
+  await expect(dialog.locator(".model-reasoning-model")).toHaveText("Claude Opus 4.8");
   await expect(dialog.locator(".model-reasoning-company")).toHaveCount(0);
   await expect(dialog.getByLabel("Custom mode")).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Add", exact: true })).toHaveCount(0);
@@ -514,7 +545,7 @@ test("every native pool model exposes backend reasoning settings", async ({ page
   const model = page.locator('.model-rules tbody tr[data-model-id="gpt-5.4"]');
   await model.getByRole("button", { name: "Set reasoning modes for gpt-5.4" }).click();
   const dialog = page.getByRole("dialog", { name: "Reasoning modes" });
-  await expect(dialog.locator(".model-reasoning-model")).toHaveText("gpt-5.4");
+  await expect(dialog.locator(".model-reasoning-model")).toHaveText("GPT-5.4");
   await expect(dialog.getByRole("checkbox")).toHaveText(["Low", "Medium", "High"]);
   await expect(dialog.getByLabel("Custom mode")).toHaveCount(0);
   await dialog.getByRole("checkbox", { name: "High" }).click();

@@ -27,6 +27,11 @@ test("pre-bundle startup prefers explicit selection over the system locale", asy
   await expect(page.locator("#splash-message")).toHaveText("Preparing the interface…");
 });
 
+test("pre-bundle startup uses the OS alias after returning to system language", async ({ page }) => {
+  await showStartup(page, "zh-Hans-CN", { locale: "zh-CN", aliases: ["zh-Hans"], direction: "ltr", copy: startupCopy("Chinese") }, "system");
+  await expect(page.locator("#splash-message")).toHaveText("Chinese interface");
+});
+
 for (const language of ["zh-TW", "zh-Hans"]) {
   test(`pre-bundle startup only accepts explicit script aliases for ${language}`, async ({ page }) => {
     await showStartup(page, language, { locale: "zh-Hant", aliases: ["zh-TW"], direction: "ltr", copy: startupCopy("Traditional") });

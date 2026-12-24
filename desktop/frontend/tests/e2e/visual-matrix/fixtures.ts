@@ -1,4 +1,4 @@
-import { expect, type Page } from "../../bun-playwright";
+import { expect, type Page } from "../../support/bun-playwright";
 
 export const modes = ["local"] as const;
 export const themes = ["light", "dark"] as const;

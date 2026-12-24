@@ -1,13 +1,13 @@
-import type { ResolvedModelPrice } from "../../../src/features/relay/api/types/pricing";
-import type { AccountSummary, ApiModelPriceOverride, CacheContextDiagnostics, CacheSessionRecord, CandidateRuntimeSnapshot, ModelSummary, RelayMode, RoutingDiagnostics, SourceStats, SourceProtocolBinding, SourceProtocolConfig, UpstreamErrorDetails, UsageQuery, UsageTotals, UsageTransport, WakeTask } from "../../../src/features/relay/api/types";
-import type { WeeklyCapacityReport } from "../../../src/features/relay/api/types/weeklyCapacity";
+import type { ResolvedModelPrice } from "@/features/relay/api/types/pricing";
+import type { AccountSummary, ApiModelPriceOverride, CacheContextDiagnostics, CacheSessionRecord, CandidateRuntimeSnapshot, ModelSummary, RelayMode, RoutingDiagnostics, SourceStats, SourceProtocolBinding, SourceProtocolConfig, UpstreamErrorDetails, UsageQuery, UsageTotals, UsageTransport, WakeTask } from "@/features/relay/api/types";
+import type { WeeklyCapacityReport } from "@/features/relay/api/types/weeklyCapacity";
+import type { ModelContextLimits, ModelContextPolicy } from "@/features/relay/api/types/model";
 
 export type RuntimeMockOptions = {
   claudeConnectionSupported?: boolean;
   platform?: "windows" | "macos" | "linux";
   fullscreen?: boolean;
-  locale?: "en" | "ru";
-  onboarding?: boolean;
+  locale?: "en" | "ru" | "zh-CN";
   mode?: RelayMode;
   /** Raw saved preference for compatibility tests, not an executable runtime mode. */
   storedMode?: string;
@@ -15,9 +15,11 @@ export type RuntimeMockOptions = {
   theme?: "system" | "light" | "dark";
   populated?: boolean;
   runtimeState?: "ready" | "error" | "invalid";
+  accountConnectors?: readonly unknown[];
   runtimeStateDelayMs?: number;
   automation?: Partial<WakeTask>;
   diagnosticDebug?: boolean;
+  exportProtection?: boolean | "unavailable";
   updateVersion?: string;
   updateBody?: string;
   updateDate?: string;
@@ -31,6 +33,7 @@ export type AccountMockOptions = {
   accountCount?: number;
   accountLabel?: string;
   accountRouteKinds?: Array<NonNullable<AccountSummary["oauthClientKind"]>>;
+  accountRouteProxies?: Pick<AccountSummary, "proxyMode" | "proxyAvailable" | "proxyId">[];
   accountRoutePlanTypes?: Array<AccountSummary["subscription"]["planType"]>;
   accountRoutesGrouped?: boolean;
   accountRouteGroups?: Array<{ members: number[]; selected: number }>;
@@ -48,7 +51,10 @@ export type AccountMockOptions = {
   accountCalibrationMixed?: boolean;
   accountWeeklyCapacityCoverage?: boolean;
   accountCredentialDiagnostics?: AccountSummary["credentialDiagnostics"];
+  gatewayBindingAvailable?: boolean;
+  codexLoginMatchesImport?: boolean;
   accountModels?: string[];
+  accountSalePricing?: AccountSummary["salePricing"];
   accountAllowedModels?: string[];
   accountExcludedModels?: string[];
   accountHealth?: string;
@@ -62,7 +68,8 @@ export type AccountMockOptions = {
   exhaustedQuotaWindow?: "primary" | "secondary";
   quotaAvailable?: boolean;
   resetCreditsAvailable?: number;
-  wakeOutcome?: "confirmed" | "unconfirmed";
+  wakeOutcome?: "confirmed" | "unconfirmed" | "failed";
+  wakeHistoryTrigger?: "quota_full" | "weekly";
   providerCredits?: number;
   providerCreditsUnlimited?: boolean;
   resetCreditsError?: string;
@@ -86,6 +93,7 @@ export type AccountMockOptions = {
 
 export type SourceMockOptions = {
   sourceCount?: number;
+  sourceProxyId?: string;
   sourceEnabled?: boolean;
   sourceRecoveryDelaySeconds?: number;
   sourceOperationalStatus?: AccountSummary["operationalStatus"];
@@ -98,6 +106,7 @@ export type SourceMockOptions = {
   sourceDetectedModelPrices?: Record<string, ApiModelPriceOverride>;
   sourceResolvedModelPrices?: Record<string, ResolvedModelPrice>;
   sourceErrorCode?: string;
+  sourceCatalogIssue?: import("@/features/relay/api/types/source").SourceCatalogIssue;
   sourceRefreshError?: boolean;
   sourceCreateError?: string;
   sourceFollowupError?: "state" | "membership";
@@ -184,14 +193,14 @@ export type PoolMockOptions = {
   routingHeadroom?: Record<string, NonNullable<CandidateRuntimeSnapshot["resourceHeadroom"]>>;
   gatewayRunning?: boolean;
   chatgptRetryUntilAvailable?: boolean;
-  blockDegradedRoutesEnabled?: boolean;
   poolMembers?: boolean;
   mixedModels?: boolean;
   serverModelOrder?: string[];
+  modelBudgets?: Record<string, import("@/features/relay/api/types/model").BudgetOptions>;
   modelMetadata?: Record<string, Pick<ModelSummary,
     "catalogProvider" | "catalogFamily" | "catalogName" | "catalogSourceModelId"
     | "catalogReasoning" | "catalogReasoningMethod" | "catalogReasoningEffortLevels" | "catalogCapabilities"
-  >>;
+  > & { catalogOrder?: number }>;
   modelOrderError?: boolean;
   modelOrderDelayMs?: number;
   modelContextDelayMs?: number;
@@ -200,12 +209,9 @@ export type PoolMockOptions = {
   modelReasoning?: Record<string, string[]>;
   modelProtocolRoutes?: Record<string, ModelSummary["protocolRoutes"]>;
   modelContext?: Record<string, {
-    configurable: boolean;
-    policy?: { mode: "short" } | { mode: "extended" } | { mode: "custom"; tokens: number };
-    contextLimit?: number;
-    windows?: ModelSummary["contextWindows"];
-    inputLimit?: number;
-    outputLimit?: number;
+    policy?: ModelContextPolicy;
+    limits?: Partial<ModelContextLimits>;
+    catalogContextLimit?: number;
   }>;
 };
 
@@ -219,10 +225,12 @@ export type ProxyMockOptions = {
   proxyLocationError?: string;
   proxyCountryUnknown?: boolean;
   proxyCheckDelayMs?: number;
-  proxySpeedDelayMs?: number;
+  deferProxySpeed?: boolean;
   proxySpeedError?: string;
 };
 
 /** Existing flat scenario API, composed from independently owned domains. */
 export type MockOptions = RuntimeMockOptions & AccountMockOptions & SourceMockOptions
-  & UsageMockOptions & ProfileMockOptions & PoolMockOptions & ProxyMockOptions;
+  & UsageMockOptions & ProfileMockOptions & PoolMockOptions & ProxyMockOptions & {
+    hostedDevice?: import("@/features/relay/api/types/hostedDevice").HostedDeviceReview;
+  };

@@ -1,6 +1,124 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
+import { checkAccountIcons } from "@shared/test-fixtures/accountActions";
+import { exportOptions, openAllAccountsExport, selectAllAccounts } from "../account-selection";
 import { installTauriMock } from "../tauri-mock";
 import { themes, viewports } from "./fixtures";
+
+for (const locale of ["ru", "en"] as const) {
+  test(`overview actions shrink to icons before wrapping (${locale})`, async ({ page }) => {
+    const ru = locale === "ru";
+    await installTauriMock(page, { locale, mode: "local", theme: ru ? "dark" : "light", populated: true, gatewayRunning: true });
+    await page.setViewportSize({ width: 840, height: 560 });
+    await page.goto("/");
+    const header = page.locator(".relay-page-header");
+    const actions = header.locator(".relay-page-actions");
+    const stopLabel = ru ? "Остановить API" : "Stop API";
+    const launchLabel = ru ? "Запустить приложение" : "Launch application";
+    const stop = actions.getByRole("button", { name: stopLabel, exact: true });
+    const launch = actions.getByRole("button", { name: launchLabel, exact: true });
+    await expect(stop).toHaveCSS("border-radius", "8px");
+    await expect(launch).toHaveCSS("border-radius", "8px");
+    const inline = () => header.evaluate((bar) => {
+      const bounds = bar.getBoundingClientRect();
+      const controls = Array.from(bar.querySelectorAll("button"), (button) => button.getBoundingClientRect());
+      return controls.every((rect) => rect.left >= bounds.left && rect.right <= bounds.right + 1
+        && Math.abs(rect.top - controls[0].top) <= 1);
+    });
+    await expect(stop).toBeVisible();
+    await expect.poll(inline).toBe(true);
+    await page.getByRole("button", { name: ru ? "Развернуть боковую панель" : "Expand sidebar", exact: true }).click();
+    await expect.poll(inline).toBe(true);
+    await expect(actions.locator("button > span:visible")).toHaveCount(0);
+    await expect(actions.locator("button > svg:visible")).toHaveCount(2);
+    await header.screenshot({ path: test.info().outputPath("compact.png") });
+    await stop.hover();
+    await expect(page.getByRole("tooltip")).toHaveText(stopLabel);
+    await stop.press("Tab");
+    await expect(launch).toBeFocused();
+    await expect(page.getByRole("tooltip")).toHaveText(launchLabel);
+    await launch.press("Enter");
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(launch).toBeFocused();
+
+    await stop.click();
+    const startLabel = ru ? "Запустить API" : "Start API";
+    await expect(actions.getByRole("button", { name: startLabel, exact: true })).toBeEnabled();
+    await page.setViewportSize({ width: 1160, height: 760 });
+    await expect(actions.locator("button > span:visible")).toHaveText([startLabel, launchLabel]);
+    await expect.poll(inline).toBe(true);
+    await header.screenshot({ path: test.info().outputPath("wide.png") });
+  });
+
+  test(`pool header fits on one row at desktop widths (${locale})`, async ({ page }) => {
+    await installTauriMock(page, { locale, mode: "local", theme: "dark", populated: true, accountCount: 3, gatewayRunning: true });
+    await page.setViewportSize({ width: 840, height: 560 });
+    await page.goto("/");
+    await page.getByRole("button", { name: locale === "ru" ? "Пул" : "Pool", exact: true }).click();
+
+    const header = page.locator(".relay-workspace-header");
+    const layout = () => header.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      const [tabs, actions] = Array.from(element.querySelectorAll(".relay-page-controls, .relay-page-actions"), (child) => child.getBoundingClientRect());
+      return {
+        sameRow: Math.abs((tabs.top + tabs.bottom) - (actions.top + actions.bottom)) <= 2,
+        fits: tabs.left >= bounds.left - 1 && actions.right <= bounds.right + 1
+          && (actions.left >= tabs.right - 1 || actions.top >= tabs.bottom - 1)
+          && element.scrollWidth <= element.clientWidth,
+      };
+    });
+    await expect.poll(layout).toEqual({ sameRow: true, fits: true });
+    if (locale === "ru") await header.screenshot({ path: "output/playwright/pool-header-inline-ru-840.png", animations: "disabled" });
+
+    await page.getByRole("tab", { name: locale === "ru" ? "Правила моделей" : "Model Rules", exact: true }).click();
+    await expect.poll(layout).toEqual({ sameRow: true, fits: true });
+    await page.getByRole("tab", { name: locale === "ru" ? "Участники" : "Members", exact: true }).click();
+
+    await page.setViewportSize({ width: 390, height: 560 });
+    await expect.poll(layout).toEqual({ sameRow: false, fits: true });
+    // Wrapping the actions must not displace the sidebar navigation.
+    await expect(page.locator(".sidebar-header")).toHaveCSS("height", "56px");
+  });
+
+  test(`workspace tabs stay inline when they fit (${locale})`, async ({ page }) => {
+    const ru = locale === "ru";
+    await installTauriMock(page, { locale, mode: "local", theme: ru ? "dark" : "light", populated: true });
+    await page.setViewportSize({ width: 840, height: 560 });
+    await page.goto("/");
+    const header = page.locator(".relay-workspace-header");
+    const sidebar = page.locator(".relay-sidebar nav");
+
+    for (const name of ru ? ["Доступ", "Восстановление", "Подключения"] : ["Access", "Recovery", "Connections"]) {
+      await sidebar.getByRole("button", { name, exact: true }).click();
+      const title = header.getByRole("heading", { name, exact: true, level: 1 });
+      await expect(title).toHaveCSS("clip-path", "none");
+      if (name === "Подключения" || name === "Connections") {
+        await header.getByRole("tab", { name: ru ? "Источники API" : "Sources", exact: true }).click();
+      }
+      const layout = () => header.evaluate((element) => {
+        const bounds = element.getBoundingClientRect();
+        const controls = [...element.querySelectorAll('[role="tab"], .relay-page-actions button')]
+          .map((control) => control.getBoundingClientRect());
+        const fits = controls.length > 0 && controls.every((rect) =>
+          rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1);
+        const inline = controls.every((rect) => Math.abs((bounds.top + bounds.bottom) - (rect.top + rect.bottom)) <= 2);
+        return { fits, inline };
+      });
+      if (name === "Подключения") {
+        await expect.poll(layout).toEqual({ fits: true, inline: false });
+        await page.setViewportSize({ width: 1024, height: 560 });
+      }
+      await expect.poll(layout).toEqual({ fits: true, inline: true });
+      await page.getByRole("button", { name: ru ? "Развернуть боковую панель" : "Expand sidebar", exact: true }).click();
+      await expect(sidebar.getByRole("button", { name, exact: true }).locator("span")).toBeVisible();
+      await expect(title).toHaveCSS("clip-path", "inset(50%)");
+      await page.getByRole("button", { name: ru ? "Свернуть боковую панель" : "Collapse sidebar", exact: true }).click();
+      await expect(title).toHaveCSS("clip-path", "none");
+      await page.setViewportSize({ width: 840, height: 560 });
+    }
+    if (ru) await header.screenshot({ path: "output/playwright/connections-header-ru-840.png", animations: "disabled" });
+  });
+}
 
 for (const locale of ["ru", "en"] as const) for (const theme of themes) for (const viewport of viewports) {
   test(`segmented summaries ${locale} ${theme} ${viewport.width}`, async ({ page }) => {
@@ -29,18 +147,24 @@ for (const locale of ["ru", "en"] as const) for (const theme of themes) for (con
       }
     };
     const overviewCells = page.locator(".overview-metrics > div");
-    await expect(overviewCells).toHaveCount(4);
+    await expect(overviewCells).toHaveCount(3);
     await expect(overviewCells.locator("span")).toHaveText(locale === "ru"
-      ? ["Запросы", "Подключения", "Модели", "Ошибки"]
-      : ["Requests", "Connections", "Models", "Errors"]);
-    expect(await overviewCells.evaluateAll((cells) => cells.every((cell) => cell.getBoundingClientRect().height === 58))).toBe(true);
+      ? ["Подключения", "Модели", "Ошибки"]
+      : ["Connections", "Models", "Errors"]);
+    expect(await overviewCells.evaluateAll(cells => cells.every(cell => {
+      const height = cell.getBoundingClientRect().height;
+      return height >= 46 && height <= 54 && cell.scrollWidth <= cell.clientWidth;
+    }))).toBe(true);
     await page.screenshot({ path: `output/playwright/summary-overview-${locale}-${theme}-${viewport.width}.png` });
     await page.getByRole("button", { name: locale === "ru" ? "Пул" : "Pool", exact: true }).click();
     await page.screenshot({ path: `output/playwright/summary-pool-${locale}-${theme}-${viewport.width}.png` });
-    await assertBand(".pool-summary", 5);
-    await assertBand(".pool-economics", 3);
+    await assertBand(".pool-summary", 5, 50);
+    await assertBand(".pool-economics", 3, 50);
     const poolCells = page.locator(".pool-summary-band .relay-status-summary > div");
-    await expect(poolCells.locator("span")).toHaveCount(0);
+    await expect(poolCells.locator("span:visible")).toHaveCount(8);
+    await expect(page.locator(".pool-economics > div > span")).toHaveText(locale === "ru"
+      ? ["Эквивалент API", "Остаток пула", "Окупаемость"]
+      : ["API equivalent", "Remaining value", "Payback"]);
     expect(await poolCells.evaluateAll((cells) => {
       const top = cells[0].getBoundingClientRect().top;
       return cells.every((cell) => Math.abs(cell.getBoundingClientRect().top - top) <= 1);
@@ -49,7 +173,7 @@ for (const locale of ["ru", "en"] as const) for (const theme of themes) for (con
     await assertBand(".connections-account-summary", 5);
     await page.screenshot({ path: `output/playwright/summary-accounts-${locale}-${theme}-${viewport.width}.png` });
     await page.getByRole("tab", { name: locale === "ru" ? "Источники API" : "Sources", exact: true }).click();
-    await assertBand(".sources-controls .relay-status-summary", 4, 44);
+    await assertBand(".sources-controls .relay-status-summary", 4);
     await page.screenshot({ path: `output/playwright/summary-sources-${locale}-${theme}-${viewport.width}.png` });
     await page.getByRole("tab", { name: locale === "ru" ? "Прокси" : "Proxies", exact: true }).click();
     await assertBand(".proxy-storage-counts", 3);
@@ -94,20 +218,15 @@ for (const viewport of viewports) {
     await expect(poolToolbar).toBeVisible();
     expect(await poolToolbar.evaluate((toolbar) => {
       const tabs = document.querySelector<HTMLElement>(".relay-tabs");
-      const priority = toolbar.querySelector<HTMLElement>(".pool-priority-label");
-      if (!tabs || !priority) return false;
-      return priority.getBoundingClientRect().top - tabs.getBoundingClientRect().bottom >= 9;
+      const runtime = toolbar.querySelector<HTMLElement>(".pool-runtime-strip");
+      if (!tabs || !runtime) return false;
+      return runtime.getBoundingClientRect().top - tabs.getBoundingClientRect().bottom >= 9;
     })).toBe(true);
     const headerActions = page.locator(".pool-header-actions");
-    await expect(headerActions.locator(":scope > *")).toHaveCount(3);
-    await headerActions.locator(".pool-preset-menu summary").click();
-    await expect(headerActions.getByRole("menuitem", { name: "Сохранить пресет", exact: true })).toBeVisible();
-    await expect(headerActions.getByRole("menuitem", { name: "Применить пресет", exact: true })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(headerActions.getByRole("menu")).toBeHidden();
+    await expect(headerActions.locator(":scope > *")).toHaveCount(2);
     await expect(headerActions.getByRole("button", { name: "Добавить участника", exact: true })).toBeVisible();
     await expect(headerActions.getByRole("button", { name: "Запустить пул", exact: true })).toHaveCount(0);
-    await expect(headerActions.getByRole("button", { name: "Подключить", exact: true })).toBeDisabled();
+    await expect(headerActions.getByRole("button", { name: "Подключить", exact: true })).toBeEnabled();
     const actionBoxes = await headerActions.locator(":scope > .relay-button").evaluateAll((buttons) => buttons.map((button) => {
       const rect = button.getBoundingClientRect();
       return { width: rect.width, height: rect.height, overflow: button.scrollWidth - button.clientWidth };
@@ -118,15 +237,15 @@ for (const viewport of viewports) {
     await page.screenshot({ path: `output/playwright/pool-header-actions-ru-dark-${viewport.width}x${viewport.height}.png` });
 
     await expect(page.locator(".pool-sort-menu")).toHaveCount(0);
-    await expect(page.locator(".pool-priority-label")).toContainText("Распределение запросов");
+    await expect(poolToolbar.locator(".pool-current-route")).toBeVisible();
     await expect(page.getByRole("button", { name: "Настройки ротации пула", exact: true })).toBeVisible();
     const poolToolbarGroups = page.locator(".pool-quota-actions > .pool-control-group");
     await expect(poolToolbarGroups).toHaveCount(2);
     await expect(poolToolbarGroups.evaluateAll((groups) => groups.map((group) => group.getAttribute("data-toolbar-group")))).resolves.toEqual(["routing", "refresh"]);
     await expect(poolToolbarGroups.nth(0).getByRole("radiogroup", { name: "Скорость запроса" })).toBeVisible();
     await expect(poolToolbarGroups.nth(0).getByRole("button", { name: "Настройки ротации пула", exact: true })).toBeVisible();
-    await expect(poolToolbarGroups.nth(1).locator(":scope > *")).toHaveCount(2);
-    await expect(poolToolbarGroups.nth(1).getByRole("button")).toHaveCount(2);
+    await expect(poolToolbarGroups.nth(1).getByRole("button")).toHaveCount(3);
+    await expect(poolToolbarGroups.nth(1).getByRole("button", { name: "Показать все аккаунты полностью", exact: true })).toBeVisible();
     await page.screenshot({ path: `output/playwright/pool-priority-ru-dark-${viewport.width}x${viewport.height}.png` });
     expect(await page.locator(".pool-summary > div").evaluateAll((cells) => cells.every((cell) => {
       const value = cell.querySelector("strong")!.getBoundingClientRect();
@@ -244,13 +363,13 @@ for (const viewport of viewports) {
     await page.screenshot({ path: `output/playwright/proxy-storage-${viewport.width}x${viewport.height}.png` });
     await page.getByRole("button", { name: "Import", exact: true }).click();
     const proxyImport = page.getByRole("dialog", { name: "Import proxies" });
-    await expect(proxyImport.getByLabel("Proxy list")).toBeVisible();
+    await expect(proxyImport.getByLabel("One proxy per line")).toBeVisible();
     await page.screenshot({ path: `output/playwright/proxy-import-${viewport.width}x${viewport.height}.png` });
     await proxyImport.getByRole("button", { name: "Cancel" }).click();
 
     await page.getByRole("tab", { name: "Accounts" }).click();
-    await page.locator(".account-bulk-menu summary").click();
-    await page.getByRole("menuitem", { name: "Assign proxies" }).click();
+    const controls = await selectAllAccounts(page);
+    await controls.getByRole("button", { name: "Assign proxies", exact: true }).click();
     await expect(page.getByRole("dialog", { name: "Assign account proxies" })).toBeVisible();
     await page.screenshot({ path: `output/playwright/proxy-bulk-${viewport.width}x${viewport.height}.png` });
 
@@ -264,16 +383,16 @@ for (const viewport of viewports) {
   });
 
   test(`account export ${viewport.width}x${viewport.height}`, async ({ page }) => {
-    await installTauriMock(page, { locale: "en", mode: "local", theme: "light", populated: true });
+    await installTauriMock(page, { exportProtection: false, locale: "en", mode: "local", theme: "light", populated: true });
     await page.setViewportSize(viewport);
     await page.goto("/");
     await page.getByRole("button", { name: "Connections", exact: true }).click();
-    await page.locator(".account-bulk-menu summary").click();
-    await page.getByRole("menuitem", { name: "Export all" }).click();
+    await openAllAccountsExport(page);
     const dialog = page.getByRole("dialog", { name: "Export accounts" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Copy JSON" })).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Download JSON" })).toBeVisible();
+    await exportOptions(dialog).click();
     await dialog.getByText("Package description", { exact: true }).click();
     await dialog.getByLabel("Markdown description").fill("## Package contents\n\n- Two Business accounts\n- Active subscription");
     await dialog.getByRole("button", { name: "Preview", exact: true }).click();
@@ -310,13 +429,15 @@ for (const viewport of viewports) {
     await page.setViewportSize(viewport);
     await page.goto("/");
     await page.getByRole("button", { name: "Подключения", exact: true }).click();
-    await page.locator('.account-filter-menu').filter({ has: page.getByRole("button", { name: /^Фильтр по подписке:/ }) }).getByRole("button").click();
-    await page.locator('[role="option"][data-value="errors"]').click();
-    await page.locator(".account-card").filter({ hasText: "Personal Plus" }).locator(".account-status-button").click();
-    const dialog = page.getByRole("dialog", { name: "Технические детали ошибки" });
-    await expect(dialog.locator("pre")).toContainText('"code": "auth_invalid_grant"');
+    await page.locator(".connections-account-summary").getByRole("button", { name: /С ошибками/ }).click();
+    await expect(page.locator(".account-card")).toHaveCount(2);
+    await page.getByRole("listitem").filter({ hasText: "Personal Plus" })
+      .getByRole("button", { name: "Выполнен выход или сменена учётная запись", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Детали ошибки" });
+    await dialog.locator("summary").press("Enter");
+    await expect(dialog.locator("dd")).toHaveText(["auth_invalid_grant"]);
     await expect(dialog.locator(".form-note")).toHaveCount(0);
-    await expect(dialog.getByRole("button", { name: "Копировать", exact: true })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Скопировать диагностику", exact: true })).toBeVisible();
     await expect(dialog.locator("footer").getByRole("button", { name: "Закрыть", exact: true })).toBeVisible();
     await page.screenshot({ path: `output/playwright/account-error-details-${viewport.width}x${viewport.height}.png` });
     expect(await dialog.evaluate((element) => {
@@ -330,21 +451,23 @@ for (const viewport of viewports) {
     await page.setViewportSize(viewport);
     await page.goto("/");
     await page.getByRole("button", { name: "Connections", exact: true }).click();
-    await expect(page.locator(".account-command-actions").getByRole("button", { name: "Refresh", exact: true })).toBeVisible();
-    await page.locator(".account-bulk-menu summary").click();
-    const menu = page.locator(".account-bulk-menu [role=menu]");
-    await expect(menu.getByRole("menuitem")).toHaveCount(2);
-    await expect(menu.getByRole("menuitem", { name: "Refresh", exact: true })).toHaveCount(0);
-    await expect(menu.getByRole("menuitem", { name: "Refresh and delete non-working accounts" })).toHaveCount(0);
+    const controls = page.locator(".connections-account-controls");
+    await expect(controls.getByRole("button", { name: "Refresh", exact: true })).toBeVisible();
+    await expect(controls.locator("summary")).toHaveCount(0);
+    await selectAllAccounts(page);
+    const actions = controls.locator(".connection-command-selection");
+    await expect(actions.getByRole("button", { name: /^Export selected/ })).toBeVisible();
+    await expect(actions.getByRole("button", { name: "Assign proxies", exact: true })).toBeVisible();
+    await expect(controls.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
     await page.screenshot({ path: `output/playwright/account-bulk-actions-${viewport.width}x${viewport.height}.png` });
-    expect(await menu.evaluate((element) => {
+    expect(await actions.evaluate((element) => {
       const rect = element.getBoundingClientRect();
       return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 36 && rect.bottom <= innerHeight;
     })).toBe(true);
-    expect(await menu.evaluate((element) => {
-      const rect = element.getBoundingClientRect();
-      return document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 4)?.closest("[role=menu]") === element;
-    })).toBe(true);
+    expect(await actions.getByRole("button").evaluateAll(buttons => buttons.every(button => {
+      const rect = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }))).toBe(true);
   });
 
   for (const theme of themes) {
@@ -353,7 +476,7 @@ for (const viewport of viewports) {
       await page.setViewportSize(viewport);
       await page.goto("/");
       await page.getByRole("button", { name: "Подключения", exact: true }).click();
-      await page.locator(".account-command-actions").getByRole("button", { name: "Обновить", exact: true }).hover();
+      await page.locator(".connections-account-controls").getByRole("button", { name: "Обновить", exact: true }).hover();
       const tooltip = page.getByRole("tooltip");
       await expect(tooltip).toBeVisible();
       await page.screenshot({ path: `output/playwright/icon-tooltip-ru-${theme}-${viewport.width}x${viewport.height}.png` });
@@ -369,17 +492,17 @@ for (const viewport of viewports) {
     await page.setViewportSize(viewport);
     await page.goto("/");
     await page.locator(".relay-sidebar nav button").nth(1).click();
-    const selection = page.locator(".account-card").filter({ hasText: "Personal Plus" }).locator(".account-select-button");
-    await expect(selection).toHaveAttribute("aria-pressed", "false");
-    await selection.click();
-    await expect(selection).toHaveAttribute("aria-pressed", "true");
+    const selection = page.locator(".account-card").filter({ hasText: "Personal Plus" }).getByRole("checkbox");
+    await expect(selection).not.toBeChecked();
+    await selection.check();
     await expect(page.getByRole("button", { name: "Экспортировать выбранные (1)" })).toBeVisible();
-    await expect(page.locator(".account-command-context > span")).toHaveText("Выбрано: 1");
+    const selectionRow = page.locator(".connection-command-selection");
+    await expect(selectionRow.getByRole("status")).toHaveText("Выбрано: 1");
     await page.screenshot({ path: `output/playwright/account-selection-ru-${viewport.width}x${viewport.height}.png` });
-    expect(await page.locator(".account-command-bar").evaluate((bar) => {
-      const count = bar.querySelector<HTMLElement>(".account-command-context > span")?.getBoundingClientRect();
-      const actions = bar.lastElementChild?.getBoundingClientRect();
-      const bounds = bar.getBoundingClientRect();
+    expect(await selectionRow.evaluate((row) => {
+      const count = row.querySelector<HTMLElement>("[role=status]")?.getBoundingClientRect();
+      const actions = row.querySelector(".connection-command-actions")?.getBoundingClientRect();
+      const bounds = row.getBoundingClientRect();
       const separated = count && actions && (count.right <= actions.left || actions.right <= count.left || count.bottom <= actions.top || actions.bottom <= count.top);
       const verticallyAligned = count && actions && Math.abs(count.top + count.height / 2 - actions.top - actions.height / 2) <= 1;
       return Boolean(separated && verticallyAligned && count.left >= bounds.left && count.right <= bounds.right && actions.left >= bounds.left && actions.right <= bounds.right);
@@ -413,6 +536,7 @@ for (const viewport of viewports) {
     await page.locator(".relay-sidebar nav button").nth(1).click();
     const cards = page.locator(".account-card");
     await expect(cards).toHaveCount(3);
+    await checkAccountIcons(page, expect);
     await expect(page.locator(".account-filter-menu")).toHaveCount(3);
     const business = cards.filter({ has: page.getByText("Business Workspace", { exact: true }) });
     const backup = cards.filter({ has: page.getByText("Backup account", { exact: true }) });
@@ -420,8 +544,7 @@ for (const viewport of viewports) {
     await expect(business).toContainText("5 недель");
     await expect(business.locator(".quota-meter")).toHaveCount(1);
     await expect(backup.locator(".quota-meter")).toHaveCount(1);
-    await expect(backup.locator(".account-status-button")).toHaveCount(1);
-    await expect(backup.locator(".account-kind-icon")).toHaveAttribute("aria-label", "Не удалось подключиться для обновления квоты");
+    await expect(backup.getByRole("button", { name: "Не удалось подключиться для обновления квоты", exact: true })).toBeVisible();
     await expect(backup).not.toContainText("quota_transport");
     await expect(business.locator(".account-subscription-line")).toContainText(/\d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}/);
     await expect(business.locator(".account-subscription-countdown")).toHaveText(/^\d+ дн\. \d+ ч \d+ мин$/);
@@ -429,10 +552,11 @@ for (const viewport of viewports) {
     expect(await cards.evaluateAll((items) => items.every((item) => !item.textContent?.includes("Модели")))).toBe(true);
     await page.screenshot({ path: `output/playwright/multiple-accounts-ru-${viewport.width}x${viewport.height}.png` });
     expect(await page.locator(".account-list").evaluate((list, narrow) => getComputedStyle(list).gridTemplateColumns.split(" ").length === (narrow ? 2 : 3), viewport.width <= 900)).toBe(true);
-    expect(await page.locator(".account-filter-stack").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    expect(await page.locator(".connection-command-filters").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     expect(await page.locator(".account-subscription-line").evaluateAll((items) => items.every((item) => item.scrollWidth <= item.clientWidth))).toBe(true);
     await expect(cards.locator(".account-card-actions")).toHaveCount(3);
-    await expect(cards.locator(".account-card-actions > .relay-icon-button")).toHaveCount(9);
+    await expect(cards.locator(".account-card-actions > .relay-icon-button")).toHaveCount(12);
+    await expect(cards.getByRole("button", { name: "Правила участника пула", exact: true })).toHaveCount(3);
     // Codex accounts can participate in the image-only pool and still launch the app.
     await expect(cards.getByRole("button", { name: "Убрать из пула", exact: true })).toHaveCount(3);
     await expect(cards.getByRole("button", { name: "Запустить в ChatGPT", exact: true })).toHaveCount(3);
@@ -537,16 +661,18 @@ for (const viewport of viewports) {
     }
     await expect(shell).not.toHaveClass(/sidebar-collapsed/);
     await expect(page.locator(".relay-sidebar nav button span").first()).toBeVisible();
-    await expect(page.locator(".sidebar-version")).toHaveText(/^v\d+\.\d+\.\d+$/);
-    expect(await page.locator(".sidebar-footer").evaluate((footer) => {
-      const bounds = footer.getBoundingClientRect();
-      return [...footer.children].every((child) => {
+    await expect(page.locator(".sidebar-version")).toHaveCount(0);
+    expect(await page.locator(".sidebar-header").evaluate((header) => {
+      const bounds = header.getBoundingClientRect();
+      return [...header.children].every((child) => {
         const rect = child.getBoundingClientRect();
         return rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
       });
     })).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     await page.screenshot({ path: `output/playwright/shell-expanded-${viewport.width}x${viewport.height}.png` });
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await expect(page.locator(".settings-version-meta > span").first()).toHaveText(/^v\d+\.\d+\.\d+$/);
   });
 
   test(`API source actions fit ${viewport.width}x${viewport.height}`, async ({ page }, testInfo) => {
@@ -557,11 +683,11 @@ for (const viewport of viewports) {
     await page.getByRole("button", { name: "Connections", exact: true }).click();
     await page.getByRole("tab", { name: "Sources" }).click();
     const sourceActions = page.locator(".source-card .account-card-actions");
-    expect(await sourceActions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Edit"]);
+    expect(await sourceActions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Launch"]);
     const menuTrigger = page.locator(".source-card .account-row-menu summary");
     await menuTrigger.click();
     const sourceMenu = page.getByRole("menu");
-    await expect(sourceMenu.getByRole("menuitem")).toHaveText(["Launch", "Disable", "Delete"]);
+    await expect(sourceMenu.getByRole("menuitem")).toHaveText(["Edit", "Disable", "Delete"]);
     await expect(sourceMenu.getByRole("menuitem", { name: "Delete" })).toBeVisible();
     await expect.poll(() => sourceMenu.evaluate((element) => {
       const rect = element.getBoundingClientRect();
@@ -581,9 +707,10 @@ for (const viewport of viewports) {
     await page.getByRole("button", { name: "Connections", exact: true }).click();
     await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
     let dialog = page.getByRole("dialog", { name: "Sign in" });
-    await expect(dialog.getByRole("timer")).toBeVisible();
-    await expect(dialog.getByText("Time remaining", { exact: true })).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "Copy sign-in link" })).toBeVisible();
+    await expect(dialog.getByRole("timer")).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Open sign-in page", exact: true })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Sign-in details", exact: true })).toBeInViewport();
+    await expect(dialog.getByRole("button", { name: "Copy sign-in link" })).toHaveCount(0);
     await page.screenshot({ path: `output/playwright/oauth-dialog-${viewport.width}x${viewport.height}.png` });
     await page.locator(".relay-modal-backdrop").click({ position: { x: 2, y: 2 } });
     await expect(dialog).toBeVisible();

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { expect, test, type Page } from "../../bun-playwright";
+import { expect, test, type Page } from "../../support/bun-playwright";
 import { emitTauriEvent, installTauriMock } from "../tauri-mock";
 
 const driver = readFileSync(new URL("../../../../src-tauri/src/local_pool/commands/oauth/window/automatic_login.cjs", import.meta.url), "utf8");

@@ -1,4 +1,4 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 import { chooseOption } from "./helpers";
 
@@ -43,6 +43,34 @@ for (const locale of ["en", "ru"] as const) {
   });
 }
 
+for (const [outcome, status, message] of [
+  ["confirmed", "ready", "Недельная квота восстановлена"],
+  ["unconfirmed", "warning", "Восстановление недельной квоты не подтверждено"],
+  ["failed", "error", "Провайдер отклонил сброс недельной квоты"],
+] as const) {
+  test(`weekly reset shows the actual ${outcome} event`, async ({ page }) => {
+    await installTauriMock(page, {
+      mode: "local", locale: "ru", populated: true,
+      automation: { trigger: { kind: "weekly" }, windowKinds: ["secondary"] },
+      wakeHistoryTrigger: "weekly", wakeOutcome: outcome,
+    });
+    await page.setViewportSize({ width: 840, height: 560 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Подключения", exact: true }).click();
+    await page.getByRole("tab", { name: "Автоматизация" }).click();
+    const row = page.getByRole("row").filter({ hasText: "Сбросить недельную квоту" });
+    await expect(row.locator(".automation-rule-icon")).toHaveAttribute("data-status", status);
+    const time = row.locator("time");
+    await expect(time).toBeVisible();
+    await row.locator(".automation-identity").press("Tab");
+    await expect(time).toBeFocused();
+    await expect(page.getByRole("tooltip")).toHaveText(message);
+    if (outcome === "failed") {
+      await page.screenshot({ path: "output/playwright/weekly-reset-failed-ru.png" });
+    }
+  });
+}
+
 test("successful HTTP envelopes do not turn a terminal failure into a successful receipt", async ({ page }) => {
   await installTauriMock(page, {
     mode: "local", locale: "en", theme: "dark", populated: true, usageFailure: true,
@@ -54,11 +82,16 @@ test("successful HTTP envelopes do not turn a terminal failure into a successful
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
-  await page.locator(".usage-request-table .request-link").first().click();
+  await page.getByRole("button", { name: /^Request details:/ }).first().click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.locator(".request-details-status")).toHaveAttribute("data-status", "error");
-  await expect(dialog.getByRole("region", { name: "Error", exact: true })).toContainText("502");
-  await dialog.getByText("Request parameters and IDs", { exact: true }).click();
-  await expect(dialog.locator(".request-id-list")).not.toContainText("200");
+  const notice = dialog.getByRole("region", { name: "Error", exact: true });
+  await expect(notice.getByRole("heading")).toHaveText("Upstream failure");
+  await expect(notice).not.toContainText(/200|502/);
+  await dialog.getByText("Technical details", { exact: true }).click();
+  await expect(dialog.locator(".request-error-fields > div").filter({
+    has: page.getByText("HTTP status", { exact: true }),
+  }).locator("dd")).toHaveText("502");
+  await expect(dialog.locator(".request-technical-body")).not.toContainText("200");
   await page.screenshot({ path: "output/playwright/http-failure-evidence-en.png" });
 });

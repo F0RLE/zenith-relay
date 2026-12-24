@@ -1,11 +1,12 @@
-import type { Locator, Page } from "../bun-playwright";
+import type { Locator, Page } from "../support/bun-playwright";
+import { failureFields } from "../support/requestRecovery";
 
 export function receiptCacheShare(dialog: Locator) {
   return dialog.locator(".request-details-metric").filter({ hasText: /^(?:Input from cache|Вход из кэша)/ });
 }
 
 export function receiptField(dialog: Locator, label: string | RegExp) {
-  return dialog.locator(".request-id-list > div").filter({ has: dialog.page().getByText(label, { exact: true }) });
+  return dialog.locator(".request-details-list > div").filter({ has: dialog.page().getByText(label, { exact: true }) });
 }
 
 export const noOutputUsage = {
@@ -47,5 +48,6 @@ export async function setUsageEventOverrides(page: Page, overrides: Record<strin
       for (const event of report.events) Object.assign(event, fields);
       return report;
     };
-  }, overrides);
+  }, typeof overrides.errorCategory === "string" || overrides.errorCategory === null
+    ? { ...failureFields(overrides.errorCategory), ...overrides } : overrides);
 }

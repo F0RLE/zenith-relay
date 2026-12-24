@@ -1,5 +1,5 @@
-import { expect, test, type Page } from "../../bun-playwright";
-import type { LocalNetworkAccess } from "../../../src/features/relay/api/commands";
+import { expect, test, type Page } from "../../support/bun-playwright";
+import type { LocalNetworkAccess } from "@/features/relay/api/commands";
 import { installTauriMock } from "../tauri-mock";
 import { openGatewayApi } from "./helpers";
 
@@ -151,6 +151,11 @@ for (const fails of [false, true]) {
     await page.clock.fastForward(30_000);
     expect(await page.evaluate(() => (window as NetworkWindow).__NETWORK_TEST__.reads)).toBe(before);
     await expect(sharing).not.toBeChecked();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Port and network", exact: true }).click();
+    await expect(sharing).toBeDisabled();
+    await expect(sharing).not.toBeChecked();
+    expect(await page.evaluate(() => (window as NetworkWindow).__NETWORK_TEST__.reads)).toBe(before);
     await page.evaluate(() => (window as NetworkWindow).__RELEASE_NETWORK_WRITE__!());
     await expect(sharing).toBeEnabled();
     await expect(sharing).toBeChecked({ checked: !fails });

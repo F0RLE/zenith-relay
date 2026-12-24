@@ -1,19 +1,46 @@
-import { expect, test } from "../../bun-playwright";
+import { fileURLToPath } from "node:url";
+import { buildReleaseNotes, readChangelogs } from "../../../../../scripts/lib/release-notes.mjs";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 
 for (const guide of [
-  { locale: "en", help: "Help", contents: "On this page", pool: "Pool", errors: "Errors", quickSetup: "Repeat quick setup", start: "Get started" },
-  { locale: "ru", help: "Помощь", contents: "Содержание", pool: "Пул", errors: "Ошибки", quickSetup: "Повторить быструю настройку", start: "Приступить" },
+  {
+    locale: "en", help: "Help", contents: "On this page", pool: "Pool", errors: "Errors", setup: "First setup", open: "Open guide",
+    charts: "Reading the charts", performance: "Performance", average: "Average speed", output: "Output speed",
+    codex: "Codex lets you switch accounts in Codex.", excel: "Excel lets you send requests through Excel and see the account's quota.",
+    admission: "Excel and SIWC require manual pool admission", poolHint: "Pool", rotation: "concurrent", empty: "No matches", clear: "Clear search",
+  },
+  {
+    locale: "ru", help: "Помощь", contents: "Содержание", pool: "Пул", errors: "Ошибки", setup: "Первая настройка", open: "Открыть мастер",
+    charts: "Как читать графики", performance: "Производительность", average: "Средняя скорость", output: "Скорость вывода",
+    codex: "Codex — для переключения аккаунтов в Codex.", excel: "Excel — для запросов через Excel и просмотра квоты аккаунта.",
+    admission: "Excel и SIWC добавляются в пул вручную", poolHint: "Пуле", rotation: "гонка", empty: "Совпадений нет", clear: "Очистить поиск",
+  },
+  {
+    locale: "zh-CN", help: "帮助", contents: "本页目录", pool: "连接池", errors: "错误", setup: "首次设置", open: "打开指南",
+    charts: "如何阅读图表", performance: "性能", average: "平均速度", output: "输出速度",
+    codex: "Codex 可在 Codex 中切换账号。", excel: "Excel 可通过 Excel 发送请求并查看账号额度。",
+    admission: "Excel 和 SIWC 需要手动加入连接池", poolHint: "连接池", rotation: "并发", empty: "没有匹配的结果", clear: "清除搜索",
+  },
 ] as const) {
   for (const width of [1160, 840, 430]) {
-    test(`Help navigation and explicit quick setup: ${guide.locale}, ${width}px`, async ({ page }, testInfo) => {
+    test(`Help navigation and error search: ${guide.locale}, ${width}px`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 760 });
       await installTauriMock(page, { mode: "local", locale: guide.locale, populated: true });
       await page.goto("/");
       await page.getByRole("button", { name: guide.help, exact: true }).click();
       await expect(page.getByRole("heading", { name: guide.help, exact: true })).toBeVisible();
+      await expect(page.locator(".help-page > .relay-page-header")).toHaveCount(0);
       const document = page.locator(".help-document");
-      await expect(document).toBeVisible();
+      await expect(document.getByRole("heading", { name: "Zenith Relay", level: 1 })).toBeVisible();
+      const heading = document.getByRole("heading", { name: guide.setup, level: 3, exact: true });
+      const open = document.getByRole("button", { name: guide.open, exact: true });
+      await expect(open).toBeVisible();
+      await expect(page.getByRole("button", { name: guide.setup, exact: true })).toHaveCount(0);
+      const title = (await heading.boundingBox())!;
+      const action = (await open.boundingBox())!;
+      expect(action.x).toBeGreaterThan(title.x + title.width);
+      expect(Math.abs(action.y + action.height / 2 - (title.y + title.height / 2))).toBeLessThan(1);
       const navigation = page.getByRole("navigation", { name: guide.contents });
       const toggle = navigation.getByRole("button", { name: guide.contents });
       const openContents = async () => {
@@ -34,26 +61,20 @@ for (const guide of [
       }
       await page.screenshot({ path: testInfo.outputPath("help-start.png") });
       const chartHeading = document.getByRole("heading", {
-        name: guide.locale === "ru" ? "Как читать графики" : "Reading the charts", exact: true,
+        name: guide.charts, exact: true,
       });
       await chartHeading.scrollIntoViewIfNeeded();
       const performanceRow = page.getByRole("row").filter({
-        has: page.getByRole("cell", { name: guide.locale === "ru" ? "Производительность" : "Performance", exact: true }),
+        has: page.getByRole("cell", { name: guide.performance, exact: true }),
       });
       const chartTable = document.getByRole("table").filter({ has: performanceRow });
       await expect(chartTable).toHaveCount(1);
       await expect(chartTable.locator("tbody tr")).toHaveCount(4);
-      await expect(performanceRow).toContainText(guide.locale === "ru" ? "Скорость генерации" : "Generation speed");
-      await expect(performanceRow).toContainText(guide.locale === "ru" ? "С учётом ожидания" : "Including wait time");
-      await expect(document).toContainText(guide.locale === "ru"
-        ? "Codex — для переключения аккаунтов в Codex."
-        : "Codex lets you switch accounts in Codex.");
-      await expect(document).toContainText(guide.locale === "ru"
-        ? "Excel / Basis Points — для запросов через Excel и просмотра квоты аккаунта."
-        : "Excel / Basis Points lets you send requests through Excel and see the account's quota.");
-      await expect(document).toContainText(guide.locale === "ru"
-        ? "BPS и SIWC добавляются в пул вручную"
-        : "BPS and SIWC require manual pool admission");
+      await expect(performanceRow).toContainText(guide.average);
+      await expect(performanceRow).toContainText(guide.output);
+      await expect(document).toContainText(guide.codex);
+      await expect(document).toContainText(guide.excel);
+      await expect(document).toContainText(guide.admission);
       await chartTable.evaluate((table) => table.scrollIntoView({ block: "start" }));
       await page.screenshot({ path: testInfo.outputPath("help-charts.png") });
       await openContents();
@@ -79,15 +100,15 @@ for (const guide of [
       await expect(group).toHaveCount(1);
       await expect(group).toHaveAttribute("open", "");
       await expect(group.locator("tbody tr")).toHaveCount(1);
-      await expect(group.locator("td").last()).toContainText(guide.locale === "ru" ? "Пуле" : "Pool");
+      await expect(group.locator("td").last()).toContainText(guide.poolHint);
       await search.fill("refresh_token_reused");
       await expect(group).toHaveCount(1);
       await expect(group.locator("tbody tr")).toHaveCount(1);
-      await expect(group).toContainText(guide.locale === "ru" ? "гонка" : "concurrent");
+      await expect(group).toContainText(guide.rotation);
       await search.fill("synthetic_unknown_error_9284");
       await expect(group).toHaveCount(0);
-      await expect(document.getByRole("status")).toContainText(guide.locale === "ru" ? "Совпадений нет" : "No matches");
-      await document.getByRole("button", { name: guide.locale === "ru" ? "Очистить поиск" : "Clear search" }).click();
+      await expect(document.getByRole("status")).toContainText(guide.empty);
+      await document.getByRole("button", { name: guide.clear }).click();
       await expect(search).toBeFocused();
       await expect(search).toHaveValue("");
       await expect(document.locator(".help-error-group[open]")).toHaveCount(0);
@@ -95,11 +116,18 @@ for (const guide of [
       await page.keyboard.press("Enter");
       await expect(document.locator(".help-error-group[open]")).toHaveCount(1);
       expect(await document.locator("table, td").evaluateAll((cells) => cells.every((cell) => cell.scrollWidth <= cell.clientWidth))).toBe(true);
-      await page.getByRole("button", { name: guide.quickSetup }).click();
-      await expect(page.getByRole("button", { name: guide.start, exact: true })).toBeVisible();
     });
   }
 }
+
+test("Hosted Help does not offer local setup", async ({ page }) => {
+  await installTauriMock(page, { mode: "hosted", locale: "en", populated: false });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Help", exact: true }).click();
+  await expect(page.locator(".help-document")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Open guide", exact: true })).toHaveCount(0);
+  await expect(page.locator(".sidebar-setup")).toHaveCount(0);
+});
 
 test("Help retries a failed local guide load", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
@@ -113,8 +141,28 @@ test("Help retries a failed local guide load", async ({ page }) => {
   await expect(page.getByRole("alert")).toContainText("Help could not be opened");
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.locator(".help-document")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Open guide", exact: true })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "On this page" })).toBeVisible();
 });
+
+for (const locale of ["en", "ru"] as const) {
+  test(`the full 1.2.0 update is readable in a narrow dialog (${locale})`, async ({ page }) => {
+    const logs = readChangelogs(fileURLToPath(new URL("../../../../../docs/releases/", import.meta.url)));
+    const updateBody = buildReleaseNotes(logs, "1.2.0");
+    await page.setViewportSize({ width: 430, height: 760 });
+    await installTauriMock(page, { mode: "local", locale, populated: true, updateVersion: "1.2.0", updateBody });
+    await page.goto("/");
+    await page.getByRole("button", { name: locale === "ru" ? "Открыть обновление 1.2.0" : "Open update 1.2.0" }).click();
+    const notes = page.getByRole("dialog").locator(".update-notes .markdown-description");
+    await expect(notes).toContainText(locale === "ru" ? "После обновления" : "After updating");
+    await expect(notes).not.toContainText(locale === "ru" ? "After updating" : "После обновления");
+    const entries = notes.getByRole("listitem");
+    await expect(entries).toHaveCount(logs.get(locale)!.get("1.2.0")!.body.match(/^- /gm)!.length);
+    await entries.last().scrollIntoViewIfNeeded();
+    await expect(entries.last()).toBeInViewport();
+    expect(await notes.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  });
+}
 
 test("updates are checked without downloading and require an explicit action", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, updateVersion: "1.1.0", updateBody: "Faster parallel routing\nUpdated settings" });
@@ -205,7 +253,7 @@ test("a portable updater check keeps a verification failure visible", async ({ p
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
 
-  await expect(page.getByText("Update failed", { exact: true })).toBeVisible();
+  await expect(page.getByText("Could not check for updates", { exact: true })).toBeVisible();
   const checks = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.filter((call) => call.command === "plugin:updater|check"));
   expect(checks).toHaveLength(1);
 });

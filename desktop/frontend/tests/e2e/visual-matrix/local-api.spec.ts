@@ -1,4 +1,4 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 import { locales, themes } from "./fixtures";
 
@@ -10,11 +10,16 @@ for (const locale of locales) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto("/");
         await page.getByRole("button", { name: locale === "ru" ? "Доступ" : "Access", exact: true }).click();
-        const panel = page.locator(".gateway-api-connection-panel");
+        const panel = page.locator(".gateway-page");
         await expect(panel).toBeVisible();
-        await expect(panel.getByRole("heading", { name: locale === "ru" ? "На этом устройстве" : "On this device", exact: true })).toBeVisible();
+        const title = locale === "ru" ? "Локальный API" : "Local API";
+        await expect(panel).toHaveAccessibleName(title);
+        if (width > 390) await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
         await expect(page.locator(".gateway-api-secret")).toHaveCount(1);
         await expect(page.locator(".gateway-api-controls").getByRole("button", { name: locale === "ru" ? "Остановить API" : "Stop API", exact: true })).toBeVisible();
+        const network = locale === "ru" ? "Порт и сеть" : "Port and network";
+        await page.getByRole("button", { name: network }).click();
+        const dialog = page.getByRole("dialog", { name: network });
 
         const sharingName = locale === "ru" ? "Доступ по локальной сети" : "Allow local network access";
         const sharing = page.getByRole("checkbox", { name: sharingName, exact: true });
@@ -34,7 +39,7 @@ for (const locale of locales) {
           ? "Используйте адрес нужной сети и сетевой ключ."
           : "Use the LAN address and network key.");
         await expect(page.locator(".gateway-network-details code")).toHaveText("http://192.168.1.10:14998/v1");
-        await expect(page.locator(".gateway-api-endpoint code")).toHaveText("http://127.0.0.1:14998/v1");
+        await expect(panel.locator("code")).toHaveText("http://127.0.0.1:14998/v1");
         await expect(page.locator(".gateway-api-secret")).toHaveCount(2);
         expect(await page.evaluate(() => (window as unknown as {
           __TAURI_TEST_INVOKES__: Array<{ command: string }>;
@@ -43,32 +48,35 @@ for (const locale of locales) {
         const portBox = await page.locator(".gateway-api-settings").boundingBox();
         const networkBox = await page.locator(".gateway-network-access").boundingBox();
         expect(portBox && networkBox && networkBox.y >= portBox.y + portBox.height).toBeTruthy();
-        expect(await panel.evaluate((element) => {
+        expect(await dialog.evaluate((element) => {
           const bounds = element.getBoundingClientRect();
-          return [...element.querySelectorAll<HTMLElement>(".gateway-api-section, .gateway-api-value, .gateway-api-controls, .gateway-api-toggle-setting")].every((child) => {
+          return [...element.querySelectorAll<HTMLElement>(".gateway-network-access, .gateway-api-value, .gateway-api-settings, .relay-button")].every((child) => {
             const rect = child.getBoundingClientRect();
             return child.scrollWidth <= child.clientWidth + 1 && rect.left >= bounds.left && rect.right <= bounds.right + 1;
           });
         })).toBe(true);
-        const panelWidth = await panel.evaluate((element) => element.clientWidth);
-        for (const fields of await page.locator(".gateway-api-fields").all()) {
-          const values = await fields.locator(".gateway-api-value").evaluateAll((nodes) => nodes.map((node) => {
+        for (const [fields, sideBySide] of [
+          [panel.locator(".relay-button"), width > 390],
+          [dialog.locator(".gateway-api-value"), false],
+        ] as const) {
+          const values = await fields.evaluateAll((nodes) => nodes.map((node) => {
             const { x, y, width, height } = node.getBoundingClientRect();
             return { x, y, width, height };
           }));
           expect(values).toHaveLength(2);
-          if (panelWidth > 600) {
+          if (sideBySide) {
             expect(Math.abs(values[0].y - values[1].y)).toBeLessThanOrEqual(1);
             expect(values[0].x + values[0].width).toBeLessThan(values[1].x);
           } else {
             expect(values[0].y + values[0].height).toBeLessThan(values[1].y);
           }
         }
-        await page.locator(".gateway-api-overview").scrollIntoViewIfNeeded();
         await page.mouse.move(0, 0);
         await page.screenshot({ path: `output/playwright/local-api-${locale}-${theme}-${width}.png` });
-        await page.locator(".gateway-api-toggle-setting input").scrollIntoViewIfNeeded();
-        await expect(page.locator(".gateway-api-toggle-setting input")).toBeInViewport();
+        await page.keyboard.press("Escape");
+        const rules = locale === "ru" ? "Правила запросов" : "Request rules";
+        await page.getByRole("button", { name: rules, exact: true }).click();
+        await expect(page.getByRole("dialog", { name: rules }).getByRole("checkbox")).toBeInViewport();
       });
     }
   }

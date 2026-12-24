@@ -1,9 +1,35 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
+import { checkInterfaceFont } from "@shared/test-fixtures/typography";
 import { installTauriMock } from "../tauri-mock";
-import { en } from "../../../src/i18n/locales/en";
-import { ru } from "../../../src/i18n/locales/ru";
+import en from "@/i18n/locales/en.json" with { type: "json" };
+import ru from "@/i18n/locales/ru.json" with { type: "json" };
 
 const mainBundle = /\/assets\/main-[^/]+\.js$/;
+
+for (const stalled of [false, true]) {
+  test(`startup restores native appearance or falls back if stalled: ${stalled}`, async ({ page }) => {
+    await installTauriMock(page, { locale: "en", theme: "light", mode: "local" });
+    await page.addInitScript((blocked) => {
+      const host = (window as unknown as {
+        __TAURI_INTERNALS__: { invoke: (name: string, args?: unknown, options?: unknown) => Promise<unknown> };
+      }).__TAURI_INTERNALS__;
+      const invoke = host.invoke.bind(host);
+      host.invoke = (name, args, options) => name === "get_appearance_preferences"
+        ? blocked ? new Promise(() => {}) : Promise.resolve({ "relay.theme": "dark", "relay.language": "ru" })
+        : invoke(name, args, options);
+    }, stalled);
+    await page.goto("/");
+    await page.getByRole("button", { name: stalled ? "Settings" : "Настройки", exact: true }).click();
+    await expect(page.locator(`[data-theme-choice="${stalled ? "light" : "dark"}"]`)).toHaveAttribute("aria-pressed", "true");
+    await page.locator('[data-theme-choice="system"]').click();
+    await expect(page.locator('[data-theme-choice="system"]')).toHaveAttribute("aria-pressed", "true");
+    const writes = () => page.evaluate(() => (window as unknown as {
+      __TAURI_TEST_INVOKES__: Array<{ command: string; args: { values?: Record<string, string> } }>;
+    }).__TAURI_TEST_INVOKES__.filter(call => call.command === "save_appearance_preferences")
+      .map(call => call.args.values?.["relay.theme"]).filter(Boolean));
+    await expect.poll(writes).toEqual(stalled ? [] : ["system"]);
+  });
+}
 
 for (const appearance of [
   { locale: "ru", theme: "dark", width: 840, height: 560 },
@@ -23,6 +49,7 @@ for (const appearance of [
       await expect(page.locator("#splash-message")).toHaveText(appearance.locale === "ru" ? "Подготовка интерфейса…" : "Preparing the interface…");
       await expect(page.locator("#root")).toHaveAttribute("inert", "");
       await expect(page.locator(".splash-logo")).toHaveJSProperty("naturalWidth", 512);
+      await checkInterfaceFont(page.locator(".splash-brand, #splash-message, #splash-reload"), expect);
       await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.some((call) => call.command === "plugin:window|show"))).toBe(true);
       const box = await page.locator(".splash-content").boundingBox();
       expect(box).not.toBeNull();
@@ -172,7 +199,7 @@ test("secondary pages load only on navigation intent, not idle readiness", async
   await installTauriMock(page, { locale: "en", runtimeStateDelayMs: 20_000 });
   await page.goto("/");
   await expect(page.locator("#splash-screen")).toHaveCount(0);
-  const secondaryPage = /\/(?:ConnectionsPage|ImportDialog|PoolPage|IntegrationsPage|UsagePage|ProfilesPage|SettingsPage|HelpCenter)-/;
+  const secondaryPage = /\/(?:ConnectionsPage|ImportDialog|OAuthDialogs|connection-flows|PoolPage|IntegrationsPage|UsagePage|ProfilesPage|SettingsPage|HelpCenter)-/;
   expect(requested.filter((url) => secondaryPage.test(url))).toEqual([]);
   expect(requested.some((url) => /\/markdown-/.test(url))).toBe(false);
   await page.getByRole("button", { name: "Pool", exact: true }).focus();
@@ -182,7 +209,7 @@ test("secondary pages load only on navigation intent, not idle readiness", async
   await expect(page.locator('.relay-shell[data-page="pool"] .relay-page')).toBeVisible();
   await page.clock.fastForward(10_000);
   expect(requested.some((url) => /\/UsagePage-/.test(url))).toBe(false);
-  expect(requested.some((url) => /\/ImportDialog-/.test(url))).toBe(false);
+  expect(requested.some((url) => /\/(?:ImportDialog|OAuthDialogs|connection-flows)-/.test(url))).toBe(false);
   expect(requested.some((url) => /\/markdown-/.test(url))).toBe(false);
   await page.getByRole("button", { name: "Usage", exact: true }).focus();
   await expect.poll(() => requested.some((url) => /\/UsagePage-/.test(url))).toBe(true);
@@ -194,12 +221,51 @@ test("secondary pages load only on navigation intent, not idle readiness", async
   await page.getByRole("button", { name: "Help", exact: true }).click();
   await expect(page.locator('.relay-shell[data-page="help"]')).toBeVisible();
   await expect.poll(() => requested.filter((url) => /\/markdown-/.test(url)).length).toBe(1);
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const openImport = page.locator(".relay-page-header").getByRole("button", { name: "Import", exact: true });
+  await expect(openImport).toBeEnabled();
+  expect(requested.some(url => /\/connection-flows-/.test(url))).toBe(false);
+  await openImport.click();
+  await expect.poll(() => requested.some(url => /\/connection-flows-/.test(url))).toBe(true);
 });
 
-test("first-run setup becomes usable after startup", async ({ page }) => {
-  await installTauriMock(page, { onboarding: false, populated: false, locale: "en" });
+test("first launch opens Overview without starting the API or configuring clients", async ({ page }) => {
+  await installTauriMock(page, { populated: false, locale: "en", gatewayRunning: false });
   await page.goto("/");
   await expect(page.locator("#splash-screen")).toHaveCount(0);
   await expect(page.locator("#root")).not.toHaveAttribute("inert");
-  await expect(page.locator(".setup-shell")).toBeVisible();
+  await expect(page.locator(".relay-shell")).toHaveAttribute("data-page", "overview");
+  const commands = () => page.evaluate(() => (window as unknown as {
+    __TAURI_TEST_INVOKES__: Array<{ command: string }>;
+  }).__TAURI_TEST_INVOKES__.map(({ command }) => command));
+  await expect.poll(commands).toContain("get_local_runtime_state");
+  expect((await commands()).filter(command => [
+    "start_local_gateway",
+    "attach_codex_to_local_gateway",
+    "connect_claude_desktop",
+    "connect_opencode_to_local_gateway",
+    "set_local_pool_membership",
+  ].includes(command))).toEqual([]);
+
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const toolbar = page.locator(".relay-page-header");
+  await expect(toolbar.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(toolbar.getByRole("button", { name: "Import", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Repeat quick setup", exact: true })).toHaveCount(0);
+  await page.getByRole("tab", { name: "Sources", exact: true }).click();
+  await expect(toolbar.getByRole("button", { name: "Add source", exact: true })).toBeVisible();
+});
+
+test("a saved Hosted connection opens directly despite an incomplete legacy setup flag", async ({ page }) => {
+  const address = "https://relay.example";
+  await installTauriMock(page, { mode: "hosted", populated: false, locale: "en" });
+  await page.addInitScript((address) => {
+    localStorage.setItem("relay.onboarding", "0");
+    localStorage.setItem("relay.hosted.adminAddress", address);
+  }, address);
+  await page.goto("/");
+  await expect(page.locator("#splash-screen")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Sign in to server", exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Server address", exact: true })).toHaveValue(address);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
 });

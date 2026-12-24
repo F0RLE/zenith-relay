@@ -1,4 +1,5 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
+import { editSource } from "../source-actions";
 import { installTauriMock } from "../tauri-mock";
 
 for (const appearance of [
@@ -134,7 +135,9 @@ for (const appearance of [
     await expect(diagnostics.getByRole("heading", { name: ru ? "Мониторинг" : "Monitoring", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: ru ? "Измерить" : "Measure", exact: true })).toHaveCount(0);
     await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(diagnostics.getByRole("button")).toHaveCount(4);
+    await expect(diagnostics.locator(".settings-path-row")).toHaveCount(3);
+    await expect(diagnostics.getByRole("button")).toHaveCount(6);
+    await expect(page.getByRole("button", { name: ru ? "Открыть логи" : "Open logs", exact: true })).toBeVisible();
     const labelsFit = await diagnostics.locator(".settings-path-row strong").evaluateAll((labels) =>
       labels.every((label) => label.scrollWidth <= label.clientWidth));
     expect(labelsFit).toBe(true);
@@ -148,6 +151,50 @@ for (const appearance of [
   });
 }
 
+for (const locale of ["ru", "en"] as const) {
+  test(`Relay folders work without debug: ${locale}`, async ({ page }, info) => {
+    const ru = locale === "ru";
+    await installTauriMock(page, { locale, mode: "local", theme: ru ? "dark" : "light", populated: true });
+    await page.setViewportSize({ width: ru ? 360 : 1160, height: 780 });
+    await page.goto("/");
+    await page.getByRole("button", { name: ru ? "Настройки" : "Settings", exact: true }).click();
+    await page.getByRole("button", { name: ru ? "Открыть логи" : "Open logs", exact: true }).click();
+    const folders = page.locator(".settings-folders");
+    await folders.locator("summary").press("Enter");
+    await expect(folders.locator(".settings-path-row")).toHaveCount(7);
+    const database = folders.locator(".settings-path-row").filter({ hasText: ru ? "База данных" : "Database" });
+    await database.getByRole("button", { name: ru ? /Скопировать путь/ : /Copy path/ }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\data\\database");
+    await database.getByRole("button", { name: ru ? /Открыть/ : /Open/ }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as {
+      __TAURI_TEST_INVOKES__: Array<{ command: string; args: { folder?: string } }>;
+    }).__TAURI_TEST_INVOKES__.filter(call => call.command === "open_relay_folder").map(call => call.args.folder))).toEqual(["logs", "database"]);
+    expect(await folders.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    expect(await folders.locator("code").evaluateAll(paths => paths.every(path =>
+      path.scrollWidth <= path.clientWidth && path.scrollHeight <= path.clientHeight,
+    ))).toBe(true);
+    await folders.screenshot({ path: info.outputPath(`folders-${locale}.png`) });
+  });
+}
+
+for (const platform of ["macos", "linux"] as const) {
+  test(`Relay folders use native locations on ${platform}`, async ({ page }) => {
+    const mac = platform === "macos";
+    await installTauriMock(page, { platform, mode: "local", locale: "en" });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const logs = mac ? "/Users/Test/Library/Logs/Zenith Relay" : "/custom/state/zenith-relay";
+    await expect(page.getByText(logs, { exact: true })).toBeVisible();
+    const folders = page.locator(".settings-folders");
+    await folders.locator("summary").click();
+    await expect(folders.getByText("WebView profiles")).toHaveCount(mac ? 0 : 1);
+    const preferences = mac ? "/Users/Test/Library/Application Support/Zenith Relay/config" : "/custom/config/zenith-relay";
+    const row = folders.locator(".settings-path-row").filter({ hasText: preferences });
+    await row.getByRole("button", { name: /Copy path/ }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(preferences);
+  });
+}
+
 for (const theme of ["light", "dark"] as const) {
   for (const viewport of [{ width: 1344, height: 900 }, { width: 1160, height: 760 }, { width: 840, height: 560 }] as const) {
     test(`settings layout ${theme} ${viewport.width}x${viewport.height}`, async ({ page }) => {
@@ -156,7 +203,7 @@ for (const theme of ["light", "dark"] as const) {
       await page.goto("/");
       await page.getByRole("button", { name: "Настройки", exact: true }).click();
       await expect(page.getByText("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\data", { exact: true })).toBeVisible();
-      await expect(page.getByText("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs", { exact: true })).toBeVisible();
       await expect(page.getByText("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs\\errors", { exact: true })).toHaveCount(0);
       await expect(page.getByText("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs\\crashes", { exact: true })).toHaveCount(0);
       await expect(page.getByText("C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs\\operations", { exact: true })).toHaveCount(0);
@@ -181,11 +228,15 @@ for (const theme of ["light", "dark"] as const) {
       expect(groupsBox!.width).toBeLessThanOrEqual(1040);
       expect(Math.abs(groupsBox!.width - Math.min(1040, headerBox!.width))).toBeLessThanOrEqual(1);
       const topGap = groupsBox!.y - (headerBox!.y + headerBox!.height);
-      expect(topGap).toBeGreaterThanOrEqual(-1);
-      expect(topGap).toBeLessThanOrEqual(4);
+      expect(topGap).toBeCloseTo(16, 0);
       await expect(page.locator(".settings-page > .relay-page-header")).toHaveClass(/relay-workspace-header/);
       await expect(page.locator(".settings-page > .relay-page-header p")).toHaveCount(0);
       await expect(groups).toHaveCount(3);
+      const choices = page.getByRole("group", { name: "Тема", exact: true });
+      await expect(choices.getByRole("button", { pressed: true })).toHaveText(theme === "dark" ? "Тёмная" : "Светлая");
+      const swatches = await choices.locator(".theme-preview-page").evaluateAll((items) => items.map((item) => getComputedStyle(item).backgroundColor));
+      expect(swatches).toHaveLength(3);
+      expect(swatches[1]).not.toBe(swatches[2]);
       const boxes = await groups.evaluateAll((items) => items.map((item) => {
         const rect = item.getBoundingClientRect();
         return { left: rect.left, top: rect.top, width: rect.width, overflow: item.scrollWidth - item.clientWidth };
@@ -306,7 +357,7 @@ test("source prices are grouped by provider and Messages models expose cache TTL
   await page.goto("/");
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
   await page.getByRole("tab", { name: "Источники API" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Изменить" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }), "Изменить");
   const dialog = page.getByRole("dialog", { name: "Изменить источник" });
   await dialog.getByRole("tab", { name: "Цены" }).click();
   await dialog.locator(".source-price-group > summary").filter({ hasText: "OpenAI" }).click();
@@ -314,8 +365,8 @@ test("source prices are grouped by provider and Messages models expose cache TTL
   await expect(dialog.locator(".source-price-group").filter({ hasText: "OpenAI" }).locator(".source-price-model code")).toHaveText(["gpt-5.4"]);
   await expect(dialog.locator(".source-price-group").filter({ hasText: "Anthropic" }).locator(".source-price-model code")).toHaveText(["claude-opus-4-8"]);
   await expect(dialog.getByText("Claude Opus", { exact: true })).toHaveCount(0);
-  await expect(dialog.locator(".member-price-grid-head").getByText("Кэш запись 5 мин", { exact: true })).toBeVisible();
-  await expect(dialog.locator(".member-price-grid-head").getByText("Кэш запись 1 ч", { exact: true })).toBeVisible();
+  await expect(dialog.locator(".member-price-grid-head").getByText("Запись 5 мин", { exact: true })).toBeVisible();
+  await expect(dialog.locator(".member-price-grid-head").getByText("Запись 1 ч", { exact: true })).toBeVisible();
   expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await page.screenshot({ path: "output/playwright/source-pricing-groups-ru-dark-1280x900.png" });
   await dialog.locator(".source-price-group > summary").filter({ hasText: "OpenAI" }).click();
@@ -338,9 +389,9 @@ test("source editor keeps discovery compact and routing controls internal", asyn
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Edit" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }));
   const dialog = page.getByRole("dialog", { name: "Edit source" });
-  await expect(dialog.locator('[role="tablist"]').first().getByRole("tab")).toHaveText(["General", "Pricing"]);
+  await expect(dialog.locator('[role="tablist"]').first().getByRole("tab")).toHaveText(["General", "Generation", "Pricing"]);
   await expect(dialog.getByLabel("Name", { exact: true })).toBeVisible();
   await expect(dialog.locator(".source-protocol-availability")).toHaveCount(0);
   await expect(dialog.locator(".source-add-adapters")).toHaveCount(0);
@@ -430,7 +481,7 @@ test("prompt cache policy fits the Russian dark source editor", async ({ page })
   await page.goto("/");
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
   await page.getByRole("tab", { name: "Источники API" }).click();
-  await page.locator(".source-card").filter({ hasText: "Example compatible API" }).getByRole("button", { name: "Изменить" }).click();
+  await editSource(page.locator(".source-card").filter({ hasText: "Example compatible API" }), "Изменить");
   const dialog = page.getByRole("dialog", { name: "Изменить источник" });
   await expect(dialog.locator(".source-add-adapters")).toHaveCount(0);
   expect(await dialog.evaluate((element) => {

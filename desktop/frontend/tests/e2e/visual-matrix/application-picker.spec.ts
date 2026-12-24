@@ -1,4 +1,4 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 import { locales, themes, viewports, TITLE_BAR_HEIGHT } from "./fixtures";
 

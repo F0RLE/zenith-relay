@@ -1,6 +1,8 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
+import { openAccountImport } from "../account-selection";
+import { editSource, sourceMenu } from "../source-actions";
 import { installTauriMock } from "../tauri-mock";
-import { chooseOption, openGatewayAccounts, openGatewayApi, openGatewayApplication } from "./helpers";
+import { chooseOption, openGatewayApplication, openGatewayRules } from "./helpers";
 
 test("application chrome is not text-selectable", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
@@ -18,9 +20,9 @@ test(`${mode} WebSocket changes require confirmation in both directions`, async 
   await page.goto("/");
   await openGatewayApplication(page);
 
-  const settings = page.locator(".gateway-settings-panel");
+  const settings = page.locator(".integration-chatgpt-settings");
   await expect(settings).toBeVisible();
-  await expect(settings.getByRole("heading", { name: "WebSocket for ChatGPT" })).toBeVisible();
+  await expect(settings.getByRole("heading", { name: "WebSocket", exact: true })).toBeVisible();
 
   const websocket = settings.getByRole("checkbox", { name: "Use WebSocket in ChatGPT" });
   await expect(websocket).toBeChecked();
@@ -32,13 +34,13 @@ test(`${mode} WebSocket changes require confirmation in both directions`, async 
   await websocket.click();
   await restartDialog.getByRole("button", { name: "Apply and restart" }).click();
   await expect(websocket).not.toBeChecked();
-  await expect(settings.getByText("Disabled · HTTP is used", { exact: true })).toBeVisible();
+  await expect(websocket).toHaveAccessibleDescription("Disabled · HTTP is used");
 
   await websocket.click();
   await expect(restartDialog).toBeVisible();
   await restartDialog.getByRole("button", { name: "Apply and restart" }).click();
   await expect(websocket).toBeChecked();
-  await expect(settings.getByText("Enabled", { exact: true })).toBeVisible();
+  await expect(websocket).toHaveAccessibleDescription("Enabled");
 
   const websocketCalls = await page.evaluate(() => (window as unknown as {
     __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { enabled?: boolean } } }>;
@@ -53,19 +55,41 @@ test(`${mode} WebSocket changes require confirmation in both directions`, async 
 });
 }
 
+test("a restart failure keeps the saved WebSocket setting", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, codexWebsocketsFailure: "restart" });
+  await page.goto("/");
+  await openGatewayApplication(page);
+
+  const websocket = page.getByRole("checkbox", { name: "Use WebSocket in ChatGPT" });
+  await expect(websocket).toBeChecked();
+  await websocket.click();
+  await page.getByRole("dialog", { name: "Restart ChatGPT" }).getByRole("button", { name: "Apply and restart" }).click();
+
+  await expect(page.locator(".global-feedback.error")).toContainText("WebSocket setting saved. If ChatGPT did not restart, reopen it manually.");
+  await expect(websocket).toBeEnabled();
+  await expect(websocket).not.toBeChecked();
+  await page.getByRole("tab", { name: "Claude Desktop", exact: true }).click();
+  await openGatewayApplication(page);
+  await expect(websocket).not.toBeChecked();
+});
+
 
 for (const mode of ["local"] as const) {
   test(`${mode} API route recovery switch saves and retains its state`, async ({ page }) => {
     await installTauriMock(page, { mode, locale: "en", populated: true });
     await page.goto("/");
-    await openGatewayApi(page);
+    await openGatewayRules(page);
     const recovery = page.getByRole("checkbox", { name: "Wait for route recovery", exact: true });
     await expect(recovery).not.toBeChecked();
     await recovery.click();
     await expect(recovery).toBeChecked();
-    await openGatewayApplication(page);
-    await expect(recovery).toHaveCount(0);
-    await openGatewayApi(page);
+    await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "Claude Desktop", exact: true }).click();
+    await page.getByRole("button", { name: "Request rules", exact: true }).click();
+    await expect(recovery).toBeChecked();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+    await openGatewayRules(page);
     await expect(recovery).toBeChecked();
     await recovery.click();
     await expect(recovery).not.toBeChecked();
@@ -78,38 +102,34 @@ for (const mode of ["local"] as const) {
 }
 
 
-test("API degraded-route switch is on for ChatGPT accounts and saves immediately", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
-  await page.goto("/");
-  await openGatewayAccounts(page);
-  const toggle = page.getByRole("checkbox", { name: "Reject model substitution", exact: true });
-  await expect(toggle).toBeChecked();
-  await expect(page.getByText("For ChatGPT accounts. Reject responses reporting a different model or an internal downgrade id such as degrade2.")).toBeVisible();
-  await toggle.click();
-  await expect(toggle).not.toBeChecked();
-  const values = await page.evaluate(() => (window as unknown as {
-    __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { enabled?: boolean } } }>;
-  }).__TAURI_TEST_INVOKES__
-    .filter((call) => call.command === "set_local_block_degraded_routes")
-    .map((call) => call.args.input?.enabled));
-  expect(values).toEqual([false]);
-});
-
 test("SIWC output limits need no compatibility switch", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
   await page.goto("/");
-  await openGatewayApi(page);
+  await openGatewayRules(page);
   const toggle = page.getByRole("checkbox", { name: /SIWC/ });
   await expect(toggle).toHaveCount(0);
   await expect(page.getByRole("checkbox", { name: "Wait for route recovery", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
   await openGatewayApplication(page);
-  await openGatewayApi(page);
+  await openGatewayRules(page);
   await expect(toggle).toHaveCount(0);
   const calls = await page.evaluate(() => (window as unknown as {
     __TAURI_TEST_INVOKES__: Array<{ command: string }>;
   }).__TAURI_TEST_INVOKES__);
   expect(calls.some((call) => call.command === "set_local_siwc_output_limit_compatibility")).toBe(false);
   expect(calls.some((call) => ["stop_managed_codex_profile", "launch_managed_codex_profile", "stop_local_gateway"].includes(call.command))).toBe(false);
+});
+
+test("Access has no account policy opt-out or worker controls", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", accountRouteKinds: ["codex", "siwc", "siwc", "excel_bps"] });
+  await page.setViewportSize({ width: 840, height: 640 });
+  await page.goto("/");
+  await openGatewayRules(page);
+  const settings = page.locator(".integrations-page");
+  await expect(settings.getByRole("tab", { name: "Accounts", exact: true })).toHaveCount(0);
+  await expect(settings.getByRole("checkbox", { name: "Reject model substitution" })).toHaveCount(0);
+  await expect(settings.getByRole("heading", { name: "SIWC transport" })).toHaveCount(0);
+  await expect(settings.getByRole("textbox", { name: "Codex CLI for App Server" })).toHaveCount(0);
 });
 
 test("local commands are reachable from the operational UI", async ({ page }) => {
@@ -131,20 +151,19 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await expect(page.getByRole("tab").allTextContents()).resolves.toEqual(["Accounts", "Sources", "Proxies", "Automations", "Trash"]);
   await page.getByRole("tab", { name: "Sources" }).click();
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.locator(".account-row-menu summary").click();
-  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
+  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
   await page.getByRole("dialog", { name: "Where do you want to launch this source?" }).getByRole("button", { name: "ChatGPT", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.some((call) => call.command === "launch_codex_source"))).toBe(true);
-  await page.getByRole("button", { name: "Edit" }).click();
+  await editSource(sourceRow);
   const sourceDialog = page.getByRole("dialog", { name: "Edit source" });
-  await expect(sourceDialog.locator('[role="tablist"]').first().getByRole("tab")).toHaveText(["General", "Pricing"]);
+  await expect(sourceDialog.locator('[role="tablist"]').first().getByRole("tab")).toHaveText(["General", "Generation", "Pricing"]);
   await expect(sourceDialog.locator(".source-routing-disclosure")).toHaveCount(0);
   await expect(sourceDialog.locator(".source-price-section")).toHaveCount(0);
   await expect(sourceDialog.locator(".source-protocol-availability")).toHaveCount(0);
   await expect(sourceDialog.getByRole("radiogroup", { name: "API source role" })).toHaveCount(0);
   await expect(sourceDialog.locator("[data-member-model-id]")).toHaveCount(0);
   await sourceDialog.getByRole("tab", { name: "Pricing" }).click();
-  await sourceDialog.locator(".source-price-group > summary").filter({ hasText: "OpenAI" }).click();
+  await expect(sourceDialog.locator(".source-price-group")).toHaveAttribute("open", "");
   await sourceDialog.getByRole("textbox", { name: "Input token price for gpt-5.4", exact: true }).fill("1.25");
   await sourceDialog.getByRole("textbox", { name: "Output token price for gpt-5.4", exact: true }).fill("3.5");
   await sourceDialog.getByRole("button", { name: "Save" }).click();
@@ -159,13 +178,14 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await page.getByRole("tab", { name: "Accounts" }).click();
   await page.getByRole("button", { name: "Sign in" }).first().click();
   const oauthDialog = page.getByRole("dialog", { name: "Sign in" });
-  await expect(oauthDialog.getByText("Time remaining", { exact: true })).toBeVisible();
+  await expect(oauthDialog.getByRole("timer")).toHaveCount(0);
   await expect(oauthDialog.getByRole("radio", { name: "Codex", exact: true })).toBeChecked();
-  await oauthDialog.getByText("ChatGPT (SIWC)", { exact: true }).click();
-  await expect(oauthDialog.getByRole("button", { name: "Copy sign-in link" })).toBeVisible();
+  await oauthDialog.getByText("SIWC", { exact: true }).click();
+  await expect(oauthDialog.getByRole("button", { name: "Copy sign-in link" })).toHaveCount(0);
   const open = oauthDialog.getByRole("button", { name: "Open sign-in window", exact: true });
   await expect(open).toBeEnabled();
   await open.click();
+  await expect(oauthDialog.getByRole("timer")).toBeVisible();
   const reopen = oauthDialog.getByRole("button", { name: /Open again in|Reopen sign-in window/ });
   await expect(reopen).toBeDisabled();
   await expect(reopen).toBeEnabled({ timeout: 4_000 });
@@ -175,9 +195,8 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await expect(oauthDialog.getByText("Sign-in did not finish automatically", { exact: true })).toHaveCount(0);
   await oauthDialog.getByRole("button", { name: "Close" }).click();
 
-  await page.getByRole("button", { name: "Import", exact: true }).click();
-  const importDialog = page.getByRole("dialog", { name: "Import accounts" });
-  await importDialog.getByRole("button", { name: "Choose account files" }).click();
+  const importDialog = await openAccountImport(page, "files");
+  await importDialog.getByRole("button", { name: "Options" }).click();
   await expect(importDialog.getByText("Package description")).toBeVisible();
   await importDialog.getByText("Package description", { exact: true }).click();
   await expect(importDialog.getByRole("heading", { name: "Seller package" })).toBeVisible();
@@ -189,7 +208,7 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await expect(existing).not.toBeChecked();
   await importDialog.getByLabel("Add selected to pool after import", { exact: true }).check();
   await expect(importDialog.getByLabel("Assign a stored proxy")).not.toBeChecked();
-  await importDialog.getByRole("button", { name: "Import 2", exact: true }).click();
+  await importDialog.getByRole("button", { name: "Add 2 accounts", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "Add a regular account to the pool?", exact: true })).toHaveCount(0);
   await expect(importDialog).toBeHidden();
   const importCalls = await page.evaluate(() => {
@@ -238,29 +257,33 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await sourcePolicy.getByRole("switch", { name: "Allow gpt-5.4", exact: true }).uncheck();
   await sourcePolicy.getByRole("tab", { name: "Settings", exact: true }).click();
   await chooseOption(page, sourcePolicy, "Recovery check", "60");
-  await expect(sourcePolicy.getByLabel("Drain")).toHaveCount(0);
+  await expect(sourcePolicy.getByRole("switch", { name: "Assign new requests" })).toHaveCount(0);
   await sourcePolicy.getByRole("button", { name: "Save policy" }).click();
   await page.getByRole("button", { name: "Pool member policy: Personal Plus" }).click();
   await page.getByRole("switch", { name: "Allow gpt-5.4", exact: true }).uncheck();
   await page.getByRole("dialog").getByRole("tab", { name: "Settings", exact: true }).click();
-  await page.getByLabel("Drain").check();
-  await page.getByLabel("Purchase cost, USD").fill("25.50");
+  await page.getByRole("switch", { name: "Assign new requests" }).uncheck();
+  await page.getByLabel("Subscription cost").fill("25.50");
   await page.getByRole("button", { name: "Save policy" }).click();
   await expect(page.getByText("Saved.")).toBeVisible();
 
-  await openGatewayApi(page);
-  await expect(page.locator(".gateway-api-connection-panel")).toBeVisible();
-  await page.locator(".gateway-api-controls .relay-action-menu summary").click();
-  await page.getByRole("menuitem", { name: "Restart API" }).click();
+  await page.getByRole("button", { name: "Access", exact: true }).click();
+  await expect(page.locator(".gateway-page")).toBeVisible();
+  await page.getByRole("button", { name: "Restart API" }).click();
+  await page.getByRole("button", { name: "Port and network", exact: true }).click();
   await page.getByRole("spinbutton", { name: "Port" }).fill("15001");
   await page.getByRole("spinbutton", { name: "Port" }).press("Enter");
   await expect(page.getByRole("spinbutton", { name: "Port" })).toHaveValue("15001");
   await expect(page.getByText("http://127.0.0.1:15001/v1")).toBeVisible();
+  await page.keyboard.press("Escape");
   await openGatewayApplication(page);
-  await expect(page.locator(".gateway-settings-panel")).toBeVisible();
+  await expect(page.locator(".integration-chatgpt-settings")).toBeVisible();
   const accountBinding = page.getByRole("button", { name: /^Account:/ });
   await expect(accountBinding).toHaveAttribute("data-value", "none");
-  await expect(accountBinding).toBeDisabled();
+  await accountBinding.click();
+  // No Excel account can be used for voice. The existing Codex login is independent.
+  await expect(page.getByRole("option")).toHaveText(["Current Codex account", "Without account"]);
+  await page.keyboard.press("Escape");
   const gatewayCalls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { port?: number } }> }).__TAURI_TEST_INVOKES__.filter((call) => call.command === "restart_local_gateway" || call.command === "update_local_gateway_port"));
   expect(gatewayCalls).toEqual([{ command: "restart_local_gateway", args: {} }, { command: "update_local_gateway_port", args: { port: 15001 } }]);
   const policyCalls = await page.evaluate(() => {
@@ -387,8 +410,7 @@ test("source launch picker starts the selected source in OpenCode", async ({ pag
   await page.getByRole("tab", { name: "Sources", exact: true }).click();
 
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.locator(".account-row-menu summary").click();
-  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
+  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
   const picker = page.getByRole("dialog", { name: "Where do you want to launch this source?" });
   await picker.getByRole("button", { name: "OpenCode", exact: true }).click();
   await expect(page.getByText("Client launched.", { exact: true })).toBeVisible();
@@ -413,7 +435,8 @@ for (const nav of ["Connections", "Pool"] as const) {
     await page.getByRole("dialog", { name: "Do you want to reset the weekly quota?" }).getByRole("button", { name: "Yes", exact: true }).click();
     const error = page.locator(".reset-credits-inline-error");
     await expect(error).toContainText("Reset was applied, but quota refresh failed");
-    await expect(error).toContainText("Quota unavailable");
+    await expect(error).toContainText("instead of using another reset");
+    await expect(error).not.toContainText("Quota unavailable");
     await expect(error).not.toContainText("synthetic-reset-secret");
     await expect(page.locator(".reset-credits-control")).toHaveCount(0);
   });
@@ -429,7 +452,8 @@ test("reset rejection uses redacted diagnostics and leaves the credit available"
   await page.locator(".reset-credits-control").click();
   await page.getByRole("dialog", { name: "Do you want to reset the weekly quota?" }).getByRole("button", { name: "Yes", exact: true }).click();
   const error = page.locator(".reset-credits-inline-error");
-  await expect(error).toContainText("Reset failed: Reset rejected");
+  await expect(error).toContainText("Reset not confirmed. Refresh the quota and check remaining resets");
+  await expect(error).not.toContainText("Reset rejected");
   await expect(error).not.toContainText("synthetic-reset-secret");
   await expect(page.getByRole("button", { name: "Reset available: 1 · Reset weekly quota", exact: true })).toBeEnabled();
 });
@@ -491,8 +515,8 @@ test("dialogs keep editable focus and close a nested option list before the dial
   await page.getByRole("tab", { name: "Sources" }).click();
 
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  const sourceEdit = sourceRow.getByRole("button", { name: "Edit" });
-  await sourceEdit.click();
+  const sourceEdit = sourceMenu(sourceRow);
+  await editSource(sourceRow);
   const sourceDialog = page.getByRole("dialog", { name: "Edit source" });
   const name = sourceDialog.getByRole("textbox", { name: "Name" });
   await name.focus();

@@ -1,5 +1,7 @@
-import type { AccountQuotaLimitUpdate, AccountSummary, PoolRotationView, PoolRoutingEdit, PoolRoutingPolicy, ProxyPoolEntry, SourceStats, SourceProtocolBinding, SourceProtocolConfig, ToolPolicy, UsageQuery, UsageTotals, WakeAutomationInput, WakeTask } from "../../../src/features/relay/api/types";
+import type { AccountQuotaLimitUpdate, AccountSummary, CandidateRuntimeSnapshot, PoolRotationView, PoolRoutingEdit, PoolRoutingPolicy, ProxyPoolEntry, SourceStats, SourceProtocolBinding, SourceProtocolConfig, ToolPolicy, UsageQuery, UsageTotals, WakeAutomationInput, WakeTask } from "@/features/relay/api/types";
 import type { MockOptions } from "./options";
+import type { ProxyReputationLookup, ProxySpeedTestResult } from "@/features/relay/api/types";
+import type { ModelContextPolicy, ModelSummary } from "@/features/relay/api/types/model";
 
 // Playwright serializes this function into a fresh browser context. Keep its
 // runtime dependencies inside the function; module imports must remain type-only.
@@ -17,6 +19,10 @@ export function initializeTauriMock(input: MockOptions) {
     let sourceStatsIndex = 0;
     let sourceFollowupPending = false;
     let oauthTargetAccountId: string | undefined;
+    let loginDraft: { fields: Record<string, string>; revision: string } | null = null;
+    let draftSequence = 0;
+    let signInMethod: NonNullable<AccountSummary["oauthClientKind"]> = "codex";
+    let codexAttached = populated;
     const readRuntimeState = async (snapshot: unknown) => {
       if (input.runtimeStateDelayMs) await new Promise((resolve) => setTimeout(resolve, input.runtimeStateDelayMs));
       if (input.runtimeState === "error") throw { code: "invalid_state", message: "Synthetic startup read failure" };
@@ -25,12 +31,10 @@ export function initializeTauriMock(input: MockOptions) {
     };
     const distinctAccountIdentityHints = input.distinctAccountIdentityHints ?? false;
     const dayMs = 24 * 60 * 60_000;
-    localStorage.setItem("relay.onboarding", input.onboarding === false ? "0" : "1");
     localStorage.setItem("relay.mode", input.storedMode ?? input.mode ?? "local");
     localStorage.setItem("relay.theme", input.theme ?? "light");
-    // Test fixtures seed the preference once.  A renderer reload must use the
-    // persisted WebView value just like the packaged desktop application.
-    if (localStorage.getItem("relay.profileSwitchBackupPrompt") === null) {
+    // Leave first-run defaults to the app and preserve later changes on reload.
+    if (input.profileSwitchBackupPrompt !== undefined && localStorage.getItem("relay.profileSwitchBackupPrompt") === null) {
       localStorage.setItem("relay.profileSwitchBackupPrompt", input.profileSwitchBackupPrompt ? "1" : "0");
     }
 
@@ -64,6 +68,13 @@ export function initializeTauriMock(input: MockOptions) {
       quota.resetCreditsAvailable = null;
       quota.updatedAtMs = null;
     }
+    const modelProfiles = new Map<string, unknown>();
+    const references = [
+      { id: "deepseek/deepseek-flash", name: "DeepSeek V4.1 Flash 1214", publisher: "deepseek", levels: ["low", "high", "max"],
+        budget: { messages: null, gemini: null } },
+      { id: "lab/reasoner", name: null, publisher: "lab", levels: [],
+        budget: { messages: { min: 1397, max: 17431, default: 5657 }, gemini: null } },
+    ];
     const sourceModels = input.serverModelOrder ?? (input.mixedModels
       ? ["gpt-5.4", "claude-opus-4-8", "gemini-3.1-pro-preview", "grok-4.5", "glm-5.2", "private-model"]
       : ["gpt-5.4", "gpt-5.4-mini"]);
@@ -98,6 +109,7 @@ export function initializeTauriMock(input: MockOptions) {
     const source = {
       id: "source_synthetic",
       name: "Example compatible API",
+      ...(input.sourceProxyId && { proxyId: input.sourceProxyId }),
       enabled: input.sourceEnabled ?? true,
       inPool: input.poolMembers ?? true,
       draining: input.sourceDraining ?? false,
@@ -119,6 +131,7 @@ export function initializeTauriMock(input: MockOptions) {
       apiEquivalent: { microUsd: 8_500, pricedTokens: 1_400, unpricedTokens: 0 },
       secretAvailable: input.sourceSecretAvailable ?? true,
       lastErrorCode: input.sourceErrorCode ?? null,
+      catalogIssue: input.sourceCatalogIssue,
       refreshRevision: 1,
     };
     const sourceCount = Math.max(1, Math.min(8, Math.trunc(input.sourceCount ?? 1)));
@@ -142,9 +155,11 @@ export function initializeTauriMock(input: MockOptions) {
       inPool: input.poolMembers ?? true,
       draining: false,
       operationalStatus: "rotation" as MockOperationalStatus,
-      authState: (input.accountAuthReason ? { state: "requires_reauth", reason: input.accountAuthReason } : { state: "active" }) as MockAuthState,
+      authState: (input.accountAuthReason ? { state: "requires_reauth", reason: input.accountAuthReason }
+        : { state: input.accountCredentialDiagnostics?.hasRefreshToken === false ? "degraded_access_only" : "active" }) as MockAuthState,
       health: input.staleAccountError ? "degraded" : input.accountHealth ?? "healthy" as string,
       models: input.accountModels ?? ["gpt-5.4", "gpt-5.4-mini"],
+      ...(input.accountSalePricing && { salePricing: input.accountSalePricing }),
       allowedModels: input.accountAllowedModels ?? [],
       excludedModels: input.accountExcludedModels ?? [],
       priority: 20,
@@ -172,6 +187,7 @@ export function initializeTauriMock(input: MockOptions) {
       quotaRefreshStatus: input.quotaRefreshStatus ?? "updated" as "pending" | "refreshing" | "updated" | "failed" | "requires_reauth",
       refreshState: { models: "fresh", quota: "fresh" } as NonNullable<AccountSummary["refreshState"]>,
       secretAvailable: true,
+      gatewayBindingAvailable: input.gatewayBindingAvailable ?? true,
       basisPointsAvailable: input.basisPointsAvailable ?? false,
       basisPointsEnabled: input.basisPointsEnabled ?? false,
       recoveryRequired: false,
@@ -245,14 +261,22 @@ export function initializeTauriMock(input: MockOptions) {
     });
       const systemCredentialId = "key_system";
       const profileDir = input.canonicalProfilePath ? "\\\\?\\C:\\Users\\Test\\.codex" : "C:\\Users\\Test\\.codex";
-    type MockModelSummary = { id: string; enabled: boolean; memberCount: number; codexVisible: boolean; codexDisplayName: string; catalogProvider?: string | null; catalogFamily?: string | null; catalogName?: string | null; catalogReleaseDate?: string | null; catalogLastUpdated?: string | null; catalogStatus?: string | null; catalogContextLimit?: number | null; contextPolicy?: { mode: "short" } | { mode: "extended" } | { mode: "custom"; tokens: number }; contextConfigurable?: boolean; catalogInputLimit?: number | null; catalogOutputLimit?: number | null; inputMicroUsdPerMillion: number | null; cachedInputMicroUsdPerMillion: number | null; cacheWrite5mMicroUsdPerMillion?: number | null; cacheWrite1hMicroUsdPerMillion?: number | null; outputMicroUsdPerMillion: number | null; imageRequestPrices: Array<{ operation: "generation" | "edit"; quality: string; size: string; microUsd: number }>; customPrice: boolean; reasoningLevels: string[]; reasoningSupportedLevels: string[]; reasoningAllowedLevels: string[]; reasoningConfigurable: boolean; speedTiers?: Array<"standard" | "fast" | "ultrafast">; speedSupported?: boolean; speedTier?: "standard" | "fast" | "ultrafast"; speedConfigurable?: boolean };
-    type MockCandidateRuntime = { candidateId: string; kind: "api_source" | "oauth_account"; available: boolean; nextForNewRequest?: boolean; resourceHeadroom?: import("../../src/features/relay/api/types").CandidateRuntimeSnapshot["resourceHeadroom"]; activityRevision?: number; runtimeId?: number; inFlight: number; activeRequestCount: number; activeModels: Array<{ model: string; requestCount: number }>; modelRetries?: Array<{ model: string; retryAtMs: number }>; lastUsedAtMs: number | null; nextRetryAtMs: number | null; halfOpen: boolean; dispatches: number };
+    let snapshotSequence = 0;
+    const snapshots = input.profileSnapshots ? [{
+      id: "snapshot_synthetic", name: "Before switch", profileDir, createdAtMs: 1_781_000_000_000,
+      configAvailable: true, authAvailable: true, connectionKind: "chatgpt",
+    }] : [];
+    type MockModelSummary = ModelSummary;
+    type MockCandidateRuntime = CandidateRuntimeSnapshot;
+    const poolMemberKey = (member: Pick<PoolRoutingPolicy["members"][number], "kind" | "id">) => `${member.kind}:${member.id}`;
+    const memberKind = (member: object) => "baseUrl" in member ? "source" : "account";
+    const inventoryKey = (member: { id: string }) => poolMemberKey({ kind: memberKind(member), id: member.id });
     const modelPrices: Record<string, Pick<MockModelSummary, "inputMicroUsdPerMillion" | "cachedInputMicroUsdPerMillion" | "cacheWrite5mMicroUsdPerMillion" | "cacheWrite1hMicroUsdPerMillion" | "outputMicroUsdPerMillion">> = {
       "gpt-5.4": { inputMicroUsdPerMillion: 2_500_000, cachedInputMicroUsdPerMillion: 250_000, outputMicroUsdPerMillion: 15_000_000 },
       "gpt-5.4-mini": { inputMicroUsdPerMillion: 750_000, cachedInputMicroUsdPerMillion: 75_000, outputMicroUsdPerMillion: 4_500_000 },
       "claude-opus-4-8": { inputMicroUsdPerMillion: 1_400_000, cachedInputMicroUsdPerMillion: 140_000, cacheWrite5mMicroUsdPerMillion: 1_750_000, cacheWrite1hMicroUsdPerMillion: 2_800_000, outputMicroUsdPerMillion: 7_000_000 },
     };
-    const modelMetadata: Record<string, Pick<MockModelSummary, "catalogProvider" | "catalogFamily" | "catalogName">> = {
+    const referenceModels: Record<string, Pick<MockModelSummary, "catalogProvider" | "catalogFamily" | "catalogName">> = {
       "gpt-5.4": { catalogProvider: "openai", catalogFamily: "gpt", catalogName: "GPT-5.4" },
       "gpt-5.4-mini": { catalogProvider: "openai", catalogFamily: "gpt", catalogName: "GPT-5.4 mini" },
       "claude-opus-4-8": { catalogProvider: "anthropic", catalogFamily: "claude-opus", catalogName: "Claude Opus 4.8" },
@@ -264,6 +288,8 @@ export function initializeTauriMock(input: MockOptions) {
       "glm-5.2": { catalogProvider: "zai", catalogFamily: "glm", catalogName: "GLM 5.2" },
       ...input.modelMetadata,
     };
+    const modelMetadata = Object.fromEntries(Object.entries(referenceModels).map(([id, model]) =>
+      [id, { ...model, protocolGroup: model.catalogProvider }]));
     let automationSequence = 0;
     function automationSettings(settings: WakeAutomationInput): Omit<WakeTask, "id" | "createdAtMs" | "updatedAtMs"> {
       const weekly = settings.trigger.kind === "weekly";
@@ -294,6 +320,7 @@ export function initializeTauriMock(input: MockOptions) {
     if (input.accountRouteKinds) {
       accounts.splice(0, accounts.length, ...input.accountRouteKinds.map((kind, index) => {
         const connection = structuredClone(account);
+        Object.assign(connection, input.accountRouteProxies?.[index]);
         connection.id = `account_synthetic_${index + 1}`;
         connection.oauthClientKind = kind;
         connection.label = "Synthetic shared account";
@@ -328,20 +355,34 @@ export function initializeTauriMock(input: MockOptions) {
     const savedAccountModels = new Map(accounts.map((account) => [account.id, [...account.models]]));
     const runtimeData = {
       schemaVersion: 14,
-      gateway: { codexTextModelsEnabled: input.codexTextModelsEnabled ?? false, toolPolicy: defaultToolPolicy, modelCatalog: modelMetadata, poolRouting: { version: 3, mode: "automatic", members: [] } as PoolRoutingPolicy, running: input.gatewayRunning ?? true, baseUrl: "http://127.0.0.1:14998/v1", candidateCount: 0, visibleModelIds: [] as string[], maxRetryCandidates: 3, defaultServiceTier: "standard" as "standard" | "fast" | "ultrafast", models: [] as MockModelSummary[], commonProxyConfigured: input.commonProxyConfigured ?? true, commonProxyAvailable: input.commonProxyConfigured ?? true, commonProxyId: input.commonProxyId ?? null, accountProxyRequired: false, quotaRequestTimeoutSeconds: 20, chatgptInterfaceQuotaReserveBasisPoints: 100, codexBackgroundTasksEnabled: input.codexBackgroundTasksEnabled ?? true, codexMemoryExtractionEnabled: input.codexMemoryExtractionEnabled ?? true, codexMemoryConsolidationEnabled: input.codexMemoryConsolidationEnabled ?? true, codexWebsocketsEnabled: input.codexWebsocketsEnabled ?? true, chatgptRetryUntilAvailable: input.chatgptRetryUntilAvailable ?? false, blockDegradedRoutesEnabled: input.blockDegradedRoutesEnabled ?? true, routingOrder: [] as MockCandidateRuntime[] },
+      gateway: { codexTextModelsEnabled: input.codexTextModelsEnabled ?? false, toolPolicy: defaultToolPolicy, modelCatalog: modelMetadata, poolRouting: { version: 3, mode: "automatic", members: [] } as PoolRoutingPolicy, running: input.gatewayRunning ?? true, baseUrl: "http://127.0.0.1:14998/v1", candidateCount: 0, visibleModelIds: [] as string[], maxRetryCandidates: 3, defaultServiceTier: "standard" as "standard" | "fast" | "ultrafast", models: [] as MockModelSummary[], commonProxyConfigured: input.commonProxyConfigured ?? true, commonProxyAvailable: input.commonProxyConfigured ?? true, commonProxyId: input.commonProxyId ?? null, accountProxyRequired: false, quotaRequestTimeoutSeconds: 20, codexBackgroundTasksEnabled: input.codexBackgroundTasksEnabled ?? true, codexMemoryExtractionEnabled: input.codexMemoryExtractionEnabled ?? true, codexMemoryConsolidationEnabled: input.codexMemoryConsolidationEnabled ?? true, codexWebsocketsEnabled: input.codexWebsocketsEnabled ?? true, chatgptRetryUntilAvailable: input.chatgptRetryUntilAvailable ?? false, blockDegradedRoutesEnabled: true, routingOrder: [] as MockCandidateRuntime[] },
       platform: input.platform ?? "windows",
-      capabilities: { features: ["sources", "oauth_accounts", "quota_wake", "profiles", "account_proxies", "account_export", "account_identity_reveal", "runtime_routing", "rotation_v3", "rotation_edits", "rotation_subscription_expiry", "source_protocols_v1", ...(!input.codexTextModelsUnavailable ? ["codex_text_models"] : [])] },
+      capabilities: { ...(input.accountConnectors && { accountConnectors: input.accountConnectors }),
+        features: ["sources", "oauth_accounts", "quota_wake", "profiles", "account_proxies", "account_export", "account_identity_reveal", "runtime_routing", "rotation_v3", "rotation_edits", "rotation_subscription_expiry", "rotation_supply", "rotation_rpm", "source_protocols_v1", ...(!input.codexTextModelsUnavailable ? ["codex_text_models"] : [])] },
       sources: populated ? sources : [],
       accounts: populated ? accounts : [],
       automations: populated ? [automation] : [],
-      wakeHistory: populated ? [{ taskId: automation.id, accountId: account.id, windowKind: "primary", modelId: "gpt-5.4-mini", outcome: input.wakeOutcome ?? "confirmed", startedAtMs: Date.now() - 120_000, completedAtMs: Date.now() - 118_000, errorCode: null }] : [],
+      wakeHistory: populated ? [{
+        taskId: automation.id, accountId: account.id, trigger: { kind: input.wakeHistoryTrigger ?? "quota_full" },
+        windowKind: input.wakeHistoryTrigger === "weekly" ? "secondary" : "primary",
+        modelId: input.wakeHistoryTrigger === "weekly" ? null : "gpt-5.4-mini",
+        outcome: input.wakeOutcome ?? "confirmed", startedAtMs: Date.now() - 120_000,
+        completedAtMs: Date.now() - 118_000, errorCode: null,
+      }] : [],
       warnings: input.catalogRefreshWarning === "failed"
         ? ["model_catalog_refresh_failed:gateway_unavailable"]
         : input.catalogRefreshWarning === "deferred"
           ? ["model_catalog_refresh_deferred:codex_running"]
           : [],
     };
-    const localRuntime = { ...runtimeData, weeklyCapacityRevision: 0, gateway: { ...runtimeData.gateway, poolRotation: { preset: "recommended", memberOrder: [] } as PoolRotationView } };
+    const localRuntime = {
+      ...runtimeData,
+      weeklyCapacityRevision: 0,
+      gateway: {
+        ...runtimeData.gateway,
+        poolRotation: { preset: "recommended", memberOrder: [] } as PoolRotationView,
+      },
+    };
     if (input.accountQuotaLimitControls) {
       for (const saved of localRuntime.accounts) {
         const linked = saved.oauthClientKind === "siwc" && saved.routeGroupId
@@ -370,7 +411,7 @@ export function initializeTauriMock(input: MockOptions) {
           const status = (member: typeof left) => (member.kind === "account" ? localRuntime.accounts : localRuntime.sources).find((item) => item.id === member.id)?.operationalStatus ?? "unavailable";
           const rank = { rotation: 0, quotaWait: 1, unavailable: 2, disabled: 3 };
           return rank[status(left)] - rank[status(right)];
-        }).map((member) => `${member.kind}:${member.id}`),
+        }).map(poolMemberKey),
       };
     };
     const usageAccount = accounts[Math.max(0, Math.min(input.usageAccountIndex ?? 0, accounts.length - 1))];
@@ -383,11 +424,12 @@ export function initializeTauriMock(input: MockOptions) {
       accounts.find((item) => item.label === "Business Workspace"),
       ...sources,
       ...accounts,
-    ].filter((item, index, items): item is typeof source | typeof account => Boolean(item) && items.findIndex((candidate) => candidate?.id === item?.id) === index);
+    ].filter((item, index, items): item is typeof source | typeof account => Boolean(item) && items.indexOf(item) === index);
     localRuntime.gateway.routingOrder = orderedMembers
       .filter((item) => populated && item.inPool)
       .map((item, index) => ({
         candidateId: item.id,
+        memberKey: inventoryKey(item),
         kind: "baseUrl" in item ? "api_source" as const : "oauth_account" as const,
         available: false,
         nextForNewRequest: false,
@@ -418,22 +460,11 @@ export function initializeTauriMock(input: MockOptions) {
       if (input.modelOrderError) throw { code: "io", message: "Could not save model order" };
     }
     localRuntime.gateway.accountProxyRequired = input.accountProxyRequired ?? false;
-    const localAccountTrash: Array<{ record: AccountSummary; trashedAtMs: number }> = [];
+    const localAccountTrash: Array<{ id: string; record: AccountSummary; trashedAtMs: number }> = [];
+    let localAccountTrashSequence = 0;
     let localGatewayApiKey = "zlr_synthetic_local_gateway_key";
     let networkEnabled = false;
     let networkGatewayApiKey = "zlr_synthetic_network_key";
-    const configurationPreset = {
-      format: "zenith-relay-configuration",
-      schemaVersion: 2,
-      settings: {
-        sources: localRuntime.sources.map((item) => ({ id: item.id, name: item.name, baseUrl: item.baseUrl, wireApi: item.wireApi, protocolBindings: item.protocolBindings, enabled: item.enabled, inPool: item.inPool, allowedModels: item.allowedModels, excludedModels: item.excludedModels, priority: item.priority, weight: item.weight, recoveryDelaySeconds: item.recoveryDelaySeconds, modelPriceOverrides: item.modelPriceOverrides })),
-        accounts: localRuntime.accounts.map((item) => ({ id: item.id, identityHint: item.identityHint, enabled: item.enabled, inPool: item.inPool, allowedModels: item.allowedModels, excludedModels: item.excludedModels, priority: item.priority, weight: item.weight, proxyId: null })),
-        routing: { poolRouting: structuredClone(localRuntime.gateway.poolRouting), maxRetryCandidates: 4, defaultServiceTier: localRuntime.gateway.defaultServiceTier, imageBaseModel: null },
-        quota: { requestTimeoutSeconds: localRuntime.gateway.quotaRequestTimeoutSeconds, accountProxyRequired: localRuntime.gateway.accountProxyRequired, commonProxyId: null },
-        hiddenModels: [],
-        modelPriceOverrides: {},
-      },
-    };
     const assignedProxyAccount = localRuntime.accounts.find((item) => item.proxyMode === "account");
     let proxyEntries: ProxyPoolEntry[] = Array.from({ length: input.proxyCount ?? (populated ? 3 : 0) }, (_, index) => ({
       id: `proxy_synthetic_${index + 1}`,
@@ -450,8 +481,13 @@ export function initializeTauriMock(input: MockOptions) {
       const conflict = input.proxyLocationError === "proxy_location_conflict";
       const countryCode = errorCode || input.proxyCountryUnknown || conflict ? null : "NL";
       const result = { proxyId, checkedAtMs: Date.now(), elapsedMs: 184, ip: errorCode ? null : "203.0.113.42", ipv4: errorCode ? null : "203.0.113.42", ipv6: !errorCode && conflict ? "2001:db8::42" : null, countryCode, region: located ? "North Holland" : null, city: located ? "Amsterdam" : null, timezone: conflict ? null : located ? "Europe/Amsterdam" : null, locationSource: countryCode ? located ? "ipwhois" as const : "cloudflare" as const : null, locationErrorCode: errorCode || located ? null : input.proxyLocationError ?? "proxy_location_unavailable", errorCode };
-      if (entry) { entry.lastCheck = result; entry.timezone = result.timezone; }
-      return result;
+      if (entry) {
+        entry.lastCheck = { ...result, recentChecks: [...(entry.lastCheck?.recentChecks ?? []), errorCode ? "failed" : "success"],
+          network: located ? { asn: 64500, org: "Example Network", isp: "Example ISP" } : null };
+        entry.timezone = result.timezone;
+        entry.timezoneExpiresAtMs = result.timezone ? result.checkedAtMs + 15 * 60_000 : null;
+      }
+      return entry?.lastCheck ?? result;
     }
     // The host discovers proxies independently of whether Proxies is mounted.
     for (const entry of proxyEntries) observeProxy(entry.id);
@@ -542,6 +578,7 @@ export function initializeTauriMock(input: MockOptions) {
       requestedReasoningEffort: "max", effectiveReasoningEffort: "low", wireApi: "responses", transport: "http", serviceTier: "standard",
       success: !input.usageFailure, httpStatus: input.usageFailure ? 502 : 200,
       errorCategory: input.usageFailure ? "upstream_failure" : null, upstreamError: input.usageUpstreamError,
+      categoryRecovery: input.usageFailure ? "partial" : undefined,
       latencyMs: 428, ttftMs: 128, generationMs: 300, inputTokens: input.cachePreview ? 74_905 : 20,
       cachedInputTokens: input.cachePreview ? 73_600 : 12, cacheWriteInputTokens: input.cachePreview ? null : 4,
       reasoningTokens: input.cachePreview ? 275 : 5, outputTokens: input.cachePreview ? 447 : 8, totalTokens: input.cachePreview ? 75_352 : 28,
@@ -553,6 +590,7 @@ export function initializeTauriMock(input: MockOptions) {
         ...event, id: -attempt, attempt, success: attempt === 3 && !input.usageFailure,
         httpStatus: attempt === 3 ? input.usageFailure ? 502 : 200 : attempt === 2 ? 503 : 200,
         errorCategory: attempt === 1 || (attempt === 3 && !input.usageFailure) ? null : "upstream_failure",
+        categoryRecovery: attempt === 1 || (attempt === 3 && !input.usageFailure) ? undefined : "partial",
         inputTokens: attempt * 20, outputTokens: attempt * 8, totalTokens: attempt * 28,
         resolvedModel: attempt === 1 ? "lookup-model" : event.resolvedModel,
         apiEquivalent: { microUsd: attempt * 148, pricedTokens: attempt * 28, unpricedTokens: 0 },
@@ -565,10 +603,12 @@ export function initializeTauriMock(input: MockOptions) {
     }
     if (input.usageFilterHistory && localUsage[0]) {
       const base = localUsage[0];
+      const snapshotMs = Date.now();
       localUsage = input.usageFilterHistory.map((record, index) => ({
         ...base, id: index + 1, requestId: `req_filter_${index + 1}`,
-        createdAt: new Date(Date.now() - (record.ageDays ?? 0) * 86_400_000).toISOString(),
+        createdAt: new Date(snapshotMs - (record.ageDays ?? 0) * 86_400_000).toISOString(),
         wireApi: record.wireApi, transport: record.transport, errorCategory: record.errorCategory,
+        categoryRecovery: record.errorCategory === "upstream_failure" ? "partial" : undefined,
         requestedModel: record.requestedModel ?? base.requestedModel,
         resolvedModel: record.resolvedModel ?? base.resolvedModel,
         accountId: record.accountId === undefined ? base.accountId : record.accountId,
@@ -620,6 +660,7 @@ export function initializeTauriMock(input: MockOptions) {
       }, { requests: 0, successfulRequests: 0, latencyMs: 0, ttftMs: 0, ttftSamples: 0, generationMs: 0, generationSamples: 0, generationOutputTokens: 0, inputTokens: 0, cachedInputTokens: 0, cachedInputSamples: 0, cacheRateInputTokens: 0, cacheRateCachedInputTokens: 0, cacheWriteInputTokens: 0, cacheWriteInputSamples: 0, reasoningTokens: 0, outputTokens: 0, totalTokens: 0, speedOutputTokens: 0, speedDurationMs: 0, apiEquivalent: { microUsd: 0, pricedTokens: 0, unpricedTokens: 0 } });
     }
     let diagnosticDebugEnabled = input.diagnosticDebug ?? false;
+    let exportProtection = input.exportProtection !== false;
     const invocations: Array<{ command: string; args: Record<string, unknown> }> = [];
     const callbacks = new Map<number, (...args: unknown[]) => unknown>();
     let nextCallback = 1;
@@ -639,11 +680,15 @@ export function initializeTauriMock(input: MockOptions) {
       if (Number.isFinite(id)) callbacks.get(id)?.({ index, message });
     };
     let proxySpeedQueue = Promise.resolve();
+    const speedHistory: ProxySpeedTestResult[] = [];
+    const speedCancellations = new Map<string, () => void>();
+    let pendingSpeed: { proxyId: string; finish: () => void } | undefined;
 
     let claudeDesktopConfigured = input.claudeDesktopConfigured ?? false;
     let claudeDesktopHasRecovery = claudeDesktopConfigured;
     let claudeDesktopSnapshotName: string | null = null;
     let claudeDesktopSnapshotCreatedAtMs: number | null = claudeDesktopConfigured ? 1_781_000_000_000 : null;
+    let openCodeAttachedToPool = false;
     const openCodeStatus = {
       configured: false, modelCount: 0, hasBackup: false,
       backupCreatedAtMs: null as number | null, backupName: null as string | null,
@@ -657,16 +702,24 @@ export function initializeTauriMock(input: MockOptions) {
       return true;
     };
     const applicationLaunchPaths: Record<string, string | null> = {};
-    let claudeConnectionId: string | null = null;
-    let claudeConnectionVersion = 0;
+    const connections: Record<string, { id: string | null; version: number }> = {};
     const applicationConnection = (application: string) => {
-      if (application !== "claude-desktop") throw { code: "connection_unsupported" };
-      const nativeSupported = input.claudeConnectionSupported ?? true;
-      return { proxyId: claudeConnectionId, nativeSupported, revision: String(claudeConnectionVersion),
-        status: claudeConnectionId ? "saved" : nativeSupported ? "default" : "unsupported" };
+      const { id, version } = connections[application] ?? { id: null, version: 0 };
+      const nativeSupported = application === "claude-desktop" && (input.claudeConnectionSupported ?? true);
+      const launchSupported = application !== "claude-desktop" || (nativeSupported && (!id || id === "@common"));
+      return { proxyId: id, nativeSupported, launchSupported, revision: String(version),
+        status: id ? launchSupported ? "launch" : "saved" : launchSupported ? "default" : "unsupported" };
     };
     const applicationProtocols: Record<string, string> = {};
     const applicationProtocolOptions = ["auto", "responses", "chat_completions", "messages", "gemini"];
+    let opencodeTransport = "auto";
+    const applicationProtocolSetting = (application: string) => ({
+      policy: applicationProtocols[application] ?? "auto",
+      available: localRuntime.gateway.visibleModelIds.length ? applicationProtocolOptions : ["auto"],
+      reconnectRequired: application === "chatgpt" ? !codexAttached
+        : application === "claude-desktop" ? !claudeDesktopConfigured : !openCodeAttachedToPool,
+      ...(application === "opencode" ? { opencodeTransport } : {}),
+    });
     const detectedApplicationPaths: Record<string, string> = {
       chatgpt: "C:\\Program Files\\ChatGPT\\ChatGPT.exe",
       "claude-desktop": "C:\\Users\\Test\\AppData\\Local\\Claude\\Claude.exe",
@@ -688,10 +741,27 @@ export function initializeTauriMock(input: MockOptions) {
         const recordedArgs = command === "plugin:updater|download_and_install" || command === "install_portable_update" || command === "test_local_stored_proxy_speed"
           ? JSON.parse(JSON.stringify(args)) as Record<string, unknown>
           : structuredClone(args);
+        if (command === "save_local_login_draft") {
+          delete recordedArgs.input;
+        } else if (command === "fetch_login_email_code") {
+          delete recordedArgs.email;
+          delete recordedArgs.link;
+        } else if (command === "check_local_proxy_reputation") {
+          delete (recordedArgs.input as ProxyReputationLookup).apiKey;
+        }
         invocations.push({ command, args: recordedArgs });
         switch (command) {
           case "get_system_locale": return locale;
           case "get_platform": return input.platform ?? "windows";
+          case "fetch_login_email_code": return "654321";
+          case "get_client_start": return JSON.parse(localStorage.getItem("mock.clientStart") ?? "[]");
+          case "set_client_start": {
+            if (JSON.stringify(args.expected) !== (localStorage.getItem("mock.clientStart") ?? "[]")) {
+              throw { code: "client_start_changed" };
+            }
+            localStorage.setItem("mock.clientStart", JSON.stringify(args.applications));
+            return structuredClone(args.applications);
+          }
           case "set_ui_language":
           case "record_frontend_diagnostic": return null;
           case "get_local_network_access": return { enabled: networkEnabled, addresses: [{ interface: "Ethernet", baseUrl: localRuntime.gateway.baseUrl.replace("127.0.0.1", "192.168.1.10") }] };
@@ -708,14 +778,15 @@ export function initializeTauriMock(input: MockOptions) {
               sourceFollowupPending = false;
               throw { code: "invalid_state", message: "Synthetic snapshot read failed after source creation" };
             }
+            for (const connection of localRuntime.accounts) {
+              connection.linkedMetadataEligible = Boolean(connection.routeGroupId)
+                && connection.oauthClientKind !== "siwc" && connection.authState.state === "active";
+            }
             refreshRotationView();
             return readRuntimeState(localRuntime);
           case "get_local_runtime_order":
             refreshRotationView();
             return structuredClone({ routingOrder: localRuntime.gateway.routingOrder, poolRotation: localRuntime.gateway.poolRotation });
-          case "export_local_configuration_preset": return "C:\\Temp\\zenith-relay-configuration.json";
-          case "preview_local_configuration_preset": return { baseRevision: "cfg_synthetic_current", preset: structuredClone(configurationPreset), changes: [{ path: "/routing/maxRetryCandidates", before: 3, after: 4 }] };
-          case "apply_local_configuration_preset": localRuntime.gateway.maxRetryCandidates = 4; return { previousRevision: "cfg_synthetic_current", revision: "cfg_synthetic_applied", changes: [{ path: "/routing/maxRetryCandidates", before: 3, after: 4 }] };
           case "get_local_cache_sessions": {
             if (input.cacheSessions) return structuredClone(input.cacheSessions);
             if (!input.cachePreview) return [];
@@ -800,7 +871,11 @@ export function initializeTauriMock(input: MockOptions) {
             const request = args.input as Record<string, unknown> & { sourceId?: string; sourcePriorities?: Record<string, number> };
             if (input.sourceUpdateDelayMs) await new Promise((resolve) => setTimeout(resolve, input.sourceUpdateDelayMs));
             const target = localRuntime.sources.find((item) => item.id === request.sourceId);
-            if (target) Object.assign(target, request, { inPool: target.inPool });
+            if (target) {
+              const { groupProtocolOverrides, ...details } = request;
+              Object.assign(target, details, { inPool: target.inPool });
+              if (groupProtocolOverrides) target.protocolConfig.groupOverrides = structuredClone(groupProtocolOverrides) as NonNullable<SourceProtocolConfig["groupOverrides"]>;
+            }
             for (const [sourceId, priority] of Object.entries(request.sourcePriorities ?? {})) {
               const source = localRuntime.sources.find((item) => item.id === sourceId);
               if (source) source.priority = priority;
@@ -838,14 +913,13 @@ export function initializeTauriMock(input: MockOptions) {
             if (host === "openrouter.ai") return { provider: "openrouter", balanceMicroUsd: 21_250_000, spentMicroUsd: 3_750_000, requests: null, totalTokens: null };
             return { provider: "unsupported", balanceMicroUsd: null, spentMicroUsd: null, requests: null, totalTokens: null };
           }
-          case "start_local_account_import": return importSession("11111111-2222-4333-8444-555555555555");
+          case "preview_local_account_import_text":
           case "preview_local_account_import_files":
             if (input.importPreviewDeferred) await new Promise<void>((resolve) => {
               window.addEventListener("relay-test-finish-import-preview", () => resolve(), { once: true });
             });
             if (input.importPreviewDelayMs) await new Promise((resolve) => setTimeout(resolve, input.importPreviewDelayMs));
             return importSession("11111111-2222-4333-8444-555555555555");
-          case "prepare_local_account_import": return importSession(String((args.input as { sessionId?: string })?.sessionId ?? "11111111-2222-4333-8444-555555555555"));
           case "confirm_local_account_import": {
             if (input.importResult === "not_found") throw { code: "not_found" };
             const request = args.input as { sessionId?: string; selectedItemIds?: string[] };
@@ -859,8 +933,15 @@ export function initializeTauriMock(input: MockOptions) {
             return importConfirmation(request.sessionId ?? "11111111-2222-4333-8444-555555555555", itemIds);
           }
           case "cancel_local_account_import": return null;
-          case "refresh_local_account_quota": return structuredClone(localRuntime);
-          case "refresh_all_local_account_quotas": return localRuntime.accounts.map((item) => ({ accountId: item.id, status: "succeeded" }));
+          case "refresh_local_account_quota": {
+            const account = localRuntime.accounts.find(item => item.id === args.accountId);
+            const skip = account?.oauthClientKind === "siwc" && !account.routeGroupId;
+            return { account: structuredClone(account), quota: { status: skip ? "skipped" : "updated" }, modelsUpdated: true };
+          }
+          case "refresh_local_account_quotas": {
+            const ids = (args.poolAccountIds as string[] | undefined) ?? localRuntime.accounts.map((item) => item.id);
+            return ids.map((accountId) => ({ accountId, status: "succeeded" }));
+          }
           case "consume_local_reset_credit": {
             if (input.resetCreditsError) throw { code: "upstream_error", message: input.resetCreditsError };
             const target = localRuntime.accounts.find((item) => item.id === String(args.accountId));
@@ -868,22 +949,9 @@ export function initializeTauriMock(input: MockOptions) {
             if (input.resetCreditsRefreshError) return { refreshed: false, refreshError: input.resetCreditsRefreshError };
             return { refreshed: true };
           }
-          case "set_local_weekly_capacity_coverage": {
-            const request = args.input as { accountId: string; ledgerKey: string; mixedUsage: boolean; expectedMixedUsage: boolean };
-            const setting = localRuntime.accounts.find((item) => item.id === request.accountId)?.weeklyCapacityCoverage;
-            if (setting?.ledgerKey !== request.ledgerKey || setting.mixedUsage !== request.expectedMixedUsage) {
-              throw { code: "conflict", message: "Subscription coverage changed" };
-            }
-            for (const account of localRuntime.accounts) {
-              if (account.weeklyCapacityCoverage?.ledgerKey !== setting.ledgerKey) continue;
-              account.weeklyCapacityCoverage.mixedUsage = request.mixedUsage;
-              account.quotaWindowUsage = null;
-            }
-            localRuntime.weeklyCapacityRevision += 1;
-            return null;
-          }
+          case "local_account_move_status": return { target: null, pending: null };
           case "update_local_account": {
-            const request = args.input as { accountId?: string; priority?: number; weight?: number; draining?: boolean; purchaseCostMicroUsd?: number; allowedModels?: string[]; excludedModels?: string[] };
+            const request = args.input as { accountId?: string; priority?: number; weight?: number; draining?: boolean; purchaseCostMicroUsd?: number; allowedModels?: string[]; excludedModels?: string[]; salePricing?: AccountSummary["salePricing"] };
             const target = localRuntime.accounts.find((item) => item.id === request.accountId);
             if (target && typeof request.priority === "number") target.priority = request.priority;
             if (target && typeof request.weight === "number") target.weight = request.weight;
@@ -891,6 +959,7 @@ export function initializeTauriMock(input: MockOptions) {
             if (target && typeof request.purchaseCostMicroUsd === "number") target.purchaseCostMicroUsd = request.purchaseCostMicroUsd || null;
             if (target && request.allowedModels) target.allowedModels = request.allowedModels;
             if (target && request.excludedModels) target.excludedModels = request.excludedModels;
+            if (target && request.salePricing) target.salePricing = request.salePricing;
             refreshGatewayModels(localRuntime);
             return null;
           }
@@ -989,13 +1058,34 @@ export function initializeTauriMock(input: MockOptions) {
             localRuntime.gateway.visibleModelIds = localRuntime.gateway.models.filter((model) => model.enabled).map((model) => model.id);
             return structuredClone(localRuntime);
           }
+          case "get_local_model_profile":
+            return structuredClone({
+              budget: input.modelBudgets?.[String(args.modelId)] ?? { messages: null, gemini: null },
+              profile: modelProfiles.get(String(args.modelId)) ??
+                { publisher: null, api: { budgets: {} }, sources: {}, subscriptions: {} },
+              hints: args.modelId === "deepseek-v4.1-flash-1214-uncensored" ? [references[0]] : [],
+              scopes: localRuntime.sources.filter(s => s.inPool &&
+                (s.models.includes(String(args.modelId)) || s.protocolBindings.some(b => b.modelIds.includes(String(args.modelId)))))
+                .map(s => {
+                  const wires = s.resolvedProtocolBindings.filter(b => b.modelIds.includes(String(args.modelId)))
+                    .map(b => b.adapter?.split("_to_")[1]);
+                  const wire = wires.includes("messages") ? "messages" : wires.includes("gemini") ? "gemini" : null;
+                  return { value: s.id, label: s.name, wire };
+                }),
+            });
+          case "search_local_model_references":
+            return references.filter(item => [item.id, item.name].some(s =>
+              s?.toLowerCase().includes(String(args.query).toLowerCase())));
+          case "set_local_model_profile":
+            modelProfiles.set(String(args.modelId), structuredClone(args.profile));
+            return;
           case "set_local_model_context": {
-            if (input.modelContextDelayMs) await new Promise((resolve) => setTimeout(resolve, input.modelContextDelayMs));
+            if (modelContextDelayMs) await new Promise((resolve) => setTimeout(resolve, modelContextDelayMs));
             assertContextSave();
-            const request = args.input as { modelId: string; contextPolicy: { mode: "short" } | { mode: "extended" } | { mode: "custom"; tokens: number } };
+            const request = args.input as { modelId: string; contextPolicy: ModelContextPolicy };
             const target = localRuntime.gateway.models.find((model) => model.id === request.modelId);
-            if (target) {
-              target.contextPolicy = request.contextPolicy;
+            if (target?.context) {
+              target.context.policy = request.contextPolicy;
             }
             return structuredClone(localRuntime);
           }
@@ -1024,11 +1114,6 @@ export function initializeTauriMock(input: MockOptions) {
               - (positions.get(right.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER));
             localRuntime.gateway.visibleModelIds = localRuntime.gateway.models.filter((model) => model.enabled).map((model) => model.id);
             return structuredClone(localRuntime);
-          }
-          case "update_chatgpt_interface_quota_reserve": {
-            const request = args.input as { reserveBasisPoints: number };
-            localRuntime.gateway.chatgptInterfaceQuotaReserveBasisPoints = request.reserveBasisPoints;
-            return null;
           }
           case "set_local_codex_background_tasks": {
             const request = args.input as { enabled: boolean };
@@ -1062,11 +1147,6 @@ export function initializeTauriMock(input: MockOptions) {
             localRuntime.gateway.chatgptRetryUntilAvailable = request.enabled;
             return null;
           }
-          case "set_local_block_degraded_routes": {
-            const request = args.input as { enabled: boolean };
-            localRuntime.gateway.blockDegradedRoutesEnabled = request.enabled;
-            return null;
-          }
           case "set_local_codex_text_models": {
             const request = args.input as { enabled: boolean; expectedEnabled: boolean; riskAccepted: boolean };
             if (input.codexTextModelsSaveDelayMs) await new Promise((resolve) => setTimeout(resolve, input.codexTextModelsSaveDelayMs));
@@ -1082,19 +1162,19 @@ export function initializeTauriMock(input: MockOptions) {
               if (JSON.stringify(request.expectedPoolRouting) !== JSON.stringify(localRuntime.gateway.poolRouting)) throw { code: "conflict", message: "pool routing changed" };
               if (request.poolRouting && request.poolRoutingEdits) throw { code: "invalid_state", message: "choose policy or edits" };
               const policy = structuredClone(request.poolRouting ?? localRuntime.gateway.poolRouting);
-              const key = (member: PoolRoutingPolicy["members"][number]) => `${member.kind}:${member.id}`;
               for (const edit of request.poolRoutingEdits ?? []) {
                 if (edit.type === "mode") policy.mode = edit.mode;
+                else if (edit.type === "supply") policy.supply = edit.supply;
                 else if (edit.type === "preset") {
                   policy.mode = edit.preset === "recommended" ? "automatic" : edit.preset === "even" ? "round_robin" : "failover";
                   policy.members.forEach((member) => { member.weight = 1; member.maxConcurrency = 0; });
                   if (edit.preset === "accounts_first") policy.members.sort((a, b) => Number(a.kind === "source") - Number(b.kind === "source"));
                 } else if (edit.type === "member") {
-                  const member = policy.members.find((member) => key(member) === edit.member);
+                  const member = policy.members.find((member) => poolMemberKey(member) === edit.member);
                   if (member) member[edit.field] = edit.value;
                 } else if (policy.mode !== "automatic" && policy.mode !== "subscription_expiry" && edit.member !== edit.target) {
-                  const from = policy.members.findIndex((member) => key(member) === edit.member);
-                  const target = policy.members.findIndex((member) => key(member) === edit.target);
+                  const from = policy.members.findIndex((member) => poolMemberKey(member) === edit.member);
+                  const target = policy.members.findIndex((member) => poolMemberKey(member) === edit.target);
                   if (from >= 0 && target >= 0) {
                     const [member] = policy.members.splice(from, 1);
                     policy.members.splice(target - Number(from < target) + Number(edit.placement === "after"), 0, member!);
@@ -1109,25 +1189,43 @@ export function initializeTauriMock(input: MockOptions) {
             return null;
           }
           case "list_local_account_trash":
-            return localAccountTrash.map((entry) => ({ id: entry.record.id, label: entry.record.label, trashedAtMs: entry.trashedAtMs }));
+            return localAccountTrash.map((entry) => ({ id: entry.id, label: entry.record.label, trashedAtMs: entry.trashedAtMs }));
           case "trash_local_accounts": {
             const accountIds = new Set(args.accountIds as string[]);
+            const affectedGroups = new Set<string>();
             for (const account of localRuntime.accounts) {
-              if (accountIds.has(account.id)) localAccountTrash.push({ record: structuredClone(account), trashedAtMs: Date.now() });
+              if (!accountIds.has(account.id)) continue;
+              if (account.routeGroupId) affectedGroups.add(account.routeGroupId);
+              localAccountTrash.push({
+                id: `trash-${++localAccountTrashSequence}`, record: structuredClone(account), trashedAtMs: Date.now(),
+              });
             }
             localRuntime.accounts = localRuntime.accounts.filter((account) => !accountIds.has(account.id));
+            for (const groupId of affectedGroups) {
+              const remaining = localRuntime.accounts.filter(account => account.routeGroupId === groupId);
+              if (remaining.length > 1 && remaining.some(account => !account.routeInactive)) continue;
+              for (const account of remaining) {
+                account.routeGroupId = null;
+                account.routeInactive = false;
+              }
+            }
             for (const entry of proxyEntries) entry.assignedAccountIds = entry.assignedAccountIds.filter((id) => !accountIds.has(id));
             refreshGatewayModels(localRuntime);
             return null;
           }
           case "restore_local_account_trash":
           case "purge_local_account_trash": {
-            const accountIds = new Set(args.accountIds as string[]);
+            const trashIds = args.trashIds as string[];
+            const selected = new Set(trashIds);
+            if (!trashIds?.length || selected.size !== trashIds.length
+              || trashIds.some((id) => !localAccountTrash.some((entry) => entry.id === id))) {
+              throw { code: "conflict", message: "Account trash selection changed" };
+            }
             for (let index = localAccountTrash.length - 1; index >= 0; index--) {
               const entry = localAccountTrash[index]!;
-              if (!accountIds.has(entry.record.id)) continue;
+              if (!selected.has(entry.id)) continue;
               if (command === "restore_local_account_trash") {
-                localRuntime.accounts.push({ ...entry.record, enabled: false, inPool: false, draining: false });
+                localRuntime.accounts.push({ ...entry.record, enabled: false, inPool: false, draining: false, routeGroupId: null, routeInactive: false });
               }
               localAccountTrash.splice(index, 1);
             }
@@ -1172,19 +1270,69 @@ export function initializeTauriMock(input: MockOptions) {
             if (input.proxyCheckDelayMs) await new Promise((resolve) => setTimeout(resolve, input.proxyCheckDelayMs));
             return observeProxy(String(args.proxyId));
           }
+          case "get_local_proxy_speed_history": return structuredClone(speedHistory);
+          case "check_local_proxy_reputation": {
+            const { source, ip, apiKey } = args.input as ProxyReputationLookup;
+            const base = { source, ip, checkedAtMs: Date.now() };
+            if (source === "spamhaus") return { ...base, kind: "range", cidr: null, publishedAtMs: Date.now() - 86400000, copyright: "The Spamhaus Project" };
+            if (source === "abuseIpdb" && apiKey === "empty-fixture") return {
+              ...base, kind: "reports", reports: 0, reporters: 0, usage: "Data Center / Web Hosting", isp: "Example ISP", lastReportMs: null,
+            };
+            if (apiKey !== "synthetic-fixture") return { ...base, kind: "error", code: "denied" };
+            return source === "abuseIpdb" ? { ...base, kind: "reports", reports: 2, reporters: 1, usage: "Fixed Line ISP", isp: "Example ISP", lastReportMs: Date.now() - 86400000 }
+              : { ...base, kind: "activity", reputation: "suspicious", behaviors: ["HTTP Scan"], firstSeenMs: Date.now() - 86400000, lastSeenMs: Date.now() };
+          }
+          case "cancel_local_proxy_speed": {
+            const cancel = speedCancellations.get(String(args.runId));
+            cancel?.();
+            return Boolean(cancel);
+          }
           case "test_local_stored_proxy_speed": {
+            const proxyId = String(args.proxyId);
+            const runId = String(args.runId);
             const previous = proxySpeedQueue;
             let release!: () => void;
-            proxySpeedQueue = new Promise<void>((resolve) => { release = resolve; });
-            await previous;
+            const completed = new Promise<void>(resolve => { release = resolve; });
+            proxySpeedQueue = previous.then(() => completed);
+            let cancelled = false;
+            const stop = new Promise<void>(resolve => {
+              speedCancellations.set(runId, () => { cancelled = true; resolve(); });
+            });
+            await Promise.race([previous, stop]);
+            let sent = 0;
             try {
-              sendChannel(args.onStarted, null);
-              if (input.proxySpeedDelayMs) await new Promise((resolve) => setTimeout(resolve, input.proxySpeedDelayMs));
+              if (cancelled) return null;
+              const alternate = proxyId.endsWith("_2");
+              const rates: [number, number][] = Array.from({ length: 32 }, (_, index) =>
+                [250 * (index + 1), Math.min(25 + (alternate ? -2 : 0), (index + 1) * 3) + Math.sin(index / 2) * 2]);
+              const latencies: [number, number][] = Array.from({ length: 14 }, (_, index) =>
+                [500 * index + 45, Math.min(alternate ? 60 : 360, 45 + index * 60) + Math.round(4 * Math.sin(index))]);
               const errorCode = input.proxySpeedError ?? null;
-              return { proxyId: String(args.proxyId), downloadedBytes: errorCode ? 0 : 5_242_880, elapsedMs: errorCode ? 0 : 1651, downloadMbps: errorCode ? null : 25.4, errorCode };
+              const idleMs = errorCode === "proxy_check_timeout" ? null : errorCode === "proxy_check_rejected" ? 138 : 45;
+              const sample = { proxyId, measuredAtMs: Date.now(), idleMs, loadedMs: null, peakMbps: null,
+                rates: [], latencies: [], elapsedMs: 0, downloadedBytes: 0, downloadMbps: null, errorCode: null, historyUnavailable: false };
+              sendChannel(args.onProgress, sample, sent++);
+              if (input.deferProxySpeed) {
+                await Promise.race([new Promise<void>((finish) => { pendingSpeed = { proxyId, finish }; }), stop]);
+              }
+              if (cancelled) return null;
+              if (errorCode && errorCode !== "proxy_speed_short") return { ...sample, errorCode };
+              sendChannel(args.onProgress, { ...sample, elapsedMs: 3000, downloadedBytes: 6000000,
+                rates: rates.slice(0, 12), latencies: latencies.slice(0, 6) }, sent++);
+              if (errorCode === "proxy_speed_short") return {
+                ...sample, errorCode, downloadedBytes: Number(args.limitMb) * 1_000_000, elapsedMs: 3200,
+                rates: rates.slice(0, 12).map(([ms, rate]) => [ms, rate * Number(args.limitMb) / 6]),
+                latencies: latencies.slice(0, 6),
+              };
+              const result = { ...sample, downloadedBytes: 22_400_000, elapsedMs: 8000, rates, latencies,
+                downloadMbps: alternate ? 23.1 : 25.4, peakMbps: 27, loadedMs: alternate ? 60 : 360 };
+              speedHistory.unshift(result);
+              return result;
             } finally {
-              const id = Number((args.onStarted as { id?: number } | null)?.id);
-              if (Number.isFinite(id)) callbacks.get(id)?.({ end: true, index: 1 });
+              speedCancellations.delete(runId);
+              if (pendingSpeed?.proxyId === proxyId) pendingSpeed = undefined;
+              const id = Number((args.onProgress as { id?: number } | null)?.id);
+              if (Number.isFinite(id)) callbacks.get(id)?.({ end: true, index: sent });
               release();
             }
           }
@@ -1213,8 +1361,18 @@ export function initializeTauriMock(input: MockOptions) {
             }
             return { added, duplicates, addedProxyIds, pool: proxyPool() };
           }
-          case "export_local_proxy_pool": return !input.proxyExportCancelled;
+          case "get_export_protection":
+            if (input.exportProtection === "unavailable") throw { code: "storage_error" };
+            return exportProtection;
+          case "set_export_protection": exportProtection = args.enabled !== false; return exportProtection;
+          case "import_local_protected_proxy_pool":
+            if (args.filePassword !== "synthetic-file-password") throw { code: "invalid_state" };
+            return { added: 0, duplicates: 1, addedProxyIds: [], pool: proxyPool() };
+          case "export_local_proxy_pool":
+            if (exportProtection && !args.filePassword) throw { code: "invalid_state" };
+            return !input.proxyExportCancelled;
           case "export_local_proxy_pool_text": {
+            if (exportProtection) throw { code: "invalid_state" };
             const ids = new Set(args.proxyIds as string[]);
             return proxyEntries.filter(entry => ids.has(entry.id))
               .map(entry => `${entry.endpoint.replace("://", "://proxy-test-user:proxy-test-pass@")}\n`).join("");
@@ -1280,11 +1438,12 @@ export function initializeTauriMock(input: MockOptions) {
             return { assigned, unchanged, unavailable, pool: proxyPool() };
           }
           case "export_local_accounts": {
-            const request = args.input as { accountIds: string[]; format: string; destination: "copy" | "download"; description?: string };
+            const request = args.input as { accountIds: string[]; format: string; destination: "copy" | "download"; description?: string; filePassword?: string };
+            if (exportProtection && (!request.filePassword || request.destination !== "download" || request.format !== "zenith")) throw { code: "invalid_state" };
             const result = {
               format: request.format,
               accountCount: request.accountIds.length,
-              fileName: `${request.accountIds.length === 1 ? "account" : "accounts"}-${request.format}.json`,
+              fileName: `${request.accountIds.length === 1 ? "account" : "accounts"}-${request.format}.json${request.filePassword ? ".age" : ""}`,
             };
             return request.destination === "copy"
               ? { ...result, content: request.format === "zenith"
@@ -1305,11 +1464,18 @@ export function initializeTauriMock(input: MockOptions) {
             return null;
           }
           case "reveal_local_account_identity": return { accountId: String(args.accountId), identity: "person@example.test" };
+          case "reveal_local_login_draft": return structuredClone(loginDraft);
+          case "save_local_login_draft": {
+            const fields = structuredClone(args.input as Record<string, string>);
+            loginDraft = Object.values(fields).some(field => field.trim()) ? { fields, revision: `draft-${++draftSequence}` } : null;
+            return loginDraft?.revision ?? null;
+          }
           case "start_codex_oauth": {
             const presentation = args.presentation as { embedded?: boolean; openWindow?: boolean } | undefined;
             const pageState = presentation?.openWindow !== false || args.automaticLogin ? "opened" : "closed";
             oauthTargetAccountId = args.accountId ? String(args.accountId) : undefined;
             const target = localRuntime.accounts.find((saved) => saved.id === oauthTargetAccountId);
+            signInMethod = args.clientKind === "siwc" || args.clientKind === "excel_bps" ? args.clientKind : "codex";
             const flow = { loginId: "oauth_synthetic", embedded: presentation?.embedded === true && (input.platform ?? "windows") === "windows", pageState, clientKind: String(args.clientKind ?? target?.oauthClientKind ?? "codex"), ...(oauthTargetAccountId ? { targetAccountId: oauthTargetAccountId } : {}), authorizationUrl: "https://auth.example.invalid/authorize", redirectUri: "http://127.0.0.1:1455/auth/callback", expiresAtMs: Date.now() + 600_000, status: "pending" };
             if (input.oauthCallbackBeforeStartReturns) {
               for (const [id, listener] of eventListeners) {
@@ -1342,8 +1508,9 @@ export function initializeTauriMock(input: MockOptions) {
               return { account: { id: saved.id } };
             }
             if (!localRuntime.accounts.some((saved) => saved.id === account.id)) {
-              localRuntime.accounts.push({ ...structuredClone(accounts[0]), inPool: false });
+              localRuntime.accounts.push({ ...structuredClone(accounts[0]), oauthClientKind: signInMethod, inPool: false });
             }
+            if (loginDraft && loginDraft.revision === args.draftRevision) loginDraft = null;
             return { account: { id: account.id } };
           }
           case "start_local_gateway": localRuntime.gateway.running = true; refreshGatewayModels(localRuntime); return null;
@@ -1395,53 +1562,77 @@ export function initializeTauriMock(input: MockOptions) {
           case "launch_managed_codex_profile":
             if (input.codexWebsocketsFailure === "restart") throw { code: "io", message: "Synthetic ChatGPT restart failure" };
             return null;
-          case "list_codex_profile_snapshots": return { snapshots: input.profileSnapshots ? [{ id: "snapshot_synthetic", name: "Before switch", profileDir, createdAtMs: 1_781_000_000_000, configAvailable: true, authAvailable: true }] : [], invalidCount: 0 };
-          case "create_codex_profile_snapshot": return { id: "snapshot_created", name: String(args.name), profileDir, createdAtMs: Date.now(), configAvailable: true, authAvailable: true };
-          case "restore_full_codex_profile_snapshot":
-          case "delete_codex_profile_snapshot": return null;
+          case "list_codex_profile_snapshots": return { snapshots: structuredClone(snapshots), invalidCount: 0 };
+          case "create_codex_profile_snapshot": {
+            const snapshot = {
+              id: `snapshot_created_${++snapshotSequence}`, name: String(args.name), profileDir, createdAtMs: Date.now(),
+              configAvailable: true, authAvailable: true, connectionKind: codexAttached ? "relay" : "api",
+            };
+            snapshots.unshift(snapshot);
+            return structuredClone(snapshot);
+          }
+          case "restore_full_codex_profile_snapshot": return null;
+          case "delete_codex_profile_snapshot": {
+            const index = snapshots.findIndex(({ id }) => id === args.snapshotId);
+            if (index >= 0) snapshots.splice(index, 1);
+            return null;
+          }
           case "get_application_launch_path": return { path: applicationLaunchPaths[String(args.application)] ?? null, detectedPath: detectedApplicationPaths[String(args.application)] ?? null };
           case "get_application_connection": return applicationConnection(String(args.application));
+          case "check_application_connection": {
+            const setting = applicationConnection(String(args.application));
+            if (!setting.proxyId || setting.revision !== args.expectedRevision) throw { code: "connection_changed" };
+            return { ...setting, check: {
+              failed: false,
+              route: "tunnel",
+              https: { stage: "https", reason: "ok", http: 200 },
+              websocket: { stage: "upgrade", reason: "unconfirmed", http: 401 },
+            } };
+          }
           case "set_application_connection": {
             const application = String(args.application);
             const before = applicationConnection(application);
             if (before.revision !== args.expectedRevision) throw { code: "connection_changed" };
             const id = args.proxyId == null ? null : String(args.proxyId);
-            if (id && !proxyEntries.some((entry) => entry.id === id)) throw { code: "connection_not_found" };
-            if (id && !before.nativeSupported) throw { code: "connection_unsupported" };
-            claudeConnectionId = id;
-            claudeConnectionVersion++;
+            if (id && !(id === "@common" ? localRuntime.gateway.commonProxyAvailable : proxyEntries.some((entry) => entry.id === id))) throw { code: "connection_not_found" };
+            if (id && !before.nativeSupported && !before.launchSupported) throw { code: "connection_unsupported" };
+            connections[application] = { id, version: Number(before.revision) + 1 };
             return applicationConnection(application);
           }
-          case "get_application_upstream_protocol": return {
-            policy: applicationProtocols[String(args.application)] ?? "auto",
-            available: input.populated ? applicationProtocolOptions : ["auto"],
-            reconnectRequired: false,
-          };
+          case "get_application_upstream_protocol": return applicationProtocolSetting(String(args.application));
           case "set_application_upstream_protocol": {
             const application = String(args.application);
             if ((applicationProtocols[application] ?? "auto") !== args.expected) throw { code: "conflict", message: "Reload the protocol setting" };
             if (!applicationProtocolOptions.includes(String(args.policy))) throw { code: "conflict", message: "Unsupported protocol" };
             applicationProtocols[application] = String(args.policy);
-            return { policy: applicationProtocols[application], available: applicationProtocolOptions, reconnectRequired: false };
+            return applicationProtocolSetting(application);
+          }
+          case "set_opencode_transport": {
+            if (opencodeTransport !== args.expected || !["auto", "http", "websocket"].includes(String(args.transport))) {
+              throw { code: "conflict", message: "Reload the transport setting" };
+            }
+            opencodeTransport = String(args.transport);
+            return applicationProtocolSetting("opencode");
           }
           case "set_application_launch_path": {
             applicationLaunchPaths[String(args.application)] = args.path == null ? null : String(args.path);
             return { path: applicationLaunchPaths[String(args.application)], detectedPath: detectedApplicationPaths[String(args.application)] ?? null };
           }
           case "launch_application": return null;
-          case "open_hosted_preview": return null;
-          case "get_hosted_device": return null;
+          case "get_hosted_device": return input.hostedDevice ?? null;
           case "pick_application_launch_path": return detectedApplicationPaths[String(args.application)] ?? null;
           case "get_opencode_config_status": return structuredClone(openCodeStatus);
           case "create_opencode_snapshot": return captureOpenCodeSnapshot(String(args.name).trim());
           case "connect_opencode_to_local_gateway": {
             const backupCreated = captureOpenCodeSnapshot();
+            openCodeAttachedToPool = true;
             openCodeStatus.configured = true;
             openCodeStatus.modelCount = 2;
             return { path: openCodeStatus.path, modelCount: openCodeStatus.modelCount, backupCreated };
           }
           case "launch_opencode_source": {
             const backupCreated = captureOpenCodeSnapshot();
+            openCodeAttachedToPool = false;
             openCodeStatus.configured = true;
             openCodeStatus.modelCount = source.models.length;
             return { path: openCodeStatus.path, modelCount: openCodeStatus.modelCount, backupCreated };
@@ -1449,6 +1640,7 @@ export function initializeTauriMock(input: MockOptions) {
           case "restart_opencode_app": return null;
           case "restore_opencode_config": {
             if (!openCodeStatus.hasBackup) return false;
+            openCodeAttachedToPool = false;
             openCodeStatus.configured = false;
             openCodeStatus.modelCount = 0;
             openCodeStatus.hasBackup = false;
@@ -1468,16 +1660,42 @@ export function initializeTauriMock(input: MockOptions) {
   case "launch_claude_desktop": return null;
           case "restore_claude_desktop": claudeDesktopConfigured = false; claudeDesktopHasRecovery = false; claudeDesktopSnapshotName = null; claudeDesktopSnapshotCreatedAtMs = null; return true;
           case "stop_managed_codex_profile": return true;
-          case "attach_codex_to_local_gateway": if (input.profileSwitchError) throw { code: "profile_restore_blocked", message: "Synthetic profile conflict" }; return { binding: { profileDir: "C:\\Users\\Test\\.codex", credentialKind: "local_gateway", credentialId: systemCredentialId, boundOauthAccountId: args.boundOauthAccountId ? String(args.boundOauthAccountId) : null, active: true } };
-          case "launch_codex_account": return { binding: { profileDir: "C:\\Users\\Test\\.codex", credentialKind: "oauth_account", credentialId: String(args.accountId), boundOauthAccountId: null, active: true } };
-          case "launch_codex_source": return { binding: { profileDir: "C:\\Users\\Test\\.codex", credentialKind: "local_gateway", credentialId: String(args.sourceId), boundOauthAccountId: null, active: true } };
-          case "get_relay_storage_info": return {
-            dataPath: "C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\data",
-            logsPath: "C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs",
-            errorLogsPath: "C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs\\errors",
-            crashLogsPath: "C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs\\crashes",
-            operationLogsPath: "C:\\Users\\Test\\AppData\\Local\\Zenith Relay\\logs\\operations",
-          };
+          case "codex_login_matches_import": return input.codexLoginMatchesImport ?? false;
+          case "attach_codex_to_local_gateway":
+            if (input.profileSwitchError) throw { code: "profile_restore_blocked", message: "Synthetic profile conflict" };
+            codexAttached = true;
+            return { binding: { profileDir: "C:\\Users\\Test\\.codex", credentialKind: "local_gateway", credentialId: systemCredentialId, boundOauthAccountId: args.boundOauthAccountId ? String(args.boundOauthAccountId) : null, active: true } };
+          case "launch_codex_account":
+            codexAttached = false;
+            return { binding: { profileDir: "C:\\Users\\Test\\.codex", credentialKind: "oauth_account", credentialId: String(args.accountId), boundOauthAccountId: null, active: true } };
+          case "launch_codex_source":
+            codexAttached = false;
+            return { binding: { profileDir: "C:\\Users\\Test\\.codex", credentialKind: "local_gateway", credentialId: String(args.sourceId), boundOauthAccountId: null, active: true } };
+          case "get_appearance_preferences": return {};
+          case "save_appearance_preferences": return null;
+          case "get_relay_storage_info": {
+            const linux = input.platform === "linux";
+            const mac = input.platform === "macos";
+            const sep = linux || mac ? "/" : "\\";
+            const rootPath = linux ? "/home/user/.local/share/zenith-relay"
+              : mac ? "/Users/Test/Library/Application Support/Zenith Relay" : "C:\\Users\\Test\\AppData\\Local\\Zenith Relay";
+            const dataPath = `${rootPath}${sep}data`;
+            const logsPath = linux ? "/custom/state/zenith-relay"
+              : mac ? "/Users/Test/Library/Logs/Zenith Relay" : `${rootPath}${sep}logs`;
+            return {
+              rootPath, dataPath, logsPath,
+              configPath: linux ? "/custom/config/zenith-relay" : `${rootPath}${sep}config`,
+              databasePath: `${dataPath}${sep}database`,
+              recoveryPath: `${rootPath}${sep}recovery`,
+              profilesPath: mac ? null : `${rootPath}${sep}profiles`,
+              cachePath: linux ? "/home/user/.cache/zenith-relay"
+                : mac ? "/Users/Test/Library/Caches/Zenith Relay" : `${rootPath}${sep}cache`,
+              tempPath: `${rootPath}${sep}temp`,
+              errorLogsPath: `${logsPath}${sep}errors`,
+              crashLogsPath: `${logsPath}${sep}crashes`,
+              operationLogsPath: `${logsPath}${sep}operations`,
+            };
+          }
           case "get_diagnostic_settings": return { debugEnabled: diagnosticDebugEnabled };
           case "set_diagnostic_debug_mode": diagnosticDebugEnabled = Boolean(args.enabled); return { debugEnabled: diagnosticDebugEnabled };
           case "open_relay_folder": return null;
@@ -1541,11 +1759,10 @@ export function initializeTauriMock(input: MockOptions) {
 
     function refreshGatewayModels(runtime: typeof localRuntime) {
       const inventory = [...runtime.accounts.filter((m) => m.inPool).map((m) => ({ kind: "account" as const, id: m.id, weight: m.weight, maxConcurrency: 0 })), ...runtime.sources.filter((m) => m.inPool).map((m) => ({ kind: "source" as const, id: m.id, weight: m.weight, maxConcurrency: 0 }))];
-      const key = (m: { kind: string; id: string }) => `${m.kind}:${m.id}`;
-      const existing = runtime.gateway.poolRouting.members.filter((m) => inventory.some((item) => key(item) === key(m)));
-      runtime.gateway.poolRouting.members = [...existing, ...inventory.filter((m) => !existing.some((item) => key(item) === key(m)))];
-      const previousOrder = new Map(runtime.gateway.routingOrder.map((candidate) => [candidate.candidateId, candidate]));
-      const previousRank = new Map(runtime.gateway.routingOrder.map((candidate, index) => [candidate.candidateId, index]));
+      const existing = runtime.gateway.poolRouting.members.filter((m) => inventory.some((item) => poolMemberKey(item) === poolMemberKey(m)));
+      runtime.gateway.poolRouting.members = [...existing, ...inventory.filter((m) => !existing.some((item) => poolMemberKey(item) === poolMemberKey(m)))];
+      const previousOrder = new Map(runtime.gateway.routingOrder.map((candidate) => [candidate.memberKey, candidate]));
+      const previousRank = new Map(runtime.gateway.routingOrder.map((candidate, index) => [candidate.memberKey, index]));
       for (const item of runtime.sources) {
         item.operationalStatus = !item.enabled
           ? "disabled"
@@ -1574,7 +1791,7 @@ export function initializeTauriMock(input: MockOptions) {
           if ("baseUrl" in left && "baseUrl" in right && left.priority !== right.priority) {
             return right.priority - left.priority;
           }
-          return (previousRank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (previousRank.get(right.id) ?? Number.MAX_SAFE_INTEGER);
+          return (previousRank.get(inventoryKey(left)) ?? Number.MAX_SAFE_INTEGER) - (previousRank.get(inventoryKey(right)) ?? Number.MAX_SAFE_INTEGER);
         });
       const requestedNextCandidateId = input.nextCandidateId === undefined ? usageAccount.id : input.nextCandidateId;
       const nextCandidateId = requestedNextCandidateId != null
@@ -1585,11 +1802,13 @@ export function initializeTauriMock(input: MockOptions) {
           : requestedNextCandidateId;
       runtime.gateway.routingOrder = orderedMembers
         .map((member, index) => {
-          const previous = previousOrder.get(member.id);
+          const memberKey = inventoryKey(member);
+          const previous = previousOrder.get(memberKey);
           const memberActiveModels = member.id === usageAccount.id ? activeModelCounts : [];
           const memberActiveRequestCount = memberActiveModels.reduce((count, item) => count + item.requestCount, 0);
           return {
             candidateId: member.id,
+            memberKey,
             kind: "baseUrl" in member ? "api_source" as const : "oauth_account" as const,
             available: member.operationalStatus === "rotation",
             nextForNewRequest: member.operationalStatus === "rotation"
@@ -1626,6 +1845,11 @@ export function initializeTauriMock(input: MockOptions) {
         const hasPoolRoute = hasApiSourceRoute || hasNativeAccountRoute;
         const manualReasoning = current?.reasoningAllowedLevels ?? reportedReasoning;
         const context = input.modelContext?.[id.toLowerCase()];
+        const contextSettings = current?.context ?? (context && {
+          policy: context.policy ?? { mode: "short" as const },
+          limits: { shortTokens: null, extendedTokens: null, maximumTokens: null,
+            customMinTokens: 1024, customMaxTokens: 2_000_000, ...context.limits },
+        });
         const price = current?.customPrice
           ? { inputMicroUsdPerMillion: current.inputMicroUsdPerMillion, cachedInputMicroUsdPerMillion: current.cachedInputMicroUsdPerMillion, cacheWrite5mMicroUsdPerMillion: current.cacheWrite5mMicroUsdPerMillion, cacheWrite1hMicroUsdPerMillion: current.cacheWrite1hMicroUsdPerMillion, outputMicroUsdPerMillion: current.outputMicroUsdPerMillion }
           : modelPrices[id.toLowerCase()] ?? { inputMicroUsdPerMillion: null, cachedInputMicroUsdPerMillion: null, outputMicroUsdPerMillion: null };
@@ -1637,12 +1861,8 @@ export function initializeTauriMock(input: MockOptions) {
           protocolRoutes: input.modelProtocolRoutes?.[id],
           codexDisplayName: id.replaceAll("-", " "),
           ...(modelMetadata[id.toLowerCase()] ?? {}),
-          catalogContextLimit: context?.contextLimit ?? current?.catalogContextLimit ?? null,
-          contextWindows: context?.windows ?? current?.contextWindows,
-          contextPolicy: context?.policy ?? current?.contextPolicy ?? { mode: "short" },
-          contextConfigurable: context?.configurable ?? current?.contextConfigurable ?? false,
-          catalogInputLimit: context?.inputLimit ?? current?.catalogInputLimit ?? null,
-          catalogOutputLimit: context?.outputLimit ?? current?.catalogOutputLimit ?? null,
+          catalogContextLimit: context?.catalogContextLimit ?? current?.catalogContextLimit ?? null,
+          ...(contextSettings && { context: contextSettings }),
           ...price,
           imageRequestPrices: id.toLowerCase().includes("image") ? [
             { operation: "generation", quality: "low", size: "1024x1024", microUsd: 6000 },
@@ -1672,6 +1892,17 @@ export function initializeTauriMock(input: MockOptions) {
       value: { unregisterListener: (_event: string, id: number) => callbacks.delete(id) },
     });
     Object.defineProperty(window, "__TAURI_TEST_INVOKES__", { configurable: true, value: invocations });
+    window.addEventListener("relay-test-clear-weekly-capacity", () => {
+      localRuntime.weeklyCapacityRevision += 1;
+      emitEvent("zenith-state-changed", null);
+    });
+    Object.defineProperty(window, "__TAURI_TEST_FINISH_PROXY_SPEED__", { configurable: true, value: (proxyId: string) => {
+      if (pendingSpeed?.proxyId !== proxyId) return false;
+      const { finish } = pendingSpeed;
+      pendingSpeed = undefined;
+      finish();
+      return true;
+    } });
     Object.defineProperty(window, "__TAURI_TEST_EMIT__", {
       configurable: true,
       value: emitEvent,

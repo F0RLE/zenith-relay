@@ -1,4 +1,4 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test } from "../../support/bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 
 for (const mode of ["local"] as const) {
@@ -58,7 +58,16 @@ test("permanent deletion from trash confirms before removing retained accounts",
   await page.getByRole("button", { name: "Delete selected accounts" }).click();
   await page.getByRole("tab", { name: "Trash", exact: true }).click();
   const card = page.locator(".account-trash-view [role=listitem]").first();
-  await card.getByRole("button", { name: "Delete permanently", exact: true }).click();
+  const remove = card.getByRole("button", { name: "Delete permanently", exact: true });
+  const divider = () => remove.evaluate(el => {
+    const rule = getComputedStyle(el, "::before");
+    return [rule.borderInlineStartWidth, rule.borderInlineStartColor];
+  });
+  const seam = await divider();
+  expect(seam[0]).toBe("1px");
+  await remove.hover();
+  expect(await divider()).toEqual(seam);
+  await remove.click();
   const dialog = page.getByRole("dialog", { name: "Delete permanently", exact: true });
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(card).toBeVisible();
@@ -67,6 +76,44 @@ test("permanent deletion from trash confirms before removing retained accounts",
   await expect(page.getByText("Trash is empty", { exact: true })).toBeVisible();
 });
 
+test("a trash confirmation does not follow an account into a new trash entry", async ({ page }) => {
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 2 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.getByLabel("Select all accounts").check();
+  await page.getByRole("button", { name: "Delete selected accounts" }).click();
+  await page.getByRole("tab", { name: "Trash", exact: true }).click();
+  const rows = page.locator(".account-trash-view [role=listitem]");
+  await expect(rows).toHaveCount(2);
+  const selectAll = page.getByLabel("Select all accounts in trash");
+  await selectAll.check();
+  const remove = page.locator(".account-trash-toolbar").getByRole("button", { name: "Delete permanently", exact: true });
+  const accept = page.getByRole("dialog", { name: "Delete permanently", exact: true })
+    .getByRole("button", { name: "Delete permanently", exact: true });
+  await remove.click();
+  await expect(accept).toBeVisible();
+
+  await page.evaluate(async () => {
+    const { __TAURI_INTERNALS__: bridge } = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
+    };
+    const [entry] = await bridge.invoke("list_local_account_trash") as [{ id: string }];
+    await bridge.invoke("restore_local_account_trash", { trashIds: [entry.id] });
+    const state = await bridge.invoke("get_local_runtime_state") as { accounts: [{ id: string }] };
+    await bridge.invoke("trash_local_accounts", { accountIds: [state.accounts[0].id] });
+  });
+
+  await accept.click();
+  await page.getByRole("button", { name: "Show details", exact: true }).click();
+  await expect(page.getByText("This action conflicts with the current settings. Refresh the data and review changes.", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(rows).toHaveCount(2);
+  await expect(selectAll).not.toBeChecked();
+  await selectAll.check();
+  await remove.click();
+  await accept.click();
+  await expect(page.getByText("Trash is empty", { exact: true })).toBeVisible();
+});
 
 test("right-click bulk deletion confirms before deleting permanently", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 2 });
