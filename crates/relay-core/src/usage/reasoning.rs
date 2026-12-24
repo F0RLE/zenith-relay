@@ -52,7 +52,7 @@ fn observed_reasoning_effort(request: &Value, wire_api: WireApi) -> Option<Strin
         .or_else(|| implicit_reasoning_effort(request, wire_api))
 }
 
-fn implicit_reasoning_effort(request: &Value, wire_api: WireApi) -> Option<String> {
+pub(crate) fn implicit_reasoning_effort(request: &Value, wire_api: WireApi) -> Option<String> {
     let budget = match wire_api {
         WireApi::Messages => match request.pointer("/thinking/type")?.as_str()? {
             "disabled" => return Some("none".into()),

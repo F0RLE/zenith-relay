@@ -1,7 +1,7 @@
 {
   "$schema": "model-order.schema.json",
   "schemaVersion": 1,
-  "revision": "1",
+  "revision": "2",
   "ignoredSuffixes": ["-non-reasoning", "-extra-high", "-very-high", "-xhigh", "-minimal", "-medium", "-high", "-low", "-none"],
   "providers": [
     {

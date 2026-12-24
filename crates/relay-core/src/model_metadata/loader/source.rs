@@ -1,11 +1,11 @@
 use super::super::parsing::metadata_records;
 use super::{
-    MetadataSourceStatus, ModelMetadataCatalog, ModelMetadataError, RETRY_DELAYS_MS, SOURCES, URLS,
-    enrich_reasoning_metadata_with_models_dev_details, merged_metadata_payload_hash,
-    metadata_payload_hash,
+    MetadataSourceStatus, ModelMetadataCatalog, ModelMetadataError, SOURCE_COUNT, SOURCES, URLS,
+    merged_metadata_payload_hash, metadata_payload_hash,
 };
-use crate::pricing::{CatalogRefreshDeadline, CatalogRefreshKind, CatalogStatus};
-use reqwest::header;
+use crate::catalog::refresh::{
+    CatalogRefreshDeadline, CatalogStatus, RefreshSchedule, cache_is_stale,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{collections::BTreeMap, sync::Arc};
@@ -16,6 +16,8 @@ mod freshness_tests;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SourceEnvelope {
+    #[serde(skip)]
+    pub(super) profile: super::guard::Profile,
     pub(super) source_url: String,
     pub(super) revision: String,
     pub(super) etag: Option<String>,
@@ -36,6 +38,7 @@ impl SourceEnvelope {
             return Err(ModelMetadataError::InvalidCatalog);
         }
         Ok(Self {
+            profile: super::guard::Profile::measure(index, &source_payload),
             source_url: URLS[index].into(),
             revision: metadata_payload_hash(&source_payload)?,
             etag: None,
@@ -64,29 +67,18 @@ impl SourceEnvelope {
     pub(super) fn parse_source_payload(&self) -> Result<Value, ModelMetadataError> {
         serde_json::from_str(self.payload.get()).map_err(|_| ModelMetadataError::InvalidCatalog)
     }
-    pub(super) fn validators(&mut self, headers: &header::HeaderMap) {
-        for (target, name) in [
-            (&mut self.etag, header::ETAG),
-            (&mut self.last_modified, header::LAST_MODIFIED),
-        ] {
-            if let Some(header_value) = headers
-                .get(name)
-                .and_then(|header_value| header_value.to_str().ok())
-            {
-                *target = Some(header_value.into());
-            }
-        }
+    fn is_stale(&self, now: u64, max_age: u64) -> bool {
+        cache_is_stale(self.fetched_at_ms, self.stale, now, max_age)
     }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct SourceState {
     pub(super) envelope: Option<SourceEnvelope>,
+    pub(super) pending_revision: Option<String>,
     pub(super) status: CatalogStatus,
     pub(super) error: Option<ModelMetadataError>,
-    pub(super) failures: usize,
-    pub(super) retry_at_ms: Option<u64>,
-    pub(super) startup_pending: bool,
+    pub(super) schedule: RefreshSchedule,
 }
 impl SourceState {
     pub(super) fn new(
@@ -104,9 +96,7 @@ impl SourceState {
                 }
             },
             |source_envelope| {
-                if source_envelope.stale
-                    || now.saturating_sub(source_envelope.fetched_at_ms) >= max_age
-                {
+                if source_envelope.is_stale(now, max_age) {
                     CatalogStatus::Stale
                 } else {
                     CatalogStatus::Current
@@ -115,57 +105,44 @@ impl SourceState {
         );
         Self {
             envelope,
+            pending_revision: None,
             status,
             error,
-            failures: 0,
-            retry_at_ms: None,
-            startup_pending: true,
+            schedule: RefreshSchedule::default(),
         }
     }
     pub(super) fn deadline(&self, now: u64, max_age: u64) -> CatalogRefreshDeadline {
-        if let Some(at_ms) = self.retry_at_ms {
-            return CatalogRefreshDeadline {
-                at_ms,
-                kind: CatalogRefreshKind::Retry,
-            };
-        }
-        if self.startup_pending {
-            return CatalogRefreshDeadline {
-                at_ms: now,
-                kind: CatalogRefreshKind::Startup,
-            };
-        }
-        CatalogRefreshDeadline {
-            at_ms: self.envelope.as_ref().map_or(now, |source_envelope| {
-                if source_envelope.stale {
-                    now
-                } else {
-                    source_envelope.fetched_at_ms.saturating_add(max_age)
-                }
-            }),
-            kind: CatalogRefreshKind::Scheduled,
-        }
+        self.schedule.deadline(now, || {
+            self.envelope
+                .as_ref()
+                .filter(|envelope| !envelope.stale)
+                .map_or(now, |envelope| {
+                    envelope.fetched_at_ms.saturating_add(max_age)
+                })
+        })
     }
     pub(super) fn accept(&mut self, envelope: SourceEnvelope) {
+        self.pending_revision = None;
         self.envelope = Some(envelope);
         self.status = CatalogStatus::Current;
         self.error = None;
-        self.failures = 0;
-        self.retry_at_ms = None;
-        self.startup_pending = false;
+        self.schedule = RefreshSchedule::Scheduled;
     }
     pub(super) fn fail(&mut self, error: ModelMetadataError, now: u64) {
-        self.failures = self.failures.saturating_add(1);
-        self.retry_at_ms =
-            Some(now.saturating_add(RETRY_DELAYS_MS[self.failures.saturating_sub(1).min(2)]));
+        self.schedule.record_failure(now);
         self.error = Some(error);
-        self.startup_pending = false;
         self.status = if let Some(envelope) = self.envelope.as_mut() {
             envelope.stale = true;
             CatalogStatus::Stale
         } else {
             CatalogStatus::Error
         };
+    }
+
+    fn is_stale(&self, now: u64, max_age: u64) -> bool {
+        self.envelope
+            .as_ref()
+            .is_none_or(|envelope| envelope.is_stale(now, max_age))
     }
 }
 
@@ -175,11 +152,11 @@ pub(super) struct PreparedCatalog {
 }
 impl PreparedCatalog {
     pub(super) fn new(
-        states: &[SourceState; 4],
+        states: &[SourceState; SOURCE_COUNT],
         now: u64,
         max_age: u64,
     ) -> Result<Self, ModelMetadataError> {
-        let mut parsed: [Option<Value>; 4] = std::array::from_fn(|_| None);
+        let mut parsed: [Option<Value>; SOURCE_COUNT] = std::array::from_fn(|_| None);
         for (slot, state) in parsed.iter_mut().zip(states) {
             *slot = state
                 .envelope
@@ -195,20 +172,20 @@ impl PreparedCatalog {
     }
 }
 
-pub(super) fn stale_sources(states: &[SourceState; 4], now: u64, max_age: u64) -> [bool; 4] {
-    states.each_ref().map(|state| {
-        state.envelope.as_ref().is_none_or(|envelope| {
-            envelope.stale || now.saturating_sub(envelope.fetched_at_ms) >= max_age
-        })
-    })
+pub(super) fn stale_sources(
+    states: &[SourceState; SOURCE_COUNT],
+    now: u64,
+    max_age: u64,
+) -> [bool; SOURCE_COUNT] {
+    states.each_ref().map(|state| state.is_stale(now, max_age))
 }
 
 pub(super) fn merge_payloads(
-    mut parsed: [Option<Value>; 4],
-    stale: [bool; 4],
+    mut parsed: [Option<Value>; SOURCE_COUNT],
+    stale: [bool; SOURCE_COUNT],
 ) -> Result<Value, ModelMetadataError> {
     let mut old = std::array::from_fn(|_| None);
-    for index in 0..4 {
+    for index in 0..SOURCE_COUNT {
         if stale[index] {
             old[index] = parsed[index].take();
         }
@@ -223,17 +200,29 @@ pub(super) fn merge_payloads(
     super::super::reference::fill_stale_gaps(fresh, merge_source_payloads(old)?)
 }
 
-fn merge_source_payloads(parsed: [Option<Value>; 4]) -> Result<Value, ModelMetadataError> {
-    let [models_dev, details, openrouter, litellm] = parsed;
-    enrich_reasoning_metadata_with_models_dev_details(
+fn merge_source_payloads(
+    parsed: [Option<Value>; SOURCE_COUNT],
+) -> Result<Value, ModelMetadataError> {
+    let [
+        models_dev,
+        details,
+        openrouter,
+        litellm,
+        v2,
+        vercel,
+        cerebras,
+    ] = parsed;
+    super::super::reasoning::merge_catalog(
         models_dev.unwrap_or_else(|| serde_json::json!({})),
         details,
         openrouter,
         litellm,
+        v2.map(super::super::v2::project),
+        super::super::direct::project(vercel, cerebras),
     )
 }
 pub(super) fn catalog_from_payload(
-    states: &[SourceState; 4],
+    states: &[SourceState; SOURCE_COUNT],
     merged_catalog_payload: Value,
     revision: Option<String>,
     now: u64,
@@ -253,7 +242,7 @@ pub(super) fn catalog_from_payload(
 
 pub(super) fn refresh_catalog_status(
     catalog: &mut ModelMetadataCatalog,
-    states: &[SourceState; 4],
+    states: &[SourceState; SOURCE_COUNT],
     now: u64,
     max_age: u64,
 ) {
@@ -261,7 +250,7 @@ pub(super) fn refresh_catalog_status(
 }
 
 fn source_statuses(
-    states: &[SourceState; 4],
+    states: &[SourceState; SOURCE_COUNT],
     now: u64,
     max_age: u64,
 ) -> BTreeMap<String, MetadataSourceStatus> {
@@ -280,13 +269,7 @@ fn source_statuses(
                         .envelope
                         .as_ref()
                         .map(|source_envelope| source_envelope.fetched_at_ms),
-                    stale: source_state
-                        .envelope
-                        .as_ref()
-                        .is_none_or(|source_envelope| {
-                            source_envelope.stale
-                                || now.saturating_sub(source_envelope.fetched_at_ms) >= max_age
-                        }),
+                    stale: source_state.is_stale(now, max_age),
                 },
             )
         })
@@ -305,7 +288,7 @@ fn apply_source_statuses(
 pub(super) fn valid_source_payload(index: usize, source_payload: &Value) -> bool {
     match index {
         0 => valid_primary_source_payload(source_payload),
-        1 => valid_details_source_payload(source_payload),
+        1 | 4 => valid_details_source_payload(source_payload, index == 4),
         2 => source_payload
             .get("data")
             .and_then(Value::as_array)
@@ -336,6 +319,7 @@ pub(super) fn valid_source_payload(index: usize, source_payload: &Value) -> bool
                     model_id != "sample_spec" && model_metadata.is_object()
                 })
         }),
+        5 | 6 => super::super::direct::valid(SOURCES[index], source_payload),
         _ => false,
     }
 }
@@ -350,7 +334,7 @@ fn valid_primary_source_payload(payload: &Value) -> bool {
     metadata_records(payload).is_ok_and(|(count, records)| records.count() == count)
 }
 
-fn valid_details_source_payload(payload: &Value) -> bool {
+fn valid_details_source_payload(payload: &Value, v2: bool) -> bool {
     let Some(providers) = payload.as_object() else {
         return false;
     };
@@ -359,7 +343,9 @@ fn valid_details_source_payload(payload: &Value) -> bool {
     }
     let mut model_count = 0usize;
     for (provider_id, provider) in providers {
-        if !valid_source_identity(provider_id) {
+        if !valid_source_identity(provider_id)
+            || (v2 && (provider_id.contains('/') || provider["id"].as_str() != Some(provider_id)))
+        {
             return false;
         }
         let Some(models) = provider.get("models").and_then(Value::as_object) else {
@@ -370,6 +356,7 @@ fn valid_details_source_payload(payload: &Value) -> bool {
             || !models.iter().all(|(model_id, metadata)| {
                 valid_source_identity(model_id)
                     && metadata.is_object()
+                    && (!v2 || super::super::v2::valid_model(model_id, metadata))
                     && metadata
                         .get("id")
                         .is_none_or(|identity| identity.as_str().is_some_and(valid_source_identity))

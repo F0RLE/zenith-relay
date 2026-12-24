@@ -42,6 +42,9 @@ impl ModelCapabilities {
         }
         self.reasoning_effort_levels =
             crate::canonicalize_reasoning_levels(self.reasoning_effort_levels);
+        if self.reasoning_mandatory == Some(true) {
+            self.reasoning_effort_levels.retain(|level| level != "none");
+        }
         self.default_reasoning_effort = self
             .default_reasoning_effort
             .as_deref()
@@ -87,6 +90,7 @@ impl ModelCapabilities {
                 capability_status(self.streaming),
             ),
             (ProtocolFeature::Images, capability_status(self.attachment)),
+            (ProtocolFeature::OtherModalities, CapabilityStatus::Unknown),
             (
                 ProtocolFeature::FunctionTools,
                 capability_status(self.tool_call),
@@ -158,6 +162,15 @@ impl ModelCapabilities {
     ) -> RouteCapabilityProjection {
         let mut capabilities = self.clone().with_defaults();
         let features = capabilities.protocol_features_for_route(route);
+        capabilities.messages_tool_references = route.is_some_and(|endpoint| {
+            endpoint.upstream_wire_api == crate::WireApi::Messages
+                && endpoint.status.available()
+                && endpoint.origin != crate::CapabilityOrigin::GenerationProbe
+                && endpoint.features.get(&ProtocolFeature::ToolReferences)
+                    == Some(&CapabilityStatus::Confirmed)
+                && features.get(&ProtocolFeature::FunctionTools)
+                    != Some(&CapabilityStatus::Unsupported)
+        });
         if let Some(route) = route {
             let levels = crate::canonicalize_reasoning_levels(&route.reasoning_efforts);
             // No endpoint effort list leaves the reference levels in charge.
@@ -165,6 +178,13 @@ impl ModelCapabilities {
                 capabilities.constrain_reasoning_efforts(levels);
             }
             route.token_limits.constrain(&mut capabilities);
+            // A refreshed endpoint can lower its output limit after the profile was saved.
+            if let Some(tokens) = capabilities.profile_budget_tokens
+                && !super::rules::BudgetOptions::new(&capabilities, None)
+                    .allows(route.upstream_wire_api, tokens)
+            {
+                capabilities.profile_budget_tokens = None;
+            }
         }
         capabilities.finish_route_projection(features)
     }
@@ -178,6 +198,7 @@ impl ModelCapabilities {
         token_limits: ModelTokenLimits,
     ) -> RouteCapabilityProjection {
         let mut capabilities = self.clone().with_defaults();
+        capabilities.messages_tool_references = false;
         let features = capabilities.merge_protocol_features(features);
         capabilities.constrain_reasoning_efforts(crate::canonicalize_reasoning_levels(efforts));
         token_limits.constrain(&mut capabilities);
@@ -185,6 +206,9 @@ impl ModelCapabilities {
     }
 
     fn constrain_reasoning_efforts(&mut self, mut levels: Vec<String>) {
+        if self.reasoning_mandatory == Some(true) {
+            levels.retain(|level| level != "none");
+        }
         if !self.reasoning_effort_levels.is_empty() {
             levels.retain(|level| self.reasoning_effort_levels.contains(level));
             self.reasoning_effort_conflict |= levels.is_empty();
@@ -207,6 +231,11 @@ impl ModelCapabilities {
         self.streaming = flag(ProtocolFeature::Streaming);
         self.reasoning = flag(ProtocolFeature::Reasoning);
         self.interleaved_system = flag(ProtocolFeature::InterleavedSystem);
+        if flag(ProtocolFeature::OtherModalities) == Some(false) {
+            let images = flag(ProtocolFeature::Images) == Some(true);
+            self.restrict_media(images);
+            self.attachment = Some(images);
+        }
         if self.tool_call == Some(false) {
             self.parallel_tool_call = Some(false);
         }
@@ -229,6 +258,13 @@ impl ModelCapabilities {
             capabilities: self,
             features,
         }
+    }
+
+    /// A text route can narrow the reference, never add a new modality to it.
+    pub(crate) fn restrict_media(&mut self, images: bool) {
+        self.input_modalities
+            .retain(|mode| mode == "text" || (images && mode == "image"));
+        self.output_modalities.retain(|mode| mode == "text");
     }
 
     /// Project reference semantics while retaining the owning account's Codex

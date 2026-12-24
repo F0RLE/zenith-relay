@@ -221,6 +221,8 @@ fn observed_sums_keep_rollup_buckets_and_gate_complete_aggregates() {
         cached_input_tokens: Some(4),
         cache_write_5m_tokens: Some(2),
         cache_write_1h_tokens: None,
+        cache_write_30m_tokens: None,
+        cache_write_12h_tokens: Some(3),
         unknown_cache_write_tokens: Some(1),
         output_tokens: Some(3),
         total_tokens: Some(13),

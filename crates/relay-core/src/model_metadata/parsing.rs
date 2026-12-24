@@ -51,8 +51,20 @@ pub(super) fn parse_metadata(
             .clone()
             .any(|parameter| parameter == name)
     };
-    let reasoning = parse_model_reasoning(metadata_value);
-    let reasoning_method = reasoning.method.clone().or_else(|| {
+    let mut reasoning = parse_model_reasoning(metadata_value);
+    // Ultra is a valid effort name for some vendors, but on OpenAI it and
+    // Persistent are client modes. Admission belongs to the account card.
+    if let Some((namespace, _)) = source_model_id.split_once('/')
+        && matches!(
+            namespace.to_ascii_lowercase().as_str(),
+            "openai" | "openai-chatgpt" | "openai-codex"
+        )
+    {
+        reasoning
+            .levels
+            .retain(|level| !matches!(level.as_str(), "ultra" | "persistent"));
+    }
+    let mut reasoning_method = reasoning.method.or_else(|| {
         if supports("reasoning_effort") {
             Some(ReasoningMethod::Effort)
         } else if supports("reasoning") {
@@ -68,6 +80,47 @@ pub(super) fn parse_metadata(
     let direct_or_supported = |key: &str, supported: &str| {
         boolean(key).or_else(|| has_parameters.then(|| supports(supported)))
     };
+    let supported = boolean("reasoning")
+        .or(reasoning.supported)
+        .or_else(|| direct_or_supported("reasoning", "reasoning"));
+    let mandatory = boolean("reasoning_mandatory")
+        .or_else(|| metadata_value.pointer("/reasoning/mandatory")?.as_bool());
+    let default_enabled = boolean("reasoning_default_enabled").or_else(|| {
+        metadata_value
+            .pointer("/reasoning/default_enabled")?
+            .as_bool()
+    });
+    let mut budget = reasoning.budget;
+    for (slot, key) in budget.iter_mut().zip([
+        "reasoning_budget_min_tokens",
+        "reasoning_budget_max_tokens",
+        "reasoning_budget_default_tokens",
+    ]) {
+        *slot = metadata_value[key].as_u64().or(*slot);
+    }
+    if supported == Some(false) {
+        reasoning.levels.clear();
+        reasoning.methods.clear();
+        reasoning_method = None;
+        budget = [None; 3];
+    } else {
+        if mandatory == Some(true) {
+            reasoning.levels.retain(|level| level != "none");
+        }
+        if reasoning.methods.is_empty() {
+            reasoning.methods.extend(reasoning_method);
+        }
+        // Validate again after fresh/stale sources have filled individual bounds.
+        if matches!((budget[0], budget[1]), (Some(min), Some(max)) if min > max) {
+            budget = [None; 3];
+        }
+        budget[2] = budget[2].filter(|n| {
+            budget[0].is_none_or(|min| *n >= min) && budget[1].is_none_or(|max| *n <= max)
+        });
+    }
+    let default_effort = reasoning
+        .default
+        .filter(|level| reasoning.levels.contains(level));
 
     let input_modalities = string_array(
         modalities
@@ -119,33 +172,28 @@ pub(super) fn parse_metadata(
         last_updated: string("last_updated").filter(|date| order::date_key(date).is_some()),
         status: string("status"),
         knowledge: string("knowledge").or_else(|| string("knowledge_cutoff")),
+        details: super::ModelDetails::from_record(metadata_value),
         capabilities: ModelCapabilities {
-            reasoning: boolean("reasoning")
-                .or(reasoning.supported)
-                .or_else(|| direct_or_supported("reasoning", "reasoning")),
+            reasoning: supported,
             reasoning_effort_conflict: false,
+            effort_budgets: Default::default(),
+            profile_budget_tokens: None,
+            explicit_toggle: false,
             reasoning_source: string("reasoning_source"),
             reasoning_method,
-            reasoning_budget_min_tokens: metadata_object
-                .get("reasoning_budget_min_tokens")
-                .and_then(Value::as_u64)
-                .or(reasoning.budget[0]),
-            reasoning_budget_max_tokens: metadata_object
-                .get("reasoning_budget_max_tokens")
-                .and_then(Value::as_u64)
-                .or(reasoning.budget[1]),
-            reasoning_budget_default_tokens: metadata_object
-                .get("reasoning_budget_default_tokens")
-                .and_then(Value::as_u64)
-                .or(reasoning.budget[2]),
+            reasoning_methods: reasoning.methods,
+            reasoning_mandatory: mandatory.filter(|_| supported != Some(false)),
+            reasoning_default_enabled: default_enabled
+                .filter(|value| supported != Some(false) && (*value || mandatory != Some(true))),
+            adaptive_thinking: boolean("adaptive_thinking").filter(|_| supported != Some(false)),
+            reasoning_budget_min_tokens: budget[0],
+            reasoning_budget_max_tokens: budget[1],
+            reasoning_budget_default_tokens: budget[2],
             reasoning_effort_levels: reasoning.levels,
-            default_reasoning_effort: string("default_reasoning_effort")
-                .or_else(|| string("defaultReasoningEffort"))
-                .or(reasoning.default)
-                .map(|level| crate::catalog::canonical_reasoning_level(&level)),
+            default_reasoning_effort: default_effort,
             tool_call: direct_or_supported("tool_call", "tools"),
-            structured_output: direct_or_supported("structured_output", "structured_outputs")
-                .or_else(|| has_parameters.then(|| supports("response_format"))),
+            // response_format alone is not evidence of schema enforcement.
+            structured_output: direct_or_supported("structured_output", "structured_outputs"),
             attachment: boolean("attachment"),
             open_weights: boolean("open_weights"),
             temperature: direct_or_supported("temperature", "temperature"),
@@ -154,16 +202,9 @@ pub(super) fn parse_metadata(
             tool_choice: direct_or_supported("tool_choice", "tool_choice"),
             streaming: boolean("streaming"),
             interleaved_system: boolean("interleaved_system"),
+            messages_tool_references: false,
             service_tiers: crate::catalog::reference_service_tiers(metadata_value),
-            reasoning_modes: metadata_value
-                .pointer("/experimental/modes")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-                .filter_map(|(_, mode)| mode.pointer("/provider/body/reasoning/mode")?.as_str())
-                .filter(|mode| matches!(*mode, "standard" | "pro"))
-                .map(str::to_owned)
-                .collect(),
+            reasoning_modes: reasoning_modes(metadata_value),
             input_modalities,
             output_modalities,
             context_limit,
@@ -171,6 +212,24 @@ pub(super) fn parse_metadata(
             output_limit: token_limit("output"),
         },
     })
+}
+
+fn reasoning_modes(record: &Value) -> Vec<String> {
+    let v2 = strings(record.get("reference_reasoning_modes"));
+    let v1 = record
+        .pointer("/experimental/modes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, mode)| mode.pointer("/provider/body/reasoning/mode")?.as_str());
+    v2.chain(v1)
+        .filter(|mode| matches!(*mode, "standard" | "pro"))
+        .fold(Vec::new(), |mut modes, mode| {
+            if !modes.iter().any(|current| current == mode) {
+                modes.push(mode.to_owned());
+            }
+            modes
+        })
 }
 
 fn strings(array_value: Option<&Value>) -> impl Iterator<Item = &str> + Clone {

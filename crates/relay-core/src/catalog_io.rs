@@ -38,12 +38,10 @@ pub(crate) fn read_json<T: DeserializeOwned, const LIMIT: usize>(
 
 pub(crate) fn read_bytes(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, CatalogIoError> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    match regular_file::read_bytes(path, limit) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) if error.kind() == ErrorKind::FileTooLarge => Err(CatalogIoError::TooLarge),
-        Err(_) => Err(CatalogIoError::Io),
-    }
+    regular_file::read_optional_bytes(path, limit).map_err(|error| match error.kind() {
+        ErrorKind::FileTooLarge => CatalogIoError::TooLarge,
+        _ => CatalogIoError::Io,
+    })
 }
 
 pub(crate) fn write_json_if_changed<T: Serialize>(
@@ -105,13 +103,20 @@ pub(crate) async fn response_json(
     response: Response,
     max_bytes: usize,
 ) -> Result<serde_json::Value, CatalogIoError> {
-    let response_bytes = crate::collect_limited(response, max_bytes)
+    let bytes = response_bytes(response, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| CatalogIoError::InvalidJson)
+}
+
+pub(crate) async fn response_bytes(
+    response: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CatalogIoError> {
+    crate::collect_limited(response, max_bytes)
         .await
         .map_err(|error| match error {
             crate::Error::UpstreamBodyTooLarge => CatalogIoError::TooLarge,
             _ => CatalogIoError::Network,
-        })?;
-    serde_json::from_slice(&response_bytes).map_err(|_| CatalogIoError::InvalidJson)
+        })
 }
 
 #[cfg(test)]

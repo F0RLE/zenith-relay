@@ -6,6 +6,27 @@ fn catalog(raw: &str) -> ModelMetadataCatalog {
 }
 
 #[test]
+fn reference_effort_enums_keep_known_aliases_and_ignore_scalar_fallback() {
+    let catalog = catalog(
+        r#"{"vendor/test":{"reasoning":{
+            "supportedEfforts":{"enum":[" high ","very-high","vendor-custom"]},
+            "values":["LOW","ultra","xhigh"],
+            "effort":"max",
+            "default_effort":"extra-high"
+        }}}"#,
+    );
+    let capabilities = &catalog.resolve("vendor/test").unwrap().capabilities;
+    assert_eq!(
+        capabilities.reasoning_effort_levels,
+        ["low", "high", "xhigh", "ultra"]
+    );
+    assert_eq!(
+        capabilities.default_reasoning_effort.as_deref(),
+        Some("xhigh")
+    );
+}
+
+#[test]
 fn equivalent_reference_records_publish_reasoning_without_merging_identity() {
     use serde_json::json;
 
@@ -441,6 +462,37 @@ fn recognizes_litellm_camel_case_effort_flags_without_openrouter() {
         capabilities.reasoning_effort_levels,
         ["low", "high", "xhigh"]
     );
+}
+
+#[test]
+fn explicit_controls_beat_version_hints_and_are_not_copied_to_regional_or_batch_ids() {
+    let primary = serde_json::json!({
+        "openrouter/maker/model-2-1":{"reasoning":true,"reasoning_effort_levels":["high"]},
+        "openrouter/eu/maker/model-2.1":{"reasoning":true},
+        "openrouter/maker/model-2.1:batch":{"reasoning":true}
+    });
+    let router = serde_json::json!({"data":[{
+        "id":"maker/model-2.1", "reasoning":{"supported_efforts":["low","max"],"max_budget_tokens":100}
+    }]});
+    let snapshot = ModelMetadataCatalog::from_metadata_payload(
+        enrich_reasoning_metadata(&primary, Some(&router), None),
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot.reasoning_levels_for("openrouter/maker/model-2-1"),
+        ["high"]
+    );
+    for id in [
+        "openrouter/eu/maker/model-2.1",
+        "openrouter/maker/model-2.1:batch",
+    ] {
+        let c = snapshot.capabilities_for(id);
+        assert_eq!(c.reasoning, Some(true));
+        assert!(c.reasoning_effort_levels.is_empty());
+        assert_eq!(c.reasoning_budget_max_tokens, None);
+    }
 }
 
 #[test]

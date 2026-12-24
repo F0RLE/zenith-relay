@@ -1,5 +1,5 @@
 use super::{CatalogEntry, PricingCatalog};
-use crate::gateway::CacheMemoryDiagnostics;
+use crate::diagnostics::CacheMemoryDiagnostics;
 use std::mem::size_of;
 
 impl PricingCatalog {

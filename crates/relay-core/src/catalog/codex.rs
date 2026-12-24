@@ -17,8 +17,10 @@ mod entry;
 
 pub use entry::{
     apply_codex_ultra_from_official_model, normalize_codex_catalog_priorities,
-    normalize_upstream_codex_catalog_entry, official_codex_ultra_rows, routed_codex_catalog_entry,
+    normalize_upstream_codex_catalog_entry, official_codex_mode_rows, official_codex_ultra_rows,
+    routed_codex_catalog_entry,
 };
+pub(crate) use entry::{declares_persistent, declares_ultra};
 
 /// Publish a routed model's known maximum without borrowing Codex's defaults.
 /// Provider-owned native cards retain their windows on the native path.
@@ -122,16 +124,31 @@ pub fn codex_model_is_picker_eligible_for(model: &str, block_degraded_routes: bo
     .any(|marker| model_id.contains(marker))
 }
 
-pub fn codex_model_display_name(model: &str) -> String {
-    let leaf = super::order::model_leaf(model);
-    // Use compact picker labels without the GPT prefix for numbered models.
-    // Reference names take precedence at projection; routing IDs are unchanged.
-    let leaf = leaf
-        .get(..4)
+fn numbered_gpt_suffix(leaf: &str) -> Option<&str> {
+    leaf.get(..4)
         .filter(|prefix| prefix.eq_ignore_ascii_case("gpt-"))
         .and_then(|_| leaf.get(4..))
         .filter(|suffix| suffix.as_bytes().first().is_some_and(u8::is_ascii_digit))
-        .unwrap_or(leaf);
+}
+
+/// Some account cards use the slug itself or drop the product prefix.
+/// Only expand those mechanical variants of the exact, unqualified ID.
+pub(crate) fn codex_picker_title(model: &str, title: &str) -> String {
+    if let Some(suffix) = numbered_gpt_suffix(model)
+        && !model.contains('/')
+        && (title.eq_ignore_ascii_case(model)
+            || title.eq_ignore_ascii_case(suffix)
+            || title.eq_ignore_ascii_case(&suffix.replace('-', " ")))
+    {
+        return codex_model_display_name(model);
+    }
+    title.to_owned()
+}
+
+pub fn codex_model_display_name(model: &str) -> String {
+    let leaf = super::order::model_leaf(model);
+    let numbered = numbered_gpt_suffix(leaf);
+    let leaf = numbered.unwrap_or(leaf);
     let mut display_name = String::new();
     let mut previous_was_number = false;
     for model_part in leaf.split(['-', '_']).filter(|part| !part.is_empty()) {
@@ -146,7 +163,9 @@ pub fn codex_model_display_name(model: &str) -> String {
         display_name.push_str(&display_word(model_part));
         previous_was_number = number;
     }
-    if display_name.is_empty() {
+    if numbered.is_some() {
+        format!("GPT-{display_name}")
+    } else if display_name.is_empty() {
         model.to_string()
     } else {
         display_name

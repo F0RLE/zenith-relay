@@ -30,6 +30,8 @@ pub enum TerminalOutputKind {
 pub struct BasisPointsCatalogDiagnostics {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representation: Option<ToolCatalogRepresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<BasisPointsCatalogSelectionReason>,
     /// JSON-encoded text of the known Relay tool-instruction message. This is
     /// a subset of upstream instruction_bytes, not all generated history text.
@@ -40,12 +42,50 @@ pub struct BasisPointsCatalogDiagnostics {
     pub catalog_prompt_bytes: u64,
     pub loaded_tool_count: u16,
     pub discovery_rounds: u8,
+    /// Native lookups consumed on this send, not totals from previous sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<CatalogLookupDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCatalogRepresentation {
+    PromptTextNotNativeToolsArray,
+    NativeAdditionalTools,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogLookupIssue {
+    InvalidJson,
+    DuplicateField,
+    NotObject,
+    UnknownField,
+    MixedForms,
+    MissingSelector,
+    InvalidNames,
+    UnknownName,
+    InvalidQuery,
+    InvalidLimit,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogLookupDiagnostics {
+    pub exact_calls: u8,
+    pub search_calls: u8,
+    pub invalid_calls: u8,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub invalid_reasons: std::collections::BTreeMap<CatalogLookupIssue, u8>,
+    pub no_match_calls: u8,
+    pub already_available_calls: u8,
+    pub newly_loaded_tools: u16,
 }
 
 /// Observed local selection, not an inferred client preference or cache verdict.
@@ -102,7 +142,7 @@ pub struct ToolUseDiagnostics {
     /// The client's explicit policy; absent is not an observed permission or denial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_parallel_tool_calls: Option<bool>,
-    /// Final native BPS generation, before catalog consumption and client translation.
+    /// Native calls on this generation, before catalog consumption and client translation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_tool_call_count: Option<u16>,
     /// Elapsed from upstream dispatch until the first validated client call is ready.

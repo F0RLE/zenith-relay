@@ -35,6 +35,10 @@ pub struct ApiModelPriceOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_micro_usd_per_million: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_micro_usd_per_million: Option<u64>,
     pub output_micro_usd_per_million: u64,
     #[serde(
@@ -169,6 +173,8 @@ pub struct ApiEquivalentUsage {
     pub cached_input_tokens: Option<u64>,
     pub cache_write_5m_tokens: Option<u64>,
     pub cache_write_1h_tokens: Option<u64>,
+    pub cache_write_30m_tokens: Option<u64>,
+    pub cache_write_12h_tokens: Option<u64>,
     pub unknown_cache_write_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
@@ -177,21 +183,23 @@ pub struct ApiEquivalentUsage {
 }
 
 macro_rules! define_cache_write_ttl_buckets {
-    ($short:literal, $long:literal) => {
-        /// Split a reported write into 5-minute, 1-hour, and unknown buckets.
+    ($short:literal, $long:literal, $short_response:literal, $long_response:literal) => {
+        /// Split a reported write into the four supported windows and unknown.
         /// Only the selected bucket carries an absent measurement.
         pub fn split_reported_cache_write_tokens(
             ttl: Option<&str>,
             tokens: Option<u64>,
-        ) -> [Option<u64>; 3] {
-            match ttl {
-                Some($short) => [tokens, Some(0), Some(0)],
-                Some($long) => [Some(0), tokens, Some(0)],
-                _ => [Some(0), Some(0), tokens],
-            }
+        ) -> [Option<u64>; 5] {
+            let mut values = [Some(0); 5];
+            let index = [$short, $long, $short_response, $long_response]
+                .iter()
+                .position(|name| Some(*name) == ttl)
+                .unwrap_or(4);
+            values[index] = tokens;
+            values
         }
 
-        // Keep SQL in the same bucket order as split_reported_cache_write_tokens.
+        // Keep the legacy SQL offsets; Responses buckets follow the sample counts.
         macro_rules! cache_write_ttl_bucket_sums_sql {
             ($prefix:literal, $suffix:literal) => {
                 concat!(
@@ -212,7 +220,29 @@ macro_rules! define_cache_write_ttl_buckets {
                     $short,
                     "', '",
                     $long,
+                    "', '",
+                    $short_response,
+                    "', '",
+                    $long_response,
                     "') THEN cache_write_input_tokens ELSE 0 END)",
+                    $suffix
+                )
+            };
+        }
+
+        macro_rules! response_write_sums_sql {
+            ($prefix:literal, $suffix:literal) => {
+                concat!(
+                    $prefix,
+                    "SUM(CASE WHEN cache_write_ttl = '",
+                    $short_response,
+                    "' THEN cache_write_input_tokens ELSE 0 END)",
+                    $suffix,
+                    ", ",
+                    $prefix,
+                    "SUM(CASE WHEN cache_write_ttl = '",
+                    $long_response,
+                    "' THEN cache_write_input_tokens ELSE 0 END)",
                     $suffix
                 )
             };
@@ -220,7 +250,7 @@ macro_rules! define_cache_write_ttl_buckets {
     };
 }
 
-define_cache_write_ttl_buckets!("5m", "1h");
+define_cache_write_ttl_buckets!("5m", "1h", "30m", "12h");
 
 macro_rules! api_equivalent_aggregate_sql {
     ($prefix:literal, $suffix:literal) => {
@@ -236,6 +266,7 @@ macro_rules! api_equivalent_aggregate_sql {
             $(", ", $prefix, "SUM(", stringify!($after), ")", $suffix,)+
             $(", COUNT(", stringify!($before), ")",)+
             $(", COUNT(", stringify!($after), ")",)+
+            ", ", response_write_sums_sql!($prefix, $suffix)
         )
     };
 }
@@ -243,7 +274,7 @@ macro_rules! api_equivalent_aggregate_sql {
 /// Live SQL aggregate used by Desktop telemetry.
 /// Column order is part of the contract: input, cached input, total cache
 /// write, then the 5-minute, 1-hour, and unknown write buckets, then output,
-/// total, and the sample counts those buckets need.
+/// total, sample counts, and the 30-minute and 12-hour buckets added in v49.
 pub const API_EQUIVALENT_AGGREGATE_SQL: &str = api_equivalent_aggregate_sql!("", "");
 
 /// Same projection for non-null rollup columns; missing measurements retain a zero count.
@@ -251,8 +282,8 @@ pub const API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL: &str =
     api_equivalent_aggregate_sql!("COALESCE(", ", 0)");
 
 /// Offsets inside [`API_EQUIVALENT_AGGREGATE_SQL`].
-/// Offset 2 is the combined cache-write sum. Priced reads skip it and use the
-/// 5-minute, 1-hour, and unknown buckets that follow.
+/// Priced reads skip the combined cache-write sum at offset 2 and use
+/// the four duration buckets and the unsplit remainder instead.
 pub const PRICED_AGGREGATE_INPUT_TOKENS: usize = 0;
 pub const PRICED_AGGREGATE_CACHED_INPUT_TOKENS: usize = 1;
 pub const PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS: usize = 3;
@@ -265,6 +296,9 @@ pub const PRICED_AGGREGATE_CACHED_SAMPLES: usize = 9;
 pub const PRICED_AGGREGATE_CACHE_WRITE_SAMPLES: usize = 10;
 pub const PRICED_AGGREGATE_OUTPUT_SAMPLES: usize = 11;
 pub const PRICED_AGGREGATE_TOTAL_SAMPLES: usize = 12;
+pub const PRICED_AGGREGATE_CACHE_WRITE_30M_TOKENS: usize = 13;
+pub const PRICED_AGGREGATE_CACHE_WRITE_12H_TOKENS: usize = 14;
+pub const PRICED_AGGREGATE_WIDTH: usize = PRICED_AGGREGATE_CACHE_WRITE_12H_TOKENS + 1;
 
 /// Converted SQL sums plus the sample counts that prove each bucket was observed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -273,6 +307,8 @@ pub struct ObservedUsageSums {
     pub cached_input_tokens: Option<u64>,
     pub cache_write_5m_tokens: Option<u64>,
     pub cache_write_1h_tokens: Option<u64>,
+    pub cache_write_30m_tokens: Option<u64>,
+    pub cache_write_12h_tokens: Option<u64>,
     pub unknown_cache_write_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
@@ -288,8 +324,7 @@ impl ObservedUsageSums {
     /// Read one live [`API_EQUIVALENT_AGGREGATE_SQL`] group.
     /// `token(offset)` may be NULL. `sample(offset)` is a SQL count. NULL and
     /// negative token sums stay unmeasured. A negative count becomes zero.
-    /// The combined cache-write column is skipped; priced reads use the
-    /// 5-minute, 1-hour, and unknown buckets.
+    /// Duration-specific prices use the disjoint buckets, never their total.
     pub fn from_priced_aggregate<E>(
         token: impl FnMut(usize) -> Result<Option<i64>, E>,
         sample: impl FnMut(usize) -> Result<i64, E>,
@@ -327,6 +362,12 @@ impl ObservedUsageSums {
             cached_input_tokens: sql_optional_u64(token(PRICED_AGGREGATE_CACHED_INPUT_TOKENS)?),
             cache_write_5m_tokens: sql_optional_u64(token(PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS)?),
             cache_write_1h_tokens: sql_optional_u64(token(PRICED_AGGREGATE_CACHE_WRITE_1H_TOKENS)?),
+            cache_write_30m_tokens: sql_optional_u64(token(
+                PRICED_AGGREGATE_CACHE_WRITE_30M_TOKENS,
+            )?),
+            cache_write_12h_tokens: sql_optional_u64(token(
+                PRICED_AGGREGATE_CACHE_WRITE_12H_TOKENS,
+            )?),
             unknown_cache_write_tokens: sql_optional_u64(token(
                 PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS,
             )?),
@@ -367,6 +408,8 @@ impl ApiEquivalentUsage {
                 .flatten(),
             cache_write_5m_tokens: cache_write_tokens(sums.cache_write_5m_tokens),
             cache_write_1h_tokens: cache_write_tokens(sums.cache_write_1h_tokens),
+            cache_write_30m_tokens: cache_write_tokens(sums.cache_write_30m_tokens),
+            cache_write_12h_tokens: cache_write_tokens(sums.cache_write_12h_tokens),
             unknown_cache_write_tokens: cache_write_tokens(sums.unknown_cache_write_tokens),
             output_tokens: measured_tokens(sums.output_samples, sums.output_tokens),
             total_tokens: measured_tokens(sums.total_samples, sums.total_tokens),
@@ -376,8 +419,7 @@ impl ApiEquivalentUsage {
     }
 
     /// Split one reported cache write into the priced windows.
-    /// `5m` and `1h` select legacy window-specific tariffs. Other or missing
-    /// values use the generic bucket; they never establish a retention policy.
+    /// Unrecognized, missing and mixed windows stay in the unsplit bucket.
     pub fn from_reported_tokens(
         input_tokens: Option<u64>,
         cached_input_tokens: Option<u64>,
@@ -389,6 +431,8 @@ impl ApiEquivalentUsage {
         let [
             cache_write_5m_tokens,
             cache_write_1h_tokens,
+            cache_write_30m_tokens,
+            cache_write_12h_tokens,
             unknown_cache_write_tokens,
         ] = split_reported_cache_write_tokens(cache_write_ttl, cache_write_input_tokens);
         Self {
@@ -396,6 +440,8 @@ impl ApiEquivalentUsage {
             cached_input_tokens,
             cache_write_5m_tokens,
             cache_write_1h_tokens,
+            cache_write_30m_tokens,
+            cache_write_12h_tokens,
             unknown_cache_write_tokens,
             output_tokens,
             total_tokens,

@@ -2,16 +2,18 @@ use super::*;
 use crate::{DefaultServiceTier, WireApi};
 use serde_json::json;
 
+fn routing_diagnostics() -> crate::RoutingDiagnostics {
+    serde_json::from_value(json!({
+        "reason":"only_eligible", "eligibleCandidates":1,
+        "quotaRemainingBasisPoints":null, "inFlightBefore":0, "dispatchesBefore":0
+    }))
+    .unwrap()
+}
+
 #[test]
 fn upstream_model_declarations_are_bounded_and_do_not_change_routing_identity() {
     let mut event = failed_usage_event("synthetic", None);
-    event.routing = Some(
-        serde_json::from_value(json!({
-            "reason":"only_eligible", "eligibleCandidates":1,
-            "quotaRemainingBasisPoints":null, "inFlightBefore":0, "dispatchesBefore":0
-        }))
-        .unwrap(),
-    );
+    event.routing = Some(routing_diagnostics());
     let requested = event.requested_model.clone();
     let resolved = event.resolved_model.clone();
     for payload in [
@@ -87,13 +89,7 @@ fn provider_cache_windows_are_normalized_without_guessing() {
 #[test]
 fn messages_fallback_observes_the_serving_model_without_rewriting_the_request() {
     let mut event = failed_usage_event("synthetic", None);
-    event.routing = Some(
-        serde_json::from_value(json!({
-            "reason":"only_eligible", "eligibleCandidates":1,
-            "quotaRemainingBasisPoints":null, "inFlightBefore":0, "dispatchesBefore":0
-        }))
-        .unwrap(),
-    );
+    event.routing = Some(routing_diagnostics());
     let requested = event.requested_model.clone();
     for payload in [
         json!({"type":"content_block_start","content_block":{
@@ -163,6 +159,28 @@ fn failed_usage_event(category: &str, account_id: Option<&str>) -> UsageEvent {
         upstream_error: None,
         quota_snapshot: None,
         image_usage: None,
+    }
+}
+
+#[test]
+fn returned_failure_keeps_execution_certainty_without_creating_diagnostics() {
+    use crate::AttemptOutcome::{ExecutionUncertain, ReturnedFailure};
+    use crate::scheduler::rotation::ExecutionCertainty::{Accepted, NotSent, Unknown};
+
+    let mut event = failed_usage_event("synthetic", None);
+    event.record_returned_failure(Unknown);
+    assert!(event.routing.is_none());
+    event.routing = Some(routing_diagnostics());
+    for (certainty, expected) in [
+        (NotSent, ReturnedFailure),
+        (Accepted, ReturnedFailure),
+        (Unknown, ExecutionUncertain),
+    ] {
+        event.record_returned_failure(certainty);
+        assert_eq!(
+            event.routing.as_ref().unwrap().attempt_outcome,
+            Some(expected)
+        );
     }
 }
 

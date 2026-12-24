@@ -1,7 +1,8 @@
 use super::{ObservedServiceTier, ToolUseDiagnostics};
 use crate::error_codes;
 use crate::quota::QuotaSnapshot;
-use crate::{DefaultServiceTier, RoutingDiagnostics, WireApi};
+use crate::scheduler::rotation::ExecutionCertainty;
+use crate::{AttemptOutcome, DefaultServiceTier, RoutingDiagnostics, WireApi};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -72,6 +73,10 @@ impl ErrorOrigin {
     /// Prefixes user-visible error text with the selected source, replacing a
     /// stale source label if the message was already tagged elsewhere.
     pub fn prefix_message(self, message: &str) -> String {
+        format!("{}: {}", self.label(), Self::unprefixed_message(message))
+    }
+
+    pub(crate) fn unprefixed_message(message: &str) -> &str {
         let mut message = message.trim_start();
         while let Some(unprefixed) = [Self::Provider, Self::Account, Self::Relay]
             .into_iter()
@@ -89,7 +94,7 @@ impl ErrorOrigin {
         {
             message = unprefixed;
         }
-        format!("{}: {message}", self.label())
+        message
     }
 }
 
@@ -156,6 +161,23 @@ pub struct UsageEvent {
 }
 
 impl UsageEvent {
+    /// Diagnostics only. An omitted cache meter is not a measured miss.
+    pub fn measured_cache(&self) -> Option<(u64, u64)> {
+        let (input, reads) = (self.input_tokens?, self.cached_input_tokens?);
+        (self.success && input > 0 && reads <= input).then_some((input, reads))
+    }
+
+    pub(crate) fn record_returned_failure(&mut self, certainty: ExecutionCertainty) {
+        if let Some(routing) = self.routing.as_mut() {
+            routing.attempt_outcome = Some(match certainty {
+                ExecutionCertainty::Unknown => AttemptOutcome::ExecutionUncertain,
+                ExecutionCertainty::NotSent | ExecutionCertainty::Accepted => {
+                    AttemptOutcome::ReturnedFailure
+                }
+            });
+        }
+    }
+
     pub(crate) fn record_text_stream_timing(&mut self, latency_ms: u64) {
         self.latency_ms = latency_ms;
         self.generation_ms = self
@@ -206,10 +228,8 @@ impl UsageEvent {
                 }
             }
         }
-        if let Some(cache) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.cache_context.as_mut())
+        if let Some(routing) = self.routing.as_mut()
+            && let Some(cache) = routing.cache_context.as_mut()
         {
             for response in
                 std::iter::successors(Some(payload), |item| item.get("response")).take(3)
@@ -220,18 +240,23 @@ impl UsageEvent {
                 {
                     cache.provider = Some(diagnostics);
                 }
-                if response.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-                    && let Some(id) = response
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|id| {
-                            !id.is_empty()
-                                && id.len() <= 256
-                                && id.bytes().all(|byte| {
-                                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-                                })
-                        })
+                if response["status"] != "completed" {
+                    continue;
+                }
+                if routing.endpoint_kind.as_deref() == Some("chatgpt_siwc")
+                    && let Some(items) = response["input_transformations"].as_array()
                 {
+                    // Streaming and assembled envelopes can repeat the same terminal.
+                    cache.reasoning_removals =
+                        Some(Box::new(super::ReasoningRemovals::observe(items)));
+                }
+                if let Some(id) = response["id"].as_str().filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 256
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                }) {
                     cache.provider_response_id = Some(id.to_owned());
                 }
             }
@@ -254,7 +279,7 @@ impl UsageEvent {
     pub fn is_natural_account_use(&self) -> bool {
         self.success
             && self.account_id.is_some()
-            && self.error_category.as_deref() != Some("codex_wake")
+            && self.error_category.as_deref() != Some(super::workload::WAKE.recorded)
     }
 
     /// Attributes a failed attempt to the component that produced its error.
@@ -287,12 +312,12 @@ impl UsageEvent {
         }
         self.error_category
             .as_deref()
-            .is_none_or(crate::gateway::failure_category_affects_account_state)
+            .is_none_or(crate::failure_policy::failure_category_affects_account_state)
     }
 
     pub(crate) fn is_basis_points_transport_failure(&self) -> bool {
         !self.success
-            && crate::gateway::basis_points_transport_rejected(
+            && crate::failure_policy::basis_points_transport_rejected(
                 self.http_status,
                 self.error_category.as_deref(),
             )
@@ -317,7 +342,7 @@ fn relay_error_category(category: &str) -> bool {
             | error_codes::ALL_SOURCES_COOLING_DOWN
             | "adapter_websocket_not_supported"
             | error_codes::CLIENT_CANCELLED
-            | "client_websocket"
+            | error_codes::CLIENT_WEBSOCKET
             | error_codes::RESPONSE_AFFINITY_MISS
             | error_codes::STREAM_EVENT_TOO_LARGE
     )

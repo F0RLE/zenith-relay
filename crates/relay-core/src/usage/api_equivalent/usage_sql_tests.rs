@@ -27,6 +27,8 @@ fn priced_aggregate_reader_keeps_nulls_and_skips_the_combined_write_column() {
                 5 => Some(1),
                 6 => Some(7),
                 7 => Some(8),
+                13 => Some(0),
+                14 => Some(2),
                 _ => panic!("unexpected token offset {offset}"),
             })
         },
@@ -46,6 +48,8 @@ fn priced_aggregate_reader_keeps_nulls_and_skips_the_combined_write_column() {
     assert_eq!(sums.cached_input_tokens, None);
     assert_eq!(sums.cache_write_5m_tokens, Some(5));
     assert_eq!(sums.cache_write_1h_tokens, None);
+    assert_eq!(sums.cache_write_30m_tokens, Some(0));
+    assert_eq!(sums.cache_write_12h_tokens, Some(2));
     assert_eq!(sums.unknown_cache_write_tokens, Some(1));
     assert_eq!(sums.output_tokens, Some(7));
     assert_eq!(sums.total_tokens, Some(8));

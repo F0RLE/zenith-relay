@@ -8,15 +8,24 @@ pub(super) struct CompactTokenPrice {
     cache_read: Option<u64>,
     cache_write_5m: Option<u64>,
     cache_write_1h: Option<u64>,
+    cache_write_30m: Option<u64>,
+    cache_write_12h: Option<u64>,
     cache_write: Option<u64>,
     output: u64,
     schedule_mask: u32,
+    inclusive_mask: u8,
     schedules: Box<[TokenRateSet]>,
 }
 
 impl From<TokenPrice> for CompactTokenPrice {
     fn from(mut quote: TokenPrice) -> Self {
         let mut schedule_mask = 0;
+        let mut inclusive_mask = 0;
+        for (index, (_, rates)) in quote.context_schedules().into_iter().enumerate() {
+            if rates.inclusive {
+                inclusive_mask |= 1 << index;
+            }
+        }
         let mut schedules = Vec::new();
         for (index, slot) in schedule_slots(&mut quote).enumerate() {
             if !slot.is_empty() {
@@ -29,9 +38,12 @@ impl From<TokenPrice> for CompactTokenPrice {
             cache_read: quote.cache_read,
             cache_write_5m: quote.cache_write_5m,
             cache_write_1h: quote.cache_write_1h,
+            cache_write_30m: quote.cache_write_30m,
+            cache_write_12h: quote.cache_write_12h,
             cache_write: quote.cache_write,
             output: quote.output,
             schedule_mask,
+            inclusive_mask,
             schedules: schedules.into_boxed_slice(),
         }
     }
@@ -44,6 +56,8 @@ impl CompactTokenPrice {
             cache_read: self.cache_read,
             cache_write_5m: self.cache_write_5m,
             cache_write_1h: self.cache_write_1h,
+            cache_write_30m: self.cache_write_30m,
+            cache_write_12h: self.cache_write_12h,
             cache_write: self.cache_write,
             output: self.output,
             ..TokenPrice::default()
@@ -56,6 +70,9 @@ impl CompactTokenPrice {
                         .next()
                         .expect("schedule mask matches stored rates");
                 }
+            }
+            for (index, entry) in quote.extra_schedules_mut().contexts.into_iter().enumerate() {
+                entry.rates.inclusive = self.inclusive_mask & (1 << index) != 0;
             }
         }
         quote
@@ -82,6 +99,7 @@ fn schedule_slots(quote: &mut TokenPrice) -> impl Iterator<Item = &mut TokenRate
                 flex,
                 priority,
                 ultrafast,
+                ..
             } = schedule.rates;
             [standard, flex, priority, ultrafast]
         }),
@@ -111,6 +129,8 @@ mod tests {
             output: 9,
             cache_read: Some(0),
             cache_write_1h: Some(4),
+            cache_write_30m: Some(7),
+            cache_write_12h: Some(8),
             priority: TokenRateSet {
                 cache_write: Some(0),
                 ..TokenRateSet::EMPTY
@@ -140,6 +160,8 @@ mod tests {
                 "input": 0,
                 "cacheRead": 0,
                 "cacheWrite1h": 4,
+                "cacheWrite30m": 7,
+                "cacheWrite12h": 8,
                 "output": 9,
                 "priority": { "cacheWrite": 0 },
                 "above128k": { "flex": { "input": 3 } },
@@ -157,8 +179,11 @@ mod tests {
             cache_write_1h: Some(value + 3),
             cache_write: Some(value + 4),
             output: Some(value + 5),
+            cache_write_30m: Some(value + 6),
+            cache_write_12h: Some(value + 7),
         };
         let context = |offset| LongContextRates {
+            inclusive: offset == 200 || offset == 500,
             standard: rate(offset),
             flex: rate(offset + 10),
             priority: rate(offset + 20),
@@ -169,6 +194,8 @@ mod tests {
             cache_read: Some(2),
             cache_write_5m: Some(3),
             cache_write_1h: Some(4),
+            cache_write_30m: Some(7),
+            cache_write_12h: Some(8),
             cache_write: Some(5),
             output: 6,
             flex: rate(10),

@@ -35,6 +35,7 @@ pub fn routed_codex_catalog_entry(
         "upgrade",
         "tool_mode",
         "multi_agent_version",
+        "multi_agent_reasoning_effort",
         "auto_review_model_override",
         "additional_speed_tiers",
         "service_tiers",
@@ -131,8 +132,17 @@ pub fn normalize_codex_catalog_priorities(models: &mut [Value]) {
     }
 }
 
-/// Keep only the fields needed for Ultra orchestration from an official catalog.
+/// Only client orchestration hints, never inventory, prompts or transport limits.
+pub fn official_codex_mode_rows(catalog: &Value) -> BTreeMap<String, Value> {
+    official_codex_rows(catalog, &["ultra", "persistent"])
+}
+
+/// Ultra-only projection for callers that do not handle Persistent.
 pub fn official_codex_ultra_rows(catalog: &Value) -> BTreeMap<String, Value> {
+    official_codex_rows(catalog, &["ultra"])
+}
+
+fn official_codex_rows(catalog: &Value, modes: &[&str]) -> BTreeMap<String, Value> {
     catalog
         .get("models")
         .and_then(Value::as_array)
@@ -140,37 +150,52 @@ pub fn official_codex_ultra_rows(catalog: &Value) -> BTreeMap<String, Value> {
         .flatten()
         .filter_map(|model| {
             let slug = model.get("slug")?.as_str()?;
-            if !crate::is_valid_model_id(slug) || !declares_ultra(model) {
+            if !crate::is_valid_model_id(slug) {
                 return None;
             }
-            let mut ultra = json!({
-                "slug": slug,
-                "supported_reasoning_levels": [{"effort": "ultra"}]
-            });
-            for field in ["multi_agent_version", "multi_agent_reasoning_effort"] {
-                if let Some(value) = model.get(field).and_then(Value::as_str) {
-                    ultra[field] = json!(value);
+            let levels = modes
+                .iter()
+                .filter(|mode| declares_mode(model, mode))
+                .map(|mode| json!({"effort":mode}))
+                .collect::<Vec<_>>();
+            if levels.is_empty() {
+                return None;
+            }
+            let mut row = json!({"slug":slug,"supported_reasoning_levels":levels});
+            if declares_ultra(&row) {
+                for field in ["multi_agent_version", "multi_agent_reasoning_effort"] {
+                    if let Some(value) = model.get(field).and_then(Value::as_str) {
+                        row[field] = json!(value);
+                    }
                 }
             }
-            Some((crate::model_id_key(slug), ultra))
+            Some((crate::model_id_key(slug), row))
         })
         .collect()
 }
 
-fn declares_ultra(model: &Value) -> bool {
+pub(crate) fn declares_ultra(model: &Value) -> bool {
+    declares_mode(model, "ultra")
+}
+
+pub(crate) fn declares_persistent(model: &Value) -> bool {
+    declares_mode(model, "persistent")
+}
+
+fn declares_mode(model: &Value, mode: &str) -> bool {
     model
         .get("supported_reasoning_levels")
         .and_then(Value::as_array)
         .is_some_and(|levels| {
             levels
                 .iter()
-                .any(|level| level.get("effort").and_then(Value::as_str) == Some("ultra"))
+                .any(|level| level.get("effort").and_then(Value::as_str) == Some(mode))
         })
 }
 
 /// Ultra controls Codex orchestration, separately from provider effort. Only
-/// an exact Codex-owned model card may enable it, and both the parent (Max)
-/// and the configured subagent effort must already work through this route.
+/// an exact Codex-owned model card may enable it. Require Max and any
+/// override: Codex applies multi_agent_reasoning_effort to the first turn too.
 /// Never copy transport capabilities or instructions from the reference card.
 pub fn apply_codex_ultra_from_official_model(
     catalog_entry: &mut Value,
@@ -182,6 +207,8 @@ pub fn apply_codex_ultra_from_official_model(
         .and_then(Value::as_str)
         .is_none_or(|slug| !slug.eq_ignore_ascii_case(upstream_model))
         || !declares_ultra(official_model)
+        || official_model["multi_agent_version"] == "disabled"
+        || catalog_entry["multi_agent_version"] == "disabled"
     {
         return false;
     }
@@ -199,10 +226,10 @@ pub fn apply_codex_ultra_from_official_model(
                 .is_some_and(|candidate| candidate.eq_ignore_ascii_case(effort))
         })
     };
-    let subagent_effort = official_model
+    let override_effort = official_model
         .get("multi_agent_reasoning_effort")
         .and_then(Value::as_str);
-    if !supports("max") || subagent_effort.is_some_and(|effort| !supports(effort)) {
+    if !supports("max") || override_effort.is_some_and(|effort| !supports(effort)) {
         return false;
     }
     if !supports("ultra") {
@@ -215,8 +242,10 @@ pub fn apply_codex_ultra_from_official_model(
     {
         catalog_entry["multi_agent_version"] = json!(version);
     }
-    if let Some(effort) = subagent_effort {
+    if let Some(effort) = override_effort {
         catalog_entry["multi_agent_reasoning_effort"] = json!(effort);
+    } else if let Some(fields) = catalog_entry.as_object_mut() {
+        fields.remove("multi_agent_reasoning_effort");
     }
     true
 }

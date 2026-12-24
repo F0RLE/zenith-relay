@@ -1,5 +1,7 @@
 mod capabilities;
 mod catalog;
+mod details;
+mod direct;
 mod display_projection;
 mod export;
 mod loader;
@@ -8,9 +10,11 @@ mod order;
 mod parsing;
 mod protocol_policy;
 mod provenance;
+mod quality;
 mod reasoning;
 mod reference;
-pub(crate) use reasoning::enrich_reasoning_metadata_with_models_dev_details;
+pub mod rules;
+mod v2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -20,6 +24,7 @@ use std::{
 };
 
 pub use capabilities::RouteCapabilityProjection;
+pub use details::{ApiDetails, Benchmark, CacheDetails, ModelDetails, ReferenceLink};
 pub(crate) use display_projection::DisplayProjection;
 pub use export::{MODEL_CATALOG_SCHEMA, PublicModelCatalog, PublicModelCatalogEntry};
 pub use loader::{ModelMetadataCatalogLoader, ModelMetadataError};
@@ -28,10 +33,14 @@ pub use order::{
 };
 use parsing::{merged_metadata_payload_hash, metadata_payload_hash};
 pub use provenance::FieldProvenance;
+pub use quality::{CatalogChange, CatalogCoverage, CatalogQuality, FieldConfidence};
 
 pub const MODELS_DEV_SOURCE_URL: &str = "https://models.dev/models.json";
 pub const MODELS_DEV_DETAILS_SOURCE_URL: &str = "https://models.dev/api.json";
+pub const MODELS_DEV_V2_SOURCE_URL: &str = "https://models.dev/experimental/v2.0/api.json?include=openai-codex,openai-chatgpt,google-ai-plan";
 pub const OPENROUTER_MODELS_SOURCE_URL: &str = "https://openrouter.ai/api/v1/models";
+pub const VERCEL_MODELS_SOURCE_URL: &str = "https://ai-gateway.vercel.sh/v1/models";
+pub const CEREBRAS_MODELS_SOURCE_URL: &str = "https://api.cerebras.ai/public/v1/models";
 pub const LITELLM_MODELS_SOURCE_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 pub const MAX_MODELS_DEV_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -41,6 +50,14 @@ const MAX_STRING_LENGTH: usize = 1_024;
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCapabilities {
+    /// Local operator mappings. Never imported from a provider or published as metadata.
+    #[serde(skip)]
+    pub effort_budgets: BTreeMap<String, u64>,
+    /// Local default for translated requests without a client reasoning control.
+    #[serde(skip)]
+    pub profile_budget_tokens: Option<u64>,
+    #[serde(skip)]
+    pub explicit_toggle: bool,
     pub reasoning: Option<bool>,
     /// Derived route/reference disagreement; reject externally supplied values.
     #[serde(skip)]
@@ -49,6 +66,15 @@ pub struct ModelCapabilities {
     pub reasoning_source: Option<String>,
     #[serde(default)]
     pub reasoning_method: Option<ReasoningMethod>,
+    /// Independent controls, not a conversion between effort and token budgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_methods: Vec<ReasoningMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mandatory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_default_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_thinking: Option<bool>,
     #[serde(default)]
     pub reasoning_budget_min_tokens: Option<u64>,
     #[serde(default)]
@@ -86,6 +112,9 @@ pub struct ModelCapabilities {
     /// Text-only system messages retained at their position in Messages history.
     #[serde(default)]
     pub interleaved_system: Option<bool>,
+    /// Derived only from explicit evidence for the selected Messages endpoint.
+    #[serde(skip)]
+    pub messages_tool_references: bool,
     /// Explicit service modes in a trusted reference. Prices and model names
     /// never populate this list; a transport may narrow it further.
     #[serde(default)]
@@ -102,7 +131,7 @@ pub struct ModelCapabilities {
     pub output_limit: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningMethod {
     Effort,
@@ -137,6 +166,9 @@ pub struct ModelMetadata {
     pub last_updated: Option<String>,
     pub status: Option<String>,
     pub knowledge: Option<String>,
+    /// Descriptive reference data only. Never route permissions or request defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Arc<ModelDetails>>,
     pub capabilities: ModelCapabilities,
 }
 
@@ -150,6 +182,9 @@ pub struct MetadataFieldProvenance {
     pub provider: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model_id: Option<Arc<str>>,
+    /// Other projects which supplied the same value at the same scoped ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corroborated_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<MetadataFieldConflict>,
 }
@@ -173,6 +208,7 @@ pub struct ModelMetadataCatalog {
     pub fetched_at_ms: Option<u64>,
     pub stale: bool,
     pub sources: BTreeMap<String, MetadataSourceStatus>,
+    pub quality: Arc<CatalogQuality>,
     entries: Arc<BTreeMap<String, ModelMetadata>>,
     leaf_matches: Arc<BTreeMap<String, String>>,
     ambiguous_leaves: Arc<BTreeSet<String>>,

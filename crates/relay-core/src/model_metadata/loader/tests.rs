@@ -1,6 +1,9 @@
 use super::source::valid_source_payload;
 use super::*;
-use crate::pricing::CatalogRefreshKind;
+use crate::{
+    catalog::refresh::{CatalogRefreshKind, RefreshSchedule},
+    catalog_io,
+};
 use axum::{
     Router,
     extract::{Path as AxumPath, State},
@@ -8,6 +11,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
+use reqwest::{StatusCode, header};
 use serde_json::{Value, value::RawValue};
 use std::sync::Mutex;
 
@@ -15,6 +19,17 @@ use std::sync::Mutex;
 mod capacity;
 #[path = "tests/catalog_validation.rs"]
 mod catalog_validation;
+#[path = "tests/quality.rs"]
+mod quality;
+#[path = "tests/v2.rs"]
+mod v2;
+
+fn reference_payload_v2(model: &str, effort: &str) -> Value {
+    serde_json::json!({"vendor":{"id":"vendor","models":{model:{
+        "id":model, "type":"chat", "api":{"responses":{}},
+        "capabilities":{"reasoning":{"supported":true,"effort":[effort]},"tools":{"supported":true}}
+    }}}})
+}
 
 fn public_catalog_directory() -> PathBuf {
     let root = PathBuf::from(
@@ -98,13 +113,13 @@ struct Reply {
     body: String,
 }
 struct MockState {
-    replies: [Reply; 4],
+    replies: [Reply; SOURCE_COUNT],
     requests: Vec<(usize, HeaderMap)>,
 }
 struct Server {
     state: Arc<Mutex<MockState>>,
     task: tokio::task::JoinHandle<()>,
-    urls: [String; 4],
+    urls: [String; SOURCE_COUNT],
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -135,6 +150,9 @@ impl Server {
             serde_json::json!({"vendor": {"models": {"model": {"id":"model", "reasoning":true, "reasoning_options":[{"type":"effort", "values":["low", "high"]}]}}}}),
             serde_json::json!({"data": [{"id":"vendor/model", "reasoning":{"supported_efforts":["high","low"]}}]}),
             serde_json::json!({"model": {"litellm_provider":"vendor", "supports_low_reasoning_effort":true}}),
+            reference_payload_v2("v2-only", "high"),
+            catalog_validation::reference_payload(5, "gateway-only", "high"),
+            catalog_validation::reference_payload(6, "inference-only", "high"),
         ];
         let state = Arc::new(Mutex::new(MockState {
             replies: payloads.map(|p| Reply {
@@ -201,9 +219,9 @@ async fn caches_validated_sources_and_reuses_model_trees_after_304() {
     assert_eq!(bundle["schemaVersion"], 2);
     assert_eq!(bundle["format"], CACHE_FORMAT);
     assert_eq!(bundle["mergedRevision"].as_str(), revision.as_deref());
-    assert_eq!(bundle["sources"].as_object().unwrap().len(), 4);
+    assert_eq!(bundle["sources"].as_object().unwrap().len(), SOURCE_COUNT);
     assert!(bundle.get("mergedPayload").is_none());
-    for i in 0..4 {
+    for i in 0..SOURCE_COUNT {
         server.reply(i, StatusCode::NOT_MODIFIED, "");
     }
     let reopened = server.loader(&cache);
@@ -222,7 +240,14 @@ async fn caches_validated_sources_and_reuses_model_trees_after_304() {
         &reopened.snapshot().alias_matches
     ));
     assert_eq!(*reopened.snapshot(), *server.loader(&cache).snapshot());
-    for (index, headers) in server.state.lock().unwrap().requests.iter().skip(4) {
+    for (index, headers) in server
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .skip(SOURCE_COUNT)
+    {
         assert_eq!(
             headers.get(header::IF_NONE_MATCH).unwrap(),
             "\"catalog-v1\""
@@ -255,8 +280,8 @@ async fn identical_http_200_and_failed_refresh_share_catalog_trees() {
         &previous.alias_matches,
         &unchanged.alias_matches
     ));
-    assert_eq!(unchanged.sources.len(), 4);
-    for index in 0..4 {
+    assert_eq!(unchanged.sources.len(), SOURCE_COUNT);
+    for index in 0..SOURCE_COUNT {
         server.reply(
             index,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -297,9 +322,12 @@ async fn refresh_shares_unchanged_payloads_and_preserves_previous_snapshots() {
         r#"{"data":[{"id":"vendor/model","reasoning":{"supported_efforts":["max"]}}]}"#,
     );
     server.reply(3, StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    for i in 4..SOURCE_COUNT {
+        server.reply(i, StatusCode::NOT_MODIFIED, "");
+    }
     loader.refresh(true).await.unwrap();
     let after = loader.state.read().unwrap().clone();
-    for i in 0..4 {
+    for i in 0..SOURCE_COUNT {
         assert_eq!(
             Arc::ptr_eq(
                 &before[i].envelope.as_ref().unwrap().payload,
@@ -514,14 +542,20 @@ async fn malformed_source_preserves_cache_and_backoff_recovers_independently() {
             .reasoning_levels_for("openrouter/vendor/model"),
         ["low", "high"]
     );
-    loader.state.write().unwrap()[2].retry_at_ms = Some(1);
+    loader.state.write().unwrap()[2].schedule = RefreshSchedule::Retry {
+        delay_index: 0,
+        at_ms: 1,
+    };
     server.reply(2, StatusCode::NOT_MODIFIED, "");
     loader.refresh(false).await.unwrap();
     assert_eq!(
         loader.auxiliary_status("openrouter"),
         CatalogStatus::Current
     );
-    assert!(loader.state.read().unwrap()[2].retry_at_ms.is_none());
+    assert_eq!(
+        loader.state.read().unwrap()[2].schedule,
+        RefreshSchedule::Scheduled
+    );
     assert_eq!(
         [
             server.requests(0),
@@ -612,8 +646,8 @@ async fn unsupported_and_corrupt_caches_rebuild_without_reading_retired_sidecars
         assert!(loader.snapshot().resolve("retired/sidecar").is_none());
         assert!(loader.snapshot().resolve("retired-sidecar").is_none());
         assert_eq!(
-            std::array::from_fn::<_, 4, _>(|i| server.requests(i)),
-            [1; 4]
+            std::array::from_fn::<_, SOURCE_COUNT, _>(|i| server.requests(i)),
+            [1; SOURCE_COUNT]
         );
         assert_eq!(*loader.snapshot(), *server.loader(&cache).snapshot());
     }
@@ -657,12 +691,7 @@ async fn corrupted_source_hash_does_not_discard_other_sources() {
 }
 
 #[test]
-fn retry_backoff_is_bounded_and_payload_shapes_are_validated() {
-    let mut state = SourceState::new(None, None, 1, 100);
-    for expected in [300_000, 1_800_000, 7_200_000, 7_200_000] {
-        state.fail(ModelMetadataError::Network, 1);
-        assert_eq!(state.deadline(2, 100).at_ms, expected + 1);
-    }
+fn reference_payload_shapes_are_validated() {
     assert!(!valid_source_payload(
         1,
         &serde_json::json!({"vendor": {"models": {}}})

@@ -1,15 +1,30 @@
 use super::*;
 
 #[test]
-fn numbered_gpt_fallback_labels_match_the_compact_codex_picker() {
+fn codex_title_only_expands_exact_numbered_gpt_shorthand() {
+    for (model, title, expected) in [
+        ("gpt-6-astra", "GPT-6-Astra", "GPT-6 Astra"),
+        ("gpt-6.3-astra", "6.3 Astra", "GPT-6.3 Astra"),
+        ("gpt-6.3-astra", "6.3 Astra Pro", "6.3 Astra Pro"),
+        ("gpt-6.3-astra", "GPT-6.2-Astra", "GPT-6.2-Astra"),
+        ("vendor/gpt-6-astra", "6 Astra", "6 Astra"),
+        ("gpt-oss", "GPT-OSS", "GPT-OSS"),
+    ] {
+        assert_eq!(codex_picker_title(model, title), expected);
+    }
+}
+
+#[test]
+fn numbered_gpt_fallback_labels_keep_the_product_prefix() {
     for (model, expected) in [
-        ("gpt-6-astra", "6 Astra"),
-        ("gpt-5.6-sol", "5.6 Sol"),
-        ("gpt-5.6-terra", "5.6 Terra"),
-        ("local/gpt-6-astra", "6 Astra"),
-        ("GPT-6-Astra", "6 Astra"),
-        ("gpt-123-future", "123 Future"),
-        ("gpt-124.7-next", "124.7 Next"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6-astra", "GPT-6 Astra"),
+        ("gpt-5.6-sol", "GPT-5.6 Sol"),
+        ("gpt-5.6-terra", "GPT-5.6 Terra"),
+        ("local/gpt-6-astra", "GPT-6 Astra"),
+        ("GPT-6-Astra", "GPT-6 Astra"),
+        ("gpt-123-future", "GPT-123 Future"),
+        ("gpt-124.7-next", "GPT-124.7 Next"),
         ("next-family-synthetic", "Next Family Synthetic"),
         ("gpt-future", "GPT Future"),
         ("gpt-", "GPT"),
@@ -87,6 +102,7 @@ fn routed_models_strip_native_only_selectors_from_template() {
         "model_messages": {"instructions_template": "native template"},
         "tool_mode": "code_mode",
         "multi_agent_version": "v2",
+        "multi_agent_reasoning_effort": "xhigh",
         "default_reasoning_level": "medium",
         "supported_reasoning_levels": [{"effort": "low", "description": "Low"}],
         "web_search_tool_type": "text_and_image",
@@ -107,6 +123,7 @@ fn routed_models_strip_native_only_selectors_from_template() {
     assert!(catalog_entry.get("model_messages").is_none());
     assert!(catalog_entry.get("tool_mode").is_none());
     assert!(catalog_entry.get("multi_agent_version").is_none());
+    assert!(catalog_entry.get("multi_agent_reasoning_effort").is_none());
     assert!(catalog_entry.get("default_reasoning_level").is_none());
     assert_eq!(catalog_entry["supported_reasoning_levels"], json!([]));
     assert_eq!(catalog_entry["web_search_tool_type"], "text");
@@ -403,7 +420,7 @@ fn official_ultra_rows_skip_malformed_entries_and_keep_the_last_valid_duplicate(
 }
 
 #[test]
-fn official_codex_ultra_requires_exact_identity_and_routable_child_effort() {
+fn official_codex_ultra_requires_exact_identity_and_routable_override() {
     let official = json!({
         "slug": "gpt-future",
         "supported_reasoning_levels": [{"effort": "max"}, {"effort": "ultra"}],
@@ -440,18 +457,30 @@ fn official_codex_ultra_requires_exact_identity_and_routable_child_effort() {
     assert_ne!(catalog_entry["base_instructions"], "never inherit this");
     assert!(codex_catalog_entry_is_compatible(&catalog_entry));
 
-    let mut missing_child = routed_codex_catalog_entry(None, "gpt-future", 1_000, None);
-    missing_child["supported_reasoning_levels"] = json!([{"effort": "max"}]);
+    let mut missing_override = routed_codex_catalog_entry(None, "gpt-future", 1_000, None);
+    missing_override["supported_reasoning_levels"] = json!([{"effort": "max"}]);
     assert!(!apply_codex_ultra_from_official_model(
-        &mut missing_child,
+        &mut missing_override,
         &official,
         "gpt-future"
     ));
     assert_eq!(
-        missing_child["supported_reasoning_levels"]
+        missing_override["supported_reasoning_levels"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
+
+    let mut no_override = official;
+    no_override
+        .as_object_mut()
+        .unwrap()
+        .remove("multi_agent_reasoning_effort");
+    assert!(apply_codex_ultra_from_official_model(
+        &mut catalog_entry,
+        &no_override,
+        "gpt-future"
+    ));
+    assert!(catalog_entry.get("multi_agent_reasoning_effort").is_none());
 }

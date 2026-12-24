@@ -38,11 +38,26 @@ fn all_protocols_separate_instructions_history_and_tools_without_mutation() {
 }
 
 #[test]
-fn additional_tools_are_not_counted_again_as_conversation() {
-    let request = json!({"input":[{"type":"additional_tools","tools":[{"type":"function","name":"fixture","parameters":{"type":"object"}}]}]});
-    let size = RequestContextSize::capture(&request);
-    assert!(size.tool_catalog_bytes > 0);
-    assert_eq!(size.conversation_bytes, 0);
+fn additional_tools_are_counted_only_as_catalog() {
+    let rules = json!({"role":"developer","content":"synthetic policy"});
+    let tools = json!([{"type":"function","name":"fixture","parameters":{"type":"object"}}]);
+    for role in [Value::Null, json!("developer")] {
+        let request =
+            json!({"input":[rules, {"type":"additional_tools","role":role,"tools":tools}, rules]});
+        let size = RequestContextSize::capture_bps_upstream(&request);
+        let rule_bytes = serialized_bytes(&rules);
+        assert_eq!(size.body_bytes, serialized_bytes(&request));
+        assert_eq!(size.instruction_bytes, 2 * rule_bytes);
+        assert_eq!(size.tool_catalog_bytes, serialized_bytes(&tools));
+        assert_eq!(size.conversation_bytes, 0);
+        assert_eq!(
+            size.instruction_placement,
+            Some(InstructionPlacement {
+                leading_bytes: rule_bytes,
+                trailing_bytes: rule_bytes,
+            })
+        );
+    }
 }
 
 #[test]

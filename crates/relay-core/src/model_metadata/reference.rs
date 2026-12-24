@@ -29,13 +29,32 @@ pub(super) fn identity_priority(model_record: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+pub(super) fn merge_reference_records(
+    primary: Value,
+    details: Option<Value>,
+    openrouter: Option<Value>,
+    litellm: Option<Value>,
+) -> Result<BTreeMap<String, Value>, ModelMetadataError> {
+    merge_sources(
+        primary,
+        details,
+        openrouter,
+        litellm,
+        None,
+        Default::default(),
+    )
+}
+
 /// Fixed reference sources fill missing fields, never participant /models.
 /// Keep primary fields (including false) and supplement partial model records.
-pub(super) fn merge_reference_records(
+pub(super) fn merge_sources(
     primary: Value,
     mut details: Option<Value>,
     mut openrouter: Option<Value>,
     litellm: Option<Value>,
+    mut v2: Option<Value>,
+    direct: super::direct::Records,
 ) -> Result<BTreeMap<String, Value>, ModelMetadataError> {
     // Release unused pricing fields before the other sources gain merge
     // metadata. Insert the projection last to keep the same field priority.
@@ -47,11 +66,23 @@ pub(super) fn merge_reference_records(
         }
     }
     let canonical_ids: BTreeSet<_> = merged_records.keys().cloned().collect();
-    for (provider_name, provider_record) in details
-        .as_mut()
-        .and_then(Value::as_object_mut)
+    // Host facts win over aggregators in this freshness partition only.
+    // Their leaf priority cannot displace an existing provider identity.
+    for (id, (priority, record)) in direct {
+        insert(&mut merged_records, &id, record, priority)?;
+    }
+    // v2 wins over v1 provider details in this freshness partition. It has
+    // lower leaf priority so an opt-in subscription never displaces a provider.
+    for (priority, (provider_name, provider_record)) in [(4, &mut v2), (3, &mut details)]
         .into_iter()
-        .flatten()
+        .flat_map(|(priority, source)| {
+            source
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .into_iter()
+                .flatten()
+                .map(move |row| (priority, row))
+        })
     {
         for (source_id, model_record) in provider_record
             .get_mut("models")
@@ -95,9 +126,10 @@ pub(super) fn merge_reference_records(
                     aliases.push(json!(alias));
                 }
             }
-            insert(&mut merged_records, &qualified_id, projected, 3)?;
+            insert(&mut merged_records, &qualified_id, projected, priority)?;
         }
     }
+    drop(v2);
     drop(details);
     for route_record in openrouter
         .as_mut()
@@ -112,6 +144,20 @@ pub(super) fn merge_reference_records(
             .map(str::to_owned)
         {
             let mut projected_record = route_record.take();
+            if let Some(slug) = projected_record
+                .pointer("/alias_target/slug")
+                .and_then(Value::as_str)
+            {
+                projected_record["alias_target"] = json!(slug);
+            }
+            for key in ["mandatory", "default_enabled"] {
+                if let Some(value) = projected_record["reasoning"][key].as_bool() {
+                    projected_record[format!("reasoning_{key}")] = value.into();
+                }
+            }
+            if let Some(endpoints) = projected_record.get("endpoints").filter(|v| v.is_array()) {
+                projected_record["supported_endpoints"] = json!(super::details::list(endpoints));
+            }
             // Normalize the reference's field names before supplementing a
             // primary row. Otherwise an empty modalities/limit field could
             // shadow the useful fallback under architecture/context_length.
@@ -159,7 +205,20 @@ pub(super) fn merge_reference_records(
         }
     }
     drop(openrouter);
-    for (id, record) in litellm {
+    for (id, mut record) in litellm {
+        if let Some(Value::Array(flags)) = record
+            .as_object_mut()
+            .expect("projected LiteLLM row")
+            .remove("reasoning_effort_flags")
+        {
+            let covered = merged_records
+                .get(&normalize(&id))
+                .and_then(|existing| existing["reasoning_effort_levels"].as_array())
+                .is_some_and(|levels| flags.iter().all(|flag| levels.contains(flag)));
+            if !covered {
+                record["reasoning_effort_levels"] = Value::Array(flags);
+            }
+        }
         insert(&mut merged_records, &id, record, 2)?;
     }
     Ok(merged_records)
@@ -179,13 +238,49 @@ fn insert(
         return Err(ModelMetadataError::InvalidCatalog);
     }
     metadata_record[IDENTITY_PRIORITY] = json!(priority);
+    // Compare exhaustive effort lists on the same normalized path even when
+    // the hosts use different nesting. A positive flag is not a full enum.
+    if metadata_record["reasoning_options"].is_array() || metadata_record["reasoning"].is_object() {
+        let evidence = super::reasoning::parse_model_reasoning(&metadata_record);
+        if evidence.supported != Some(false) && evidence.levels_explicit {
+            metadata_record["reasoning_effort_levels"] = json!(evidence.levels);
+        }
+    }
+    // Unknown limits must not mask valid lower-priority numbers. Validate
+    // again after merging in case the context comes from another source.
+    if let Some(limits) = metadata_record.get_mut("limit") {
+        if let Some(map) = limits.as_object_mut() {
+            let context = map
+                .get("context")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0);
+            map.retain(|field, value| match field.as_str() {
+                "context" => context.is_some(),
+                "input" | "output" => value
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && context.is_none_or(|c| n <= c)),
+                _ => true,
+            });
+        } else {
+            *limits = Value::Null;
+        }
+    }
+    if metadata_record["service_tiers"].is_array()
+        || metadata_record["supported_service_tiers"].is_array()
+        || metadata_record.pointer("/experimental/modes").is_some()
+    {
+        let tiers = crate::catalog::reference_service_tiers(&metadata_record);
+        if !tiers.is_empty() {
+            metadata_record["service_tiers"] = json!(tiers);
+        }
+    }
     if metadata_record.get("reasoning").is_some()
         && metadata_record.get("reasoning_source").is_none()
     {
-        metadata_record["reasoning_source"] = json!(match priority {
-            1 => "openrouter",
-            2 => "litellm",
-            _ => "models_dev",
+        metadata_record["reasoning_source"] = json!(if priority == 3 {
+            "models_dev"
+        } else {
+            super::provenance::source(priority)
         });
     }
     super::provenance::initialize_for_model(&mut metadata_record, priority, model_id);

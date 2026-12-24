@@ -11,6 +11,28 @@ fn endpoint(features: Value) -> ModelEndpointCapability {
 }
 
 #[test]
+fn tool_references_do_not_cross_protocols_probes_or_tool_denials() {
+    let reference = ModelCapabilities::unknown_model();
+    let mut route = endpoint(json!({"tool_references":"confirmed"}));
+    let supports =
+        |route: &ModelEndpointCapability| reference.for_route(Some(route)).messages_tool_references;
+    assert!(!supports(&route));
+    route.upstream_wire_api = crate::WireApi::Messages;
+    assert!(supports(&route));
+    route.origin = crate::CapabilityOrigin::GenerationProbe;
+    assert!(!supports(&route));
+    route.origin = crate::CapabilityOrigin::Manual;
+    route.status = CapabilityStatus::Unsupported;
+    assert!(!supports(&route));
+    route.status = CapabilityStatus::Confirmed;
+    route.features.insert(
+        ProtocolFeature::FunctionTools,
+        CapabilityStatus::Unsupported,
+    );
+    assert!(!supports(&route));
+}
+
+#[test]
 fn selected_route_denials_reach_the_typed_capabilities_without_mutating_the_reference() {
     let reference = ModelCapabilities {
         tool_call: Some(true),

@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::is_valid_model_id;
+use super::normalize_model_policy_map;
 
 /// Internal auto-compaction: Relay sets this share of the selected window
 /// as the downstream client compaction threshold. Not user-configurable.
@@ -10,6 +10,8 @@ const AUTO_COMPACTION_PERCENT: u64 = 90;
 
 /// Fallback only when the model has no published default window.
 pub const SHORT_CONTEXT_PERCENT: u64 = 25;
+const MIN_POLICY_TOKENS: u64 = 1_024;
+const MAX_CUSTOM_TOKENS: u64 = 2_000_000;
 
 /// Window evidence before operator budget projection. An empty value is unknown.
 /// Native account limits require that account's own published card.
@@ -37,6 +39,116 @@ impl ModelContextWindows {
     pub fn window_tokens(self, selected: ModelContextPolicy) -> Option<u64> {
         context_window_tokens(selected, self.default_tokens, self.maximum_tokens)
     }
+
+    pub fn settings(self, policy: ModelContextPolicy) -> ModelContextSettings {
+        let maximum_tokens = self.maximum_tokens.filter(|tokens| *tokens > 0);
+        ModelContextSettings {
+            policy,
+            origin: None,
+            limits: ModelContextLimits {
+                short_tokens: self.window_tokens(ModelContextPolicy::Short),
+                extended_tokens: self.window_tokens(ModelContextPolicy::Extended),
+                maximum_tokens,
+                custom_min_tokens: MIN_POLICY_TOKENS,
+                custom_max_tokens: cap_to_maximum(MAX_CUSTOM_TOKENS, maximum_tokens),
+            },
+        }
+    }
+}
+
+/// The configured policy and the available windows computed from the same evidence.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelContextSettings {
+    pub policy: ModelContextPolicy,
+    pub limits: ModelContextLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<WindowOrigin>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowOrigin {
+    Account,
+    ClientEstimate,
+    Api,
+    Unknown,
+}
+
+#[derive(Default)]
+pub(crate) struct AccountWindows {
+    pub windows: ModelContextWindows,
+    pub percent: Option<u64>,
+    pub estimated: bool,
+}
+
+impl AccountWindows {
+    pub fn include(&mut self, card: &Value, estimated: bool) {
+        let own = ModelContextWindows::from_entry(card);
+        if own == ModelContextWindows::default() {
+            return;
+        }
+        self.estimated |= estimated;
+        self.windows.default_tokens = self
+            .windows
+            .default_tokens
+            .into_iter()
+            .chain(own.default_tokens)
+            .min();
+        self.windows.maximum_tokens = self
+            .windows
+            .maximum_tokens
+            .into_iter()
+            .chain(own.maximum_tokens)
+            .min();
+        self.percent = self
+            .percent
+            .into_iter()
+            .chain(
+                card["effective_context_window_percent"]
+                    .as_u64()
+                    .filter(|n| (1..=100).contains(n)),
+            )
+            .min();
+    }
+
+    pub fn subscription(&mut self, card: Option<&Value>, bundled: Option<&Value>) {
+        if let Some(card) = card.filter(|c| {
+            c["visibility"] == "list"
+                && ModelContextWindows::from_entry(c) != ModelContextWindows::default()
+        }) {
+            self.include(card, false);
+        } else if card.is_none_or(|c| c["visibility"] == "list")
+            && let Some(client) = bundled
+        {
+            self.include(client, true);
+        }
+    }
+}
+
+impl ModelContextSettings {
+    pub fn window_tokens(self) -> Option<u64> {
+        match self.policy {
+            ModelContextPolicy::Short => self.limits.short_tokens,
+            ModelContextPolicy::Extended => self.limits.extended_tokens,
+            ModelContextPolicy::Custom { tokens } => {
+                Some(cap_to_maximum(tokens, self.limits.maximum_tokens))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelContextLimits {
+    pub short_tokens: Option<u64>,
+    pub extended_tokens: Option<u64>,
+    pub maximum_tokens: Option<u64>,
+    pub custom_min_tokens: u64,
+    pub custom_max_tokens: u64,
+}
+
+fn cap_to_maximum(tokens: u64, maximum: Option<u64>) -> u64 {
+    maximum.map_or(tokens, |maximum| tokens.min(maximum))
 }
 
 /// Select a client window from published capacity and operator policy.
@@ -52,18 +164,16 @@ pub fn context_window_tokens(
         // A published default is the model's Short window. Never replace it
         // with a fraction of its Long window or a pricing-band threshold.
         ModelContextPolicy::Short => default
-            .map(|tokens| maximum.map_or(tokens, |maximum| tokens.min(maximum)))
+            .map(|tokens| cap_to_maximum(tokens, maximum))
             .or_else(|| {
                 maximum.map(|tokens| {
                     (tokens.saturating_mul(SHORT_CONTEXT_PERCENT) / 100)
-                        .max(1_024)
+                        .max(MIN_POLICY_TOKENS)
                         .min(tokens)
                 })
             }),
         ModelContextPolicy::Extended => maximum.or(default),
-        ModelContextPolicy::Custom { tokens } => {
-            Some(maximum.map_or(tokens, |maximum| tokens.min(maximum)))
-        }
+        ModelContextPolicy::Custom { tokens } => Some(cap_to_maximum(tokens, maximum)),
     }
 }
 
@@ -135,7 +245,7 @@ impl ModelContextPolicy {
 
     pub fn validate(self) -> Result<(), &'static str> {
         if let Self::Custom { tokens } = self
-            && !(1_024..=2_000_000).contains(&tokens)
+            && !(MIN_POLICY_TOKENS..=MAX_CUSTOM_TOKENS).contains(&tokens)
         {
             return Err("custom context must be between 1024 and 2000000 tokens");
         }
@@ -147,16 +257,14 @@ impl ModelContextPolicy {
 pub fn normalize_model_context_policies(
     policies: BTreeMap<String, ModelContextPolicy>,
 ) -> Result<BTreeMap<String, ModelContextPolicy>, &'static str> {
-    let mut normalized = BTreeMap::new();
-    for (model_id, policy) in policies {
-        let model_id = model_id.trim();
-        if !is_valid_model_id(model_id) {
-            return Err("model context policy has an invalid model id");
-        }
-        policy.validate()?;
-        normalized.insert(crate::model_id_key(model_id), policy);
-    }
-    Ok(normalized)
+    normalize_model_policy_map(
+        policies,
+        "model context policy has an invalid model id",
+        |policy| {
+            policy.validate()?;
+            Ok(policy)
+        },
+    )
 }
 
 /// Context windows apply only to models that produce text output.
@@ -513,6 +621,34 @@ mod tests {
             })),
             ModelContextWindows::default()
         );
+    }
+
+    #[test]
+    fn management_context_limits_keep_unknown_and_tiny_maxima_distinct() {
+        let custom = ModelContextPolicy::Custom { tokens: 240_000 };
+        for (default_tokens, maximum_tokens, custom_max) in [
+            (None, None, 2_000_000),
+            (Some(120_000), None, 2_000_000),
+            (None, Some(512), 512),
+            (Some(128_000), Some(64_000), 64_000),
+            (None, Some(4_000_000), 2_000_000),
+        ] {
+            let windows = ModelContextWindows {
+                default_tokens,
+                maximum_tokens,
+            };
+            for policy in [
+                ModelContextPolicy::Short,
+                ModelContextPolicy::Extended,
+                custom,
+            ] {
+                let settings = windows.settings(policy);
+                assert_eq!(settings.window_tokens(), windows.window_tokens(policy));
+                assert_eq!(settings.limits.maximum_tokens, maximum_tokens);
+                assert_eq!(settings.limits.custom_min_tokens, 1_024);
+                assert_eq!(settings.limits.custom_max_tokens, custom_max);
+            }
+        }
     }
 
     #[test]

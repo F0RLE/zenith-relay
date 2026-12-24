@@ -5,6 +5,28 @@ use serde_json::Value;
 mod conversation;
 pub use conversation::ConversationSizeBreakdown;
 
+pub(crate) enum InputItemKind {
+    Catalog,
+    Instruction,
+    Conversation,
+}
+
+impl InputItemKind {
+    pub(crate) fn classify(item: &Value) -> Self {
+        // Native catalog declarations can themselves carry a developer role.
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+            Self::Catalog
+        } else if matches!(
+            item.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) {
+            Self::Instruction
+        } else {
+            Self::Conversation
+        }
+    }
+}
+
 /// Serialized system/developer items at the two ends of the prepared BPS input.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,11 +123,9 @@ impl RequestContextSize {
         let mut placement = measure_placement.then(InstructionPlacement::default);
         let mut at_start = true;
         for item in items {
-            let instruction = matches!(
-                item.get("role").and_then(Value::as_str),
-                Some("system" | "developer")
-            );
-            let catalog = item.get("type").and_then(Value::as_str) == Some("additional_tools");
+            let kind = InputItemKind::classify(item);
+            let catalog = matches!(kind, InputItemKind::Catalog);
+            let instruction = matches!(kind, InputItemKind::Instruction);
             let item_bytes = if instruction || catalog {
                 bytes(item)
             } else {

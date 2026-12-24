@@ -154,8 +154,11 @@ mod tests {
         RuntimeCandidate {
             id: id.to_string(),
             kind: CandidateKind::ApiSource,
+            key_access: None,
+            provider_quota: Default::default(),
             source_id: source_id.to_string(),
             account_id: None,
+            cohort: String::new(),
             protocol: WireApi::Responses,
             model_protocols: BTreeMap::new(),
             enabled: true,
@@ -177,6 +180,7 @@ mod tests {
             last_used_at: None,
 
             secret_available: true,
+            behavior: None,
         }
     }
 

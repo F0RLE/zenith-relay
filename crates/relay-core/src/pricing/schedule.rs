@@ -1,3 +1,4 @@
+use super::{CatalogRefreshDeadline, CatalogRefreshKind};
 use sha2::Digest;
 use std::time::Duration;
 
@@ -10,19 +11,6 @@ pub const PRICING_REFRESH_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 /// retry deadlines remain exact, so a failed refresh is not delayed beyond its
 /// configured backoff.
 pub const PRICING_REFRESH_JITTER_MAX_SECONDS: u64 = 60;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CatalogRefreshKind {
-    Startup,
-    Retry,
-    Scheduled,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CatalogRefreshDeadline {
-    pub at_ms: u64,
-    pub kind: CatalogRefreshKind,
-}
 
 /// Returns a stable per-instance offset in the inclusive `0..=60` range.
 ///

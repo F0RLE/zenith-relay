@@ -42,6 +42,61 @@ impl PayloadBytes {
         }
     }
 
+    fn details(&mut self, details: &ModelDetails) {
+        self.bytes += size_of::<ModelDetails>();
+        for value in [
+            &details.description,
+            &details.license,
+            &details.model_type,
+            &details.deprecation_date,
+            &details.expiration_date,
+            &details.successor_model,
+            &details.alias_target,
+            &details.recommended_api,
+        ] {
+            self.optional(value);
+        }
+        self.strings(&details.input_formats);
+        self.strings(&details.output_formats);
+        self.strings(&details.supported_parameters);
+        self.strings(&details.supported_endpoints);
+        self.bytes += details.links.capacity() * size_of::<ReferenceLink>();
+        for link in &details.links {
+            self.owned(&link.url);
+            self.optional(&link.label);
+            self.optional(&link.kind);
+        }
+        self.bytes += details.benchmarks.capacity() * size_of::<Benchmark>();
+        for benchmark in &details.benchmarks {
+            self.owned(&benchmark.name);
+            self.owned(&benchmark.source);
+            self.optional(&benchmark.date);
+            self.optional(&benchmark.metric);
+            self.optional(&benchmark.dataset);
+            self.optional(&benchmark.variant);
+            self.optional(&benchmark.harness);
+            self.optional(&benchmark.version);
+        }
+        self.bytes += details.apis.capacity() * size_of::<ApiDetails>();
+        for api in &details.apis {
+            self.owned(&api.protocol);
+            self.optional(&api.reasoning_field);
+            self.optional(&api.max_tokens_field);
+            for values in [&api.tool_choice, &api.tool_freeform, &api.tool_updates]
+                .into_iter()
+                .flatten()
+            {
+                self.strings(values);
+            }
+        }
+        self.bytes += details.cache.capacity() * size_of::<CacheDetails>();
+        for cache in &details.cache {
+            self.owned(&cache.kind);
+            self.strings(&cache.ttl);
+            self.strings(&cache.targets);
+        }
+    }
+
     fn shared_string(&mut self, value: &Option<Arc<str>>) {
         if let Some(value) = value
             && self.shared.insert(value.as_ptr())
@@ -74,7 +129,7 @@ impl PayloadBytes {
 impl ModelMetadataCatalog {
     /// Snapshot entries/indices are Arc-owned. Count each region once, not once
     /// per handle; provenance is separate from model payloads to avoid overlap.
-    pub fn memory_diagnostics(&self) -> Vec<crate::gateway::CacheMemoryDiagnostics> {
+    pub fn memory_diagnostics(&self) -> Vec<crate::diagnostics::CacheMemoryDiagnostics> {
         let mut models = PayloadBytes::default();
         let mut provenance = PayloadBytes::default();
         let mut seen_origins = HashSet::new();
@@ -86,6 +141,9 @@ impl ModelMetadataCatalog {
             models.owned(&metadata.provider);
             models.optional(&metadata.canonical_model_id);
             models.strings(&metadata.aliases);
+            if let Some(details) = metadata.details.as_deref() {
+                models.details(details);
+            }
             models.bytes += metadata.protocol_preferences.capacity() * size_of::<crate::WireApi>();
             for value in [
                 &metadata.family,
@@ -99,6 +157,7 @@ impl ModelMetadataCatalog {
             }
             let caps = &metadata.capabilities;
             models.optional(&caps.reasoning_source);
+            models.bytes += caps.reasoning_methods.capacity() * size_of::<ReasoningMethod>();
             models.optional(&caps.default_reasoning_effort);
             for values in [
                 &caps.reasoning_effort_levels,
@@ -120,6 +179,7 @@ impl ModelMetadataCatalog {
                 provenance.shared_string(&origin.revision);
                 provenance.shared_string(&origin.provider);
                 provenance.shared_string(&origin.source_model_id);
+                provenance.strings(&origin.corroborated_by);
                 provenance.bytes +=
                     origin.conflicts.capacity() * size_of::<MetadataFieldConflict>();
                 for conflict in &origin.conflicts {
@@ -162,7 +222,7 @@ impl ModelMetadataCatalog {
         ]
         .into_iter()
         .map(
-            |(key, entries, bytes)| crate::gateway::CacheMemoryDiagnostics {
+            |(key, entries, bytes)| crate::diagnostics::CacheMemoryDiagnostics {
                 key,
                 entries: Some(entries),
                 bytes: Some(bytes),

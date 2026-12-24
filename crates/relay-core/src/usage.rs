@@ -1,3 +1,4 @@
+mod affinity;
 mod api_equivalent;
 mod cache_context;
 mod context_size;
@@ -5,31 +6,40 @@ mod event;
 mod image;
 mod image_diagnostics;
 mod reasoning;
+mod recovery;
 mod report_totals;
 mod structured;
 mod tools;
 mod transport;
+pub(crate) use transport::{SiwcResponseTransport, SocketTimer, SocketTiming};
 mod upstream_error;
+pub(crate) mod workload;
 
 pub use crate::pricing::context_band::{USAGE_CONTEXT_BAND_SQL, UsageContextBand};
+pub use affinity::{
+    AffinityBatchTiming, AffinityWriteTiming, RouteReservationDiagnostics, StoreWriter,
+};
 pub use api_equivalent::{
     API_EQUIVALENT_AGGREGATE_SQL, API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL, ApiEquivalentBreakdown,
     ApiEquivalentUsage, ApiModelPriceOverride, CatalogPriceResolver, ImagePriceComponent,
     ImagePriceKind, ObservedUsageSums, PRICED_AGGREGATE_CACHE_WRITE_1H_TOKENS,
-    PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS, PRICED_AGGREGATE_CACHE_WRITE_SAMPLES,
+    PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS, PRICED_AGGREGATE_CACHE_WRITE_12H_TOKENS,
+    PRICED_AGGREGATE_CACHE_WRITE_30M_TOKENS, PRICED_AGGREGATE_CACHE_WRITE_SAMPLES,
     PRICED_AGGREGATE_CACHED_INPUT_TOKENS, PRICED_AGGREGATE_CACHED_SAMPLES,
     PRICED_AGGREGATE_INPUT_SAMPLES, PRICED_AGGREGATE_INPUT_TOKENS, PRICED_AGGREGATE_OUTPUT_SAMPLES,
     PRICED_AGGREGATE_OUTPUT_TOKENS, PRICED_AGGREGATE_TOTAL_SAMPLES, PRICED_AGGREGATE_TOTAL_TOKENS,
-    PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS, USAGE_PRICE_CLASS_SQL, UsagePriceClass,
-    image_price_components, normalize_model_price_keys, normalize_model_price_overrides,
-    split_reported_cache_write_tokens, validate_model_price_overrides,
+    PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS, PRICED_AGGREGATE_WIDTH, USAGE_PRICE_CLASS_SQL,
+    UsagePriceClass, image_price_components, normalize_model_price_keys,
+    normalize_model_price_overrides, split_reported_cache_write_tokens,
+    validate_model_price_overrides,
 };
 pub use cache_context::{
     CacheBreakpointDiagnostics, CacheContextBaseline, CacheContextDiagnostics, CacheContextScope,
     CacheContextSection, CacheHistoryComparison, CacheHistoryDiagnostics, CacheInputKind,
     CacheKeyPresence, CachePolicyDiagnostics, CachePolicyMode, CachePolicyTtl, CachePrewarm,
-    LeadingContextAlignment, ProviderCacheDiagnostics, ProviderCacheMissReason,
+    LeadingContextAlignment, ProviderCacheDiagnostics, ProviderCacheMissReason, ReasoningRemovals,
 };
+pub(crate) use context_size::InputItemKind;
 pub use context_size::{ConversationSizeBreakdown, InstructionPlacement, RequestContextSize};
 pub use event::{ErrorOrigin, UsageEvent, UsageTransport};
 pub use image::{ImageUsage, SvgUsage};
@@ -37,23 +47,37 @@ pub use image_diagnostics::{
     ImageDiagnostics, ImageDimensions, ImageHeaderStatus, ImageOptionsDiagnostics,
     ImageOutputDiagnostics,
 };
-pub(crate) use reasoning::ReasoningEffortDiagnostics;
 pub use reasoning::normalize_reasoning_effort;
+pub(crate) use reasoning::{ReasoningEffortDiagnostics, implicit_reasoning_effort};
+pub use recovery::RequestRecovery;
 pub use report_totals::measured_generation_output_tokens;
 pub use structured::ProviderUsageDetails;
 pub use tools::{
-    BasisPointsCatalogDiagnostics, BasisPointsCatalogSelectionReason, TerminalOutputKind,
-    ToolChoiceMode, ToolUseDiagnostics,
+    BasisPointsCatalogDiagnostics, BasisPointsCatalogSelectionReason, CatalogLookupDiagnostics,
+    CatalogLookupIssue, TerminalOutputKind, ToolCatalogRepresentation, ToolChoiceMode,
+    ToolUseDiagnostics,
 };
 pub use transport::{
-    AttachmentPreparationDiagnostics, CodexServerTiming, ConnectionResetReason, FullRequestReason,
+    AttachmentPreparationDiagnostics, ClientCancellationPhase, CodexServerTiming,
+    ConnectionResetReason, FullRequestReason, NativeReplayPressure, ProtocolConversionDiagnostics,
     RequestContentEncoding, RequestPayloadDiagnostics, RequestPayloadMode,
-    RequestPreparationDiagnostics, SocketOutputMismatch, SocketOutputReconciliation,
-    SocketReplayField, SocketReplayItemKind, SocketReplayValueKind, SocketUnknownFieldChanges,
-    StreamResponseDiagnostics, TransportDiagnostics, TransportFailureKind, TransportFallbackReason,
-    TransportMode, TransportResponseFormat,
+    RequestPreparationDiagnostics, SocketCacheBaseline, SocketCatalogWireChanges, SocketFrameBytes,
+    SocketHistoryRejection, SocketInputBoundary, SocketInputComparison, SocketInputDifference,
+    SocketMarkerChange, SocketOutputMismatch, SocketOutputReconciliation, SocketPublicInput,
+    SocketReplayField, SocketReplayItemKind, SocketReplayValueKind, SocketRuntimeObservation,
+    SocketRuntimeStart, SocketSettingsChange, SocketUnknownFieldChanges, StreamResponseDiagnostics,
+    StreamSettlementDiagnostics, TransportDiagnostics, TransportFailureKind,
+    TransportFallbackReason, TransportMode, TransportResponseFormat, WebsocketReadDiagnostics,
 };
-pub use upstream_error::UpstreamErrorDetails;
+pub use upstream_error::{
+    ContinuationMismatch, ContinuationRejection, NativeReplayMiss, ReasoningConstraint,
+    ReasoningLevel, ReasoningRejection, UpstreamErrorDetails, WebsocketStreamDetail,
+    WebsocketStreamFailure,
+};
+pub(crate) use upstream_error::{
+    safe_identifier, safe_request_id, sanitize_error_message, validation_url_from_body,
+};
+pub use workload::{UsageWorkload, codex_history_markers, observed_codex_task_origin};
 
 /// Escapes a user value for a `LIKE ? ESCAPE '\\'` contains query.
 pub fn sql_like_contains_pattern(search_text: &str) -> String {
@@ -105,7 +129,60 @@ use std::sync::Arc;
 
 pub type UsageCallback = Arc<dyn Fn(UsageEvent) + Send + Sync>;
 
+struct ClientSocketClock {
+    opened: tokio::time::Instant,
+    hard_limit: std::cell::Cell<bool>,
+}
+
+tokio::task_local! {
+    // Scoped to the physical ingress owner, including its in-task HTTP lanes.
+    // Unrelated work and detached tasks must not inherit a socket age.
+    static CLIENT_SOCKET: ClientSocketClock;
+}
+
+pub(crate) fn track_client_socket(
+    opened: tokio::time::Instant,
+    owner: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    let clock = ClientSocketClock {
+        opened,
+        hard_limit: std::cell::Cell::new(false),
+    };
+    // One allocation per physical upgrade. Never wrap the large HTTP/WS
+    // owner in another inline async state machine on the acceptor's stack.
+    CLIENT_SOCKET.scope(clock, Box::pin(owner))
+}
+
+pub(crate) fn mark_client_socket_limit() {
+    let _ = CLIENT_SOCKET.try_with(|clock| clock.hard_limit.set(true));
+}
+
 pub(crate) fn emit_callback(callback: &UsageCallback, mut event: UsageEvent) {
+    if event.transport == UsageTransport::Websocket
+        && let Some(transport) = event.routing.as_mut().and_then(|r| r.transport.as_mut())
+        && transport.client_websocket_age_ms.is_none()
+    {
+        let _ = CLIENT_SOCKET.try_with(|clock| {
+            transport.client_websocket_age_ms = Some(clock.opened.elapsed().as_millis() as u64);
+            if !event.success
+                && matches!(
+                    event.error_category.as_deref(),
+                    Some(
+                        crate::error_codes::CLIENT_CANCELLED
+                            | crate::error_codes::WEBSOCKET_CONNECTION_LIMIT
+                    )
+                )
+            {
+                transport.client_websocket_limit_reached = Some(clock.hard_limit.get());
+            }
+        });
+    }
+    if let Some(transport) = event.routing.as_mut().and_then(|r| r.transport.as_mut())
+        && let Some(timer) = transport.pending_socket_timer.take()
+        && transport.upstream == UsageTransport::Websocket
+    {
+        transport.record_socket_timing(timer.get());
+    }
     event.normalize_client_cancellation();
     let local_failure = event.error_origin() == Some(ErrorOrigin::Relay);
     if !event.success

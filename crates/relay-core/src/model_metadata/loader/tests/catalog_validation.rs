@@ -31,7 +31,7 @@ fn openrouter_requires_valid_identity_for_every_reference_record() {
 
 #[tokio::test]
 async fn malformed_reference_record_preserves_every_source_until_valid_refresh() {
-    for source in 0..4 {
+    for source in 0..SOURCE_COUNT {
         let cache = CacheDir::new();
         let server = Server::start().await;
         server.reply(
@@ -48,13 +48,13 @@ async fn malformed_reference_record_preserves_every_source_until_valid_refresh()
             .revision
             .clone();
         let retained = reference_id(source, "retained");
-        assert_eq!(loader.snapshot().reasoning_levels_for(&retained), ["high"]);
+        assert_retained(&loader, source, &retained, "high");
 
         let mut damaged = reference_payload(source, "replacement", "max");
         match source {
             0 => damaged["vendor/damaged"] = Value::Null,
-            1 => damaged["vendor"]["models"]["damaged"] = Value::Null,
-            2 => damaged["data"]
+            1 | 4 => damaged["vendor"]["models"]["damaged"] = Value::Null,
+            2 | 5 | 6 => damaged["data"]
                 .as_array_mut()
                 .unwrap()
                 .push(serde_json::json!({"id":42})),
@@ -77,7 +77,10 @@ async fn malformed_reference_record_preserves_every_source_until_valid_refresh()
                 "source {source}"
             );
             assert_eq!(state[source].status, CatalogStatus::Stale);
-            assert!(state[source].retry_at_ms.is_some());
+            assert!(matches!(
+                state[source].schedule,
+                RefreshSchedule::Retry { .. }
+            ));
             assert_eq!(
                 state[source].envelope.as_ref().unwrap().revision,
                 original_revision
@@ -96,10 +99,7 @@ async fn malformed_reference_record_preserves_every_source_until_valid_refresh()
                 .is_none()
         );
         let reopened = server.loader(&cache);
-        assert_eq!(
-            reopened.snapshot().reasoning_levels_for(&retained),
-            ["high"]
-        );
+        assert_retained(&reopened, source, &retained, "high");
         assert_eq!(
             reopened.state.read().unwrap()[source].status,
             CatalogStatus::Stale
@@ -115,26 +115,36 @@ async fn malformed_reference_record_preserves_every_source_until_valid_refresh()
             loader.state.read().unwrap()[source].status,
             CatalogStatus::Current
         );
-        assert!(loader.state.read().unwrap()[source].retry_at_ms.is_none());
         assert_eq!(
-            loader
-                .snapshot()
-                .reasoning_levels_for(&reference_id(source, "recovered")),
-            ["max"]
+            loader.state.read().unwrap()[source].schedule,
+            RefreshSchedule::Scheduled
         );
+        assert_retained(&loader, source, &reference_id(source, "recovered"), "max");
         assert!(loader.snapshot().resolve(&retained).is_none());
     }
 }
 
-fn reference_id(source: usize, model: &str) -> String {
-    if source == 2 {
-        format!("openrouter/vendor/{model}")
+fn assert_retained(loader: &ModelMetadataCatalogLoader, source: usize, id: &str, level: &str) {
+    let snapshot = loader.snapshot();
+    if source == 6 {
+        let caps = &snapshot.resolve(id).unwrap().capabilities;
+        assert_eq!(caps.reasoning, Some(true));
+        assert!(caps.reasoning_effort_levels.is_empty());
+        assert_eq!(caps.output_limit, Some(128));
     } else {
-        format!("vendor/{model}")
+        assert_eq!(snapshot.reasoning_levels_for(id), [level]);
     }
 }
 
-fn reference_payload(source: usize, model: &str, effort: &str) -> Value {
+fn reference_id(source: usize, model: &str) -> String {
+    match source {
+        2 | 5 => format!("{}/vendor/{model}", SOURCES[source]),
+        6 => format!("cerebras/{model}"),
+        _ => format!("vendor/{model}"),
+    }
+}
+
+pub(super) fn reference_payload(source: usize, model: &str, effort: &str) -> Value {
     let scoped = format!("vendor/{model}");
     let record = serde_json::json!({"reasoning":true,"reasoning_options":[{"type":"effort","values":[effort]}]});
     match source {
@@ -144,6 +154,16 @@ fn reference_payload(source: usize, model: &str, effort: &str) -> Value {
         3 => {
             serde_json::json!({model:{"litellm_provider":"vendor","supports_reasoning":true,"reasoning_options":[{"type":"effort","values":[effort]}]}})
         }
+        4 => reference_payload_v2(model, effort),
+        5 => serde_json::json!({"data":[{
+            "id":scoped,"object":"model","type":"language","modalities":{"input":["text"]},
+            "context_window":4096,"max_tokens":1024,"tags":["reasoning","tool-use","fast"],
+            "reasoning_options": record["reasoning_options"]
+        }]}),
+        6 => serde_json::json!({"data":[{
+            "id":model,"object":"model","capabilities":{"tools":false,"reasoning":true},
+            "limits":{"max_context_length":1024,"max_completion_tokens":128}
+        }]}),
         _ => unreachable!(),
     }
 }

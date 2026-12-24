@@ -6,6 +6,27 @@ mod lookup;
 mod performance;
 
 #[test]
+fn partial_supplier_rates_keep_missing_and_zero_distinct_from_a_complete_quote() {
+    let partial = json!({"cacheWrite30m":0, "cacheWrite12h":7});
+    let rates: TokenRateSet = serde_json::from_value(partial.clone()).unwrap();
+    assert_eq!(
+        rates,
+        TokenRateSet {
+            cache_write_30m: Some(0),
+            cache_write_12h: Some(7),
+            ..TokenRateSet::EMPTY
+        }
+    );
+    assert_eq!(serde_json::to_value(rates).unwrap(), partial);
+    for missing in [json!({"input":0}), json!({"output":0})] {
+        assert!(serde_json::from_value::<TokenPrice>(missing).is_err());
+    }
+    let price = json!({"input":0, "output":7, "priority":partial});
+    let quote: TokenPrice = serde_json::from_value(price.clone()).unwrap();
+    assert_eq!(serde_json::to_value(quote).unwrap(), price);
+}
+
+#[test]
 fn standard_quote_validates_every_rate_without_requiring_cache_prices() {
     let max = MAX_MODEL_PRICE_MICRO_USD_PER_MILLION;
     let base = json!({"input": 0, "output": max});

@@ -64,6 +64,8 @@ impl From<ApiModelPriceOverride> for TokenPrice {
             cache_read: price.cached_input_micro_usd_per_million,
             cache_write_5m: price.cache_write_5m_micro_usd_per_million,
             cache_write_1h: price.cache_write_1h_micro_usd_per_million,
+            cache_write_30m: price.cache_write_30m_micro_usd_per_million,
+            cache_write_12h: price.cache_write_12h_micro_usd_per_million,
             cache_write: price.cache_write_micro_usd_per_million,
             output: price.output_micro_usd_per_million,
             flex: price.flex,
@@ -85,6 +87,8 @@ impl From<TokenPrice> for ApiModelPriceOverride {
             cached_input_micro_usd_per_million: price.cache_read,
             cache_write_5m_micro_usd_per_million: price.cache_write_5m,
             cache_write_1h_micro_usd_per_million: price.cache_write_1h,
+            cache_write_30m_micro_usd_per_million: price.cache_write_30m,
+            cache_write_12h_micro_usd_per_million: price.cache_write_12h,
             cache_write_micro_usd_per_million: price.cache_write,
             output_micro_usd_per_million: price.output,
             flex: price.flex,
@@ -135,6 +139,24 @@ pub(super) fn estimate_api_equivalent_breakdown_with_token_price(
     usage: ApiEquivalentUsage,
     quote: Option<TokenPrice>,
 ) -> (ApiEquivalentSummary, ApiEquivalentBreakdown) {
+    let rates = quote
+        .map(|quote| quote.rates_for(usage.price_class, usage.context_band))
+        .unwrap_or_default();
+    estimate_with_rates(usage, rates)
+}
+
+impl ApiEquivalentUsage {
+    /// Value a private quote whose tier and context were already selected.
+    pub fn estimated_micro_usd(self, rates: TokenRateSet) -> Option<u64> {
+        let (summary, _) = estimate_with_rates(self, rates);
+        (summary.unpriced_tokens == 0 && summary.priced_tokens > 0).then_some(summary.micro_usd)
+    }
+}
+
+fn estimate_with_rates(
+    usage: ApiEquivalentUsage,
+    rates: TokenRateSet,
+) -> (ApiEquivalentSummary, ApiEquivalentBreakdown) {
     let input_tokens = usage.input_tokens;
     let output_tokens = usage.output_tokens;
     let cache_read_tokens = usage
@@ -146,6 +168,8 @@ pub(super) fn estimate_api_equivalent_breakdown_with_token_price(
     let write_buckets = [
         usage.cache_write_5m_tokens,
         usage.cache_write_1h_tokens,
+        usage.cache_write_30m_tokens,
+        usage.cache_write_12h_tokens,
         usage.unknown_cache_write_tokens,
     ];
     // All cache buckets share one remaining-input budget, in a stable order.
@@ -169,10 +193,6 @@ pub(super) fn estimate_api_equivalent_breakdown_with_token_price(
         .unwrap_or(measured_tokens)
         .max(measured_tokens);
 
-    let rates = quote
-        .as_ref()
-        .map(|quote| rates_for(quote, usage.price_class, usage.context_band))
-        .unwrap_or_default();
     let uncached_input = component_value(uncached_input_tokens, rates.input);
     let cache_read = component_value(
         usage.cached_input_tokens.map(|_| cache_read_tokens),
@@ -181,17 +201,24 @@ pub(super) fn estimate_api_equivalent_breakdown_with_token_price(
     // A generic provider rate is not an inferred TTL. If the quote also has
     // window-specific alternatives, an unsplit write remains ambiguous.
     let unsplit_write_rate = rates.cache_write.filter(|generic| {
-        [rates.cache_write_5m, rates.cache_write_1h]
-            .into_iter()
-            .flatten()
-            .all(|rate| rate == *generic)
+        [
+            rates.cache_write_5m,
+            rates.cache_write_1h,
+            rates.cache_write_30m,
+            rates.cache_write_12h,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|rate| rate == *generic)
     });
     let write_rates = [
         rates.cache_write_5m.or(rates.cache_write),
         rates.cache_write_1h.or(rates.cache_write),
+        rates.cache_write_30m.or(rates.cache_write),
+        rates.cache_write_12h.or(rates.cache_write),
         unsplit_write_rate,
     ];
-    let cache_write = sum_component_values(std::array::from_fn::<_, 3, _>(|index| {
+    let cache_write = sum_component_values(std::array::from_fn::<_, 5, _>(|index| {
         component_value(
             write_buckets[index].map(|_| cache_write_tokens[index]),
             write_rates[index],
@@ -333,46 +360,6 @@ fn token_cost(tokens: u64, micro_usd_per_million: u64) -> u64 {
         .saturating_mul(u128::from(micro_usd_per_million))
         .saturating_add(500_000);
     u64::try_from(numerator / 1_000_000).unwrap_or(u64::MAX)
-}
-
-/// Picks the published schedule for one tier and prompt band.
-///
-/// Missing tier prices stay unpriced. Long-context fields overlay that tier's
-/// base fields; the highest published threshold exceeded by the request wins.
-fn rates_for(
-    quote: &TokenPrice,
-    class: super::UsagePriceClass,
-    band: super::UsageContextBand,
-) -> TokenRateSet {
-    use super::UsagePriceClass;
-    let rates = match class {
-        UsagePriceClass::Standard => quote.standard_rates(),
-        UsagePriceClass::Flex => quote.flex,
-        UsagePriceClass::Priority => quote.priority,
-        UsagePriceClass::Ultrafast => quote.ultrafast,
-        UsagePriceClass::Unknown => return TokenRateSet::EMPTY,
-    };
-    quote
-        .context_schedules()
-        .into_iter()
-        .filter(|(candidate, _)| candidate.threshold() <= band.threshold())
-        .find_map(|(_, rates)| band_rates(rates, class))
-        .map_or(rates, |above| rates.overlay(above))
-}
-
-fn band_rates(
-    rates: &crate::pricing::LongContextRates,
-    class: super::UsagePriceClass,
-) -> Option<TokenRateSet> {
-    use super::UsagePriceClass;
-    let rates = match class {
-        UsagePriceClass::Standard => rates.standard,
-        UsagePriceClass::Flex => rates.flex,
-        UsagePriceClass::Priority => rates.priority,
-        UsagePriceClass::Ultrafast => rates.ultrafast,
-        UsagePriceClass::Unknown => return None,
-    };
-    (!rates.is_empty()).then_some(rates)
 }
 
 #[cfg(test)]

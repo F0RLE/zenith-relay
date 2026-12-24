@@ -1,7 +1,7 @@
 use super::*;
 use crate::model_metadata::MAX_RECORDS;
 
-fn full_catalog_sources(now: u64) -> [SourceState; 4] {
+fn full_catalog_sources(now: u64) -> [SourceState; SOURCE_COUNT] {
     let primary: serde_json::Map<String, Value> = (0..MAX_RECORDS)
         .map(|index| (format!("canonical/{index}"), serde_json::json!({})))
         .collect();
@@ -26,9 +26,9 @@ async fn combined_capacity_failure_preserves_refresh_cache_and_rejects_partial_r
     let now = crate::unix_time_ms();
     let states = full_catalog_sources(now);
     for stale in [
-        [false; 4],
-        [true, false, false, false],
-        [false, false, true, false],
+        [false; SOURCE_COUNT],
+        std::array::from_fn(|i| i == 0),
+        std::array::from_fn(|i| i == 2),
     ] {
         let mut mixed = states.clone();
         for (state, stale) in mixed.iter_mut().zip(stale) {
@@ -77,7 +77,7 @@ async fn combined_capacity_failure_preserves_refresh_cache_and_rejects_partial_r
             assert_eq!(loaded[source].error, Some(ModelMetadataError::InvalidCache));
             assert_eq!(loaded[source].status, CatalogStatus::Stale);
             assert!(loaded[source].envelope.is_some());
-            assert!(loaded[source].startup_pending);
+            assert_eq!(loaded[source].schedule, RefreshSchedule::Startup);
         }
     }
     assert_eq!(std::fs::read(cache.path()).unwrap(), saved);
@@ -104,11 +104,10 @@ async fn combined_capacity_failure_preserves_refresh_cache_and_rejects_partial_r
     assert!(Arc::ptr_eq(&retained.entries, &previous.entries));
     assert_eq!(std::fs::read(cache.path()).unwrap(), saved);
     assert_eq!(loader.status(), CatalogStatus::Stale);
-    assert!(
-        loader.state.read().unwrap().iter().all(|state| {
-            state.status != CatalogStatus::Updating && state.retry_at_ms.is_some()
-        })
-    );
+    assert!(loader.state.read().unwrap().iter().all(|state| {
+        state.status != CatalogStatus::Updating
+            && matches!(state.schedule, RefreshSchedule::Retry { .. })
+    }));
     server.reply(
         0,
         StatusCode::OK,

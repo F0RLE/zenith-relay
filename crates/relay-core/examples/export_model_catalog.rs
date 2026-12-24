@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::{error::Error, fs, io, path::PathBuf};
 use zenith_relay_core::model_metadata::{
     MODEL_CATALOG_SCHEMA, MODEL_ORDER_JSON, ModelMetadataCatalogLoader,
@@ -17,9 +18,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&output)?;
     let loader = ModelMetadataCatalogLoader::open(output.join(".cache/metadata.json"))?;
     loader.refresh(true).await?;
-    loader
-        .snapshot()
-        .write_reference_catalog(&output.join("model-catalog.json"))?;
+    let snapshot = loader.snapshot();
+    snapshot.write_reference_catalog(&output.join("model-catalog.json"))?;
     fs::write(output.join("model-order.json"), MODEL_ORDER_JSON)?;
     fs::write(
         output.join("model-order.schema.json"),
@@ -28,6 +28,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     fs::write(
         output.join("model-catalog.schema.json"),
         MODEL_CATALOG_SCHEMA,
+    )?;
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        serde_json::json!({
+            "quality": snapshot.quality,
+            "stale": snapshot.stale,
+            "pendingConfirmation": loader.pending_confirmation(),
+            "change": loader.last_change(),
+        })
     )?;
     Ok(())
 }

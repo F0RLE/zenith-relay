@@ -33,7 +33,7 @@ fn projection_moves_fields_in_revision_order() {
         "aliases": ["synthetic/alias"],
         "supported_modalities": ["text", "image"],
         "supported_output_modalities": ["text"],
-        "reasoning_effort_levels": ["high"],
+        "reasoning_effort_flags": ["high"],
         "modalities": {"input": ["text", "image"], "output": ["text"]},
         "limit": {"input": 256, "output": 128},
     });

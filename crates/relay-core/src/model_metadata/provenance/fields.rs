@@ -23,7 +23,7 @@ enum Fields {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OriginFields {
-    mask: u64,
+    mask: u128,
     origin: Origin,
 }
 
@@ -31,17 +31,17 @@ struct OriginFields {
 static FIELD_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut fields: Vec<_> = normalized_fields().map(|(name, _)| name).collect();
     fields.sort_unstable();
-    assert!(fields.len() <= u64::BITS as usize);
+    assert!(fields.len() <= u128::BITS as usize);
     assert!(fields.windows(2).all(|pair| pair[0] != pair[1]));
     fields
 });
 
-fn field_mask(field: &str) -> Option<u64> {
+fn field_mask(field: &str) -> Option<u128> {
     let index = FIELD_NAMES.binary_search(&field).ok()?;
     Some(1 << index)
 }
 
-fn compact_origin(groups: &[OriginFields], mask: u64) -> Option<&Origin> {
+fn compact_origin(groups: &[OriginFields], mask: u128) -> Option<&Origin> {
     groups
         .iter()
         .find(|group| group.mask & mask != 0)

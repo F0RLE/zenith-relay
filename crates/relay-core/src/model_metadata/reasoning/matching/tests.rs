@@ -20,14 +20,15 @@ fn exact_base_and_variant_precedence_preserves_ambiguity() {
             (" Vendor/Model-2.1 ", Some(0)),
             ("vendor/model-2-1", Some(0)),
             ("vendor/model-2.1:batch", Some(1)),
-            ("vendor/model-2-1:free", Some(0)),
-            ("model-2.1", Some(0)),
+            ("vendor/model-2-1:batch", Some(1)),
+            ("vendor/model-2-1:free", None),
+            ("model-2.1", None),
             ("other/model-2.1", None),
         ],
     );
     assert_matches(
         &["vendor/model-2.1:free"],
-        &[("vendor/model-2-1", Some(0)), ("model-2.1", None)],
+        &[("vendor/model-2-1", None), ("model-2.1", None)],
     );
     assert_matches(
         &["vendor/model-2.1:free", "vendor/model-2.1:batch"],
@@ -44,11 +45,13 @@ fn exact_base_and_variant_precedence_preserves_ambiguity() {
 }
 
 #[test]
-fn qualified_leaf_fallback_stays_inside_its_provider() {
+fn regional_and_unqualified_rows_are_not_shared_by_leaf() {
     assert_matches(
         &["vendor/family/model", "other/model"],
         &[
-            ("vendor/model", Some(0)),
+            ("vendor/model", None),
+            ("vendor/other/model", None),
+            ("vendor/family/model", Some(0)),
             ("other/model", Some(1)),
             ("unrelated/model", None),
             ("model", None),
@@ -56,11 +59,11 @@ fn qualified_leaf_fallback_stays_inside_its_provider() {
     );
     assert_matches(
         &["model", "other/model"],
-        &[("vendor/model", Some(0)), ("model", Some(0))],
+        &[("vendor/model", None), ("model", Some(0))],
     );
     assert_matches(
         &["model", "vendor/family/model"],
-        &[("vendor/model", None), ("other/model", Some(0))],
+        &[("vendor/model", None), ("other/model", None)],
     );
     assert_matches(
         &["vendor/family/model", "vendor/other/model"],
@@ -82,10 +85,10 @@ fn punctuation_and_provider_names_do_not_become_version_aliases() {
     assert_matches(
         &["vendor:first/model-1", "vendor:second/model-1", "/model"],
         &[
-            ("vendor:first/other", Some(0)),
-            ("vendor:second/other", Some(1)),
+            ("vendor:first/other", None),
+            ("vendor:second/other", None),
             ("vendor:third/other", None),
-            ("/nested/model", Some(2)),
+            ("/nested/model", None),
         ],
     );
 }

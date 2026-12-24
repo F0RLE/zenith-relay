@@ -1,9 +1,10 @@
 use super::{
     CatalogRefreshOutcome, CatalogStatus, MAX_CATALOG_RESPONSE_BYTES, PricingCacheEnvelope,
-    PricingCatalog, PricingCatalogLoader, PricingError, RetainedPricingEnvelope, now_ms,
+    PricingCatalog, PricingCatalogLoader, PricingError, PricingRefreshState, RefreshSchedule,
+    RetainedPricingEnvelope, http, now_ms,
 };
-use crate::catalog_io::{self, CatalogIoError};
-use reqwest::{StatusCode, header};
+use crate::catalog_io::CatalogIoError;
+use reqwest::header;
 use serde_json::Value;
 
 impl PricingCatalogLoader {
@@ -15,52 +16,31 @@ impl PricingCatalogLoader {
         if !force && !self.refresh_due(now_ms()) {
             return Ok(CatalogRefreshOutcome::Skipped);
         }
-        self.set_status(CatalogStatus::Updating, None);
-        let mut pricing_request = self.client.get(super::super::LITELLM_SOURCE_URL);
-        {
-            let current_envelope = self
-                .envelope
-                .read()
-                .expect("pricing envelope lock poisoned");
-            if let Some(envelope) = current_envelope.as_ref() {
-                if let Some(etag) = envelope.etag.as_deref() {
-                    pricing_request = pricing_request.header(header::IF_NONE_MATCH, etag);
-                }
-                if let Some(last_modified) = envelope.last_modified.as_deref() {
-                    pricing_request =
-                        pricing_request.header(header::IF_MODIFIED_SINCE, last_modified);
-                }
+        let request = {
+            let mut state = self.state.write().expect("pricing state lock poisoned");
+            state.status = CatalogStatus::Updating;
+            state.last_error = None;
+            let cached = state.envelope.as_ref();
+            http::conditional_get(
+                &self.client,
+                super::super::LITELLM_SOURCE_URL,
+                cached.and_then(|envelope| envelope.etag.as_deref()),
+                cached.and_then(|envelope| envelope.last_modified.as_deref()),
+            )
+        };
+        match http::download(&self.client, request, MAX_CATALOG_RESPONSE_BYTES).await {
+            Ok((Some(payload), headers)) => self.accept_download(payload, &headers),
+            Ok((None, headers)) => self.accept_not_modified(&headers),
+            Err(http::DownloadError::Io(error)) => {
+                self.refresh_failed(map_catalog_io_error(error, false))
+            }
+            Err(http::DownloadError::HttpStatus(status)) => {
+                self.refresh_failed(PricingError::HttpStatus(status))
+            }
+            Err(http::DownloadError::InvalidEncoding) => {
+                self.refresh_failed(PricingError::InvalidCatalog)
             }
         }
-        let (pricing_response, permit) =
-            match crate::scheduler::refresh::http::management_http_gate()
-                .send(
-                    &self.client,
-                    pricing_request,
-                    crate::scheduler::refresh::http::HttpClass::Ordinary,
-                )
-                .await
-            {
-                Ok(response_with_permit) => response_with_permit,
-                Err(_) => return self.refresh_failed(PricingError::Network),
-            };
-        if pricing_response.status() == StatusCode::NOT_MODIFIED {
-            let refresh_result = self.accept_not_modified(pricing_response.headers());
-            drop(permit);
-            return refresh_result;
-        }
-        if pricing_response.status() != StatusCode::OK {
-            return self
-                .refresh_failed(PricingError::HttpStatus(pricing_response.status().as_u16()));
-        }
-        let response_headers = pricing_response.headers().clone();
-        let pricing_payload =
-            match catalog_io::response_json(pricing_response, MAX_CATALOG_RESPONSE_BYTES).await {
-                Ok(pricing_payload) => pricing_payload,
-                Err(error) => return self.refresh_failed(map_catalog_io_error(error, false)),
-            };
-        drop(permit);
-        self.accept_download(pricing_payload, &response_headers)
     }
 
     pub(super) fn accept_download(
@@ -70,7 +50,7 @@ impl PricingCatalogLoader {
     ) -> Result<CatalogRefreshOutcome, PricingError> {
         (|| {
             let mut envelope = PricingCacheEnvelope::from_download(payload, now_ms())?;
-            update_validators(&mut envelope, headers);
+            http::update_validators(headers, &mut envelope.etag, &mut envelope.last_modified);
             let catalog = self.catalog_for_envelope(&envelope)?;
             self.publish_refresh(envelope.into_compact()?, catalog)
         })()
@@ -82,15 +62,14 @@ impl PricingCatalogLoader {
         &self,
         headers: &header::HeaderMap,
     ) -> Result<CatalogRefreshOutcome, PricingError> {
-        let current_envelope = self
-            .envelope
-            .read()
-            .expect("pricing envelope lock poisoned")
-            .clone();
-        let Some(mut refreshed_envelope) = current_envelope else {
+        let Some(mut refreshed_envelope) = self.cached_envelope() else {
             return self.refresh_failed(PricingError::InvalidCache);
         };
-        update_validators(&mut refreshed_envelope, headers);
+        http::update_validators(
+            headers,
+            &mut refreshed_envelope.etag,
+            &mut refreshed_envelope.last_modified,
+        );
         refreshed_envelope.fetched_at_ms = now_ms();
         refreshed_envelope.stale = false;
         let mut catalog = self.snapshot().as_ref().clone();
@@ -109,25 +88,20 @@ impl PricingCatalogLoader {
         self.store.write_retained(&envelope)?;
         self.handle.replace(catalog);
         let revision = envelope.revision.clone();
-        *self
-            .envelope
-            .write()
-            .expect("pricing envelope lock poisoned") = Some(envelope);
-        self.set_status(CatalogStatus::Current, None);
-        self.record_refresh_success();
+        *self.state.write().expect("pricing state lock poisoned") = PricingRefreshState {
+            envelope: Some(envelope),
+            status: CatalogStatus::Current,
+            last_error: None,
+            schedule: RefreshSchedule::Scheduled,
+        };
+        self.schedule_changed.notify_one();
         Ok(revision)
     }
 
     pub(super) fn refresh_failed<T>(&self, error: PricingError) -> Result<T, PricingError> {
-        self.record_refresh_failure(now_ms());
-        let current_envelope = self
-            .envelope
-            .read()
-            .expect("pricing envelope lock poisoned")
-            .clone();
-        if let Some(envelope) = current_envelope {
-            let mut stale = envelope;
-            stale.stale = true;
+        let failed_at_ms = now_ms();
+        let envelope = self.cached_envelope().map(|mut envelope| {
+            envelope.stale = true;
             let mut catalog = self.snapshot().as_ref().clone();
             catalog.stale = true;
             self.handle.replace(catalog);
@@ -135,19 +109,20 @@ impl PricingCatalogLoader {
             // failed its last refresh for a current snapshot. The refresh
             // error remains the primary diagnostic even if this best-effort
             // write also fails.
-            let _ = self.store.write_retained(&stale);
-            *self
-                .envelope
-                .write()
-                .expect("pricing envelope lock poisoned") = Some(stale);
-            self.set_status(CatalogStatus::Stale, Some(error));
-        } else {
-            self.set_status(CatalogStatus::Error, Some(error));
+            let _ = self.store.write_retained(&envelope);
+            envelope
+        });
+        {
+            let mut state = self.state.write().expect("pricing state lock poisoned");
+            state.status = if envelope.is_some() {
+                CatalogStatus::Stale
+            } else {
+                CatalogStatus::Error
+            };
+            state.last_error = Some(error);
+            state.envelope = envelope;
+            state.schedule.record_failure(failed_at_ms);
         }
-        // Wake the scheduler only after the retry deadline, stale marker, and
-        // externally visible status have been updated as one logical result.
-        // Otherwise it could observe the previous schedule and immediately
-        // go back to sleep with stale state.
         self.schedule_changed.notify_one();
         Err(error)
     }
@@ -157,9 +132,10 @@ impl PricingCatalogLoader {
         envelope: &PricingCacheEnvelope,
     ) -> Result<PricingCatalog, PricingError> {
         let unchanged = self
-            .envelope
+            .state
             .read()
-            .expect("pricing envelope lock poisoned")
+            .expect("pricing state lock poisoned")
+            .envelope
             .as_ref()
             .is_some_and(|current| current.payload_sha256 == envelope.payload_sha256);
         if unchanged {
@@ -186,16 +162,5 @@ pub(super) fn map_catalog_io_error(error: CatalogIoError, cache: bool) -> Pricin
         CatalogIoError::Network => PricingError::Network,
         CatalogIoError::InvalidJson if cache => PricingError::InvalidCache,
         CatalogIoError::InvalidJson => PricingError::InvalidCatalog,
-    }
-}
-
-fn update_validators<P>(envelope: &mut PricingCacheEnvelope<P>, headers: &header::HeaderMap) {
-    for (name, saved) in [
-        (header::ETAG, &mut envelope.etag),
-        (header::LAST_MODIFIED, &mut envelope.last_modified),
-    ] {
-        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
-            *saved = Some(value.into());
-        }
     }
 }
