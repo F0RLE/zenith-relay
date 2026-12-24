@@ -12,7 +12,7 @@ const helpRequested = process.argv.includes("--help") || process.argv.includes("
 
 if (helpRequested) {
   console.log("Usage: bun scripts/setup/start-dev.mjs [--with-browsers] [--watch]");
-  console.log("Install locked dependencies and start the Relay desktop app.");
+  console.log("Prepare missing Desktop dependencies, then start the app. Use setup after lockfile changes.");
   console.log("Add --with-browsers when Playwright Chromium is needed for e2e tests.");
   console.log("Rust auto-restart is off by default. --watch enables restarts and interrupts active requests.");
   process.exit(0);
@@ -46,5 +46,12 @@ function run(label, script, args = []) {
   }
 }
 
-run("install dependencies", setupScript, wantsBrowsers ? ["--with-browsers"] : []);
+if (process.argv.slice(2).some(arg => !["--watch", "--with-browsers"].includes(arg))) {
+  console.error("[dev] Unknown option. See --help.");
+  process.exit(2);
+}
+if (wantsBrowsers || ["@tauri-apps/cli/tauri.js", "vite/package.json"].some(file =>
+  !existsSync(join(root, "desktop/frontend/node_modules", file)))) {
+  run("install dependencies", setupScript, ["--desktop", ...(wantsBrowsers ? ["--with-browsers"] : [])]);
+}
 run("start Relay", tauriScript, wantsWatch ? ["--watch"] : []);

@@ -6,6 +6,7 @@ import { repoRoot, withZenithRustEnv } from "../lib/rust-env.mjs";
 import { tauriInvocation, usesDefaultWindowsReleaseOutput } from "../lib/tauri-env.mjs";
 import { tauriBuildArgs, tauriBuildOptions } from "./tauri-build-args.mjs";
 import { runLoggedTauriBuild } from "./tauri-build-output.mjs";
+import { acquireActivity } from "../lib/activity.mjs";
 
 const { args: cliArgs, compact } = tauriBuildOptions(process.argv.slice(2));
 const buildArgs = tauriBuildArgs(cliArgs, { signingKeyPresent: Boolean(process.env.TAURI_SIGNING_PRIVATE_KEY) });
@@ -13,6 +14,7 @@ const isLocalWindowsRelease = usesDefaultWindowsReleaseOutput(cliArgs);
 const releaseExecutablePath = join(repoRoot(), "desktop", "src-tauri", "target", "release", "zenith-relay.exe");
 const productionMarkerPath = `${releaseExecutablePath}.production.sha256`;
 
+acquireActivity("build");
 if (isLocalWindowsRelease) rmSync(productionMarkerPath, { force: true });
 
 const invocation = tauriInvocation(buildArgs);

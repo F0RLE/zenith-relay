@@ -1,15 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { prependPath, repoRoot, withZenithRustEnv } from "../lib/rust-env.mjs";
+import { bunVersion, developmentEnv, root, scope } from "./environment.mjs";
 
-const root = repoRoot();
-const frontendRoot = join(root, "desktop", "frontend");
 const wantsBrowsers = process.argv.includes("--with-browsers");
 const helpRequested = process.argv.includes("--help") || process.argv.includes("-h");
 
 if (helpRequested) {
-  console.log("Usage: bun run setup [--with-browsers]");
+  console.log("Usage: bun run setup [--desktop | --hosted] [--with-browsers]");
   console.log("Install locked frontend and Rust dependencies for local development.");
   console.log("Add --with-browsers when Playwright Chromium is needed for e2e tests.");
   process.exit(0);
@@ -18,25 +16,6 @@ if (helpRequested) {
 if (!process.versions.bun) {
   console.error("Run this setup with Bun: bun run setup");
   process.exit(1);
-}
-
-function setupEnvironment() {
-  const env = { ...process.env };
-  if (process.platform === "win32") {
-    env.DEVELOPMENT_HOME ??= env.USERPROFILE
-      ? join(env.USERPROFILE, "Development")
-      : undefined;
-  }
-  if (process.platform === "win32" && env.DEVELOPMENT_HOME) {
-    env.CARGO_HOME ??= join(env.DEVELOPMENT_HOME, "rust", "cargo-home");
-    env.RUSTUP_HOME ??= join(env.DEVELOPMENT_HOME, "rust", "rustup-home");
-    env.BUN_INSTALL ??= join(env.DEVELOPMENT_HOME, "bun");
-    prependPath(env, [
-      join(env.CARGO_HOME, "bin"),
-      join(env.BUN_INSTALL, "bin"),
-    ]);
-  }
-  return withZenithRustEnv(env);
 }
 
 function commandAvailable(command, args, env) {
@@ -79,7 +58,9 @@ const bun = process.execPath;
 const cargo = process.platform === "win32" ? "cargo.exe" : "cargo";
 
 try {
-  let env = setupEnvironment();
+  const { desktop, frontends, rust } = scope(process.argv.slice(2), ["--with-browsers"]);
+  if (process.versions.bun !== bunVersion) throw Error(`Use Bun ${bunVersion}, as pinned in .bun-version.`);
+  let env = developmentEnv();
   if (process.platform === "win32" && !windowsToolchainReady(env)) {
     const workspaceSetup = resolve(root, "..", "scripts", "setup", "setup-development.ps1");
     if (!existsSync(workspaceSetup)) {
@@ -104,7 +85,7 @@ try {
       root,
       process.env,
     );
-    env = setupEnvironment();
+    env = developmentEnv();
     if (!windowsToolchainReady(env)) {
       throw new Error(
         "Portable Windows setup finished without cl.exe, link.exe, rc.exe, cmake.exe, and ninja.exe.",
@@ -121,20 +102,26 @@ try {
     run("check CMake", "cmake.exe", ["--version"], root, env);
     run("check Ninja", "ninja.exe", ["--version"], root, env);
   }
-  run("install frontend dependencies", bun, ["install", "--frozen-lockfile"], frontendRoot, env);
-
-  for (const manifest of [
-    "crates/relay-core/Cargo.toml",
-    "desktop/src-tauri/Cargo.toml",
-  ]) {
+  for (const dir of frontends) {
+    run(`install ${dir}`, bun, ["install", "--frozen-lockfile"], join(root, dir), env);
+  }
+  for (const dir of rust) {
+    const manifest = `${dir}/Cargo.toml`;
     run(`fetch ${manifest}`, cargo, ["fetch", "--locked", "--manifest-path", manifest], root, env);
   }
 
   if (wantsBrowsers) {
-    run("install Playwright Chromium", bun, ["x", "--no-install", "playwright", "install", "chromium"], frontendRoot, env);
+    const installed = new Set();
+    for (const dir of frontends) {
+      const cwd = join(root, dir);
+      const version = (await Bun.file(join(cwd, "node_modules/@playwright/test/package.json")).json()).version;
+      if (installed.has(version)) continue;
+      run("install Playwright Chromium", bun, ["x", "--no-install", "playwright", "install", "chromium"], cwd, env);
+      installed.add(version);
+    }
   }
 
-  console.log("[setup] ready — run `bun scripts/setup/start-dev.mjs` to start Relay.");
+  console.log(`[setup] ready — run bun run ${desktop ? "dev" : "dev:hosted"}.`);
 } catch (error) {
   console.error(`[setup] ${error instanceof Error ? error.message : String(error)}`);
   if (error instanceof Error && error.message.includes("Rust")) {

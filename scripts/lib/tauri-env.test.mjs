@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configureNinjaEnvironment, prependPath, repoRoot } from "./rust-env.mjs";
+import { configureNinjaEnvironment, configurePortableLibclang, prependPath, repoRoot, toolOnPath } from "./rust-env.mjs";
 import { usesDefaultWindowsReleaseOutput } from "./tauri-env.mjs";
 
 test("Ninja does not inherit Visual Studio generator arguments", () => {
@@ -14,6 +14,25 @@ test("Ninja does not inherit Visual Studio generator arguments", () => {
   };
   configureNinjaEnvironment(env, "portable/ninja.exe");
   expect(env).toEqual({ CMAKE_GENERATOR: "Ninja", CMAKE_MAKE_PROGRAM: "portable/ninja.exe", KEEP: "unchanged" });
+});
+
+test("portable bindgen setup selects only an installed DLL without replacing the compiler or an override", () => {
+  const root = mkdtempSync(join(tmpdir(), "relay-llvm-"));
+  try {
+    const bin = join(root, "tools", "llvm", "bin");
+    const env = { PATH: "msvc" };
+    configurePortableLibclang(env, root);
+    expect(env.LIBCLANG_PATH).toBeUndefined();
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "libclang.dll"), "");
+    configurePortableLibclang(env, root);
+    expect(env).toEqual({ PATH: "msvc", LIBCLANG_PATH: bin });
+    env.LIBCLANG_PATH = "custom";
+    configurePortableLibclang(env, root);
+    expect(env.LIBCLANG_PATH).toBe("custom");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(process.platform !== "win32")("Rust selection follows Relay's toolchain from outside the repository", () => {
@@ -84,6 +103,24 @@ test("tool paths precede the inherited PATH without duplicates or missing direct
       expect(env.Path.split(delimiter)).toEqual([tool, inherited]);
       expect(env.PATH).toBe(env.Path);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("standalone native tools follow absolute PATH order", () => {
+  const root = mkdtempSync(join(tmpdir(), "relay-native-path-test-"));
+  try {
+    const standalone = join(root, "standalone bin");
+    const bundled = join(root, "bundled bin");
+    mkdirSync(standalone);
+    mkdirSync(bundled);
+    const executable = join(standalone, "ninja.exe");
+    writeFileSync(executable, "");
+    writeFileSync(join(bundled, "ninja.exe"), "");
+    const env = { PATH: ["relative", join(root, "missing"), `"${standalone}"`, bundled].join(delimiter) };
+    expect(toolOnPath(env, "ninja.exe")).toBe(executable);
+    expect(toolOnPath(env, "cmake.exe")).toBe("");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

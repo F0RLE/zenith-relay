@@ -1,8 +1,8 @@
 import { pathToFileURL } from "node:url";
-import { en } from "../../desktop/frontend/src/i18n/locales/en.ts";
+import { readLocalePack, readSharedSections } from "../../desktop/frontend/build/localePacks.mjs";
 
 /** Print a translation starter; this never registers or publishes a language. */
-export function localeTemplate(code, source = en) {
+export function localeTemplate(code, source = readLocalePack("en")) {
   const locale = Intl.getCanonicalLocales(code)[0];
   if (!locale) throw new Error("A canonical locale code is required");
   const categories = new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
@@ -20,7 +20,11 @@ export function localeTemplate(code, source = en) {
     }
     return result;
   };
-  return visit(source);
+  const template = visit(source);
+  for (const [section, shared] of Object.entries(readSharedSections(locale))) {
+    for (const key of Object.keys(shared)) delete template[section]?.[key];
+  }
+  return template;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

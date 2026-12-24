@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export function repoRoot() {
@@ -32,6 +32,20 @@ function versionDirectories(root) {
 
 function existingPathEntries(entries) {
   return entries.filter((entry) => entry && existsSync(entry));
+}
+
+export function toolOnPath(env, executable) {
+  for (const entry of (env.Path ?? env.PATH ?? "").split(delimiter)) {
+    const directory = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (!isAbsolute(directory)) continue;
+    const candidate = join(directory, executable);
+    try {
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+    } catch {
+      // An inaccessible PATH entry should not mask usable tools later in PATH.
+    }
+  }
+  return "";
 }
 
 export function prependPath(env, entries) {
@@ -148,6 +162,16 @@ function configurePortableWindowsToolchain(env, developmentHome) {
   return true;
 }
 
+// Match the workspace's PowerShell setup. bindgen needs the library, not
+// another compiler ahead of MSVC on PATH.
+export function configurePortableLibclang(env, developmentHome) {
+  if (env.LIBCLANG_PATH || !isAbsolute(developmentHome)) return;
+  const bin = join(developmentHome, "tools", "llvm", "bin");
+  if (statSync(join(bin, "libclang.dll"), { throwIfNoEntry: false })?.isFile()) {
+    env.LIBCLANG_PATH = bin;
+  }
+}
+
 function installedVswhere() {
   const registry = spawnSync("reg.exe", [
     "query", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
@@ -159,14 +183,14 @@ function installedVswhere() {
   return directory ? join(directory, "Microsoft Visual Studio", "Installer", "vswhere.exe") : "";
 }
 
-export function withZenithRustEnv(env = process.env) {
+export function withZenithRustEnv(env = process.env, { inspect = false } = {}) {
   const nextEnvironment = { ...env };
   const nodeBin = dirname(process.execPath);
   const pathKey = process.platform === "win32" ? "Path" : "PATH";
   prependPath(nextEnvironment, [nodeBin]);
 
   if (process.platform === "win32") {
-    const probe = spawnSync("rustc.exe", ["--print", "sysroot"], {
+    const probe = inspect ? {} : spawnSync("rustc.exe", ["--print", "sysroot"], {
       // rustup resolves rust-toolchain.toml from cwd, not from this module.
       cwd: repoRoot(),
       env: nextEnvironment,
@@ -187,6 +211,7 @@ export function withZenithRustEnv(env = process.env) {
 
     const developmentHome = nextEnvironment.DEVELOPMENT_HOME
       || (nextEnvironment.USERPROFILE ? join(nextEnvironment.USERPROFILE, "Development") : "");
+    configurePortableLibclang(nextEnvironment, developmentHome);
     const portableToolchainConfigured = configurePortableWindowsToolchain(
       nextEnvironment,
       developmentHome,
@@ -245,12 +270,13 @@ export function withZenithRustEnv(env = process.env) {
           "CMake",
         )
       : "";
-    const cmakeBin = join(cmakeRoot, "CMake", "bin");
-    const ninjaBin = join(cmakeRoot, "Ninja");
-    const ninjaExecutable = join(ninjaBin, "ninja.exe");
+    const cmakeExecutable = toolOnPath(nextEnvironment, "cmake.exe")
+      || join(cmakeRoot, "CMake", "bin", "cmake.exe");
+    const ninjaExecutable = toolOnPath(nextEnvironment, "ninja.exe")
+      || join(cmakeRoot, "Ninja", "ninja.exe");
     const toolPaths = [
-      existsSync(join(cmakeBin, "cmake.exe")) ? cmakeBin : "",
-      existsSync(join(ninjaBin, "ninja.exe")) ? ninjaBin : "",
+      existsSync(cmakeExecutable) ? dirname(cmakeExecutable) : "",
+      existsSync(ninjaExecutable) ? dirname(ninjaExecutable) : "",
       existsSync(join(visualStudioRoot, "MSBuild", "Current", "Bin", "amd64", "MSBuild.exe"))
         ? join(visualStudioRoot, "MSBuild", "Current", "Bin", "amd64")
         : "",
@@ -275,12 +301,12 @@ export function withZenithRustEnv(env = process.env) {
 
     // Keep MSBuild's temporary archive files with local build diagnostics.
     const buildTemp = join(repoRoot(), ".build", "rust", "msbuild-temp");
-    mkdirSync(buildTemp, { recursive: true });
-    nextEnvironment.TEMP = buildTemp;
-    nextEnvironment.TMP = buildTemp;
+    if (!inspect) {
+      mkdirSync(buildTemp, { recursive: true });
+      nextEnvironment.TEMP = buildTemp;
+      nextEnvironment.TMP = buildTemp;
+    }
     nextEnvironment.AWS_LC_SYS_CMAKE_BUILDER ??= "1";
-    nextEnvironment.CARGO_BUILD_JOBS ??= "1";
-    nextEnvironment.CMAKE_BUILD_PARALLEL_LEVEL ??= "1";
   }
 
   return nextEnvironment;
