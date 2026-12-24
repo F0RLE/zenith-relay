@@ -1,629 +1,180 @@
 # Changelog
 
-[Russian translation](CHANGELOG.ru.md)
+[Russian translation from 1.1.3](CHANGELOG.ru.md)
 
 ## [Unreleased]
 
-Changes ready for review or merged but not yet released: [PR #102](https://github.com/F0RLE/zenith-relay/pull/102).
+### Changed
+
+## [1.2.0] - 2026-12-12
+
+**Relay Desktop 1.2.0** guides you through connecting Codex, lets you set
+quota limits per sign-in and shows how much of each request came from cache.
+**Relay Core 1.0.0** keeps active chats on a familiar connection and applies
+the request format you choose for each app. **Hosted 1.0.0** is a separate,
+optional server for private installations. [PR #102](https://github.com/F0RLE/zenith-relay/pull/102).
+
+**After updating:** If Claude Desktop still lists old Relay aliases, reconnect
+it and start a new chat. If you used a launch-only proxy, select it again
+and restart Claude Desktop. You do not need Hosted to keep using a local pool.
 
 ### Changed
 
-- CLIProxyAPI account files can carry the proxy with explicit consent. Export
-  uses the access token's issue time rather than the file creation time.
+#### Getting started and navigation
 
-- Export all or selected saved proxies from Connections as a `.txt` list that
-  can be imported again.
+- With no saved connections, start in **Overview**. Sign in to ChatGPT, then
+  select **Connect Codex** to add the account to the pool, start the local
+  API and switch the profile. The final check reads the profile and models
+  without sending a generation request. You can skip setup.
+- **Overview → Launch application** opens a client with its current settings,
+  even with the API stopped. Use **Pool → Connect** to change its connection.
+  You can turn off automatic launch after connecting.
+- The sidebar remembers its compact layout. **Settings** previews themes and
+  groups launch, update and Codex controls under **Application**.
 
-- Applications launched from Relay can use a saved proxy independently of pool
-  routing and native sign-in. Authenticated proxies use a managed local bridge
-  without exposing credentials to child processes. Connection status appears before account
-  settings as a colored icon, with details on hover or keyboard focus. A proxy
-  reachability check alone does not mark application routing as active.
+#### Codex, Claude Desktop and OpenCode
 
-- Sign-in opens inside Desktop on request; login notes retain their expanded
-  state. Account exports let users choose sign-in methods and include a bound
-  proxy explicitly; imports preview the proposed binding.
+- In **Access → Applications → Request format**, choose a provider protocol
+  for each app. Automatic prefers native routes. The next new request uses
+  your choice without restarting the client. A conversation that needs its
+  original route keeps it.
+- Codex takes model names from the account catalog when available and keeps
+  the order set in **Pool → Model Rules**. Each app has its own catalog
+  warnings and restart notice.
+- For Astra (`gpt-6.3-astra`), Codex can offer **Persistent** for long tasks
+  and **Ultra** for delegating to subagents. Each mode depends on the
+  client, the account route and pool rules. One can be available without the other.
+- **Recovery** shows the date and connection type of each ChatGPT snapshot.
+  You can reuse a snapshot to return to an account, an API or a signed-out
+  state without replacing chats or reasoning preferences.
+- On Windows, a supported Claude Desktop profile can store an HTTP(S) proxy
+  without credentials. It applies to Claude Desktop, not to the entire pool.
 
-- Add the Hosted server and connected web interface: owner setup, passkey/OIDC
-  access, device pairing, approved source transfers, customer keys and wallets,
-  published pricing, bounded text execution, usage reports and operational
-  diagnostics. Shared vault and device contracts also support Desktop pairing.
+#### Accounts and transfers
 
-- Request details show the measured share of cached input; routing traces and stage
-  timings stay in the diagnostic export. SIWC retains independent sockets when a
-  chat switches models. Equally recent backup connections prefer the latest success.
+- On Windows, sign in without leaving Relay. When switching between SIWC,
+  Excel and Codex, Relay can reuse a linked sign-in. Refreshing models
+  no longer changes the selected method.
+- Select the sign-in methods to export. Including a proxy is optional;
+  review the proposed assignment before confirming an import.
+- Export all or selected proxies as a reusable `.txt` list.
+  **The list includes saved proxy credentials in plain text.**
 
-- Update OpenAI migration guidance, localized Help and Desktop/Hosted acceptance
-  requirements for model-specific request options, preserved reasoning and
-  cache-write accounting.
+#### Pool and quota
 
-- Manual account refresh keeps model discovery on the selected sign-in, including
-  SIWC with linked Codex/BPS quota metadata. Rust resolves the quota source;
-  refreshing from Connections or Pool does not change the selected route.
+- Set separate usage caps on the five-hour and weekly quota bars. For example,
+  set the weekly cap to 80% to reserve the rest for other work. Set it back
+  to 100% to remove the cap. Changes do not interrupt requests already sent.
+- Automatic rotation groups subscriptions nearing expiry in three-day
+  intervals for new requests. Choose **Expiring first** to prioritize the
+  exact date. An active chat need not switch just because another account
+  has slightly more quota.
+- Speed preferences take effect after 20 measured successful requests on
+  the same member and route in ten minutes. The list shows the saved
+  rotation order and a countdown for members on cooldown.
+- SIWC cards show the source of linked quota and available resets.
+  A linked Excel or Codex sign-in can supply quota data without taking
+  over generation.
+- Weekly reset rules can use a remaining-quota threshold. By default,
+  Relay saves reset credits while other eligible accounts have quota
+  and checks the result before spending another. A five-hour limit alone
+  does not trigger a weekly reset.
+- API sources distinguish payment refusals (HTTP 402) from rate limits.
+  **All models** marks a source-wide pause. A refusal for one model
+  leaves the others available.
 
-- Add per-application upstream protocol selection under Access → Applications.
-  Auto retains native-first routing; manual choices use existing compatible pool
-  routes. Dedicated application keys isolate settings, catalogs follow the choice,
-  and retained continuations keep their route without restarting clients. New
-  requests on open WebSockets pick up saved changes; in-flight retries keep their
-  snapshot. Existing continuations survive protocol-filtered catalog changes
-  with route recovery disabled, without bypassing scope or model revocations.
+#### Images
 
-- Hide and block native Codex Images for known Free plans, with an OpenAI provider
-  restriction explanation. Backend model availability controls pool admission;
-  accounts with no available models have no Add to pool action. Text and removal
-  of existing members remain available. Plan changes update routes in place
-  without losing saved model IDs.
+- The Codex image catalog includes Flare and Sunburst 2.5 and 2.6. Omitting
+  the model selects `gpt-image-2.6-sunburst`. Edits accept a markup overlay
+  or a mask, not both. Your provider determines access.
+- Known Free Codex plans no longer offer images. Excel images are off by
+  default. Text access is separate. A connection needs an available model
+  before you can add it to the pool.
+- Request details itemize estimated image costs, including SVG work.
+  Image requests no longer skew text generation speed.
 
-- Disable Excel/BPS Images by default because upstream availability is unreliable.
-  Reject requests locally with a provider-unavailability explanation, preserve BPS
-  text and Codex Images, and retain the adapter behind `experimental-bps-images`.
+#### Usage and costs
 
-- Remove retired zbus 5 dependencies from Linux credential storage and instance
-  IPC. Secret Service retains its existing account identifiers; Windows and macOS
-  retain their native providers. Opening approved links and Relay folders uses
-  the existing OS launcher directly instead of the broader opener plugin.
+- Find a request in **Usage** by its Relay request ID, including for
+  non-streaming replies. See the selected connection, the result and the
+  measured share of cached input. Missing counters no longer count as zero.
+- For API sources, edit prices by service tier and input size. The estimate
+  uses the actual request tier; a missing rate is not borrowed from another
+  tier. Changing a rate does not change request speed.
+- Linked accounts share a usage and payback summary. Pool totals count
+  their purchase cost once. Weekly capacity charts show when each
+  estimate was measured.
+- History covers 30 days; detailed diagnostics cover seven. Lifetime totals
+  remain available. Turn on **Debug mode** for rotation decisions and the
+  timing of individual stages, including reasoning and first output.
 
-- Refresh Desktop, Hosted preview and shared-core dependencies, including the
-  Rust toolchain, CI tooling and CodeQL library target. Remove the redundant
-  Nano ID override. Keep `age` on its parallel security release while the newer
-  stable branch pulls in RUSTSEC-2026-0387. WebSocket
-  frame conversion preserves control payloads and close codes across the
-  updated transport libraries; Codex authorization keeps its existing format.
+#### Hosted 1.0.0
 
-- Route recovery continues waiting for a compatible quota-blocked owner even
-  when other pool members cannot accept its conversation history. Switching
-  recovery off releases the wait without another provider request.
+- Install a private server with Docker Compose or directly on Ubuntu.
+  Finish owner setup in the browser with a passkey. Installing the server
+  does not open it for public paid access.
+- Owners can add API sources, review verified models, set prices and
+  publish them separately. A saved source does not join the pool on its own.
+- Customers can issue keys, see available models and trace a request to
+  its wallet entry. The owner sees customer charges separately from supplier
+  costs. The public `/docs` page includes examples and a downloadable API schema.
+- Pair Desktop to review server usage and pool membership with the owner's
+  permission. Copying API sources requires approval. On Windows, the embedded
+  owner panel opens in Relay without switching to a separate browser.
+- In the trusted local account workspace on Windows, **Move to server** and
+  **Move to Desktop** transfer accounts rather than copy them. Add them to
+  the destination pool separately. Interrupted moves can resume on the same server.
 
-- Hosted web-search streams accept optional final action metadata and additional
-  sources while preserving earlier observations. Conflicting action data still
-  fails with a specific nested field diagnostic.
+### Fixed
 
-- Claude Code tool catalogs no longer disappear on converted BPS requests when
-  deferred tool search is enabled. File and shell tools remain callable, while
-  unloaded tools, explicit catalog revocations and tool-choice limits stay enforced.
+#### Profiles and model lists
 
-- Completed reasoning snapshots no longer fail BPS or converted streams solely
-  because one snapshot omits the optional `completed` status. Explicit partial
-  states are not promoted to completed; native reasoning and tool-result
-  continuation stay intact.
+- **Restore** returns the saved Claude Desktop profile selection or OpenCode
+  provider and model, even after another app switched them. Unrelated settings
+  stay intact.
+- Automatic rollback preserves a newer sign-in or profile selection.
+  If the ChatGPT connection changes while Relay is taking a snapshot, it asks
+  you to retry instead of saving parts of two different connections.
+- Client model lists respect streaming, context, reasoning, tool and media
+  limits for the selected route. OpenCode keeps smaller custom context limits.
+- A failed or incomplete catalog refresh keeps the last valid model list
+  for that route. It no longer disables a healthy account or replaces
+  manual restrictions.
+- A canceled sign-in or late refresh can no longer overwrite a newer login.
+  Failed saves restore the previous setting. Canceling an export no longer
+  reports a saved file.
+- On Windows, SIWC defers renewal while the computer sleeps and for
+  15 seconds after you return. A valid sign-in still works during that time.
 
-- BPS terminal-validation errors retain the rejected field or stage in bounded
-  diagnostics instead of collapsing into an unspecified upstream failure.
-  Snapshot errors distinguish identity/index conflicts from field changes and
-  preserve safe item-kind and value-shape details through JSON, SSE and history. Errors
-  after streamed text no longer claim that no output was sent. Completion guards,
-  reported usage and no-replay behavior remain intact.
+#### Conversations and requests
 
-- Overlapping SIWC turns briefly wait for their retained WebSocket instead of
-  immediately opening a fresh connection. Conversation, memory and background
-  work use separate session keys. Opt-in diagnostics distinguish a busy-session
-  timeout from retained-slot exhaustion and report the local wait duration.
+- SIWC reuses WebSocket history more reliably across tool calls,
+  overlapping turns and model switches. If the provider rejects the initial
+  WebSocket upgrade, Relay can use HTTP in supported cases. SIWC omits
+  unsupported output-token caps automatically.
+- Queued requests no longer interrupt an active reply. Independent WebSocket
+  streams keep separate histories, results and usage, including during
+  recovery. A disconnected client leaves no queued work to start later.
+- Excel and converted requests preserve tool calls and reasoning across
+  turns. Claude Code keeps its tools during deferred search. Messages
+  and Gemini conversion respects supported instruction and thinking options.
+- When a provider sends the parts of a reply separately, Relay reconstructs
+  them in order without duplicating completed tool calls. A missing or
+  incorrect stream content type no longer forces a wait for the full reply
+  when Relay recognizes the stream.
 
-- Image usage no longer distorts aggregate text TTFT or token speed. Known
-  per-image costs remain visible in charts, request details and pool payback
-  even when the provider does not report image token counts.
+#### Retries and diagnostics
 
-- Overview cache-hit rates use paired input/cache measurements from physical
-  sends, not logical request counts. Missing measurements are excluded;
-  retries and failures without usage no longer hide
-  measured rates or token traffic.
-
-- Opt-in image diagnostics separate requested and sent options, provider-reported
-  metadata and bounded output-header dimensions. Size mismatches remain
-  observational: no resizing, extra generations or retry changes. Image data,
-  prompts and URLs are excluded; detail uses existing diagnostic retention.
-
-- Image API-equivalent costs now use parsed text/image/cache rates, including
-  separate SVG authoring. Request details itemize the estimate; account totals
-  retain repriceable image usage after history retention. Unknown components
-  stay unpriced. Image timing shows total response duration.
-
-- Image failures with generated output or SVG work are not replayed on another
-  participant or after token renewal. Capability errors no longer match echoed
-  request fields, and edit
-  inputs cannot silently discard a conflicting file reference. SVG rendering
-  cache remains recorded separately and does not infer unknown authoring cache.
-
-- Image requests preserve multipart prompt whitespace, accept nullable defaults,
-  and reject invalid model/response-format types without dispatch. Empty base64
-  no longer hides or replaces a valid provider URL. The image SSE size limit
-  applies per event, not to combined network chunks.
-
-- Image telemetry separates text/image output and retains SVG authoring usage
-  without double-counting repeated snapshots. Native Codex edits accept uploaded
-  markup overlays and normalize generation-named SSE events to edit events.
-  Requests combining a mask and markup fail before an upstream send.
-
-- Native Codex image participants expose Sunburst and Flare 2.5/2.6 from one
-  shared-core catalog. Requests without a model default to 2.6 Sunburst; explicit
-  models are not substituted. URL-compatible image responses retain SVG/GIF
-  media types, and multipart GIF frame settings reach the upstream as numbers.
-
-- Provider sign-in, credential renewal/checkpoints, quota/model monitoring,
-  account import/removal ordering, route/membership policies and optional reset
-  redemption now run through shared-core services. Desktop supplies storage,
-  locks, windows and event adapters. OAuth exchanges have a durable single-use
-  claim, and canceled attempts cannot save a late token result. Shared-host tests
-  do not imply Hosted server availability.
-
-- Repository layout groups Desktop under `desktop/`, the Hosted preview under
-  `hosted/web/`, and bundled model policies under `crates/relay-core/catalog/`.
-  Build scripts, CI and contributor guides use these paths.
-
-- SIWC socket continuation tolerates clients omitting output-only `created_by`
-  provenance without resending unchanged history. Content, tool identity and
-  unknown extensions remain exact. Socket reset diagnostics distinguish changed
-  credentials from a new authorization incarnation using the same credential.
-- Weekly-capacity charts show measurement points without calibration markers or
-  range bands. Tooltips retain the estimate range and show the observation time.
-- The source editor refreshes committed details when a later API-key replacement
-  fails, while preserving the key draft and original error for retry.
-- Setting switches wait for their own save before accepting another change.
-  Failed saves restore the acknowledged value; unrelated controls remain usable.
-- Retrying a ChatGPT memory-model read waits for the current saved value before
-  allowing edits, preventing a delayed read from overwriting a newer selection.
-- Account cards show combined retained usage and payback across linked Codex,
-  Excel/BPS and SIWC connections in a single summary. Pool totals count each
-  account's shared history and purchase cost once, including inactive connections.
-- Automatic rotation preserves a warm chat's primary connection above 10% fresh
-  remaining quota. At or below that threshold, quota-only switching requires a
-  ten-percentage-point lead. Successful load spillovers follow the same ownership
-  rule; new-chat expiry priorities, capacity and availability checks stay intact.
-  When the primary hits a quota or rate limit, a text chat can reuse its warm
-  SIWC backup instead of switching again for a higher linked quota estimate.
-- Automatic rotation uses speed preferences after 20 measured successful requests
-  per member and route within ten minutes, preserving normal rotation and warm
-  chats while the latency history is insufficient.
-- Pool rotation policy edits and card ordering are now owned by the backend.
-  The interface displays acknowledged settings and backend priority, including
-  fresh subscription-expiry groups, while preserving all rotation modes and
-  chat affinity. Lightweight activity refreshes also update the displayed order.
-  The rotation editor places strategies in a left sidebar, with an Expiring first
-  option for exact subscription deadlines. Member icons show status in the row's
-  leading segment; inputs and reorder buttons share the row surface. Preset
-  shortcuts remain removed and saved member settings are preserved.
-- Optional snapshot/command timings, route explanations and BPS catalog details
-  now follow the existing Debug switch before collection or persistence. Disabling
-  Debug cancels queued performance samples; recovery breadcrumbs and errors remain
-  available. Client-auth observation backs off stable/idle checks, and unchanged
-  usage storage waits for retention deadlines instead of running minute-by-minute
-  maintenance transactions. Request accounting remains active outside Debug.
-- Debug mode explains pool rotation in the existing Operations logs under
-  `pool-rotation`: candidate eligibility, fixed-snapshot fallback order, expiry,
-  resets, load and weights. Debug-off requests collect no rotation snapshots;
-  bounded background logging redacts identities and preserves live scheduling.
-- Automatic rotation prioritizes the nearest three-day subscription group for
-  independent requests, including low-quota members with neutral spending
-  pressure, and balances load within the group.
-  Fresh reset inventory affects request shares only while its weekly automation
-  is enabled. Generation-route degradation alone no longer hides reset budgets
-  or blocks automatic quota reset checks; authentication and redemption guards
-  remain enforced. Linked native readers supply verified deadlines and reset
-  actions for the selected pool connection; cache ownership and availability
-  gates stay intact.
-- SIWC continuation diagnostics distinguish the completed item kind, known
-  execution/action fields and bounded unknown-field changes without recording
-  private names, content or hashes. JSON key order and truncated field proofs
-  do not invent additions or removals. Strict replay validation is unchanged.
-- SIWC automatically omits valid client output-token caps, including converted
-  Chat Completions, Messages and Gemini caps. The compatibility switch is removed;
-  actual omission remains visible in diagnostics. Null means no cap, malformed
-  limits are rejected, and other routes retain their existing limit handling.
-- Buffered account responses reconstruct sparse output in index order, without
-  duplicating completed tool calls. Conflicting, gapped or malformed snapshots
-  are rejected; replay checkpoints distinguish omitted terminal fields from
-  invalid shapes and conflicting response identities. Full terminal snapshots
-  cannot rewrite or drop completed output or hide conflicting duplicate items;
-  completed reasoning ciphertext keeps its precedence.
-- Repeated completed-output snapshots no longer consume replay capacity twice.
-  Sparse output with missing or ambiguous indices cannot establish SIWC
-  continuation; complete terminal snapshots remain authoritative.
-- SIWC continuation recognizes omitted/null optional call fields without resending
-  unchanged history; non-null execution and encrypted data stay strict. Idle
-  sockets remain available for up to 30 minutes, with oldest-idle eviction at the
-  32-lane bound and the existing connection-age limit. Diagnostics distinguish
-  execution/encrypted-argument changes without recording values.
-- SIWC sockets no longer retain continuation state from a response carrying a
-  provider error or rejected serving model, even if its terminal says completed.
-  Original failure handling and no-replay guarantees remain unchanged.
-- A completed SIWC warmup can start generation without new history, sending an
-  empty same-socket delta instead of resending the prefix. Explicit `prewarm: false`
-  and delivery-only obfuscation settings no longer force full-history payloads;
-  their wire controls and unknown or malformed settings remain unchanged.
-- SIWC continuation tolerates known client-only metadata and request-tracing
-  changes, plus omitted/null/empty reasoning content, while preserving strict
-  nonempty content, identity, tool-result and unknown-extension checks. Optional
-  diagnostics identify mismatched output fields without storing item values.
-- SIWC request controls are checked before route selection. Output-token limits
-  and sampling settings use a compatible pool route without being discarded;
-  continuation ownership and replay remain validated. SIWC-only incompatibilities
-  identify the unsupported parameter before dispatch.
-- Background requests show a status-colored robot in the status column and retain
-  the actual pool member. Their origin no longer overrides a failed execution result.
-- SIWC cards use the existing status indicator to warn about exhausted or stale
-  linked quota, with source details in its tooltip. SIWC's own availability and
-  quota failures remain authoritative.
-- SIWC text generation uses upstream WebSockets exclusively. Verified continuations
-  send only new items; independent turns use isolated full-history sockets.
-  Connection failures return errors instead of falling back to HTTP. Explicit
-  warmup, account/grant isolation and actual transport diagnostics are preserved.
-  Completed streamed items preserve continuation when the terminal output is sparse
-  or its reasoning snapshot differs. JSON key order does not invalidate matching
-  history or settings. Fresh sockets report a bounded reset reason.
-  Idle sockets service peer heartbeats and send bounded control-only pings.
-  Codex reasoning replay may omit a completed status without breaking continuation;
-  full-history sends distinguish the specific failed continuation check.
-  Absent and null reasoning content and documented nullable item defaults compare
-  equally, preserving the same socket across tool results and subsequent turns
-  without changing full-history payloads or relaxing content and identity checks.
-  Image-generation routes keep their existing transport, and text requests retain
-  image inputs.
-- SIWC account and pool cards show reset credits from a usable linked Codex/BPS
-  connection. Manual redemption uses that connection without switching the
-  selected SIWC route; confirmation keeps SIWC app limits distinct.
-- Terminal WebSocket connection failures finish a bounded close handshake,
-  preserving their error response when control frames are still pending.
-- Native WebSocket sessions and HTTP fallback no longer overflow worker stacks
-  during generation, conversation continuation, or recovery.
-- Updated the Desktop `rustix` dependency to its compatible memory-safety fix.
-- Build diagnostics and Codex qualification read through stable file handles;
-  selected profile/catalog reads enforce byte limits on the opened files.
-- Request and send history share immutable diagnostic snapshots. Detailed
-  route/cache/context observations expire after seven days while core history
-  keeps its 30-day window and lifetime usage totals remain available.
-  Existing records compact in bounded background batches.
-- Build cleanup supports `--incremental` to reclaim Rust incremental caches
-  without deleting compiled dependencies or release executables.
-- Saved account methods remain selectable when a card has an older route snapshot.
-  Switching back to a linked Excel/BPS connection reuses its saved grant instead
-  of starting another sign-in or reporting a duplicate association.
-- Switching from an older SIWC registration can reuse an Excel/BPS connection
-  already associated with another registration of the same account. Protected
-  identity checks cover every retained grant; the group keeps one pool member
-  and prefers a usable grant when returning to SIWC.
-- API-source refresh distinguishes incomplete discovery from successful updates.
-  Pool refresh preserves manual model lists.
-- Image requests can opt into a longer response-header wait with
-  `ZENITH_RELAY_IMAGE_HEADERS_TIMEOUT_SECONDS` when the general HTTP header
-  timeout is enabled. Text requests and already-started response streams keep
-  their existing timing policy.
-- ChatGPT snapshot capture detects connection-file edits made during native
-  credential reads, returning a retryable conflict instead of saving mixed state.
-  Current files remain untouched; unused fallback-file edits or non-UTF-8 content
-  do not block capturing the selected keyring sign-in.
-- Automated HTTP/2 transport checks cover certificate-verified TLS/ALPN and
-  source-specific CONNECT proxies, including physical-send accounting, retry
-  budgets, HTTP 429 failover and unavailable proxies without direct bypass.
-- Streaming requests retain reported usage when cancelled before the first output
-  and client-stream handoff, for both native and converted routes. Accounting
-  remains active with debug diagnostics disabled, without inventing a first-token
-  time, repeating a send, or keeping the cancelled route reserved.
-- Cancellation of buffered account/BPS responses now retains usage already
-  reported in complete SSE frames, including before first output and during
-  discovery. Updates stay bound to the pending physical attempt and preserve its
-  dispatch clock; missing counters remain unknown and no extra send is recorded.
-  Native usage snapshots also retain reported cache-write input tokens.
-  Buffered usage tracking keeps the native snapshot off nested request stacks,
-  preventing stack overflow during WebSocket-to-HTTP fallback.
-- Account-only compact, search and wake requests retain an already dispatched
-  attempt when cancelled before upstream headers or while reading the buffered
-  response. They share the ordinary request-lifetime owner and preserve unknown
-  consumption, completed-response accounting and the original dispatch budget.
-  Their responses also expose the Relay request-ID correlation header.
-- Cancellation before stream handoff or during retry recovery now records the same
-  HTTP 499 client-disconnected outcome as ordinary streaming cancellation, keeping
-  reported partial usage and unknown consumption distinct. Preceding provider
-  failures retain their own attempt status and usage.
-- Buffered text-generation responses include the Relay request-ID header already
-  available on streams, allowing exact correlation with request history while
-  preserving provider IDs and native response bodies.
-- Added opt-in installed Codex tool-cycle qualification through a generated
-  catalog and the actual Relay gateway. It checks catalog adoption, exact effort,
-  one audited MCP execution, two physical sends, complete multi-part tool output
-  and terminal usage, using isolated temporary state and loopback-only fixtures.
-  A separate explicit-consent mode qualifies one selected live profile/model/effort,
-  retaining dynamic call identity and complete results. Its observer forwards SSE
-  incrementally and reports stream, client-cycle and between-turn timing; the
-  working profile and application remain unchanged.
-  A parallel scenario validates two independently audited functions, their namespace
-  identities and distinct grouped results. Duplicate audits block further generation;
-  swapped results and unrelated executable output cannot produce a passing check.
-- Claude Desktop catalog preparation on Windows resolves the registered package
-  and reads its publisher version in one bounded helper instead of two. Exact
-  package identity and selected-binary checks remain in place, with fresh metadata
-  on each eligible refresh and no client launch.
-- OpenCode recovery accepts connection edits made outside Relay, preserving newer
-  providers, selections and preferences, including removed preferences. A missing
-  config restores the saved selection. Successful recovery consumes its snapshot
-  even after manual disconnection; invalid files keep the recovery record.
-  JSONC comments no longer join tokens or conceal unfinished comments and empty
-  comma entries. Unmergeable provider settings and inconsistent recovery records
-  remain untouched. Observed concurrent config/snapshot edits return a conflict;
-  failed writes preserve the recovery record for retry. Oversized files and
-  symbolic links are rejected before recovery; new snapshots are written atomically.
-- Client-catalog refreshes retain independent Claude Desktop, OpenCode and Codex
-  outcomes. A failed client cannot hide Codex's restart requirement, and a Codex
-  success leaves other client errors intact. Client/code/time warnings survive
-  restart without storing private error messages. Late background results cannot
-  restore errors after a successful reconnect or clear newer failures and restart
-  requirements; unaffected clients still retain their own results.
-- Concurrent client-catalog warning updates keep their in-memory and persisted
-  order aligned, preserving unrelated settings and the warning state after
-  restart instead of publishing it before its storage transaction.
-- Source discovery recognizes published `endpoints` lists and `/api/v1` protocol
-  paths. A declared native Responses route is selected before conversion, keeping
-  native request fields intact; endpoint pins and explicit exclusions still apply.
-- Malformed models.dev, OpenRouter or LiteLLM reference-catalog rows no longer
-  replace valid cached models or reasoning efforts. The previous source remains
-  available as stale across restart while independent metadata sources refresh.
-  Individual and combined model limits reject replacements atomically, retaining
-  the previous snapshot and disk cache. Oversized cached combinations refresh at
-  startup without exposing a truncated catalog.
-- WebSocket initial-rejection errors retain normalized retry deadlines through
-  retry selection, preserving provider/account origins and subscription-reset
-  ownership in the final error.
-- Provider retry windows no longer restart when failures are settled later.
-  HTTP, streaming and WebSocket paths retain the normalized deadline and its
-  observation time; HTTP `Retry-After` reflects the remaining wait. Deferred
-  discovery compares absolute deadlines instead of unrelated relative delays.
-- Provider reset timestamps retain millisecond precision during cooldown
-  normalization, including resets less than one second away. Local recovery
-  floors remain separate from provider deadlines.
-- Diagnostic error codes redact recognized token and API-key forms while keeping
-  canonical error labels readable.
-- A missing optional subscription expiry returned as JSON 404 is recorded as an
-  informational observation. Authenticated metadata and the retry pause are
-  preserved; primary-check failures and authorization/challenge refusals retain
-  error diagnostics. The probe's fixed operation name remains readable in logs
-  and interrupted-stage markers while identity details stay redacted.
-- Localization build configuration uses the maintained TOML parser instead of
-  `basic-toml`; dependency checks match immutable Git revisions to the lockfile.
-- Desktop builds pin an upstream macro-compatibility fix, removing the Rust
-  future-incompatibility warning while preserving Codex authorization encryption.
-- Frequent snapshot measurements no longer evict startup, navigation and command
-  timings from local performance history. Per-metric limits preserve those
-  observations within the existing 30-day and 2,048-row bounds.
-- Claude Desktop accepts profile edits made outside Relay. Reconnection preserves
-  unrelated preferences, background refresh leaves external changes alone, and
-  recovery retains edited profiles and renamed entries instead of blocking them.
-- Added an offline HTTP/2 retry check that compares physical sends with recorded
-  attempts and configured retry limits, without opening Desktop or loading saved
-  connections. It also runs directly from the installed executable.
-- Local performance diagnostics now distinguish saves, configuration/route
-  switches and refresh commands, including failed operations, without recording
-  their arguments, results or error text or waiting for the diagnostic write.
-  Native snapshot diagnostics separately retain time spent waiting for the local
-  store lock, including fast reads, without counting it twice in preparation time.
-  Preparing snapshots no longer blocks asynchronous command processing while
-  waiting for that lock; cancellation preserves the existing worker bound.
-- Reduced writer-lock contention when loading quota cards and weekly-capacity
-  charts, preserving committed-data snapshots and usage-report revision checks.
-- Malformed Responses history statuses now report `input.status` before
-  conversion instead of disappearing from the forwarded request.
-- Gemini `includeThoughts` now converts through the shared thinking-display
-  policy, preserving exact effort/budget, provider defaults and full tool-turn
-  state in JSON/SSE. Unsupported summary generation reports the incoming Gemini
-  parameter instead of producing an incomplete Messages thinking control.
-- Removed the unused Responses-only pool-scope alias, retired protocol-suffixed
-  candidate-ID remapping, and the obsolete local Free-plan error across model
-  discovery, account/import UI, translations and Help. Current candidate IDs,
-  stored account data and recovery migrations remain intact. Obsolete model
-  reference caches are rebuilt from the current sources.
-- Messages conversion accepts the exact keep-all thinking-context policy and
-  honors `thinking.display` in JSON and SSE. Omitting visible thinking preserves
-  effort/budget, usage, tool ordering, portable Chat reasoning and original
-  upstream state in the scoped checkpoint;
-  unsupported context edits and foreign signatures still fail explicitly.
-- Removed old rotation-policy UI/IPC branches and the duplicate `in_order`
-  runtime mode. Stored policies migrate to canonical `round_robin` without
-  changing inventory or controls. Usage previews use only current exact-query
-  keys; native history and account/profile recovery migrations are preserved.
-- Claude catalog refresh skips external version checks when neither the current
-  models nor the owned profile need model identity mapping. Existing identity
-  profiles retain the same unknown-version protection.
-- Removed unused image-routing runtime options and retired model-picker fallback
-  fields from the backend, desktop snapshots and frontend. Codex key lookup no
-  longer accepts the retired `zenith` provider ID. Claude profile ownership uses
-  the current UUID and complete gateway settings; unmanaged profiles are preserved.
-- Claude Desktop 4.29.0+ profiles use version-neutral routes and `behavesAs`
-  for catalog-verified Claude identities with supported effort levels. Unknown
-  client versions preserve existing identity profiles; recovery reclaim verifies
-  the exact identity. Retired `claude-zenith-` and `claude-fable-5-zenith-` aliases
-  no longer resolve pool models.
-- Claude Desktop profiles use streaming-compatible Messages routes and scoped
-  effort evidence, including source-only enums narrowed by captured pool policy.
-  Reference exclusions remain binding. Successful empty catalog refreshes clear
-  stale owned model entries while preserving credentials and recovery; initial
-  connection still requires a usable model.
-- Converted Messages history validates system-message placement and text content
-  before lowering tool changes. Consecutive system messages keep their order
-  and valid tool updates; malformed instructions no longer become accepted or
-  disappear on another API. Native forwarding remains unchanged.
-- OpenCode pool profiles honor endpoint-scoped context/input/output ceilings and
-  preserve smaller custom windows. Sparse UI catalog merges retain route limits.
-  Pool connections and refreshes derive features,
-  efforts and limits from streaming-compatible members only. Direct connections
-  choose a usable native SDK binding instead of an explicitly non-streaming
-  preferred endpoint; unsupported protocols cannot reappear during refresh.
-  Confirmed route controls fill unknown reference fields without overriding
-  exclusions. Source-only effort lists honor the same captured pool policy;
-  empty intersections cannot restore reference or SDK variants.
-- Codex live catalogs use key-scoped Responses routes without an explicit streaming
-  exclusion. Models that cannot stream stay in generic inventory but leave the
-  Codex picker. Context bounds, efforts, speed modes and image/tool flags use the
-  same eligible routes; endpoint declarations cannot override reference exclusions
-  or invent parallel-call support. Managed reasoning placeholders also honor key
-  prefixes and the request's streaming mode.
-- Direct Codex profiles honor their exact Responses endpoint's tool/image
-  exclusions, effort levels, speed modes and token ceilings. Desktop context
-  policies preserve route-scoped input/output limits when generating profiles.
-  Successful empty catalog refreshes remove stale managed entries without changing
-  authentication or profile configuration; failed reads preserve the saved catalog,
-  and initial connection still requires compatible models.
-- Pool catalogs preserve endpoint feature exclusions and effort intersections
-  instead of replacing them with model-wide flags. Alternatives combine only
-  within their model/client/upstream scope; unavailable or excluded members cannot
-  restore a capability. OpenCode profiles omit unsupported image input without
-  discarding independently declared PDF or other media support.
-- Direct OpenCode profiles honor endpoint tool/reasoning exclusions and advertise
-  only the reference/route effort intersection. Runtime and client catalogs share
-  the typed generation-control projection, so explicit route denials no longer
-  leave optimistic feature flags behind. Unknown controls do not invent defaults,
-  and source declarations cannot override reference exclusions.
-  Explicitly disabled reasoning keeps standard SDK effort variants disabled too.
-- OpenCode direct profiles respect the selected source endpoint's numeric token
-  ceilings without changing model-wide metadata. Refresh preserves smaller custom
-  windows while preventing older larger limits from overriding current bounds;
-  generated input/output limits fit the configured context. Interactions-only
-  sources no longer appear usable by an SDK that does not support that protocol.
-- Repeated upstream `Retry-After` fields retain the longest valid recovery delay
-  instead of depending on header order. Decimal overflow no longer discards a
-  valid delay; signed and comma-combined values remain invalid. Token-count errors
-  also exclude ambiguous and connection-local retry fields from client responses.
-- Native HTTP forwarding preserves repeated permitted response headers in order.
-  Request and response forwarding share credential and connection-option filters;
-  opaque bytes cannot hide connection-local fields. Ambiguous singleton response
-  headers are omitted while Relay-generated JSON/SSE content types remain intact.
-- HTTP and WebSocket reject repeated JSON fields before routing instead of
-  silently accepting the last value.
-- Partial mixed-protocol catalog refreshes preserve the failed binding's previous
-  models and evidence while accepting complete successful reads. Failed empty
-  bindings remain retryable without exposing unrelated models; partial results
-  retain an error status and clear it after recovery. Canonical-root resolution
-  no longer mixes catalog evidence from different API paths.
-- Messages and Gemini source catalogs collect all pages before accepting models,
-  prices or endpoint evidence. A later-page failure discards that binding's partial
-  result; cursor loops, oversized reads and unsupported pagination remain bounded
-  errors rather than truncated catalogs.
-- Malformed source catalog rows reject the affected catalog read instead of being
-  silently discarded. Failed refreshes retain saved models, bindings, prices and
-  capability evidence; genuinely empty catalogs still clear current discovery.
-- Source catalog refresh and reload preserve explicit endpoint and feature
-  exclusions. New discovery replaces its own evidence without overriding
-  retained manual restrictions.
-- Cancelling account or Usage export keeps the action available without reporting
-  a saved file. Account export retains its description for retry and no longer
-  reloads the runtime snapshot after copying or saving.
-- Converted Messages requests preserve ordered system instructions on routes
-  with explicit support, including JSON/SSE tool continuations. Unsupported roles
-  and placement remain explicit errors instead of being moved into the root prompt.
-- Request diagnostics distinguish provider retry/reset deadlines and their
-  model or account scope from configured recovery delays. Usage history retains
-  this evidence and its original observation time, when known, without restoring
-  old health hints as restart admission rules. Support reports include both
-  timestamps with anonymized model references.
-- Native WebSocket-to-HTTP fallback retains repaired history, one-shot recovery
-  state and the shared dispatch budget. Slow optional handshakes preserve their
-  selected pool member and a single rotation step.
-- Account-only attempts now record explicit outcomes for completion, errors,
-  candidate failover and interrupted bodies. Exhausted repairs retain one logical
-  request identity and the usage reported by each physical attempt.
-  HTTP and account-only controllers share retry/continuation state, keeping
-  prepared continuation facts, exclusions and one-shot repair guards together.
-  HTTP selection, dispatch and JSON/SSE response stages borrow that state
-  throughout repairs and candidate failover.
-- Runtime provider state has separate owners for API sources, accounts and
-  metadata, preserving existing locks and cache lifetimes. In-place model-policy
-  updates retain provider evidence, callbacks and shared continuation stores.
-  Policy-only edits preserve the listener and dispatched streams; quota reset
-  evidence remains separate from volatile recovery hints during reconstruction.
-- Concurrent API-source policy edits keep routing rules and configured recovery
-  delays from the same update. An invalid source batch leaves both unchanged.
-- Native WebSocket timing notifications no longer delay behind response setup,
-  contaminate token usage, or prevent safe pre-output history repair. Available
-  backend measurements stay bound to their active response, including concurrent
-  lanes; late or unmatched measurements cannot be adopted by another turn.
-- Late responses after a new OAuth login cannot change its health or quota,
-  expire its access token, or complete its pending automatic wake. This also
-  covers reused token generations and identical credentials. Request usage
-  remains recorded; authorization ownership stays out of exports.
-  Finishing or cancelling an old request releases its slot without applying
-  cooldowns or recovery observations to the replacement login. Authorization
-  retries remain bound to the credential used by their latest actual send.
-- A delayed OAuth refresh cannot mark a removed-and-readded account unhealthy
-  or require the new login to sign in again. Runtime preparation uses the
-  replacement credential once before dispatch, while current invalid grants
-  retain their sign-in requirement. Replacement expiry checks include time spent
-  waiting for renewal, so an expired credential cannot appear fresh against an
-  earlier preparation timestamp.
-- Native WebSocket lanes can overlap on one upstream socket from the first
-  dispatch, before any upstream output, with separate usage and capacity ownership.
-  Same-lane requests remain FIFO; the default lane counts toward the 16 active-response limit. Retries and
-  route changes drain sibling requests before replacing their shared socket.
-  Connection loss settles every active request without replaying uncertain work.
-  Pre-output repairs retain their one-shot state across reconnects; reported setup
-  usage survives interruption. A sequential HTTP handoff preserves deferred retries
-  and queued work. Failed requests and exhausted repairs leave the client connection
-  usable on the default lane too; unrelated active lanes keep their own output
-  and usage. Connection-wide errors still settle every active request.
-  A queued fork replays its original parent after eviction, rather than adopting
-  newer source-lane history.
-  Credential renewal keeps active responses flowing; its failure stays scoped
-  to the waiting request. Disconnect releases its reserved slot while rotated
-  credentials finish saving. Reauthentication validates continuation history
-  before opening a replacement socket.
-- Pool cards place exhausted weekly quota after temporary five-hour waits.
-  When both quota windows are empty, the runtime waits for the last required
-  reset; a missing reset remains unknown instead of implying early recovery.
-- Model catalog failures no longer mark an otherwise healthy account unavailable.
-  Saved catalog-only failures recover on load while retaining model inventory,
-  quota, credentials and pool settings. HTTP 404 now has a specific explanation;
-  authentication failures and actual account or quota blocks remain enforced.
-- Native WebSocket continuation tracks the latest response per lane. Sequential
-  forks reuse the same upstream socket and preserve the source branch, including
-  connection-local incomplete responses. Named terminal failures leave the
-  socket usable; replacing it clears all lane-local state.
-- WebSocket clients can run independent lanes concurrently through the HTTP
-  bridge when upstream WebSockets are disabled. Same-lane requests remain FIFO;
-  failed lanes leave other answers running, and disconnect cancels active work
-  without starting queued requests.
-- Native WebSocket events identifying another lane or response no longer replace
-  the active answer, alter its recorded usage, or trigger a retry for that answer.
-- Back-to-back WebSocket requests wait in a bounded FIFO queue instead of
-  interrupting the active answer, including HTTP fallback. Queue overflow leaves
-  the current answer running; disconnect discards unstarted requests.
-- Invalid WebSocket requests and unavailable continuations leave the connection
-  usable and preserve queued valid requests. Unsupported controls keep the active
-  answer running; HTTP fallback advances after a pre-output rejection without
-  resending the rejected request.
-- Keyboard tooltips stay visible when focus scrolls their control into view;
-  scrolling the control out of view dismisses the hint.
-- Automatic sign-in checks submit-input values and accessible button labels
-  before filling and again before submission, leaving account creation, recovery
-  and authorization actions to the user.
-
-- Connections and Pool show consistent account availability, including temporary
-  cooldowns and retry countdowns, while retaining error details.
-- Requests rejected because continuation state is unavailable, including
-  compaction and WebSocket requests, appear once in request history as local
-  failures, without provider usage or account penalties.
-- Adapter preparation rejections on account routes, including unsupported
-  compaction and incompatible SIWC context, retain their error details in request
-  history without counting each skipped account as a failed provider request.
-- With debug enabled, BPS attachment details separate authorization, validation
-  and upload/cache waiting, with counts for uploads, reused images and existing
-  file references.
-- Automatic weekly resets preserve saved resets while compatible pool accounts
-  have ordinary quota, account for reset expiration and imminent natural recovery,
-  and verify restoration before another automatic redemption. Manual reset remains available.
-- Provider `budget_reached` ends the request with a distinct session-budget
-  error, preserving known usage without retries or account rotation.
-- Debug WebSocket details identify connections reopened after authorization
-  changes, including a new login with an unchanged bearer token.
-- Streaming replies remain incremental when a compatible upstream omits or
-  mislabels its SSE content type. JSON replies and structured-output validation
-  retain their existing behavior.
-- Debug request details show the start of upstream reasoning separately from
-  first-output timing, without changing retries, routing or account availability.
-- Native account requests retain scoped turn state returned with upstream errors.
-- Enabling web search on a reused native account WebSocket opens a compatible
-  connection with retained history instead of sending an unsupported continuation.
-- Unsupported interruption controls leave an HTTP-bridged reply running and
-  return `response.interrupt.failed`; real disconnects still release the request.
-- Native account generation preserves the client's output-token limit over HTTP
-  and WebSocket, including full/Lite continuations. Compaction keeps its separate
-  request-field rules.
+- Relay rejects duplicate JSON fields and invalid image options before
+  sending. Image work that already produced output is not repeated on
+  another member.
+- Retry waits respect the provider's deadline. A session budget error
+  stops the request instead of rotating accounts. Conversations waiting
+  for their original member can resume after quota resets.
+- Canceled requests keep the usage already reported. Local rejections
+  appear once without penalizing a provider. Background work shows its
+  actual result, and diagnostics redact sensitive values in error codes.
 
 ## [1.1.5] - 2026-11-03
 
@@ -1985,7 +1536,8 @@ account pool.
 
 - Initial Zenith Codex desktop release.
 
-[Unreleased]: https://github.com/F0RLE/zenith-relay/compare/v1.1.5...HEAD
+[Unreleased]: https://github.com/F0RLE/zenith-relay/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/F0RLE/zenith-relay/compare/v1.1.5...v1.2.0
 [1.1.5]: https://github.com/F0RLE/zenith-relay/compare/v1.1.4...v1.1.5
 [1.1.4]: https://github.com/F0RLE/zenith-relay/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/F0RLE/zenith-relay/compare/v1.1.2...v1.1.3
