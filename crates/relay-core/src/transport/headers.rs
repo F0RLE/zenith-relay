@@ -1,15 +1,21 @@
-use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
+use crate::WireApi;
+use reqwest::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use std::time::SystemTime;
 
 /// Connection options name incoming-hop fields, including otherwise permitted
 /// extensions. Inspect bytes so an unrelated opaque token cannot hide them.
 pub(crate) fn is_connection_header(headers: &HeaderMap, name: &str) -> bool {
-    headers.get_all("connection").iter().any(|value| {
-        value
-            .as_bytes()
-            .split(|byte| *byte == b',')
-            .any(|option| option.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
-    })
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .any(|value| connection_option(value, name))
+}
+
+pub(super) fn connection_option(value: &HeaderValue, name: &str) -> bool {
+    value
+        .as_bytes()
+        .split(|byte| *byte == b',')
+        .any(|option| option.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
 }
 
 /// Normalized credential field names are excluded in both forwarding directions.
@@ -23,13 +29,88 @@ pub(crate) fn is_credential_header(name: &str) -> bool {
             | "x-auth-token"
             | "x-api-token"
     ) || name.ends_with("-api-key")
+        || ["anthropic-", "x-claude-", "x-stainless-"]
+            .into_iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|field| {
+                    matches!(
+                        field,
+                        "authorization"
+                            | "auth-token"
+                            | "access-token"
+                            | "refresh-token"
+                            | "api-token"
+                    )
+                })
+            })
 }
 
 /// Read a singleton without arbitrarily choosing among repeated field lines.
-pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+pub fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+/// Credential headers accepted by an inference entry point.
+#[derive(Clone, Copy)]
+pub enum InferenceKeyHeaders {
+    Bearer,
+    Messages,
+    Gemini,
+}
+
+impl InferenceKeyHeaders {
+    pub const fn for_protocol(wire: WireApi) -> Self {
+        match wire {
+            WireApi::Responses | WireApi::ChatCompletions => Self::Bearer,
+            WireApi::Messages => Self::Messages,
+            WireApi::Gemini | WireApi::GeminiInteractions => Self::Gemini,
+        }
+    }
+
+    /// Borrow one unambiguous credential. Key identity and permissions belong to the ingress.
+    pub fn read(self, headers: &HeaderMap) -> Option<&str> {
+        self.read_with(headers, false)
+    }
+
+    /// The local gateway also accepts Gemini Bearer keys and horizontal whitespace.
+    pub(crate) fn read_local(self, headers: &HeaderMap) -> Option<&str> {
+        self.read_with(headers, true)
+    }
+
+    fn read_with(self, headers: &HeaderMap, local: bool) -> Option<&str> {
+        let mut names = ["authorization", "x-api-key", "x-goog-api-key"]
+            .into_iter()
+            .filter(|name| headers.contains_key(*name));
+        let name = names.next()?;
+        if names.next().is_some() || is_connection_header(headers, name) {
+            return None;
+        }
+        let value = single_header(headers, name)?.to_str().ok()?;
+        match (self, name) {
+            (Self::Bearer | Self::Messages, "authorization") => parse_bearer(value, local),
+            (Self::Gemini, "authorization") if local => parse_bearer(value, local),
+            (Self::Messages, "x-api-key") | (Self::Gemini, "x-goog-api-key") => {
+                (!value.is_empty()).then_some(value)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn parse_bearer(value: &str, local: bool) -> Option<&str> {
+    let (value, separators) = if local {
+        (value.trim_ascii(), &[' ', '\t'][..])
+    } else {
+        (value, &[' '][..])
+    };
+    let (scheme, secret) = value.split_once(separators)?;
+    let secret = secret.trim_start_matches(separators);
+    (scheme.eq_ignore_ascii_case("bearer")
+        && !secret.is_empty()
+        && (local || !secret.contains([' ', '\t'])))
+    .then_some(secret)
 }
 
 pub(crate) fn media_type(value: &HeaderValue) -> Option<&str> {

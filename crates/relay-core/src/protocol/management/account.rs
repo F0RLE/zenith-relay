@@ -15,7 +15,12 @@ mod source;
 
 pub use credential::{CredentialDiagnostics, CredentialRecovery, CredentialStatus};
 pub use economics::{AccountEconomics, AccountMethodUsage, project_account_economics};
-pub use quota::{QuotaWindowUsage, WeeklyValueCalibration, api_equivalent_projection_window};
+pub use quota::{
+    QuotaWindowUsage, WEEKLY_CAPACITY_MAX_AGE_MS, WEEKLY_CAPACITY_MIN_CONSUMED_BP,
+    WeeklyValueCalibration, linked_weekly_ledger, same_weekly_capacity_cycle,
+    settled_weekly_consumption, weekly_capacity_micro_usd, weekly_capacity_source,
+    weekly_capacity_source_is_usable,
+};
 pub use source::{SourceRefreshState, SourceSummary, SourceSummaryRecord};
 
 /// Refresh evidence, not an inference eligibility or health decision. The
@@ -58,8 +63,14 @@ pub struct AccountSummary {
     pub route_group_id: Option<String>,
     #[serde(default)]
     pub route_inactive: bool,
+    /// Can supply stored metadata to an explicitly linked connection at snapshot time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked_metadata_eligible: bool,
+    /// The stored grant supports the optional Desktop gateway login.
+    #[serde(default)]
+    pub gateway_binding_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_client_kind: Option<crate::providers::chatgpt::OAuthClientKind>,
+    pub oauth_client_kind: Option<crate::providers::connectors::AccountMethod>,
     pub id: String,
     pub label: String,
     pub identity_hint: String,
@@ -103,6 +114,11 @@ pub struct AccountSummary {
     pub quota_window_usage: Option<QuotaWindowUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purchase_cost_micro_usd: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::pricing::AccountSalePricing::is_empty"
+    )]
+    pub sale_pricing: crate::pricing::AccountSalePricing,
     pub subscription: Subscription,
     pub quota: QuotaSnapshot,
     /// The linked reader whose displayed windows the selected route's controls use.
@@ -128,6 +144,8 @@ pub struct AccountSummary {
     pub routing_block_reason: Option<AccountRoutingBlockReason>,
     pub last_error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_auth_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_client_login_redirect_at_ms: Option<u64>,
@@ -140,10 +158,19 @@ pub struct WeeklyCapacityCoverageSummary {
     pub mixed_usage: bool,
 }
 
+impl AccountSummary {
+    pub(super) fn model_route(&self) -> Option<crate::providers::connectors::AccountModelRoute> {
+        self.oauth_client_kind?.model_route()
+    }
+
+    pub(super) fn native_context(&self) -> bool {
+        self.in_pool && self.model_route().is_some_and(|route| route.native_context)
+    }
+}
+
 pub fn model_has_native_account_route(accounts: &[AccountSummary], model: &str) -> bool {
     accounts.iter().any(|account| {
-        account.in_pool
-            && account.oauth_client_kind == Some(crate::providers::chatgpt::OAuthClientKind::Codex)
+        account.native_context()
             && account
                 .models
                 .iter()

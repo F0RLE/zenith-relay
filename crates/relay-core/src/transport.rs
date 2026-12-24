@@ -1,19 +1,44 @@
 use crate::{Error, Result};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use std::time::Duration;
 
 mod headers;
+pub(crate) mod websocket;
 
+/// One HTTP exchange on an installation-approved path. The host owns the
+/// connection, not admission, retries, redirects or terminal interpretation.
+pub trait HostedTransport: Send + Sync {
+    fn exchange(
+        &self,
+        request: reqwest::Request,
+    ) -> BoxFuture<'_, std::io::Result<reqwest::Response>>;
+}
+
+#[cfg(test)]
+pub(crate) use headers::parse_bearer;
+pub use headers::{InferenceKeyHeaders, single_header};
 pub(crate) use headers::{
     content_media_type, has_event_stream_content_type, has_identity_content_encoding,
     is_connection_header, is_credential_header, is_event_stream_media_type, media_type,
-    retry_after_ms, single_header,
+    retry_after_ms,
 };
 
 #[cfg(test)]
 mod header_tests;
 #[cfg(test)]
 mod limited_body_tests;
+
+/// A missing, slow or ambiguous error body must not hide an observed HTTP status.
+pub(crate) async fn read_error_body(reply: reqwest::Response) -> Option<serde_json::Value> {
+    let bytes = tokio::time::timeout(
+        Duration::from_millis(500),
+        collect_limited(reply, 16 * 1024),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    crate::strict_json::parse_slice(&bytes).ok()
+}
 
 /// Optional native HTTP deadline from connect through response headers.
 pub(crate) fn http_headers_timeout(image_generation: bool) -> Option<Duration> {
@@ -105,6 +130,8 @@ pub(crate) fn basis_points_progress_timeout() -> Option<Duration> {
 pub(crate) struct BodyReadFailure {
     pub(crate) bytes: Vec<u8>,
     pub(crate) timed_out: bool,
+    /// A retained prefix is not evidence of a complete provider rejection.
+    pub(crate) limited: bool,
 }
 
 #[derive(Default)]
@@ -135,6 +162,7 @@ impl SseProgress {
 /// Count only time waiting for upstream bytes. SSE heartbeats do not reset the
 /// budget; fragmented data does. Dropping this future drops the upstream body.
 /// The caller owns terminal interpretation and safe retry classification.
+#[cfg(test)]
 pub(crate) async fn collect_with_progress(
     response: reqwest::Response,
     idle_timeout: Option<Duration>,
@@ -147,7 +175,27 @@ pub(crate) async fn collect_with_progress_limit(
     response: reqwest::Response,
     idle_timeout: Option<Duration>,
     max_bytes: usize,
+    stop_at_event: impl FnMut(&[u8]) -> bool,
+) -> std::result::Result<Vec<u8>, BodyReadFailure> {
+    collect_with_sink(
+        response,
+        idle_timeout,
+        max_bytes,
+        stop_at_event,
+        |bytes, chunk| {
+            bytes.extend_from_slice(chunk);
+            true
+        },
+    )
+    .await
+}
+
+pub(crate) async fn collect_with_sink(
+    response: reqwest::Response,
+    idle_timeout: Option<Duration>,
+    max_bytes: usize,
     mut stop_at_event: impl FnMut(&[u8]) -> bool,
+    mut append: impl FnMut(&mut Vec<u8>, &[u8]) -> bool,
 ) -> std::result::Result<Vec<u8>, BodyReadFailure> {
     let sse = has_event_stream_content_type(response.headers());
     let mut stream = response.bytes_stream();
@@ -164,6 +212,7 @@ pub(crate) async fn collect_with_progress_limit(
                     return Err(BodyReadFailure {
                         bytes,
                         timed_out: true,
+                        limited: false,
                     });
                 }
             },
@@ -178,6 +227,7 @@ pub(crate) async fn collect_with_progress_limit(
                 return Err(BodyReadFailure {
                     bytes,
                     timed_out: false,
+                    limited: false,
                 });
             }
         };
@@ -195,7 +245,13 @@ pub(crate) async fn collect_with_progress_limit(
         } else {
             remaining.map(|time| time.saturating_sub(started.elapsed()))
         };
-        bytes.extend_from_slice(retained);
+        if !append(&mut bytes, retained) {
+            return Err(BodyReadFailure {
+                bytes,
+                timed_out: false,
+                limited: true,
+            });
+        }
         if sse {
             while let Some(frame) = frames.next(&bytes) {
                 if stop_at_event(frame) {
@@ -208,18 +264,10 @@ pub(crate) async fn collect_with_progress_limit(
             return Err(BodyReadFailure {
                 bytes,
                 timed_out: false,
+                limited: true,
             });
         }
     }
-}
-
-pub(crate) async fn collect(response: reqwest::Response) -> Result<Vec<u8>> {
-    let mut response_bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        response_bytes.extend_from_slice(&chunk?);
-    }
-    Ok(response_bytes)
 }
 
 pub async fn collect_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -227,6 +275,19 @@ pub async fn collect_limited(response: reqwest::Response, limit: usize) -> Resul
     collect_limited_into(response, limit, &mut bytes).await?;
     Ok(bytes)
 }
+
+/// Marker for a complete but malformed envelope rejected by a streaming
+/// protocol adapter. Never include the upstream frame or a provider message.
+#[derive(Debug)]
+pub(crate) struct InvalidAdapterResponse;
+
+impl std::fmt::Display for InvalidAdapterResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid upstream response")
+    }
+}
+
+impl std::error::Error for InvalidAdapterResponse {}
 
 /// Append at most `limit` new bytes. A caller-owned buffer may retain partial
 /// data on error; the caller also owns status and content-type validation.

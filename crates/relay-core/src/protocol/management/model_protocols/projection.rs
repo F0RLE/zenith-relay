@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 pub(super) type EndpointEvidence = Option<Arc<ModelEndpointCapability>>;
 type RouteKey = (WireApi, WireApi);
-type RouteObservations = BTreeMap<RouteKey, Vec<EndpointEvidence>>;
+type RouteObservations =
+    BTreeMap<RouteKey, Vec<(EndpointEvidence, Option<Box<ModelCapabilities>>)>>;
 type SourceEndpoints = BTreeMap<String, BTreeMap<WireApi, Arc<ModelEndpointCapability>>>;
 
 pub(super) fn source_endpoints(endpoints: &[ModelEndpointCapability]) -> SourceEndpoints {
@@ -37,6 +38,7 @@ impl EndpointEvidenceIndex {
         client: WireApi,
         upstream: WireApi,
         endpoint: EndpointEvidence,
+        profile: Option<Box<ModelCapabilities>>,
     ) {
         let alternatives = self
             .observations
@@ -45,10 +47,14 @@ impl EndpointEvidenceIndex {
             .entry((client, upstream))
             .or_default();
         // Multiple unrestricted members have the same reference projection.
-        if endpoint.is_none() && alternatives.iter().any(Option::is_none) {
+        if endpoint.is_none()
+            && alternatives
+                .iter()
+                .any(|(e, p)| e.is_none() && *p == profile)
+        {
             return;
         }
-        alternatives.push(endpoint);
+        alternatives.push((endpoint, profile));
     }
 
     pub(super) fn project(
@@ -60,7 +66,7 @@ impl EndpointEvidenceIndex {
     ) {
         let observations = self.observations.get(&crate::model_id_key(model));
         routes.retain_mut(|route| {
-            let fallback = [None];
+            let fallback = [(None, None)];
             let alternatives = observations
                 .and_then(|routes| routes.get(&(route.client_wire_api, route.upstream_wire_api)))
                 .map(Vec::as_slice)
@@ -69,9 +75,12 @@ impl EndpointEvidenceIndex {
             let mut efforts = BTreeSet::new();
             let mut eligible = false;
             let adapter = SourceAdapter::between(route.client_wire_api, route.upstream_wire_api);
-            for endpoint in alternatives {
+            for (endpoint, profile) in alternatives {
                 let endpoint = endpoint.as_deref();
-                let projection = reference.project_route(endpoint);
+                let projection = profile
+                    .as_deref()
+                    .unwrap_or(reference)
+                    .project_route(endpoint);
                 let effective = projection.capabilities;
                 if streaming && effective.streaming == Some(false) {
                     continue;

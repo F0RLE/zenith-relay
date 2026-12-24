@@ -1,4 +1,5 @@
 use super::*;
+use crate::{PoolMemberKind, pricing::ResolvedPrice};
 use serde::Deserialize;
 
 /// Pool membership body shared by the desktop command and the management API.
@@ -22,27 +23,14 @@ pub fn pool_model_summaries(
         "../../../tests/fixtures/litellm-prices.json"
     ))
     .expect("pricing fixture must be valid");
-    pool_model_summaries_with_pricing(
-        sources,
+    pool_model_projection_with_pricing(
+        &mut sources.to_vec(),
         accounts,
         hidden_models,
         &catalog,
         &PricingContext::default(),
     )
-}
-
-/// Builds the complete configured pool inventory, enriched with pricing.
-/// Runtime eligibility belongs to protocol routes and request admission, not
-/// to this editable catalog: missing credentials or capabilities cannot erase
-/// a model's name, order, prices, or saved policy.
-pub fn pool_model_summaries_with_pricing(
-    sources: &[SourceSummary],
-    accounts: &[AccountSummary],
-    hidden_models: &[String],
-    catalog: &PricingCatalog,
-    context: &PricingContext,
-) -> Vec<ModelSummary> {
-    pool_model_projection_with_pricing(sources, accounts, hidden_models, catalog, context).models
+    .models
 }
 
 pub struct PoolModelProjection {
@@ -50,16 +38,18 @@ pub struct PoolModelProjection {
     pub pricing_source: PricingSourceSummary,
 }
 
-/// Resolve model prices and their aggregate provenance in the same pass.
-/// Reuse is limited to this projection; live pricing and member policy are
-/// always read from the supplied context, never a previous summary's prices.
+/// Refresh source editor quotes and use them in the configured pool catalog.
+/// Previous quotes are replaced; runtime eligibility does not filter the catalog.
 pub fn pool_model_projection_with_pricing(
-    sources: &[SourceSummary],
+    sources: &mut [SourceSummary],
     accounts: &[AccountSummary],
     hidden_models: &[String],
     catalog: &PricingCatalog,
     context: &PricingContext,
 ) -> PoolModelProjection {
+    for source in sources.iter_mut() {
+        source.resolve_model_prices(catalog, context);
+    }
     let models = collect_pool_models(sources, accounts);
     let mut pricing_source = PricingSourceSummary::default();
     let mut summaries = models
@@ -83,19 +73,20 @@ pub fn pool_model_projection_with_pricing(
     }
 }
 
-fn collect_pool_models(
-    sources: &[SourceSummary],
-    accounts: &[AccountSummary],
-) -> BTreeMap<String, PoolModel> {
-    let mut models = BTreeMap::<String, PoolModel>::new();
+fn collect_pool_models<'a>(
+    sources: &'a [SourceSummary],
+    accounts: &'a [AccountSummary],
+) -> BTreeMap<String, PoolModel<'a>> {
+    let mut models = BTreeMap::new();
     let mut upstream_order = 0usize;
     // Match ModelRegistry: native accounts supply the first order for shared
     // IDs. API sources append models not already present in those inventories.
     for account in accounts.iter().filter(|account| account.in_pool) {
         add_member_models(
             &mut models,
-            &crate::scheduler::account_member_key(&account.id),
+            (PoolMemberKind::Account, &account.id),
             &account.models,
+            None,
             &mut upstream_order,
         );
     }
@@ -103,8 +94,9 @@ fn collect_pool_models(
         let pool_models = crate::normalize_model_ids(source.inventory_model_ids());
         add_member_models(
             &mut models,
-            &crate::scheduler::source_member_key(&source.id),
+            (PoolMemberKind::Source, &source.id),
             &pool_models,
+            Some(&source.resolved_model_prices),
             &mut upstream_order,
         );
     }
@@ -151,9 +143,7 @@ fn model_summary(
         catalog_input_modalities: Vec::new(),
         catalog_output_modalities: Vec::new(),
         catalog_context_limit: None,
-        context_windows: None,
-        context_policy: crate::ModelContextPolicy::Short,
-        context_configurable: false,
+        context: None,
         catalog_input_limit: None,
         catalog_output_limit: None,
         catalog_capabilities: None,
@@ -161,6 +151,8 @@ fn model_summary(
         cached_input_micro_usd_per_million: rates.cache_read,
         cache_write_5m_micro_usd_per_million: rates.cache_write_5m,
         cache_write_1h_micro_usd_per_million: rates.cache_write_1h,
+        cache_write_30m_micro_usd_per_million: rates.cache_write_30m,
+        cache_write_12h_micro_usd_per_million: rates.cache_write_12h,
         cache_write_micro_usd_per_million: rates.cache_write,
         output_micro_usd_per_million: rates.output,
         token_price: quote,
@@ -178,26 +170,37 @@ fn model_summary(
 }
 
 fn resolve_pool_model_price(
-    model: &PoolModel,
+    model: &PoolModel<'_>,
     catalog: &PricingCatalog,
     context: &PricingContext,
     pricing_source: &mut PricingSourceSummary,
 ) -> Option<TokenPrice> {
     let mut resolved: Option<TokenPrice> = None;
-    for member in &model.members {
-        let Some((kind, candidate_id)) = member.split_once(':') else {
+    // Keep account-first precedence, then order by ID within each kind.
+    for (&(kind, id), editor_price) in &model.members {
+        let (quote, source) = if let Some(price) = editor_price {
+            (price.quote, price.source)
+        } else {
+            // Accounts and models present only in a stored protocol binding
+            // have no source editor quote.
+            let kind = match kind {
+                PoolMemberKind::Account => "account",
+                PoolMemberKind::Source => "source",
+            };
+            let price = context.candidate_price(catalog, kind, id, Some(&model.id));
+            (price.quote, price.source)
+        };
+        let Some(candidate_quote) = quote else {
             continue;
         };
-        let candidate = context.candidate_price(catalog, kind, candidate_id, Some(&model.id));
-        let Some(candidate_quote) = candidate.quote else {
-            continue;
-        };
-        pricing_source.observe(candidate.source);
+        pricing_source.observe(source);
         if let Some(quote) = &mut resolved {
             // Keep the primary price; fill missing TTL rates only from
             // the route-aware prices resolved for another member.
             quote.cache_write_5m = quote.cache_write_5m.or(candidate_quote.cache_write_5m);
             quote.cache_write_1h = quote.cache_write_1h.or(candidate_quote.cache_write_1h);
+            quote.cache_write_30m = quote.cache_write_30m.or(candidate_quote.cache_write_30m);
+            quote.cache_write_12h = quote.cache_write_12h.or(candidate_quote.cache_write_12h);
             if quote.flex.is_empty() {
                 quote.flex = candidate_quote.flex;
             }
@@ -221,27 +224,29 @@ fn resolve_pool_model_price(
     resolved
 }
 
-struct PoolModel {
+struct PoolModel<'a> {
     id: String,
-    members: BTreeSet<String>,
+    members: BTreeMap<(PoolMemberKind, &'a str), Option<&'a ResolvedPrice>>,
     upstream_order: usize,
 }
 
-fn add_member_models(
-    models: &mut BTreeMap<String, PoolModel>,
-    member_id: &str,
+fn add_member_models<'a>(
+    models: &mut BTreeMap<String, PoolModel<'a>>,
+    member: (PoolMemberKind, &'a str),
     member_models: &[String],
+    editor_prices: Option<&'a BTreeMap<String, ResolvedPrice>>,
     upstream_order: &mut usize,
 ) {
     for model in member_models {
         let model_order = *upstream_order;
         *upstream_order = upstream_order.saturating_add(1);
         let key = crate::model_id_key(model);
+        let editor_price = editor_prices.and_then(|prices| prices.get(&key));
         let pool_model = models.entry(key).or_insert_with(|| PoolModel {
             id: model.clone(),
-            members: BTreeSet::new(),
+            members: BTreeMap::new(),
             upstream_order: model_order,
         });
-        pool_model.members.insert(member_id.to_string());
+        pool_model.members.entry(member).or_insert(editor_price);
     }
 }

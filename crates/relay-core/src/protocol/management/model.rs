@@ -1,8 +1,11 @@
 use super::{AccountSummary, OperationalStatus, SourceSummary};
+use crate::catalog::context_policy::{
+    ModelContextSettings, ModelContextWindows, model_supports_text_context,
+};
 use crate::model_metadata::{ModelCapabilities, ReasoningMethod};
 use crate::{
-    ApiModelPriceOverride, CandidateRuntimeSnapshot, DefaultServiceTier, GatewayRuntime,
-    ImageRequestPrice,
+    ApiModelPriceOverride, CandidateRuntimeSnapshot, DefaultServiceTier, GatewayRequestPolicy,
+    GatewayRuntime, ImageRequestPrice,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,10 +13,7 @@ use std::collections::BTreeMap;
 mod availability;
 mod order;
 
-pub use availability::{
-    AccountRuntimeAvailability, RuntimeMemberAvailability, model_has_api_source_route,
-    pool_candidate_count,
-};
+pub use availability::{model_has_api_source_route, pool_candidate_count};
 pub use order::{
     ModelCatalogIdentity, ModelDisplayProjection, apply_member_model_display_order,
     apply_model_display_order, apply_model_display_order_with_catalog, apply_model_metadata,
@@ -30,6 +30,8 @@ pub struct GatewaySummary {
     #[serde(default)]
     pub pool_rotation: super::PoolRotationView,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<super::GatewayLifecycle>,
     pub base_url: String,
     pub candidate_count: usize,
     pub visible_model_ids: Vec<String>,
@@ -41,6 +43,11 @@ pub struct GatewaySummary {
     /// excluded by member rules. This map never grants runtime eligibility.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_catalog: BTreeMap<String, ModelCatalogIdentity>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::pricing::PoolSaleDiscounts::is_empty"
+    )]
+    pub account_sale_discounts: crate::pricing::PoolSaleDiscounts,
     #[serde(default)]
     pub common_proxy_configured: bool,
     #[serde(default)]
@@ -51,36 +58,14 @@ pub struct GatewaySummary {
     pub account_proxy_required: bool,
     #[serde(default)]
     pub quota_request_timeout_seconds: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chatgpt_interface_quota_reserve_basis_points: Option<u64>,
-    #[serde(default = "default_codex_background_tasks_enabled")]
-    pub codex_background_tasks_enabled: bool,
-    #[serde(default = "default_codex_background_tasks_enabled")]
-    pub codex_memory_extraction_enabled: bool,
-    #[serde(default = "default_codex_background_tasks_enabled")]
-    pub codex_memory_consolidation_enabled: bool,
-    #[serde(default = "default_codex_websockets_enabled")]
-    pub codex_websockets_enabled: bool,
+    #[serde(flatten)]
+    pub request_policy: GatewayRequestPolicy,
     /// Legacy snapshot key retained for older desktop/server clients.
     pub chatgpt_retry_until_available: bool,
-    #[serde(default = "default_block_degraded_routes_enabled")]
-    pub block_degraded_routes_enabled: bool,
     #[serde(default)]
     pub codex_text_models_enabled: bool,
     #[serde(default)]
     pub routing_order: Vec<CandidateRuntimeSnapshot>,
-}
-
-fn default_codex_websockets_enabled() -> bool {
-    true
-}
-
-fn default_codex_background_tasks_enabled() -> bool {
-    true
-}
-
-fn default_block_degraded_routes_enabled() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -144,11 +129,7 @@ pub struct ModelSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_context_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_windows: Option<crate::catalog::context_policy::ModelContextWindows>,
-    #[serde(default)]
-    pub context_policy: crate::ModelContextPolicy,
-    #[serde(default)]
-    pub context_configurable: bool,
+    pub context: Option<ModelContextSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_input_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +142,10 @@ pub struct ModelSummary {
     pub cache_write_5m_micro_usd_per_million: Option<u64>,
     #[serde(default)]
     pub cache_write_1h_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_micro_usd_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_micro_usd_per_million: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_micro_usd_per_million: Option<u64>,
     pub output_micro_usd_per_million: Option<u64>,
@@ -227,6 +212,7 @@ pub fn apply_pool_model_configuration(
             model_price_overrides,
             model_reasoning_allowed_levels,
             model_context_policies: &BTreeMap::new(),
+            profiles: None,
             model_service_tier_overrides,
             runtime,
             streaming_only: false,
@@ -236,6 +222,10 @@ pub fn apply_pool_model_configuration(
 
 #[derive(Clone, Copy)]
 pub struct PoolModelConfigurationInput<'a> {
+    pub profiles: Option<(
+        &'a crate::model_metadata::rules::ModelRulesMap,
+        &'a crate::model_metadata::ModelMetadataCatalog,
+    )>,
     pub sources: &'a [SourceSummary],
     pub accounts: &'a [AccountSummary],
     pub model_price_overrides: &'a BTreeMap<String, ApiModelPriceOverride>,
@@ -252,6 +242,7 @@ pub fn apply_pool_model_configuration_with_context(
     input: PoolModelConfigurationInput<'_>,
 ) {
     let PoolModelConfigurationInput {
+        profiles,
         sources,
         accounts,
         model_price_overrides,
@@ -261,7 +252,12 @@ pub fn apply_pool_model_configuration_with_context(
         runtime,
         streaming_only,
     } = input;
-    let routes = super::model_protocols::ModelProtocolIndex::new(sources, accounts);
+    let routes = match profiles {
+        None => super::model_protocols::ModelProtocolIndex::new(sources, accounts),
+        Some(_) => {
+            super::model_protocols::ModelProtocolIndex::with_profiles(sources, accounts, profiles)
+        }
+    };
     let block_degraded_routes = runtime.is_none_or(GatewayRuntime::block_degraded_routes_enabled);
     for model in models {
         let model_id = model.id.clone();
@@ -278,6 +274,10 @@ pub fn apply_pool_model_configuration_with_context(
                 .flatten();
             model.output_micro_usd_per_million = Some(price.output_micro_usd_per_million);
             model.cache_write_micro_usd_per_million = price.cache_write_micro_usd_per_million;
+            model.cache_write_30m_micro_usd_per_million =
+                price.cache_write_30m_micro_usd_per_million;
+            model.cache_write_12h_micro_usd_per_million =
+                price.cache_write_12h_micro_usd_per_million;
             model.token_price = Some((*price).into());
             model.custom_price = true;
         }
@@ -309,6 +309,23 @@ pub fn apply_pool_model_configuration_with_context(
         };
         model.protocol_routes =
             routes.projected_routes_for(&model_id, route_reference, streaming_only);
+        let profile = profiles.and_then(|(map, _)| map.get(&model_key));
+        if let Some(publisher) = profile.and_then(|p| p.publisher.as_ref()) {
+            model.catalog_provider = Some(publisher.clone());
+        }
+        let custom_routes = profile.is_some_and(|p| {
+            p.api != Default::default() || !p.sources.is_empty() || !p.subscriptions.is_empty()
+        });
+        let custom_levels = custom_routes.then(|| {
+            model
+                .protocol_routes
+                .iter()
+                .filter(|r| {
+                    r.client_wire_api == crate::WireApi::Responses && r.supports_streaming()
+                })
+                .flat_map(|r| r.reasoning_efforts.iter().cloned())
+                .collect::<Vec<_>>()
+        });
         let reasoning_policy =
             crate::reasoning_policy_levels(model_reasoning_allowed_levels, &model_id);
         if streaming_only && let Some(allowed) = reasoning_policy {
@@ -333,7 +350,12 @@ pub fn apply_pool_model_configuration_with_context(
             || model.catalog_reasoning_effort_levels.clone(),
             |capabilities| capabilities.reasoning_effort_levels,
         );
-        apply_model_reasoning_summary(model, Some(reported_levels), reasoning_policy, true);
+        apply_model_reasoning_summary(
+            model,
+            Some(custom_levels.unwrap_or(reported_levels)),
+            reasoning_policy,
+            true,
+        );
         let speed_tiers = runtime.map_or_else(
             || {
                 crate::catalog::model_service_tiers(
@@ -359,42 +381,65 @@ pub fn apply_pool_model_configuration_with_context(
                 .unwrap_or(DefaultServiceTier::Standard),
             speed_tiers,
         );
-        // Context is a conversational setting. Image-only generation models
-        // must not expose Short, Extended, or Custom context policies.
-        model.context_configurable = crate::catalog::context_policy::model_supports_text_context(
+        model.context = model_supports_text_context(
             &model.id,
             model.catalog_family.as_deref(),
             &model.catalog_output_modalities,
-        );
-        model.context_policy = model_context_policies
-            .get(&model_key)
-            .copied()
-            .unwrap_or_default();
-        let native_accounts = accounts
-            .iter()
-            .filter(|account| {
-                account.in_pool
-                    && account.oauth_client_kind
-                        == Some(crate::providers::chatgpt::OAuthClientKind::Codex)
-                    && account
-                        .models
-                        .iter()
-                        .any(|id| crate::model_id_key(id) == model_key)
-            })
-            .map(|account| account.id.as_str())
-            .collect::<Vec<_>>();
-        model.context_windows = Some(runtime.map_or_else(
-            || {
-                crate::catalog::context_policy::ModelContextWindows {
-                    default_tokens: None,
-                    maximum_tokens: native_accounts
-                        .is_empty()
-                        .then_some(model.catalog_context_limit)
-                        .flatten(),
-                }
-            },
-            |runtime| runtime.model_context_windows(&model_id, native_accounts.iter().copied()),
-        ));
+        )
+        .then(|| {
+            let native_accounts = accounts
+                .iter()
+                .filter(|account| {
+                    account.in_pool
+                        && account.enabled
+                        && !account.draining
+                        && account.secret_available
+                        && account.proxy_available
+                        && account.model_route().is_some()
+                        && crate::ModelRules::from_allow_deny(
+                            &account.allowed_models,
+                            &account.excluded_models,
+                        )
+                        .allows(&model_id)
+                        && account
+                            .models
+                            .iter()
+                            .any(|id| crate::model_id_key(id) == model_key)
+                })
+                .map(|account| account.id.as_str())
+                .collect::<Vec<_>>();
+            let api_max = routes.api_windows.get(&model_key).copied();
+            let (windows, origin) = runtime.map_or_else(
+                || {
+                    (
+                        ModelContextWindows {
+                            default_tokens: None,
+                            maximum_tokens: native_accounts
+                                .is_empty()
+                                .then_some(api_max.or(model.catalog_context_limit))
+                                .flatten(),
+                        },
+                        None,
+                    )
+                },
+                |runtime| {
+                    let (windows, origin) = runtime.context_evidence(
+                        &model_id,
+                        native_accounts.iter().copied(),
+                        api_max,
+                    );
+                    (windows, profiles.map(|_| origin))
+                },
+            );
+            let policy = model_context_policies
+                .get(&model_key)
+                .copied()
+                .unwrap_or_default();
+            ModelContextSettings {
+                origin,
+                ..windows.settings(policy)
+            }
+        });
     }
 }
 

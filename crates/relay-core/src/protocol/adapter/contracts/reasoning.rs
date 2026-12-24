@@ -1,9 +1,15 @@
 use super::{AdapterError, AdapterResult};
 use crate::WireApi;
 use crate::model_metadata::{ModelCapabilities, ReasoningMethod};
-use crate::protocol::request_controls::bridge_budget_for_effort;
+use crate::protocol::request_controls::{
+    MESSAGES_MIN_BUDGET, MESSAGES_REPLY_RESERVE, bridge_budget_for_effort,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+#[cfg(test)]
+mod tests;
+
 /// The internal upstream thinking contract used by a Messages bridge.
 /// Persisted source bindings normalize to `Adaptive`; the enum remains part of
 /// the adapter contract and focused protocol tests.
@@ -57,9 +63,22 @@ impl<'a> ReasoningPolicy<'a> {
         }
     }
 
-    fn method(&self) -> Option<&ReasoningMethod> {
+    fn has_method(&self, method: ReasoningMethod) -> bool {
+        self.capabilities.is_some_and(|caps| {
+            caps.reasoning_methods.contains(&method) || caps.reasoning_method == Some(method)
+        })
+    }
+
+    fn mandatory(&self) -> bool {
         self.capabilities
-            .and_then(|capabilities| capabilities.reasoning_method.as_ref())
+            .is_some_and(|caps| caps.reasoning_mandatory == Some(true))
+    }
+
+    fn budget_allowed(&self) -> bool {
+        self.has_method(ReasoningMethod::BudgetTokens)
+            || !(self.has_method(ReasoningMethod::Effort)
+                || self.has_method(ReasoningMethod::Adaptive)
+                || self.has_method(ReasoningMethod::Toggle))
     }
 
     fn validate(&self) -> AdapterResult<()> {
@@ -79,6 +98,9 @@ impl<'a> ReasoningPolicy<'a> {
         explicit_max_tokens: bool,
     ) -> AdapterResult<()> {
         let effort = crate::catalog::canonical_reasoning_level(effort);
+        if effort == "none" && self.mandatory() {
+            return Err(AdapterError::reasoning_unsupported());
+        }
         if self
             .capabilities
             .is_some_and(|capabilities| capabilities.reasoning_effort_conflict)
@@ -96,6 +118,12 @@ impl<'a> ReasoningPolicy<'a> {
         }
         self.validate()
             .map_err(|error| error.with_parameter("reasoning.effort"))?;
+        if effort == "none"
+            && self.has_method(ReasoningMethod::Toggle)
+            && matches!(self.protocol, WireApi::Messages | WireApi::Gemini)
+        {
+            return self.apply_disabled(fields);
+        }
         if self.capabilities.is_some_and(|capabilities| {
             !capabilities.reasoning_effort_levels.is_empty()
                 && !capabilities.reasoning_effort_levels.contains(&effort)
@@ -121,17 +149,35 @@ impl<'a> ReasoningPolicy<'a> {
                 if effort == "none" {
                     return self.apply_disabled(fields);
                 }
-                if self.mode == MessagesReasoningMode::Disabled
-                    || self.method() == Some(&ReasoningMethod::Toggle)
-                {
+                if self.mode == MessagesReasoningMode::Disabled {
                     return Err(AdapterError::reasoning_unsupported());
                 }
-                if self.method() == Some(&ReasoningMethod::BudgetTokens) {
+                if let Some(caps) = self.capabilities {
+                    if let Some(budget) = caps.effort_budgets.get(&effort) {
+                        return self.apply_budget(fields, *budget, explicit_max_tokens);
+                    }
+                    if caps.explicit_toggle
+                        && self.protocol == WireApi::Messages
+                        && effort == "high"
+                    {
+                        fields.insert("thinking".into(), json!({"type":"enabled"}));
+                        return self.validate_messages_controls(fields, explicit_max_tokens);
+                    }
+                }
+                if !self.has_method(ReasoningMethod::Effort)
+                    && !self.has_method(ReasoningMethod::Adaptive)
+                    && (self.has_method(ReasoningMethod::BudgetTokens)
+                        || self.has_method(ReasoningMethod::Toggle))
+                {
                     // A model's token limits do not define a mapping from effort levels.
                     // Accept an explicit budget instead of inventing one for that model.
                     return Err(AdapterError::reasoning_unsupported());
                 }
-                if self.method().is_none() && self.mode == MessagesReasoningMode::Budget {
+                if self.mode == MessagesReasoningMode::Budget
+                    && self.capabilities.is_none_or(|caps| {
+                        caps.reasoning_method.is_none() && caps.reasoning_methods.is_empty()
+                    })
+                {
                     let budget = bridge_budget_for_effort(&effort)
                         .ok_or_else(AdapterError::reasoning_unsupported)?;
                     return self.apply_budget(fields, budget, explicit_max_tokens);
@@ -141,7 +187,10 @@ impl<'a> ReasoningPolicy<'a> {
                         if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
                             return Err(AdapterError::reasoning_unsupported());
                         }
-                        if self.method() == Some(&ReasoningMethod::Adaptive)
+                        if self.has_method(ReasoningMethod::Adaptive)
+                            || self
+                                .capabilities
+                                .is_some_and(|caps| caps.adaptive_thinking == Some(true))
                             || (self.capabilities.is_none()
                                 && self.mode == MessagesReasoningMode::Adaptive)
                         {
@@ -177,10 +226,7 @@ impl<'a> ReasoningPolicy<'a> {
             return self.apply_disabled(fields);
         }
         self.validate()?;
-        if matches!(
-            self.method(),
-            Some(ReasoningMethod::Effort | ReasoningMethod::Adaptive | ReasoningMethod::Toggle)
-        ) {
+        if !self.budget_allowed() || (budget == 0 && self.mandatory()) {
             return Err(AdapterError::reasoning_unsupported());
         }
         if self.capabilities.is_some_and(|capabilities| {
@@ -194,7 +240,7 @@ impl<'a> ReasoningPolicy<'a> {
             return Err(AdapterError::reasoning_unsupported());
         }
         match self.protocol {
-            WireApi::Messages if budget >= 1_024 => {
+            WireApi::Messages if budget >= MESSAGES_MIN_BUDGET => {
                 fields.insert(
                     "thinking".into(),
                     json!({"type": "enabled", "budget_tokens": budget}),
@@ -209,6 +255,9 @@ impl<'a> ReasoningPolicy<'a> {
     }
 
     fn apply_disabled(&self, fields: &mut Map<String, Value>) -> AdapterResult<()> {
+        if self.mandatory() {
+            return Err(AdapterError::reasoning_unsupported());
+        }
         if self
             .capabilities
             .is_some_and(|capabilities| capabilities.reasoning == Some(false))
@@ -220,14 +269,7 @@ impl<'a> ReasoningPolicy<'a> {
                 fields.insert("thinking".into(), json!({"type": "disabled"}));
                 Ok(())
             }
-            WireApi::Gemini
-                if !matches!(
-                    self.method(),
-                    Some(ReasoningMethod::Effort | ReasoningMethod::Adaptive)
-                ) =>
-            {
-                self.apply_budget(fields, 0, false)
-            }
+            WireApi::Gemini => self.apply_budget(fields, 0, false),
             _ => Err(AdapterError::reasoning_unsupported()),
         }
     }
@@ -237,12 +279,7 @@ impl<'a> ReasoningPolicy<'a> {
         fields: &mut Map<String, Value>,
     ) -> AdapterResult<()> {
         self.validate()?;
-        if self.protocol != WireApi::Gemini
-            || matches!(
-                self.method(),
-                Some(ReasoningMethod::Effort | ReasoningMethod::Adaptive | ReasoningMethod::Toggle)
-            )
-        {
+        if self.protocol != WireApi::Gemini || !self.budget_allowed() {
             return Err(AdapterError::reasoning_unsupported());
         }
         fields.insert("thinkingConfig".into(), json!({"thinkingBudget": -1}));
@@ -293,7 +330,7 @@ impl<'a> ReasoningPolicy<'a> {
                 }
             } else {
                 let limit = budget
-                    .checked_add(1_024)
+                    .checked_add(MESSAGES_REPLY_RESERVE)
                     .ok_or_else(|| AdapterError::parameter_unsupported_for("max_tokens"))?
                     .max(
                         fields

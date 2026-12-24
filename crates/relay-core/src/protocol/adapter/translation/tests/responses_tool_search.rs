@@ -1,6 +1,7 @@
 use super::*;
 
 mod catalog_authority;
+mod messages_references;
 
 fn catalog() -> Value {
     json!({"input":"Find the record","parallel_tool_calls":false,"tools":[

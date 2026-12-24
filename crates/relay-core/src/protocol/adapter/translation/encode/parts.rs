@@ -12,7 +12,7 @@ pub(super) fn function(tool: &Function, protocol: WireApi) -> AdapterResult<Valu
     }] = match protocol {
         WireApi::Gemini => super::super::schema::to_gemini(&tool.parameters)?,
         WireApi::GeminiInteractions => {
-            super::super::schema::to_interactions(tool.parameters.clone())?
+            super::super::schema::to_interactions(tool.parameters.clone(), "tools[].parameters")?
         }
         _ => tool.parameters.clone(),
     };
@@ -90,10 +90,10 @@ pub(super) fn output_format(
                         "response_format.strict",
                     ));
                 }
-                value["schema"] = super::super::schema::to_interactions(described_schema(
-                    schema,
-                    description.as_deref(),
-                ))?;
+                value["schema"] = super::super::schema::to_interactions(
+                    described_schema(schema, description.as_deref()),
+                    "response_format.schema",
+                )?;
             }
             request_fields.insert("response_format".into(), value);
         }

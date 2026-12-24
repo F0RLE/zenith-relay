@@ -1,3 +1,4 @@
+use crate::usage::UsageWorkload;
 use crate::{
     ApiEquivalentSummary, DefaultServiceTier, ErrorOrigin, ObservedServiceTier, PricingMetadata,
     RoutingDiagnostics, ToolUseDiagnostics, UsageTransport, WireApi,
@@ -167,26 +168,6 @@ pub enum UsageRange {
     Weekly,
     Monthly,
     Custom,
-}
-
-/// Report scopes use explicit Codex task markers, never model-name heuristics.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsageWorkload {
-    Conversation,
-    Memory,
-    Background,
-}
-
-impl UsageWorkload {
-    /// Classify the runtime's pre-dispatch origin, before usage is finalized.
-    pub fn from_request_origin(origin: Option<&str>) -> Self {
-        match origin {
-            Some("memory_extraction" | "memory_consolidation") => Self::Memory,
-            Some("activity_summary" | "task_title" | "wake") => Self::Background,
-            _ => Self::Conversation,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

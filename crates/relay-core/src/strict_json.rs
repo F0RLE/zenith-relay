@@ -1,6 +1,6 @@
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::{cell::Cell, collections::HashSet, fmt};
+use std::{collections::HashSet, fmt};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ParseError {
@@ -17,14 +17,17 @@ pub(crate) fn parse_slice(input: &[u8]) -> Result<Value, ParseError> {
 }
 
 pub(crate) fn parse_bounded_slice(input: &[u8], max_values: usize) -> Result<Value, ParseError> {
-    // Validate before materializing Value: preserve serde_json's arbitrary-precision
-    // number handling without depending on its private deserializer map protocol.
-    validate_bounded_slice(input, max_values)?;
-    serde_json::from_slice(input).map_err(|_| ParseError::Invalid)
+    parse_with_budget(input, value_limit(max_values))
 }
 
-pub(crate) fn validate(input: &str) -> Result<(), ParseError> {
-    validate_slice(input.as_bytes())
+pub(crate) fn parse_with_budget(
+    input: &[u8],
+    mut accept_value: impl FnMut() -> bool,
+) -> Result<Value, ParseError> {
+    // Validate before materializing Value: preserve serde_json's arbitrary-precision
+    // number handling without depending on its private deserializer map protocol.
+    validate(input, &mut accept_value)?;
+    serde_json::from_slice(input).map_err(|_| ParseError::Invalid)
 }
 
 pub(crate) fn validate_slice(input: &[u8]) -> Result<(), ParseError> {
@@ -32,47 +35,56 @@ pub(crate) fn validate_slice(input: &[u8]) -> Result<(), ParseError> {
 }
 
 pub(crate) fn validate_bounded_slice(input: &[u8], max_values: usize) -> Result<(), ParseError> {
-    let state = Validation {
-        duplicate: Cell::new(false),
-        remaining: Cell::new(max_values),
+    validate(input, &mut value_limit(max_values))
+}
+
+fn value_limit(mut remaining: usize) -> impl FnMut() -> bool {
+    move || {
+        let Some(next) = remaining.checked_sub(1) else {
+            return false;
+        };
+        remaining = next;
+        true
+    }
+}
+
+fn validate(input: &[u8], accept_value: &mut dyn FnMut() -> bool) -> Result<(), ParseError> {
+    let mut state = Validation {
+        duplicate: false,
+        accept_value,
     };
     let mut deserializer = serde_json::Deserializer::from_slice(input);
-    UniqueFields(&state)
+    UniqueFields(&mut state)
         .deserialize(&mut deserializer)
         .map_err(|_| ParseError::Invalid)?;
     deserializer.end().map_err(|_| ParseError::Invalid)?;
-    if state.duplicate.get() {
+    if state.duplicate {
         return Err(ParseError::DuplicateField);
     }
     Ok(())
 }
 
-struct Validation {
-    duplicate: Cell<bool>,
-    remaining: Cell<usize>,
+struct Validation<'a> {
+    duplicate: bool,
+    accept_value: &'a mut dyn FnMut() -> bool,
 }
 
-struct UniqueFields<'a>(&'a Validation);
+struct UniqueFields<'a, 'b>(&'a mut Validation<'b>);
 
-impl<'de> DeserializeSeed<'de> for UniqueFields<'_> {
+impl<'de> DeserializeSeed<'de> for UniqueFields<'_, '_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        let remaining = self.0.remaining.get();
-        if remaining != usize::MAX {
-            self.0.remaining.set(
-                remaining
-                    .checked_sub(1)
-                    .ok_or_else(|| de::Error::custom("too many JSON values"))?,
-            );
+        if !(self.0.accept_value)() {
+            return Err(de::Error::custom("too many JSON values"));
         }
         deserializer.deserialize_any(UniqueFieldsVisitor(self.0))
     }
 }
 
-struct UniqueFieldsVisitor<'a>(&'a Validation);
+struct UniqueFieldsVisitor<'a, 'b>(&'a mut Validation<'b>);
 
-impl<'de> Visitor<'de> for UniqueFieldsVisitor<'_> {
+impl<'de> Visitor<'de> for UniqueFieldsVisitor<'_, '_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -113,7 +125,7 @@ impl<'de> Visitor<'de> for UniqueFieldsVisitor<'_> {
         while let Some(key) = object.next_key::<String>()? {
             // MapAccess already decodes escapes, including Unicode equivalents.
             if !keys.insert(key) {
-                self.0.duplicate.set(true);
+                self.0.duplicate = true;
             }
             object.next_value_seed(UniqueFields(self.0))?;
         }

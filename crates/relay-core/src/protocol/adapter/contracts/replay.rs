@@ -6,8 +6,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
+
+mod input;
+use input::ReplayInput;
 
 #[cfg(test)]
 #[path = "replay/performance_tests.rs"]
@@ -39,13 +42,127 @@ pub struct NativeResponsesReplayState {
 #[derive(Debug, PartialEq, Serialize)]
 struct NativeResponsesReplayHistory {
     model: String,
-    initial_input: Value,
+    initial_input: ReplayInput,
     completed_output: Vec<Value>,
+    /// Positions in the flattened, immutable replay, not client item IDs.
+    /// Never serialize origin evidence or retain a chain of parent snapshots.
+    #[serde(skip)]
+    public_outputs: Box<[u16]>,
+}
+
+/// Request-local link to the exact snapshot used for materialization. Eviction
+/// can forfeit the optimization; an in-flight turn cannot pin old histories.
+#[derive(Clone, Default)]
+pub(crate) struct NativeReplayOrigin(Weak<NativeResponsesReplayHistory>);
+
+impl NativeReplayOrigin {
+    pub(crate) fn snapshot(&self) -> Option<NativeResponsesReplayState> {
+        self.0
+            .upgrade()
+            .map(|history| NativeResponsesReplayState { history })
+    }
 }
 
 impl NativeResponsesReplayState {
     pub(crate) fn model(&self) -> &str {
         &self.history.model
+    }
+
+    fn input_len(&self) -> usize {
+        self.history.initial_input.items()
+    }
+
+    pub(in crate::protocol::adapter) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.history, &other.history)
+    }
+
+    /// A distinct, immutable representation of this exact turn. Never mutate
+    /// an outstanding reader or pin the uncompressed history through a parent.
+    pub(in crate::protocol::adapter) fn compact(&self, bytes: usize) -> Option<(Self, usize)> {
+        let (initial_input, saved) = self.history.initial_input.compact(bytes)?;
+        let history = NativeResponsesReplayHistory {
+            model: self.history.model.clone(),
+            initial_input,
+            completed_output: self.history.completed_output.clone(),
+            public_outputs: self.history.public_outputs.clone(),
+        };
+        Some((
+            Self {
+                history: Arc::new(history),
+            },
+            bytes.checked_sub(saved)?,
+        ))
+    }
+
+    pub(crate) fn origin(&self) -> NativeReplayOrigin {
+        NativeReplayOrigin(Arc::downgrade(&self.history))
+    }
+
+    pub(crate) fn public_outputs(&self) -> &[u16] {
+        &self.history.public_outputs
+    }
+
+    /// Charge the nonserialized positions too. An otherwise valid conversation
+    /// at the entry limit takes priority over optional replay evidence.
+    pub(crate) fn retained_bytes(&mut self, limit: usize) -> Option<usize> {
+        let bytes = crate::json_size::serialized_len(self, limit)?;
+        let positions = std::mem::size_of_val(self.public_outputs());
+        if positions <= limit - bytes {
+            return Some(bytes + positions);
+        }
+        Arc::get_mut(&mut self.history)?.public_outputs = Box::default();
+        Some(bytes)
+    }
+
+    /// Only completed public output can originate a position. An explicitly
+    /// materialized predecessor can contribute its unchanged positions, never
+    /// arbitrary lookalikes in the request or in the new client suffix.
+    pub(crate) fn record_public_outputs(
+        &mut self,
+        predecessor: Option<&Self>,
+        eligible: fn(&Value) -> bool,
+    ) {
+        let inherited = predecessor
+            .filter(|prior| {
+                !prior.public_outputs().is_empty() && prior.is_materialized_predecessor_of(self)
+            })
+            .map(Self::public_outputs)
+            .unwrap_or_default();
+        let split = self.input_len();
+        let Some(history) = Arc::get_mut(&mut self.history) else {
+            return;
+        };
+        let mut slots = inherited.to_vec();
+        for (i, item) in history.completed_output.iter().enumerate() {
+            if eligible(item)
+                && let Ok(slot) = u16::try_from(split + i)
+            {
+                slots.push(slot);
+            }
+        }
+        history.public_outputs = slots.into_boxed_slice();
+    }
+
+    /// Merge witnessed public positions only after checking the entire
+    /// restored input. The stored snapshot retains no proof or parent link.
+    pub(crate) fn record_verified_input<'a>(
+        &mut self,
+        verify: impl FnOnce(&str, &Value) -> Option<&'a [u16]>,
+    ) {
+        let Some(history) = Arc::get_mut(&mut self.history) else {
+            return;
+        };
+        let ReplayInput::Ready(input) = &history.initial_input else {
+            return;
+        };
+        let Some(slots) = verify(&history.model, input) else {
+            return;
+        };
+        let mut merged = history.public_outputs.to_vec();
+        merged.extend_from_slice(slots);
+        merged.sort_unstable();
+        merged.dedup();
+        history.public_outputs = merged.into_boxed_slice();
     }
 
     /// Normalize the newly constructed snapshot before it is shared. All
@@ -56,7 +173,7 @@ impl NativeResponsesReplayState {
     ) -> AdapterResult<()> {
         let history =
             Arc::get_mut(&mut self.history).ok_or_else(AdapterError::continuation_mismatch)?;
-        context.restore_input(&mut history.initial_input)?;
+        context.restore_input(history.initial_input.before_storage()?)?;
         for item in &mut history.completed_output {
             context.restore_input(item)?;
         }
@@ -70,22 +187,53 @@ impl NativeResponsesReplayState {
         if !self.model().eq_ignore_ascii_case(next.model()) {
             return false;
         }
-        let Some(next_input) = next.history.initial_input.as_array() else {
+        let Some(input) = next.history.initial_input.read() else {
             return false;
         };
-        let prefix_len = match &self.history.initial_input {
-            Value::Array(input) if next_input.starts_with(input) => input.len(),
-            Value::Object(_) if next_input.first() == Some(&self.history.initial_input) => 1,
-            Value::String(text)
-                if next_input
-                    .first()
-                    .is_some_and(|input| is_replay_text_message(input, text)) =>
-            {
-                1
-            }
-            _ => return false,
+        let Some(next_input) = input.as_array() else {
+            return false;
         };
-        next_input[prefix_len..].starts_with(&self.history.completed_output)
+        // A different output rules out most unrelated cold histories without
+        // decoding them. Still verify the entire input on a possible match.
+        let split = self.input_len();
+        if next_input.get(split..split + self.history.completed_output.len())
+            != Some(self.history.completed_output.as_slice())
+        {
+            return false;
+        }
+        self.matches_public_prefix(next_input.iter())
+    }
+
+    /// Compare the entire materialized prefix, including unmarked items, but
+    /// never classify anything in the following client suffix as provider output.
+    pub(crate) fn matches_public_prefix<'a>(
+        &self,
+        mut items: impl Iterator<Item = &'a Value>,
+    ) -> bool {
+        if items
+            .size_hint()
+            .1
+            .is_some_and(|len| len < self.input_len() + self.history.completed_output.len())
+        {
+            return false;
+        }
+        let Some(input) = self.history.initial_input.read() else {
+            return false;
+        };
+        let matches = match input.as_ref() {
+            Value::Array(input) => input.iter().all(|item| items.next() == Some(item)),
+            item @ Value::Object(_) => items.next() == Some(item),
+            Value::String(text) => items
+                .next()
+                .is_some_and(|item| is_replay_text_message(item, text)),
+            _ => false,
+        };
+        matches
+            && self
+                .history
+                .completed_output
+                .iter()
+                .all(|item| items.next() == Some(item))
     }
 
     pub fn from_response(
@@ -135,8 +283,9 @@ impl NativeResponsesReplayState {
                     // Replay uses the current turn's options, never the old tool
                     // catalog or instructions. Retaining those unused fields can
                     // evict otherwise valid history from the bounded store.
-                    initial_input: initial_input.clone(),
+                    initial_input: ReplayInput::Ready(initial_input.clone()),
                     completed_output,
+                    public_outputs: Box::default(),
                 }),
             },
         ))
@@ -151,10 +300,12 @@ impl NativeResponsesReplayState {
         model: &str,
         stream: bool,
     ) -> AdapterResult<Value> {
-        if !self.model().eq_ignore_ascii_case(model)
-            || native_replay_has_provider_state(continuation)
-        {
-            return Err(AdapterError::continuation_mismatch());
+        use crate::usage::ContinuationMismatch as Mismatch;
+        if !self.model().eq_ignore_ascii_case(model) {
+            return Err(AdapterError::mismatch(Mismatch::ReplayModel));
+        }
+        if native_replay_has_provider_state(continuation) {
+            return Err(AdapterError::mismatch(Mismatch::ReplayProviderState));
         }
         let continuation_request = continuation
             .as_object()
@@ -163,14 +314,22 @@ impl NativeResponsesReplayState {
             .get("input")
             .ok_or_else(AdapterError::invalid_request)?;
         let mut replay_input = Vec::new();
-        append_replay_input(&mut replay_input, &self.history.initial_input)?;
+        let input = self
+            .history
+            .initial_input
+            .read()
+            .ok_or_else(AdapterError::continuation_missing)?;
+        match input {
+            std::borrow::Cow::Owned(Value::Array(items)) => replay_input = items,
+            other => append_replay_input(&mut replay_input, &other)?,
+        }
         replay_input.extend(self.history.completed_output.iter().cloned());
         append_replay_input(&mut replay_input, current_input)?;
         if replay_input.is_empty() {
             return Err(AdapterError::invalid_request());
         }
         if !native_tool_outputs_are_materialized(&replay_input) {
-            return Err(AdapterError::continuation_mismatch());
+            return Err(AdapterError::mismatch(Mismatch::ReplayToolOutput));
         }
 
         // Only history crosses turns. Reusing the old request template would

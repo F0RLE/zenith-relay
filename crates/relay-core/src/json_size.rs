@@ -28,6 +28,12 @@ impl JsonSink for Vec<u8> {
     }
 }
 
+impl JsonSink for zeroize::Zeroizing<Vec<u8>> {
+    fn append(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
 pub(crate) struct BoundedJsonWriter<S> {
     sink: S,
     remaining: usize,

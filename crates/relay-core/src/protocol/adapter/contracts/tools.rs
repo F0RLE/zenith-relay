@@ -3,10 +3,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-pub(in crate::protocol::adapter) fn bridged_namespace_tool_name(
-    namespace: &str,
-    tool_name: &str,
-) -> String {
+
+fn bridged_namespace_tool_name(namespace: &str, tool_name: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update((namespace.len() as u64).to_le_bytes());
     hasher.update(namespace.as_bytes());
@@ -172,7 +170,8 @@ impl ClientToolTarget {
     pub(in crate::protocol::adapter) fn from_call(
         call: &Map<String, Value>,
     ) -> AdapterResult<Self> {
-        if ResponsesToolKind::from_call_item(call)? == ResponsesToolKind::ToolSearch {
+        let kind = ResponsesToolKind::from_call_item(call)?;
+        if kind == ResponsesToolKind::ToolSearch {
             return Ok(Self {
                 kind: ResponsesToolKind::ToolSearch,
                 name: "tool_search".into(),
@@ -191,7 +190,7 @@ impl ClientToolTarget {
             })
             .transpose()?;
         Ok(Self {
-            kind: ResponsesToolKind::from_call_item(call)?,
+            kind,
             name: call
                 .get("name")
                 .and_then(Value::as_str)

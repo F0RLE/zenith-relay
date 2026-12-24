@@ -3,7 +3,7 @@ use super::super::{
     checked, optional_bool, required_text, validate_direct_tool_execution,
 };
 use crate::WireApi;
-use crate::protocol::adapter::contracts::ResponsesInput;
+use crate::protocol::adapter::contracts::{ClientToolTarget, ResponsesInput};
 use serde_json::{Value, json};
 
 pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
@@ -379,20 +379,10 @@ fn validate_call_execution(call: &Value) -> AdapterResult<()> {
 /// The upstream name of a replayed call: namespaced calls use the flattened
 /// name that the tool catalog declared for them.
 fn upstream_call_name(call_item: &Value) -> AdapterResult<String> {
-    let name = required_text(call_item, "name")?;
-    let Some(namespace) = call_item
-        .get("namespace")
-        .filter(|namespace_value| !namespace_value.is_null())
-    else {
-        return Ok(name.to_owned());
-    };
-    let namespace = namespace
-        .as_str()
-        .filter(|namespace_name| !namespace_name.is_empty())
+    let call = call_item
+        .as_object()
         .ok_or_else(AdapterError::invalid_request)?;
-    Ok(super::super::super::contracts::bridged_namespace_tool_name(
-        namespace, name,
-    ))
+    Ok(ClientToolTarget::from_call(call)?.upstream_name())
 }
 
 /// Responses emits each tool call as an output item; Chat Completions needs

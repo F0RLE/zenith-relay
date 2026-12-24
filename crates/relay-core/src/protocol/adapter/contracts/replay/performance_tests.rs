@@ -39,6 +39,7 @@ fn deep_copy(state: NativeResponsesReplayState) -> NativeResponsesReplayState {
             model: state.history.model.clone(),
             initial_input: state.history.initial_input.clone(),
             completed_output: state.history.completed_output.clone(),
+            public_outputs: state.history.public_outputs.clone(),
         }),
     }
 }
@@ -54,6 +55,23 @@ fn native_replay_clone_shares_immutable_history() {
     let cloned = state.clone();
     assert!(Arc::ptr_eq(&state.history, &cloned.history));
     assert_eq!(deep_copy(cloned), state);
+}
+
+#[test]
+fn native_replay_charges_positions_without_displacing_an_exact_fit() {
+    let (_, mut state) = NativeResponsesReplayState::from_response(
+        &json!({"input":"Synthetic history"}),
+        "synthetic-model",
+        &json!({"id":"synthetic-response","output":[{"id":"output"}]}),
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&state).unwrap().len();
+    state.record_public_outputs(None, |_| true);
+    assert_eq!(state.retained_bytes(bytes + 2), Some(bytes + 2));
+    assert_eq!(state.public_outputs(), &[1]);
+    assert_eq!(state.retained_bytes(bytes), Some(bytes));
+    assert!(state.public_outputs().is_empty());
+    assert_eq!(state.retained_bytes(bytes - 1), None);
 }
 
 #[test]
@@ -117,7 +135,8 @@ fn measure_native_replay_history() {
             NativeResponsesReplayState::from_response(&materialized, "synthetic-model", &response)
                 .unwrap();
         assert!(previous.is_materialized_predecessor_of(&next));
-        let message = &next.history.initial_input[0];
+        let input = next.history.initial_input.read().unwrap();
+        let message = &input[0];
         measure_replay_operation("string_message_match", text_bytes, |reference| {
             black_box(if reference {
                 black_box(message)

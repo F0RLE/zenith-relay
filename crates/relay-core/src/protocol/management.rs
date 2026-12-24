@@ -1,19 +1,17 @@
 use crate::pricing::{
     ImageRequestPrice, PricingCatalog, PricingContext, PricingMetadata, PricingSourceSummary,
 };
+pub use crate::usage::UsageWorkload;
 use crate::{
-    ApiModelPriceOverride, DefaultServiceTier, SourceProtocolBinding, TokenPrice, WireApi,
+    DefaultServiceTier, TokenPrice, WireApi,
     automations::{WakeHistory, WakeTask},
-    codex_model_display_name, codex_model_is_picker_eligible, normalize_image_base_model,
-    normalize_model_ids, normalize_model_price_overrides, normalize_model_reasoning_allowed_levels,
-    normalize_model_service_tier_overrides, normalize_source_protocol_bindings,
+    codex_model_display_name, codex_model_is_picker_eligible,
 };
 mod account;
 mod desktop_capabilities;
 mod model;
 mod model_policy;
 mod model_protocols;
-mod preset_routing_reader;
 mod routing;
 mod usage;
 
@@ -21,20 +19,22 @@ pub use account::{
     AccountEconomics, AccountMethodUsage, AccountRefreshState, AccountSummary,
     CredentialDiagnostics, CredentialRecovery, CredentialStatus, QuotaWindowUsage, RefreshStatus,
     RevealedAccountIdentity, SourceRefreshState, SourceSummary, SourceSummaryRecord,
-    WeeklyCapacityCoverageSummary, WeeklyValueCalibration, api_equivalent_projection_window,
-    model_has_native_account_route, project_account_economics,
+    WEEKLY_CAPACITY_MAX_AGE_MS, WEEKLY_CAPACITY_MIN_CONSUMED_BP, WeeklyCapacityCoverageSummary,
+    WeeklyValueCalibration, linked_weekly_ledger, model_has_native_account_route,
+    project_account_economics, same_weekly_capacity_cycle, settled_weekly_consumption,
+    weekly_capacity_micro_usd, weekly_capacity_source, weekly_capacity_source_is_usable,
 };
 pub use desktop_capabilities::DesktopCapabilities;
 #[cfg(test)]
 pub use model::apply_pool_model_configuration;
 pub use model::{
-    AccountRuntimeAvailability, GatewaySummary, ModelCatalogIdentity, ModelDisplayProjection,
-    ModelSummary, PoolModelConfigurationInput, RuntimeMemberAvailability, SetModelContextInput,
-    SetModelEnabledInput, SetModelOrderInput, SetModelReasoningInput, SetModelServiceTierInput,
-    apply_member_model_display_order, apply_model_display_order,
-    apply_model_display_order_with_catalog, apply_model_metadata, apply_model_reasoning_summary,
-    apply_model_speed_summary, apply_pool_model_configuration_with_context, member_model_catalog,
-    model_has_api_source_route, pool_candidate_count,
+    GatewaySummary, ModelCatalogIdentity, ModelDisplayProjection, ModelSummary,
+    PoolModelConfigurationInput, SetModelContextInput, SetModelEnabledInput, SetModelOrderInput,
+    SetModelReasoningInput, SetModelServiceTierInput, apply_member_model_display_order,
+    apply_model_display_order, apply_model_display_order_with_catalog, apply_model_metadata,
+    apply_model_reasoning_summary, apply_model_speed_summary,
+    apply_pool_model_configuration_with_context, member_model_catalog, model_has_api_source_route,
+    pool_candidate_count,
 };
 pub use model_policy::{
     ModelPolicyError, canonical_pool_model_id, complete_model_display_order,
@@ -43,41 +43,53 @@ pub use model_policy::{
 pub use model_protocols::ModelProtocolRoute;
 pub use routing::{
     AccountOperationalInput, AccountOperationalSource, AccountOperationalState,
-    AccountRoutingBlockReason, OperationalStatus, PoolRotationProjection, PoolRotationView,
-    ProxyMode, QuotaRefreshStatus, account_candidate_enabled, account_operational_state,
-    operational_status, pool_rotation_view, quota_refresh_status,
+    AccountRoutingBlockReason, AccountRuntimeAvailability, OperationalStatus,
+    PoolRotationProjection, PoolRotationView, ProxyMode, QuotaRefreshStatus, RuntimeMemberIndex,
+    account_candidate_enabled, account_operational_state, operational_status, quota_refresh_status,
 };
 pub use usage::{
     UsageBucket, UsageGroup, UsagePage, UsageQuery, UsageRange, UsageSummary, UsageTokenBreakdown,
-    UsageTotals, UsageWorkload,
+    UsageTotals,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 mod pool;
-mod presets;
 mod runtime;
 
 #[cfg(test)]
 pub use pool::pool_model_summaries;
-pub use pool::{
-    PoolMembershipInput, PoolModelProjection, pool_model_projection_with_pricing,
-    pool_model_summaries_with_pricing,
+pub use pool::{PoolMembershipInput, PoolModelProjection, pool_model_projection_with_pricing};
+pub use runtime::{
+    ClientWireApi, DEFAULT_MAX_RETRY_CANDIDATES, DEFAULT_QUOTA_REQUEST_TIMEOUT_SECONDS,
+    MAX_MAX_RETRY_CANDIDATES, MAX_QUOTA_REQUEST_TIMEOUT_SECONDS, MIN_MAX_RETRY_CANDIDATES,
+    MIN_QUOTA_REQUEST_TIMEOUT_SECONDS, local_gateway_client_wire_apis,
+    max_retry_candidates_in_range, quota_request_timeout_in_range,
 };
-pub use presets::{
-    AccountPresetRule, CONFIGURATION_PRESET_FORMAT, CONFIGURATION_PRESET_SCHEMA_VERSION,
-    ConfigurationPreset, ConfigurationPresetApplyInput, ConfigurationPresetApplyResult,
-    ConfigurationPresetChange, ConfigurationPresetDocument, ConfigurationPresetPreview,
-    ConfigurationPresetPreviewInput, ConfigurationPresetSettings, DEFAULT_MAX_RETRY_CANDIDATES,
-    DEFAULT_QUOTA_REQUEST_TIMEOUT_SECONDS, MAX_MAX_RETRY_CANDIDATES,
-    MAX_QUOTA_REQUEST_TIMEOUT_SECONDS, MIN_MAX_RETRY_CANDIDATES, MIN_QUOTA_REQUEST_TIMEOUT_SECONDS,
-    PresetQuotaPolicy, PresetRoutingPolicy, SourcePresetRule, max_retry_candidates_in_range,
-    merge_configuration_preset_settings, normalize_configuration_preset,
-    quota_request_timeout_in_range, validate_resolved_configuration_preset_members,
-};
-pub use runtime::{ClientWireApi, local_gateway_client_wire_apis};
+
+/// Live listener state. Never include OS errors, paths or provider details.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum GatewayLifecycle {
+    Stopped,
+    Starting,
+    Running,
+    Degraded { reason: GatewayIssue },
+    Failed { reason: GatewayIssue },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GatewayIssue {
+    PortInUse,
+    Bind,
+    Credentials,
+    Prepare,
+    Settings,
+    AccountSync,
+    ListenerExited,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

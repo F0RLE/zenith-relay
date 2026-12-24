@@ -10,7 +10,7 @@ pub(crate) fn messages_error(status: u16, message: &str, code: Option<&str>) -> 
         409 => "conflict_error",
         413 => "request_too_large",
         429 => "rate_limit_error",
-        504 => "timeout_error",
+        408 | 504 => "timeout_error",
         529 => "overloaded_error",
         500..=599 => "api_error",
         _ => "invalid_request_error",
@@ -62,14 +62,17 @@ pub(crate) fn interactions_error(status: StatusCode, code: Option<&str>, message
         (409, Some("already_exists")) => "already_exists",
         (409, _) => "aborted",
         (416, _) => "out_of_range",
-        (429, Some("insufficient_quota" | "quota_exceeded")) => "quota_exceeded",
+        (429, Some("insufficient_quota")) => "quota_exceeded",
+        (429, Some(code)) if crate::error_codes::ProviderLimit::from_code(code).is_some() => {
+            "quota_exceeded"
+        }
         (429, Some("rate_limit_exceeded")) => "rate_limit_exceeded",
         (429, _) => "too_many_requests",
         (499, _) => "cancelled",
         (500, _) => "api_error",
         (501, _) => "unimplemented",
         (503, _) => "service_unavailable",
-        (504, _) => "deadline_exceeded",
+        (408 | 504, _) => "deadline_exceeded",
         _ => {
             let code = status.canonical_reason().map_or_else(
                 || "api_error".into(),

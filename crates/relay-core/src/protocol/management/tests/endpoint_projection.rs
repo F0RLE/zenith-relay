@@ -50,6 +50,7 @@ fn project_with_mode(
             model_price_overrides: &BTreeMap::new(),
             model_reasoning_allowed_levels: &BTreeMap::new(),
             model_context_policies: &BTreeMap::new(),
+            profiles: None,
             model_service_tier_overrides: &BTreeMap::new(),
             runtime: None,
             streaming_only,

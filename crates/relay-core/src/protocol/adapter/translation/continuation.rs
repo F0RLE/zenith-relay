@@ -127,6 +127,41 @@ fn append_history_block(blocks: &mut Vec<Value>, value: Value) {
     blocks.push(value);
 }
 
+fn tool_calls(message: &Message) -> impl Iterator<Item = (&str, &str)> {
+    message.blocks.iter().filter_map(|block| match block {
+        Block::ToolCall { id, name, .. } => Some((id.as_str(), name.as_str())),
+        _ => None,
+    })
+}
+
+fn tool_turn(message: &Message) -> bool {
+    message.role == Role::Assistant && tool_calls(message).next().is_some()
+}
+
+impl AdapterContinuationState {
+    /// A stateless interaction has no reusable response ID. Only a complete,
+    /// matching transcript can reattach native tool blocks on the same grant.
+    /// Drop the client's portable inputs before entering the bounded RAM store.
+    pub(crate) fn interaction_tool_replay(&self) -> Option<Self> {
+        let client = WireApi::GeminiInteractions;
+        if self.client_wire_api != Some(client) || self.reusable {
+            return None;
+        }
+        let history = self.portable_history.as_deref()?;
+        let mut state = Self::new(&self.model, self.reasoning_mode);
+        state.reusable = false;
+        state.client_wire_api = Some(client);
+        state.upstream_protocol = self.upstream_protocol;
+        state.history_key = Some(self.history_key.clone()?);
+        for (&index, native) in &self.native_turns {
+            if history.get(index).is_some_and(tool_turn) {
+                state.native_turns.insert(index, native.clone());
+            }
+        }
+        (!state.native_turns.is_empty()).then_some(state)
+    }
+}
+
 pub(super) fn restore(
     request: &mut Request,
     previous: AdapterContinuationState,
@@ -136,13 +171,52 @@ pub(super) fn restore(
     mode: MessagesReasoningMode,
     explicit_predecessor: bool,
 ) -> AdapterResult<BTreeMap<usize, Vec<Value>>> {
-    if !previous.reusable
-        || previous.client_wire_api != Some(client)
+    if previous.client_wire_api != Some(client)
         || previous.model != model
         || previous.reasoning_mode != mode
         || previous.upstream_protocol != Some(upstream)
     {
         return Err(AdapterError::continuation_mismatch());
+    }
+    if !previous.reusable {
+        if explicit_predecessor
+            || client != WireApi::GeminiInteractions
+            || previous.portable_history.is_some()
+        {
+            return Err(AdapterError::continuation_mismatch());
+        }
+        let end = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant)
+            .ok_or_else(AdapterError::continuation_mismatch)?;
+        let key = history_key(client, model, &request.messages[..=end])?;
+        if previous.history_key.as_ref() != Some(&key) {
+            return Err(AdapterError::continuation_mismatch());
+        }
+        for (&position, native) in &previous.native_turns {
+            let turn = request.messages[..=end]
+                .get(position)
+                .filter(|m| tool_turn(m))
+                .ok_or_else(AdapterError::continuation_mismatch)?;
+            if upstream == WireApi::ChatCompletions {
+                let [message] = native.as_slice() else {
+                    return Err(AdapterError::continuation_mismatch());
+                };
+                let calls = message["tool_calls"]
+                    .as_array()
+                    .ok_or_else(AdapterError::continuation_mismatch)?;
+                if !tool_calls(turn).eq(calls.iter().map(|call| {
+                    (
+                        call["id"].as_str().unwrap_or_default(),
+                        call["function"]["name"].as_str().unwrap_or_default(),
+                    )
+                })) {
+                    return Err(AdapterError::continuation_mismatch());
+                }
+            }
+        }
+        return Ok(previous.native_turns);
     }
     let mut history = previous
         .portable_history
@@ -167,9 +241,10 @@ pub(super) fn restore(
 
 pub(super) fn replay_items(protocol: WireApi, native: &[Value]) -> Vec<Value> {
     match protocol {
-        WireApi::Responses | WireApi::GeminiInteractions => native.to_vec(),
+        WireApi::Responses | WireApi::GeminiInteractions | WireApi::ChatCompletions => {
+            native.to_vec()
+        }
         WireApi::Messages => vec![json!({"role":"assistant", "content":native})],
         WireApi::Gemini => vec![json!({"role":"model", "parts":native})],
-        WireApi::ChatCompletions => Vec::new(),
     }
 }

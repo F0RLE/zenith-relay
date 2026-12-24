@@ -37,6 +37,16 @@ fn invalid() -> AdapterError {
     AdapterError::upstream_stream_invalid().with_parameter("interaction.steps")
 }
 
+impl InteractionSteps {
+    fn open_step_mut(&mut self, event: &Value) -> AdapterResult<&mut Step> {
+        let index = event["index"].as_u64().ok_or_else(invalid)?;
+        self.steps
+            .get_mut(&index)
+            .filter(|step| step.open)
+            .ok_or_else(invalid)
+    }
+}
+
 impl TranslationStream {
     pub(super) fn interactions(&mut self, event: &Value) -> AdapterResult<bool> {
         let resource = wire::resource(event);
@@ -175,13 +185,7 @@ impl TranslationStream {
     }
 
     fn interaction_delta(&mut self, event: &Value) -> AdapterResult<()> {
-        let index = event["index"].as_u64().ok_or_else(invalid)?;
-        let step = self
-            .interaction_steps
-            .steps
-            .get_mut(&index)
-            .filter(|step| step.open)
-            .ok_or_else(invalid)?;
+        let step = self.interaction_steps.open_step_mut(event)?;
         let delta = &event["delta"];
         match (step.kind, delta["type"].as_str()) {
             (StepKind::Output | StepKind::LegacyText, Some("text")) => {
@@ -237,13 +241,7 @@ impl TranslationStream {
     }
 
     fn end_interaction_step(&mut self, event: &Value) -> AdapterResult<()> {
-        let index = event["index"].as_u64().ok_or_else(invalid)?;
-        let step = self
-            .interaction_steps
-            .steps
-            .get_mut(&index)
-            .filter(|step| step.open)
-            .ok_or_else(invalid)?;
+        let step = self.interaction_steps.open_step_mut(event)?;
         let native = &mut self.decoded_response.native_output[step.native];
         if let Some(index) = step.last_block {
             if step.kind == StepKind::LegacyCall {

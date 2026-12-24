@@ -18,14 +18,14 @@ pub(crate) fn sha256_with_len(
 
 /// Compare JSON structure without changing the outgoing object's key order.
 pub(crate) fn canonical_sha256(value: &Value) -> Result<[u8; 32], serde_json::Error> {
-    sha256(&Canonical(value))
+    JsonFingerprinter::new(&[], usize::MAX).canonical_value(value)
 }
 
 /// Fingerprint selected object members without cloning their (possibly large) values.
 pub(crate) fn canonical_fields_sha256<'a>(
     fields: impl Iterator<Item = (&'a String, &'a Value)>,
 ) -> Result<[u8; 32], serde_json::Error> {
-    sha256(&CanonicalFields::new(fields))
+    JsonFingerprinter::new(&[], usize::MAX).canonical_fields(fields)
 }
 
 struct Canonical<'a>(&'a Value);
@@ -107,6 +107,18 @@ impl<'a> JsonFingerprinter<'a> {
         }
     }
 
+    pub(crate) fn canonical_value(&mut self, value: &Value) -> Result<[u8; 32], serde_json::Error> {
+        self.fingerprint(&Canonical(value)).map(|(hash, _)| hash)
+    }
+
+    pub(crate) fn canonical_fields<'v>(
+        &mut self,
+        fields: impl Iterator<Item = (&'v String, &'v Value)>,
+    ) -> Result<[u8; 32], serde_json::Error> {
+        self.fingerprint(&CanonicalFields::new(fields))
+            .map(|(hash, _)| hash)
+    }
+
     /// Flush each value before resetting its digest. An error ends the capture.
     pub(crate) fn fingerprint(
         &mut self,
@@ -126,6 +138,28 @@ mod tests {
     use super::*;
     use crate::test_support::random_bytes;
     use serde_json::{Value, json};
+
+    #[test]
+    fn canonical_history_batch_keeps_each_item_and_turn_digest_independent() {
+        let mut batch = JsonFingerprinter::new(&[], usize::MAX);
+        for length in [0, 1, 8189, 8192, 32769, 5, 0] {
+            let payload = "x".repeat(length);
+            let item = json!({"z":{"b":[2,1],"a":payload},"a":true,"ignored":false});
+            let fields = item
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| *k != "ignored");
+            let expected = format!(r#"{{"a":true,"z":{{"a":"{payload}","b":[2,1]}}}}"#);
+            let digest: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
+            assert_eq!(batch.canonical_fields(fields).unwrap(), digest);
+            let turn = json!(format!("trace-{length}"));
+            assert_eq!(
+                batch.canonical_value(&turn).unwrap(),
+                sha256(&turn).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn streaming_matches_buffered_json_for_escapes_numbers_and_large_payloads() {

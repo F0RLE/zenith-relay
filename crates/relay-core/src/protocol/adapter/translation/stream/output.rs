@@ -50,6 +50,16 @@ impl TranslationStream {
         }
         for block_index in 0..self.decoded_response.blocks.len() {
             let current = &self.decoded_response.blocks[block_index];
+            // Chat can keep a reasoning block open until [DONE]. Validate its
+            // growing prefix, but never hold back a later visible text delta.
+            if self.hidden_reasoning_block(block_index) {
+                if self.emitted.len() == block_index {
+                    self.emitted.push(current.clone());
+                } else if !self.emit_append(block_index, upstream_finished)? {
+                    return Err(AdapterError::upstream_stream_invalid());
+                }
+                continue;
+            }
             // A thought_summary delta adds a complete item, not a text fragment.
             if self.translation_request.client == WireApi::GeminiInteractions
                 && matches!(current, Block::Reasoning(_))
@@ -243,17 +253,15 @@ impl TranslationStream {
         {
             return false;
         }
-        if !self.hidden_reasoning_block(block_index) {
-            let index = self.message_block_index(block_index);
-            let (event, discriminator) =
-                if self.translation_request.client == WireApi::GeminiInteractions {
-                    ("step.stop", "event_type")
-                } else {
-                    ("content_block_stop", "type")
-                };
-            self.event(event, json!({(discriminator):event,"index":index}));
-        }
-        self.finished_message_blocks += 1;
+        let index = self.message_block_index(block_index);
+        let (event, discriminator) =
+            if self.translation_request.client == WireApi::GeminiInteractions {
+                ("step.stop", "event_type")
+            } else {
+                ("content_block_stop", "type")
+            };
+        self.event(event, json!({(discriminator):event,"index":index}));
+        self.finished_message_blocks = block_index + 1;
         true
     }
 
@@ -276,9 +284,6 @@ impl TranslationStream {
     }
 
     fn block_start(&mut self, output_index: usize, block: &Block) -> AdapterResult<()> {
-        if self.hidden_reasoning_block(output_index) {
-            return Ok(());
-        }
         match self.translation_request.client {
             WireApi::GeminiInteractions => {
                 let step = match block {
@@ -294,6 +299,7 @@ impl TranslationStream {
                 }));
             }
             WireApi::Responses => {
+                let output_index = self.message_block_index(output_index);
                 let output_item = match block {
                     Block::WebSearch(search) => search.item(false)?,
                     Block::Text(_) | Block::Refusal(_) => {
@@ -395,7 +401,10 @@ impl TranslationStream {
             return Ok(());
         }
         match self.translation_request.client {
-            WireApi::Responses => self.event("response.refusal.delta", json!({"type":"response.refusal.delta","output_index":output_index,"item_id":format!("msg_{}_{output_index}",self.decoded_response.id),"content_index":0,"delta":text})),
+            WireApi::Responses => {
+                let output_index = self.message_block_index(output_index);
+                self.event("response.refusal.delta", json!({"type":"response.refusal.delta","output_index":output_index,"item_id":format!("msg_{}_{output_index}",self.decoded_response.id),"content_index":0,"delta":text}));
+            }
             WireApi::ChatCompletions => self.chat_chunk(json!({"refusal":text}), None),
             _ => self.text_delta(output_index, text, false)?,
         }
@@ -411,11 +420,7 @@ impl TranslationStream {
         if text.is_empty() || (reasoning && self.translation_request.omits_reasoning()) {
             return Ok(());
         }
-        let output_index = if self.ordered_block_client() {
-            self.message_block_index(output_index)
-        } else {
-            output_index
-        };
+        let output_index = self.message_block_index(output_index);
         match self.translation_request.client {
             WireApi::Responses if reasoning => self.event("response.reasoning_summary_text.delta", json!({"type":"response.reasoning_summary_text.delta","output_index":output_index,"item_id":format!("rs_{}_{output_index}",self.decoded_response.id),"summary_index":0,"delta":text})),
             WireApi::Responses => self.event("response.output_text.delta", json!({"type":"response.output_text.delta","output_index":output_index,"item_id":format!("msg_{}_{output_index}",self.decoded_response.id),"content_index":0,"delta":text,"logprobs":[]})),
@@ -456,7 +461,10 @@ impl TranslationStream {
             return;
         }
         match self.translation_request.client {
-            WireApi::Responses => self.event("response.function_call_arguments.delta", json!({"type":"response.function_call_arguments.delta","output_index":output_index,"item_id":format!("fc_{}_{output_index}",self.decoded_response.id),"delta":arguments})),
+            WireApi::Responses => {
+                let output_index = self.message_block_index(output_index);
+                self.event("response.function_call_arguments.delta", json!({"type":"response.function_call_arguments.delta","output_index":output_index,"item_id":format!("fc_{}_{output_index}",self.decoded_response.id),"delta":arguments}));
+            }
             WireApi::Messages => self.event("content_block_delta", json!({"type":"content_block_delta","index":self.message_block_index(output_index),"delta":{"type":"input_json_delta","partial_json":arguments}})),
             WireApi::ChatCompletions => self.chat_chunk(json!({"tool_calls":[{"index":self.tool_index(output_index),"function":{"arguments":arguments}}]}), None),
             WireApi::GeminiInteractions => self.event("step.delta", json!({

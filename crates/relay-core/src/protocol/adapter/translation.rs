@@ -25,6 +25,7 @@ use crate::{MessagesReasoningMode, WireApi};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use decode::validate_message_controls;
 pub(in crate::protocol::adapter) use model::{Block, Message};
 use model::{
     Finish, Function, OutputFormat, Reasoning, ReasoningDisplay, Request, Response, Role,
@@ -61,6 +62,7 @@ pub struct TranslationRequest {
     response_id: String,
     reasoning_mode: MessagesReasoningMode,
     reasoning_display: Option<ReasoningDisplay>,
+    text_and_tools_only: bool,
     history: Vec<Message>,
     client_tools: BTreeMap<String, ClientToolTarget>,
     allowed_tool_names: BTreeSet<String>,
@@ -125,6 +127,17 @@ impl TranslationRequest {
             BTreeMap::new()
         };
         let mut decoded_request = decode::request(context.client_wire_api, &effective_request)?;
+        if !retain_continuation && upstream == WireApi::ChatCompletions {
+            // Interactions thoughts aren't part of the stateless history key.
+            // Only a restored, provider-issued turn can supply Chat reasoning.
+            for message in &mut decoded_request.messages {
+                if message.role == Role::Assistant {
+                    message
+                        .blocks
+                        .retain(|block| !matches!(block, Block::Reasoning(_)));
+                }
+            }
+        }
         for target in response_call_targets
             .values()
             .filter(|target| target.kind == ResponsesToolKind::ToolSearch)
@@ -140,6 +153,9 @@ impl TranslationRequest {
             decoded_request.client_tools.insert(name, target.clone());
         }
         let native_turns = if let Some(previous) = context.previous {
+            if !previous.is_reusable() && retain_continuation {
+                return Err(AdapterError::continuation_mismatch());
+            }
             continuation::restore(
                 &mut decoded_request,
                 previous,
@@ -216,6 +232,7 @@ impl TranslationRequest {
             response_id,
             reasoning_mode: context.reasoning_mode,
             reasoning_display: decoded_request.reasoning_display,
+            text_and_tools_only: false,
             history: decoded_request.messages,
             client_tools: decoded_request.client_tools,
             requires_tool_call: matches!(
@@ -250,6 +267,32 @@ impl TranslationRequest {
 
     pub fn upstream_body(&self) -> &Value {
         &self.upstream_body
+    }
+
+    /// Restrict the rendered reply, not the supplier request or replay state.
+    pub(crate) fn restrict_to_text_and_tools(&mut self) {
+        self.reasoning_display = Some(ReasoningDisplay::Omitted);
+        self.text_and_tools_only = true;
+    }
+
+    pub(crate) fn diagnostics(&self) -> crate::usage::ProtocolConversionDiagnostics {
+        let deferred_message_tools = if self.upstream == WireApi::Messages {
+            self.upstream_body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| tool["defer_loading"] == true)
+                .count()
+        } else {
+            0
+        };
+        crate::usage::ProtocolConversionDiagnostics {
+            from: self.client,
+            to: self.upstream,
+            restored_native_turns: self.native_turns.len(),
+            callable_functions: self.allowed_tool_names.len(),
+            deferred_message_tools,
+        }
     }
 
     fn responses_envelope(&self, body: &mut Value) {
@@ -299,6 +342,14 @@ impl TranslationRequest {
         {
             return Err(AdapterError::upstream_response_invalid().with_parameter("finish_reason"));
         }
+        if self.text_and_tools_only
+            && response.finish == Finish::Stop
+            && !response.blocks.iter().any(|block| {
+                matches!(block, Block::Text(text) | Block::Refusal(text) if !text.trim().is_empty())
+            })
+        {
+            return Err(AdapterError::upstream_response_invalid().with_parameter("output"));
+        }
         if self.requires_tool_call
             && response.finish == Finish::Stop
             && !has_calls
@@ -331,8 +382,11 @@ impl TranslationRequest {
         }
         let mut continuation = AdapterContinuationState::new(&self.model, self.reasoning_mode);
         continuation.client_wire_api = Some(self.client);
-        continuation.reusable =
-            self.retain_continuation && matches!(response.finish, Finish::Stop | Finish::Tools);
+        let complete = matches!(response.finish, Finish::Stop | Finish::Tools);
+        continuation.reusable = self.retain_continuation && complete;
+        // A stateless client replays the whole prefix through the latest
+        // answer, even when that answer closed a previous tool loop.
+        let tool_replay = has_calls || !self.native_turns.is_empty();
         let mut history = std::mem::take(&mut self.history);
         continuation.native_turns = std::mem::take(&mut self.native_turns);
         if !response.native_output.is_empty() {
@@ -349,10 +403,22 @@ impl TranslationRequest {
                 }
             }
         }
-        history.push(Message {
+        let assistant = Message {
             role: Role::Assistant,
             blocks: response.blocks,
-        });
+        };
+        if complete
+            && has_calls
+            && self.client == WireApi::GeminiInteractions
+            && self.upstream == WireApi::ChatCompletions
+        {
+            // Chat has no separate native items. Capture the issued turn now:
+            // even a stored interaction can switch to stateless on a later hop.
+            continuation
+                .native_turns
+                .insert(history.len(), encode::chat_tool_turn(&assistant)?);
+        }
+        history.push(assistant);
         continuation.portable_history = Some(history);
         continuation.response_tools = self.response_tools.take();
         continuation.response_call_targets = std::mem::take(&mut self.response_call_targets);
@@ -372,7 +438,7 @@ impl TranslationRequest {
                     .or_insert_with(|| target.clone());
             }
         }
-        if continuation.reusable {
+        if complete && (self.retain_continuation || tool_replay) {
             continuation.history_key = Some(continuation::history_key(
                 self.client,
                 &self.model,

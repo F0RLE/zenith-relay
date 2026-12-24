@@ -4,6 +4,49 @@ use serde_json::json;
 mod sharing;
 
 #[test]
+fn native_replay_protects_scoped_active_heads_without_extending_ttl() {
+    use crate::usage::NativeReplayMiss::*;
+    let snapshot = |input: &str| {
+        NativeResponsesReplayState::from_response(
+            &json!({"input":input}),
+            "model",
+            &json!({"id":"test","output":[]}),
+        )
+        .unwrap()
+        .1
+    };
+    let active = snapshot("active");
+    let other = snapshot("second");
+    let bytes = serde_json::to_vec(&active).unwrap().len();
+    for (cap, budget, reason) in [(2, 4096, EntryCapacity), (8, bytes * 2, ByteBudget)] {
+        let mut store = NativeResponsesReplayStore::with_limits(cap, 100, 4096, budget);
+        store.insert("key", "a", "owner", active.clone(), 1);
+        store.insert("key", "b", "owner", other.clone(), 2);
+        store.for_turn("key", "a", "owner", "model", 3).unwrap();
+        assert!(store.for_turn("key", "b", "foreign", "model", 4).is_err());
+        store.insert("key", "c", "owner", snapshot("latest"), 5);
+        assert!(store.get("key", "a", "owner", 5).is_some());
+        for (key, owner, expected) in [
+            ("key", "owner", reason),
+            ("other", "owner", Unobserved),
+            ("key", "foreign", Unobserved),
+        ] {
+            let error = store.for_turn(key, "b", owner, "model", 5).unwrap_err();
+            assert_eq!(error.native_replay_miss(), Some(expected));
+            assert_eq!(error.code(), "adapter_continuation_missing");
+        }
+        let miss = |store: &mut NativeResponsesReplayStore, now| {
+            store
+                .for_turn("key", "a", "owner", "model", now)
+                .unwrap_err()
+                .native_replay_miss()
+        };
+        assert_eq!(miss(&mut store, 102), Some(Expired));
+        assert_eq!(miss(&mut store, 203), Some(Unobserved));
+    }
+}
+
+#[test]
 fn native_replay_retains_other_conversations_before_superseded_snapshots() {
     let snapshot = |id: &str, request: &Value| {
         NativeResponsesReplayState::from_response(
@@ -53,6 +96,13 @@ fn native_replay_retains_other_conversations_before_superseded_snapshots() {
         assert!(store.get("key", "resp_busy_next", "route", 40).is_some());
         assert!(store.get("key", "resp_new_chat", "route", 40).is_some());
         assert!(store.get("key", "resp_busy_first", "route", 40).is_none());
+        let miss = store
+            .for_turn("key", "resp_busy_first", "route", "gpt-test", 40)
+            .unwrap_err();
+        assert_eq!(
+            miss.native_replay_miss(),
+            Some(crate::usage::NativeReplayMiss::Superseded)
+        );
         let (entries, bytes, limit) = store.memory_usage();
         assert!(entries <= max_entries && bytes <= limit);
     }
@@ -340,7 +390,9 @@ fn native_responses_replay_keeps_linked_and_malformed_results_strict() {
         let request = json!({"input":[item],"previous_response_id":"resp_first"});
         assert_eq!(
             replay.replay_request(&request, "gpt-test", true),
-            Err(AdapterError::continuation_mismatch()),
+            Err(AdapterError::mismatch(
+                crate::usage::ContinuationMismatch::ReplayToolOutput
+            )),
             "{item}"
         );
     }

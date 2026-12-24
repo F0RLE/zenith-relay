@@ -45,6 +45,21 @@ pub enum PreparedAdapterRequest {
 }
 
 impl PreparedAdapterRequest {
+    /// Validate a stateless native tool turn with the existing Interactions
+    /// codec. The caller forwards the original wire, not the rendered reply.
+    pub(crate) fn interaction_replay(
+        context: super::AdapterRequestContext<'_>,
+    ) -> AdapterResult<Self> {
+        let wire = crate::WireApi::GeminiInteractions;
+        if context.client_wire_api != wire || context.request["store"] != false {
+            return Err(AdapterError::invalid_request());
+        }
+        let request = super::super::translation::TranslationRequest::prepare(context, wire, None)?;
+        Ok(Self::Translated {
+            request: Box::new(request),
+        })
+    }
+
     pub fn upstream_body(&self) -> &Value {
         match self {
             Self::Native { upstream_body } => upstream_body,

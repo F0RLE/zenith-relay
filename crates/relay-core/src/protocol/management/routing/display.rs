@@ -1,7 +1,7 @@
 use super::super::{AccountRoutingBlockReason, AccountSummary, OperationalStatus, SourceSummary};
-use crate::{
-    CandidateKind, CandidateRuntimeSnapshot, PoolMemberKind, PoolRoutingPolicy, RotationPreset,
-};
+use super::RuntimeMemberIndex;
+use super::runtime_members::MemberRuntime;
+use crate::{PoolMemberKind, PoolRoutingPolicy, RotationPreset};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 pub struct PoolRotationView {
     #[serde(default)]
     pub inventory_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_requests: Option<usize>,
     pub preset: Option<RotationPreset>,
     pub member_order: Vec<String>,
     #[serde(default)]
@@ -42,16 +44,6 @@ struct DisplayMember {
 pub struct PoolRotationProjection {
     policy: PoolRoutingPolicy,
     members: Vec<DisplayMember>,
-}
-
-pub fn pool_rotation_view(
-    policy: &PoolRoutingPolicy,
-    sources: &[SourceSummary],
-    accounts: &[AccountSummary],
-    runtime_order: &[CandidateRuntimeSnapshot],
-    now_ms: u64,
-) -> PoolRotationView {
-    PoolRotationProjection::new(policy, sources, accounts).view(runtime_order, now_ms)
 }
 
 impl PoolRotationProjection {
@@ -123,65 +115,17 @@ impl PoolRotationProjection {
         }
     }
 
-    pub fn view(
-        &self,
-        runtime_order: &[CandidateRuntimeSnapshot],
-        now_ms: u64,
-    ) -> PoolRotationView {
-        let sources: std::collections::BTreeSet<_> = self
-            .members
-            .iter()
-            .filter(|member| member.kind == PoolMemberKind::Source)
-            .map(|member| member.id.as_str())
-            .collect();
-        let mut runtime = BTreeMap::<String, Vec<(usize, &CandidateRuntimeSnapshot)>>::new();
-        for (rank, candidate) in runtime_order.iter().enumerate() {
-            let key = match candidate.kind {
-                CandidateKind::OAuthAccount => {
-                    crate::scheduler::account_member_key(&candidate.candidate_id)
-                }
-                CandidateKind::ApiSource => {
-                    let id = candidate.candidate_id.as_str();
-                    let id = if sources.contains(id) {
-                        id
-                    } else {
-                        id.rsplit_once("::").map_or(id, |(source, _)| source)
-                    };
-                    crate::scheduler::source_member_key(id)
-                }
-            };
-            runtime.entry(key).or_default().push((rank, candidate));
-        }
+    pub fn view(&self, runtime_members: &RuntimeMemberIndex<'_>) -> PoolRotationView {
         let mut rows = Vec::new();
         let mut member_statuses = BTreeMap::new();
         for (saved_rank, member) in self.members.iter().enumerate() {
-            let key = match member.kind {
-                PoolMemberKind::Account => crate::scheduler::account_member_key(&member.id),
-                PoolMemberKind::Source => crate::scheduler::source_member_key(&member.id),
-            };
-            let candidates = runtime.get(&key).map_or(&[][..], Vec::as_slice);
-            let active = candidates
-                .iter()
-                .any(|(_, candidate)| candidate.active_request_count > 0);
-            let available = candidates.iter().any(|(_, candidate)| candidate.available);
-            let capacity_wait = candidates
-                .iter()
-                .any(|(_, candidate)| candidate.capacity_wait);
-            let waiting = !available
-                && candidates.iter().any(|(_, candidate)| {
-                    candidate.quota_wait
-                        || candidate.capacity_wait
-                        || candidate.next_retry_at_ms.is_some()
-                });
-            let status = if member.runtime_recoverable && !candidates.is_empty() {
-                OperationalStatus::Rotation.with_runtime_available(
-                    // A full lane prevents new admission, not membership in
-                    // rotation. The runtime snapshot retains the busy state.
-                    Some(available || capacity_wait),
-                    candidates.iter().any(|(_, candidate)| candidate.quota_wait),
-                )
-            } else {
-                member.status
+            let key = member.kind.member_key(&member.id);
+            let runtime = runtime_members.member(member.kind, &member.id);
+            let waiting = runtime.is_some_and(MemberRuntime::waiting);
+            let status = match runtime {
+                Some(routes) if member.runtime_recoverable => OperationalStatus::Rotation
+                    .with_runtime_available(Some(routes.operational()), routes.quota_wait),
+                _ => member.status,
             };
             member_statuses.insert(key.clone(), status);
             let status_rank = match status {
@@ -192,17 +136,10 @@ impl PoolRotationProjection {
                 OperationalStatus::Unavailable => 2,
                 OperationalStatus::Disabled => 3,
             };
-            let runtime_rank = candidates.first().map_or(usize::MAX, |(rank, _)| *rank);
-            let recovery_at_ms =
-                if member.can_forecast && status_rank == 1 && !available && !capacity_wait {
-                    candidates
-                        .iter()
-                        .filter_map(|(_, candidate)| candidate.recovery_at_ms)
-                        .filter(|&at| at > now_ms)
-                        .min()
-                } else {
-                    None
-                };
+            let runtime_rank = runtime.map_or(usize::MAX, |routes| routes.first_rank);
+            let recovery_at_ms = runtime
+                .filter(|_| member.can_forecast && status_rank == 1)
+                .and_then(MemberRuntime::recovery_at_ms);
             rows.push((
                 (
                     status_rank,
@@ -210,7 +147,7 @@ impl PoolRotationProjection {
                     runtime_rank,
                     saved_rank,
                 ),
-                active,
+                runtime.is_some_and(|routes| routes.active),
                 key,
                 recovery_at_ms,
             ));
@@ -235,6 +172,7 @@ impl PoolRotationProjection {
         member_order.append(&mut idle);
         PoolRotationView {
             inventory_revision: 0,
+            queued_requests: None,
             preset: self.policy.rotation_preset(),
             member_order,
             member_statuses,

@@ -17,10 +17,11 @@ pub use reasoning::MessagesReasoningMode;
 pub(in crate::protocol::adapter) use reasoning::ReasoningPolicy;
 pub use source::{AdapterRequestContext, SourceAdapter, UpstreamProtocol};
 pub(in crate::protocol::adapter) use tools::{
-    ClientToolTarget, ResponsesToolKind, ToolChoice, bridged_namespace_tool_name,
-    bridged_tool_description, request_tool_catalog, resolve_responses_tool_choice,
+    ClientToolTarget, ResponsesToolKind, ToolChoice, bridged_tool_description,
+    request_tool_catalog, resolve_responses_tool_choice,
 };
 
+pub(crate) use replay::NativeReplayOrigin;
 pub use replay::NativeResponsesReplayState;
 pub(in crate::protocol::adapter) use replay::custom_tool_item_id;
 pub(crate) use replay::{

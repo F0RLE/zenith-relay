@@ -1,12 +1,24 @@
 use super::*;
 use crate::{PoolMemberKind, PoolRoutingMember, PoolRoutingPolicy};
 
+fn pool_rotation_view(
+    policy: &PoolRoutingPolicy,
+    sources: &[SourceSummary],
+    accounts: &[AccountSummary],
+    runtime_order: &[CandidateRuntimeSnapshot],
+    now_ms: u64,
+) -> PoolRotationView {
+    PoolRotationProjection::new(policy, sources, accounts)
+        .view(&RuntimeMemberIndex::new(runtime_order, now_ms))
+}
+
 fn rotation_policy(sources: &[SourceSummary], accounts: &[AccountSummary]) -> PoolRoutingPolicy {
     let member = |kind, id: &str| PoolRoutingMember {
         kind,
         id: id.to_owned(),
         weight: 1,
         max_concurrency: 0,
+        requests_per_minute: 0,
     };
     PoolRoutingPolicy {
         members: accounts
@@ -34,10 +46,10 @@ fn lightweight_rotation_recovers_transient_statuses_from_live_admission() {
     );
     let projection = PoolRotationProjection::new(&policy, &[source], &[account]);
     let mut runtime = [
-        runtime_candidate("account", CandidateKind::OAuthAccount, true),
-        runtime_candidate("source", CandidateKind::ApiSource, true),
+        runtime_account("account", true),
+        runtime_source("source", "source", true),
     ];
-    let ready = projection.view(&runtime, 100);
+    let ready = projection.view(&RuntimeMemberIndex::new(&runtime, 100));
     assert!(
         ready
             .member_statuses
@@ -48,7 +60,7 @@ fn lightweight_rotation_recovers_transient_statuses_from_live_admission() {
     runtime[0].quota_wait = true;
     runtime[1].available = false;
     runtime[1].capacity_wait = true;
-    let waiting = projection.view(&runtime, 100);
+    let waiting = projection.view(&RuntimeMemberIndex::new(&runtime, 100));
     assert_eq!(
         waiting.member_statuses["account:account"],
         OperationalStatus::QuotaWait
@@ -62,7 +74,7 @@ fn lightweight_rotation_recovers_transient_statuses_from_live_admission() {
         .for_each(|candidate| candidate.available = true);
     assert!(
         projection
-            .view(&runtime, 100)
+            .view(&RuntimeMemberIndex::new(&runtime, 100))
             .member_statuses
             .values()
             .all(|status| *status == OperationalStatus::Rotation)
@@ -75,24 +87,51 @@ fn image_capacity_wait_is_not_an_unavailable_member() {
     account.operational_status = OperationalStatus::Unavailable;
     let policy = rotation_policy(&[], std::slice::from_ref(&account));
     let projection = PoolRotationProjection::new(&policy, &[], &[account]);
-    let mut runtime = runtime_candidate("account", CandidateKind::OAuthAccount, false);
+    let mut runtime = runtime_account("account", false);
     runtime.capacity_wait = true;
     runtime.active_request_count = 1;
     runtime.active_models = vec![crate::ActiveModelRuntime {
         model: crate::IMAGE_API_MODEL.into(),
         request_count: 1,
     }];
-    let busy = projection.view(std::slice::from_ref(&runtime), 100);
+    let busy = projection.view(&RuntimeMemberIndex::new(
+        std::slice::from_ref(&runtime),
+        100,
+    ));
     assert_eq!(
         busy.member_statuses["account:account"],
         OperationalStatus::Rotation
     );
 
     runtime.capacity_wait = false;
-    let blocked = projection.view(&[runtime], 100);
+    let blocked = projection.view(&RuntimeMemberIndex::new(&[runtime], 100));
     assert_eq!(
         blocked.member_statuses["account:account"],
         OperationalStatus::Unavailable
+    );
+}
+
+#[test]
+fn shared_member_index_keeps_busy_work_distinct_from_available_routes() {
+    let account = account_summary(true, &["model"]);
+    let mut source = source_summary(&account.id, &["model"]);
+    source.operational_status = OperationalStatus::Unavailable;
+    let mut image = runtime_source("image-route", &source.id, false);
+    image.capacity_wait = true;
+    image.active_request_count = 1;
+    let routes = [runtime_account(&account.id, true), image];
+    let index = RuntimeMemberIndex::new(&routes, 100);
+    assert!(index.account(&account.id).unwrap().operational);
+    assert!(!index.source_available(&source.id));
+
+    let sources = [source];
+    let accounts = [account];
+    let policy = rotation_policy(&sources, &accounts);
+    let view = PoolRotationProjection::new(&policy, &sources, &accounts).view(&index);
+    assert_eq!(view.member_order, ["source:account", "account:account"]);
+    assert_eq!(
+        view.member_statuses["source:account"],
+        OperationalStatus::Rotation
     );
 }
 
@@ -113,7 +152,7 @@ fn lightweight_rotation_never_recovers_inventory_blocks_from_activity() {
             OperationalStatus::Unavailable
         };
         let policy = rotation_policy(&[], std::slice::from_ref(&account));
-        let mut runtime = runtime_candidate("account", CandidateKind::OAuthAccount, true);
+        let mut runtime = runtime_account("account", true);
         runtime.active_request_count = 1;
         let view = pool_rotation_view(&policy, &[], &[account.clone()], &[runtime], 100);
         assert_eq!(
@@ -138,7 +177,7 @@ fn lightweight_rotation_never_recovers_inventory_blocks_from_activity() {
             OperationalStatus::Unavailable
         };
         let policy = rotation_policy(&[], std::slice::from_ref(&account));
-        let runtime = runtime_candidate("account", CandidateKind::OAuthAccount, true);
+        let runtime = runtime_account("account", true);
         let view = pool_rotation_view(&policy, &[], &[account.clone()], &[runtime], 100);
         assert_eq!(
             view.member_statuses["account:account"],
@@ -149,27 +188,53 @@ fn lightweight_rotation_never_recovers_inventory_blocks_from_activity() {
 
 #[test]
 fn rotation_view_keeps_inventory_and_deduplicates_source_bindings() {
-    let source = source_summary("source", &["model"]);
+    let mut source = source_summary("source::nested", &["model"]);
+    source.operational_status = OperationalStatus::Unavailable;
+    let mut neighbor = source_summary("source::nested::responses", &["model"]);
+    neighbor.operational_status = OperationalStatus::Unavailable;
     let mut account = account_summary(true, &["model"]);
+    account.id = source.id.clone();
     let mut hidden = account.clone();
     hidden.id = "inactive".into();
     hidden.route_inactive = true;
     account.operational_status = OperationalStatus::Unavailable;
     let accounts = [account, hidden];
-    let sources = [source];
+    let sources = [source, neighbor];
     let policy = rotation_policy(&sources, &accounts);
+    let mut malformed = runtime_source("wrong-kind", "source::nested", true);
+    malformed.member_key = crate::scheduler::account_member_key("source::nested");
     let runtime = [
-        runtime_candidate("source::responses", CandidateKind::ApiSource, true),
-        runtime_candidate("source::messages", CandidateKind::ApiSource, false),
+        malformed,
+        runtime_source("source::nested::responses", "source::nested", true),
+        runtime_source("source::nested::messages", "source::nested", false),
     ];
     let view = pool_rotation_view(&policy, &sources, &accounts, &runtime, 100);
-    assert_eq!(view.member_order, ["source:source", "account:account"]);
+    assert_eq!(
+        view.member_order,
+        [
+            "source:source::nested",
+            "account:source::nested",
+            "source:source::nested::responses"
+        ]
+    );
+    assert_eq!(
+        view.member_statuses["source:source::nested"],
+        OperationalStatus::Rotation
+    );
+    assert_eq!(
+        view.member_statuses["account:source::nested"],
+        OperationalStatus::Unavailable
+    );
+    assert_eq!(
+        view.member_statuses["source:source::nested::responses"],
+        OperationalStatus::Unavailable
+    );
     assert_eq!(view.preset, Some(crate::RotationPreset::Recommended));
     assert_eq!(
         pool_rotation_view(&policy, &sources, &accounts, &[], 100)
             .member_order
             .len(),
-        2
+        3
     );
 }
 
@@ -211,11 +276,7 @@ fn rotation_view_groups_waits_and_preserves_live_work_for_every_mode() {
         let mut runtime = accounts
             .iter()
             .map(|account| {
-                let mut candidate = runtime_candidate(
-                    &account.id,
-                    CandidateKind::OAuthAccount,
-                    account.id == "ready",
-                );
+                let mut candidate = runtime_account(&account.id, account.id == "ready");
                 if account.operational_status == OperationalStatus::QuotaWait {
                     candidate.quota_wait = true;
                 }
@@ -279,7 +340,7 @@ fn quota_wait_without_an_exhausted_window_has_no_recovery_deadline() {
         exhaustion_transition_fingerprint: None,
     });
     let policy = rotation_policy(&[], std::slice::from_ref(&account));
-    let mut runtime = runtime_candidate("account", CandidateKind::OAuthAccount, false);
+    let mut runtime = runtime_account("account", false);
     runtime.quota_wait = true;
     runtime.next_retry_at_ms = Some(400);
     runtime.recovery_at_ms = Some(400);
@@ -315,8 +376,8 @@ fn source_recovery_uses_the_first_timed_route_only_when_none_are_ready_or_busy()
     let policy = rotation_policy(std::slice::from_ref(&source), &[]);
     let sources = [source];
     let mut routes = [
-        runtime_candidate("source::responses", CandidateKind::ApiSource, false),
-        runtime_candidate("source::messages", CandidateKind::ApiSource, false),
+        runtime_source("source::responses", "source", false),
+        runtime_source("source::messages", "source", false),
     ];
     routes[0].next_retry_at_ms = Some(500);
     routes[0].recovery_at_ms = Some(500);
@@ -326,6 +387,8 @@ fn source_recovery_uses_the_first_timed_route_only_when_none_are_ready_or_busy()
     assert_eq!(timed.recovery_order.len(), 1);
     assert_eq!(timed.recovery_order[0].member_key, "source:source");
     assert_eq!(timed.recovery_order[0].at_ms, 400);
+    let after_first = pool_rotation_view(&policy, &sources, &[], &routes, 400);
+    assert_eq!(after_first.recovery_order[0].at_ms, 500);
 
     routes[1].available = true;
     assert!(
@@ -347,8 +410,8 @@ fn rotation_view_respects_backend_order_without_reinterpreting_counters() {
     let sources = [source_summary("a", &["one"]), source_summary("b", &["two"])];
     let policy = rotation_policy(&sources, &[]);
     let runtime = [
-        runtime_candidate("b::responses", CandidateKind::ApiSource, true),
-        runtime_candidate("a", CandidateKind::ApiSource, true),
+        runtime_source("b::responses", "b", true),
+        runtime_source("a", "a", true),
     ];
     assert_eq!(
         pool_rotation_view(&policy, &sources, &[], &runtime, 100).member_order,

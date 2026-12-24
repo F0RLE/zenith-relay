@@ -16,9 +16,11 @@ mod tests;
 mod translation;
 
 pub(crate) use compaction::{
-    BridgedCompaction, ensure_compaction_trigger, is_compaction_checkpoint_type,
-    prepare_bridged_compaction, wrap_compaction_response,
+    BridgedCompaction, ensure_compaction_trigger, foreign_compaction_payload,
+    is_compaction_checkpoint_type, prepare_bridged_compaction,
+    prepare_compaction_with_tool_declarations, reject_foreign_compaction, wrap_compaction_response,
 };
+pub(crate) use contracts::NativeReplayOrigin;
 pub use contracts::{
     AdapterContinuationState, AdapterError, AdapterRequestContext, AdapterResponse, AdapterResult,
     MessagesReasoningMode, NativeResponsesReplayState, PreparedAdapterRequest, SourceAdapter,
@@ -37,4 +39,5 @@ pub use store::{AdapterContinuationStore, NativeResponsesReplayStore};
 pub use stream::AdapterStreamBridge;
 pub(crate) use stream::merge_usage;
 pub(crate) use translation::continuation_key as portable_history_key;
+pub(crate) use translation::validate_message_controls;
 pub use translation::{TranslationRequest, TranslationStream};

@@ -2,6 +2,7 @@
 use crate::json_size::BoundedJsonWriter;
 use serde::{Deserialize, Serialize};
 use std::io;
+use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -55,6 +56,16 @@ pub(crate) fn to_vec_with_limit(
     Ok(output.into_inner())
 }
 
+/// Bound plaintext during serialization and wipe the buffer even on error.
+pub fn to_zeroizing_vec_with_limit(
+    value: &(impl Serialize + ?Sized),
+    max_bytes: usize,
+) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    let mut output = BoundedJsonWriter::with_sink(Zeroizing::new(Vec::new()), max_bytes);
+    serde_json::to_writer(&mut output, value)?;
+    Ok(output.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +109,17 @@ mod tests {
     #[test]
     fn encoding_enforces_the_actual_format_and_utf8_byte_budget() {
         let value = serde_json::json!({"synthetic": ["é", "\n"]});
+        let compact = serde_json::to_vec(&value).unwrap();
+        assert_eq!(
+            *to_zeroizing_vec_with_limit(&value, compact.len()).unwrap(),
+            compact
+        );
+        assert_eq!(
+            to_zeroizing_vec_with_limit(&value, compact.len() - 1)
+                .unwrap_err()
+                .io_error_kind(),
+            Some(io::ErrorKind::FileTooLarge)
+        );
         for (pretty, expected) in [
             (false, serde_json::to_string(&value).unwrap()),
             (true, serde_json::to_string_pretty(&value).unwrap()),

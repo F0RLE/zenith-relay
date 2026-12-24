@@ -7,6 +7,7 @@ mod responses;
 
 use super::*;
 use crate::protocol::adapter::contracts::ResponsesInput;
+pub(crate) use messages::validate_message_controls;
 use std::collections::BTreeMap;
 
 /// Keep Responses custom/function result identity outside provider tool names.

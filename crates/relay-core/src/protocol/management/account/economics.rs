@@ -1,12 +1,12 @@
 use super::AccountSummary;
-use crate::{ApiEquivalentSummary, providers::chatgpt::OAuthClientKind};
+use crate::{ApiEquivalentSummary, providers::connectors::AccountMethod};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountMethodUsage {
-    pub client_kind: OAuthClientKind,
+    pub client_kind: AccountMethod,
     pub api_equivalent: ApiEquivalentSummary,
 }
 
@@ -38,36 +38,28 @@ pub fn project_account_economics(accounts: &mut [AccountSummary]) {
             purchase_cost_micro_usd: None,
         };
         let mut seen = BTreeSet::new();
+        let mut by_method = BTreeMap::new();
         for &index in &indexes {
             let account = &accounts[index];
             if !seen.insert(&account.id) {
                 continue;
             }
             economics.api_equivalent.merge(account.api_equivalent);
+            if let Some(method) = account.oauth_client_kind {
+                by_method
+                    .entry(method.connector_id())
+                    .or_insert_with(|| AccountMethodUsage {
+                        client_kind: method,
+                        api_equivalent: ApiEquivalentSummary::default(),
+                    })
+                    .api_equivalent
+                    .merge(account.api_equivalent);
+            }
             if !account.route_inactive {
                 economics.purchase_cost_micro_usd = account.purchase_cost_micro_usd;
             }
         }
-        for kind in [
-            OAuthClientKind::Codex,
-            OAuthClientKind::ExcelBps,
-            OAuthClientKind::Siwc,
-        ] {
-            let mut usage = None::<ApiEquivalentSummary>;
-            let mut seen = BTreeSet::new();
-            for &index in &indexes {
-                let account = &accounts[index];
-                if account.oauth_client_kind == Some(kind) && seen.insert(&account.id) {
-                    usage.get_or_insert_default().merge(account.api_equivalent);
-                }
-            }
-            if let Some(api_equivalent) = usage {
-                economics.methods.push(AccountMethodUsage {
-                    client_kind: kind,
-                    api_equivalent,
-                });
-            }
-        }
+        economics.methods = by_method.into_values().collect();
         for index in indexes {
             accounts[index].economics = Some(economics.clone());
         }

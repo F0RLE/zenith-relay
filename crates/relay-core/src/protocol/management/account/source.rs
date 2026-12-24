@@ -18,6 +18,8 @@ pub trait SourceSummaryRecord: SourceProtocolResolution {
     fn summary_pricing_provider(&self) -> Option<&str>;
     fn summary_official_provider_family(&self) -> Option<&str>;
     fn summary_proxy_id(&self) -> Option<&str>;
+    fn summary_key_access(&self) -> Option<crate::providers::keys::KeyAccess>;
+    fn summary_purchase_cost_micro_usd(&self) -> Option<u64>;
     fn summary_priority(&self) -> i32;
     fn summary_weight(&self) -> u32;
     fn summary_recovery_delay_seconds(&self) -> u64;
@@ -78,10 +80,19 @@ pub struct SourceSummary {
     /// fallback for a source editor. This projection is never persisted.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolved_model_prices: BTreeMap<String, crate::pricing::ResolvedPrice>,
+    /// Issuer, credential lifetime and spending policy only. No credential or
+    /// identity material is part of this projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_access: Option<crate::providers::keys::KeyAccess>,
+    /// One operator-entered cost per subscription, not a token price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchase_cost_micro_usd: Option<u64>,
     #[serde(default)]
     pub api_equivalent: ApiEquivalentSummary,
     pub secret_available: bool,
     pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_issue: Option<crate::SourceCatalogIssue>,
     /// Non-secret source incarnation/configuration revision for UI observation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_revision: Option<u64>,
@@ -103,7 +114,7 @@ impl SourceSummary {
         super::super::configured_source_model_ids(&self.models, &self.protocol_bindings)
     }
 
-    pub fn resolve_model_prices(
+    pub(in crate::protocol::management) fn resolve_model_prices(
         &mut self,
         catalog: &crate::pricing::PricingCatalog,
         context: &crate::pricing::PricingContext,
@@ -221,9 +232,12 @@ impl SourceSummary {
             model_price_overrides: source_record.summary_model_price_overrides().clone(),
             detected_model_prices: source_record.summary_detected_model_prices().clone(),
             resolved_model_prices: BTreeMap::new(),
+            key_access: source_record.summary_key_access(),
+            purchase_cost_micro_usd: source_record.summary_purchase_cost_micro_usd(),
             api_equivalent,
             secret_available,
             last_error_code,
+            catalog_issue: None,
             refresh_revision,
             refresh_state: Default::default(),
             provider_stats: None,

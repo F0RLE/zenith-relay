@@ -73,6 +73,19 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
         decoded_request.messages.push(Message { role, blocks });
     }
     decoded_request.tools = super::content::tools(request_body.get("tools"), WireApi::Messages)?;
+    super::content::common(
+        &mut decoded_request,
+        request_body,
+        "max_tokens",
+        "top_p",
+        "stop_sequences",
+    )?;
+    controls(request_body, &mut decoded_request)?;
+    decoded_request.deferred_tools = tool_search::discoveries(original, &decoded_request.tools);
+    Ok(decoded_request)
+}
+
+fn controls(request_body: &Value, decoded_request: &mut Request) -> AdapterResult<()> {
     decoded_request.tool_choice =
         super::content::choice(request_body.get("tool_choice"), WireApi::Messages)?;
     if let Some(choice) = request_body
@@ -82,13 +95,6 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
         decoded_request.parallel_tools =
             optional_bool(choice, "disable_parallel_tool_use")?.map(|disabled| !disabled);
     }
-    super::content::common(
-        &mut decoded_request,
-        request_body,
-        "max_tokens",
-        "top_p",
-        "stop_sequences",
-    )?;
     if let Some(output_config) = request_body
         .get("output_config")
         .filter(|output_config_value| !output_config_value.is_null())
@@ -154,6 +160,38 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
             _ => return Err(AdapterError::reasoning_unsupported()),
         }
     }
-    decoded_request.deferred_tools = tool_search::discoveries(original, &decoded_request.tools);
-    Ok(decoded_request)
+    Ok(())
+}
+
+/// Validate only the shared knobs. Native history, signatures and schemas
+/// must not be lowered into the portable representation just for admission.
+pub(crate) fn validate_message_controls(body: &Value) -> AdapterResult<()> {
+    let mut options = Request::default();
+    controls(body, &mut options)?;
+    if let Some(Reasoning::Budget(budget)) = options.reasoning
+        && body["max_tokens"].as_u64().is_some_and(|cap| budget >= cap)
+    {
+        return Err(AdapterError::reasoning_unsupported());
+    }
+    if matches!(
+        options.tool_choice,
+        Some(super::ToolChoice::Function(_) | super::ToolChoice::Required)
+    ) && matches!(
+        body["thinking"]["type"].as_str(),
+        Some("enabled" | "adaptive")
+    ) {
+        return Err(AdapterError::unsupported_tool());
+    }
+    let tools = body["tools"].as_array();
+    match options.tool_choice {
+        Some(super::ToolChoice::Function(name))
+            if !tools.is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name)) =>
+        {
+            Err(AdapterError::unsupported_tool())
+        }
+        Some(super::ToolChoice::Required) if tools.is_none_or(Vec::is_empty) => {
+            Err(AdapterError::unsupported_tool())
+        }
+        _ => Ok(()),
+    }
 }

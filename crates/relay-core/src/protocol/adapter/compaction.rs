@@ -46,10 +46,32 @@ pub(crate) fn ensure_compaction_trigger(input_items: &mut Vec<Value>) {
     }
 }
 
+/// Check supplied opaque history without cloning the request during admission.
+pub(crate) fn reject_foreign_compaction(request: &Value) -> AdapterResult<()> {
+    if compaction_items(request.get("input"))
+        .into_iter()
+        .flatten()
+        .any(|item| foreign_compaction_payload(item).is_some())
+    {
+        return Err(AdapterError::foreign_compaction_unsupported());
+    }
+    Ok(())
+}
+
 /// Turns Codex auto-compact into an ordinary text request for every non-native
 /// route. A Relay checkpoint becomes normal text. Another provider's encrypted
 /// checkpoint stays an explicit incompatibility.
 pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<BridgedCompaction> {
+    prepare_compaction(request_body, false)
+}
+
+pub(crate) fn prepare_compaction_with_tool_declarations(
+    request_body: &Value,
+) -> AdapterResult<BridgedCompaction> {
+    prepare_compaction(request_body, true)
+}
+
+fn prepare_compaction(request_body: &Value, keep_tools: bool) -> AdapterResult<BridgedCompaction> {
     let Some(input_items) = compaction_items(request_body.get("input")) else {
         return Ok(BridgedCompaction::Unchanged);
     };
@@ -62,13 +84,11 @@ pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<
         match input_item.get("type").and_then(Value::as_str) {
             Some("compaction_trigger") => summarize = true,
             Some("compaction" | "compaction_summary") => {
-                let encrypted = input_item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
+                let encrypted = checkpoint_payload(input_item)
                     .ok_or_else(AdapterError::compaction_unsupported)?;
                 match decode_summary(encrypted)? {
                     Some(summary) => rewritten_input.push(summary_message(&summary)),
-                    None => return Err(AdapterError::compaction_unsupported()),
+                    None => return Err(AdapterError::foreign_compaction_unsupported()),
                 }
             }
             _ => rewritten_input.push(input_item.clone()),
@@ -92,7 +112,7 @@ pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<
             )),
             // Server-side context management cannot cross protocols.
             "context_management" => None,
-            "tools" | "tool_choice" | "parallel_tool_calls" if summarize => None,
+            "tools" | "tool_choice" | "parallel_tool_calls" if summarize && !keep_tools => None,
             _ => Some((name.clone(), value.clone())),
         })
         .collect();
@@ -120,8 +140,10 @@ pub(crate) fn wrap_compaction_response(upstream_response: &mut Value) -> Adapter
         .ok_or_else(AdapterError::upstream_response_invalid)?;
     let mut summary_text = String::new();
     for output_item in response_items.iter() {
-        if output_item.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
+        match output_item.get("type").and_then(Value::as_str) {
+            Some("message") => {}
+            Some("reasoning") => continue,
+            _ => return Err(AdapterError::upstream_response_invalid()),
         }
         let Some(content_blocks) = output_item.get("content").and_then(Value::as_array) else {
             continue;
@@ -153,6 +175,17 @@ fn compaction_items(input_value: Option<&Value>) -> Option<&[Value]> {
         object @ Value::Object(_) => Some(std::slice::from_ref(object)),
         _ => None,
     }
+}
+
+fn checkpoint_payload(item: &Value) -> Option<&str> {
+    item.get("encrypted_content").and_then(Value::as_str)
+}
+
+pub(crate) fn foreign_compaction_payload(item: &Value) -> Option<&str> {
+    if !is_compaction_checkpoint_type(item.get("type")?.as_str()?) {
+        return None;
+    }
+    checkpoint_payload(item).filter(|payload| !payload.starts_with(PREFIX))
 }
 
 /// Checkpoint items are provider state. A trigger only asks for a new summary.

@@ -212,6 +212,14 @@ impl SourceAdapter {
         {
             return Ok(Some(key.to_owned()));
         }
+        Self::portable_history_key(client, request, model)
+    }
+
+    pub(crate) fn portable_history_key(
+        client: WireApi,
+        request: &Value,
+        model: &str,
+    ) -> AdapterResult<Option<String>> {
         super::super::translation::continuation_key(client, request, model)
     }
 
@@ -300,7 +308,10 @@ impl SourceAdapter {
     ) -> bool {
         // Passthrough preserves native wire fields, not a capability claim.
         // Exact route evidence must also constrain the client model picker.
-        if capabilities.reasoning_effort_conflict {
+        if capabilities.reasoning_effort_conflict
+            || (capabilities.reasoning_mandatory == Some(true)
+                && crate::catalog::canonical_reasoning_level(effort) == "none")
+        {
             return false;
         }
         if capabilities.reasoning == Some(false) {
@@ -329,6 +340,25 @@ impl SourceAdapter {
                 .is_some_and(|value| !value.trim().is_empty())
         {
             return Err(AdapterError::reasoning_metadata_conflict());
+        }
+        if capabilities.reasoning_mandatory == Some(true) {
+            let disabled = match client {
+                WireApi::Messages => request["thinking"]["type"] == "disabled",
+                WireApi::Gemini => {
+                    request["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
+                }
+                WireApi::Responses | WireApi::ChatCompletions => {
+                    request["reasoning"]["enabled"] == false
+                }
+                WireApi::GeminiInteractions => false,
+            };
+            if disabled
+                || explicit_reasoning_effort(request, client).is_some_and(|effort| {
+                    crate::catalog::canonical_reasoning_level(effort) == "none"
+                })
+            {
+                return Err(AdapterError::reasoning_unsupported());
+            }
         }
         if let Some(maximum) = capabilities.output_limit.filter(|maximum| *maximum > 0) {
             let outputs: &[(&str, &str)] = match client {

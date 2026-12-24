@@ -17,10 +17,12 @@ pub(super) fn prepare_request<'a>(
         return Ok(Cow::Borrowed(request));
     }
     if let Some(previous) = previous {
+        let mismatch =
+            || AdapterError::mismatch(crate::usage::ContinuationMismatch::AdapterHistory);
         let key = super::super::translation::continuation_key(WireApi::Responses, request, model)?
-            .ok_or_else(AdapterError::continuation_mismatch)?;
+            .ok_or_else(mismatch)?;
         if previous.history_key.as_deref() != Some(&key) {
-            return Err(AdapterError::continuation_mismatch());
+            return Err(mismatch());
         }
         let input = request
             .get("input")
@@ -29,7 +31,7 @@ pub(super) fn prepare_request<'a>(
         let end = input
             .iter()
             .rposition(is_assistant_item)
-            .ok_or_else(AdapterError::continuation_mismatch)?;
+            .ok_or_else(mismatch)?;
         let suffix = &input[end + 1..];
         // A reasoning item may belong to the saved assistant turn, but cannot
         // advance its boundary across a tool result or a new user message.

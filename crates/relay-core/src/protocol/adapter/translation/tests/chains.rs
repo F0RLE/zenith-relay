@@ -1,12 +1,73 @@
 use super::*;
 
+// Two calls to the same function must keep their own payloads, even in reverse order.
+fn assert_chain(messages: &[Message], round: usize, label: &str) {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for block in messages.iter().flat_map(|message| &message.blocks) {
+        match block {
+            Block::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                let index = calls.len();
+                assert_eq!(
+                    id,
+                    &format!("call_round_{}_{}", index / 2, index % 2),
+                    "{label}"
+                );
+                assert_eq!(name, "lookup", "{label}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(arguments).unwrap(),
+                    json!({"value":index % 2}),
+                    "{label}: {id}"
+                );
+                calls.push(id);
+            }
+            Block::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+                ..
+            } => {
+                assert!(!is_error, "{label}: {id}");
+                assert_eq!(name, "lookup", "{label}");
+                let [Block::Text(text)] = content.as_slice() else {
+                    panic!("{label}: expected one result for {id}");
+                };
+                let expected = format!("result:{id}");
+                if text != &expected {
+                    // Gemini functionResponse wraps scalar outputs in an object.
+                    assert_eq!(
+                        serde_json::from_str::<Value>(text).ok(),
+                        Some(json!({"output":expected})),
+                        "{label}: {id}: {text}"
+                    );
+                }
+                results.push(id);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(calls.len(), round * 2, "{label}");
+    assert_eq!(results.len(), calls.len(), "{label}");
+    let (pairs, _) = calls.as_chunks::<2>();
+    let (returned, _) = results.as_chunks::<2>();
+    for (pair, result) in pairs.iter().zip(returned) {
+        assert_eq!(result, &[pair[1], pair[0]], "{label}");
+    }
+}
+
 #[test]
-fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
+fn protocol_matrix_every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
     let capabilities = crate::model_metadata::ModelCapabilities {
         reasoning: Some(false),
         interleaved_system: Some(true),
         ..Default::default()
     };
+    println!("\nClient | upstream | six rounds of parallel calls + reversed results");
     for client in WireApi::ALL_NATIVE {
         for upstream in WireApi::ALL_NATIVE
             .into_iter()
@@ -69,13 +130,9 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
                             ]
                         );
                     }
-                    let count = decoded
-                        .messages
-                        .iter()
-                        .flat_map(|message| &message.blocks)
-                        .filter(|block| matches!(block, Block::ToolResult { .. }))
-                        .count();
-                    assert_eq!(count, round * 2);
+                    let label =
+                        format!("{client:?} -> {upstream:?}, stream={streaming}, round={round}");
+                    assert_chain(&decoded.messages, round, &label);
                     let final_round = round == 6;
                     let completed = if streaming {
                         let bytes = if final_round {
@@ -111,10 +168,26 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
                             .translated_response()
                             .clone()
                     };
+                    let reply = response::decode(client, &completed.response_body, "test").unwrap();
+                    // The JSON tool fixtures for Chat, Messages and Gemini have no counters.
+                    // Never borrow a previous round's usage or report missing data as zero.
+                    let expected_usage = if final_round {
+                        (Some(3), Some(2))
+                    } else if streaming
+                        || matches!(upstream, WireApi::Responses | WireApi::GeminiInteractions)
+                    {
+                        (Some(11), Some(7))
+                    } else {
+                        (None, None)
+                    };
+                    assert_eq!(
+                        (reply.usage.input, reply.usage.output),
+                        expected_usage,
+                        "{label}"
+                    );
                     if final_round {
                         assert!(
-                            response::decode(client, &completed.response_body, "test")
-                                .unwrap()
+                            reply
                                 .blocks
                                 .iter()
                                 .any(|block| matches!(block, Block::Text(text) if text == "Hi"))
@@ -137,6 +210,7 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
                     previous = Some(completed.continuation);
                 }
             }
+            println!("{client:?} | {upstream:?} | JSON+SSE");
         }
     }
 }

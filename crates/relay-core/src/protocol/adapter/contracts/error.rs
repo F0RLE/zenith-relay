@@ -1,4 +1,5 @@
 use crate::error_codes;
+use crate::usage::ContinuationMismatch;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +37,9 @@ struct SnapshotDiagnostic {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AdapterDiagnostic {
+    Continuation(ContinuationMismatch),
+    NativeReplayMiss(crate::usage::NativeReplayMiss),
+    Reasoning(crate::usage::ReasoningRejection),
     Json(JsonParseDiagnostic),
     Shape(ShapeDiagnostic),
     Schema(SchemaDiagnostic),
@@ -52,6 +56,15 @@ pub struct AdapterError {
 }
 
 impl AdapterError {
+    pub(crate) const fn message_thread_settings_changed() -> Self {
+        Self {
+            code: error_codes::THREAD_FINGERPRINT_MISMATCH,
+            message: "keep anthropic-beta and cache_control unchanged when continuing a thread",
+            parameter: Some("thread"),
+            diagnostic: None,
+        }
+    }
+
     pub(crate) const fn message_thread_unavailable(continuing: bool) -> Self {
         use crate::protocol::message_threads::{NOT_FOUND, UNSUPPORTED};
         let (code, message) = if continuing {
@@ -246,12 +259,27 @@ impl AdapterError {
         }
     }
 
+    pub(crate) const fn foreign_compaction_requires_full_replay() -> Self {
+        Self {
+            message: "Continuing past the incompatible encrypted checkpoint needs full input without previous_response_id.",
+            parameter: Some("previous_response_id"),
+            ..Self::continuation_missing()
+        }
+    }
+
     pub(in crate::protocol::adapter) const fn compaction_unsupported() -> Self {
         Self {
             code: error_codes::ADAPTER_COMPACTION_UNSUPPORTED,
             message: "Responses compaction history requires a native Responses route",
             parameter: Some("input"),
             diagnostic: None,
+        }
+    }
+
+    pub(in crate::protocol::adapter) const fn foreign_compaction_unsupported() -> Self {
+        Self {
+            message: "This route cannot use the encrypted history from chat compaction. Return to the provider and account that compacted this chat.",
+            ..Self::compaction_unsupported()
         }
     }
 
@@ -273,6 +301,29 @@ impl AdapterError {
         }
     }
 
+    pub(crate) const fn private_continuation_unavailable() -> Self {
+        Self {
+            code: error_codes::RESPONSE_CONTINUATION_UNAVAILABLE,
+            message: "response continuation is unavailable; resume with its original owner and context or start a new conversation",
+            parameter: None,
+            diagnostic: None,
+        }
+    }
+
+    pub(crate) const fn replay_missing(reason: crate::usage::NativeReplayMiss) -> Self {
+        Self {
+            diagnostic: Some(AdapterDiagnostic::NativeReplayMiss(reason)),
+            ..Self::continuation_missing()
+        }
+    }
+
+    pub(crate) fn native_replay_miss(&self) -> Option<crate::usage::NativeReplayMiss> {
+        match self.diagnostic {
+            Some(AdapterDiagnostic::NativeReplayMiss(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn agent_message_unavailable() -> Self {
         Self {
             message: "encrypted agent history could not be authenticated with this Relay profile and local key; use the original profile and key, or start a new chat if the old key was lost; rebuilding Relay cannot recover a lost key",
@@ -282,11 +333,23 @@ impl AdapterError {
     }
 
     pub(crate) const fn continuation_mismatch() -> Self {
+        Self::mismatch(ContinuationMismatch::Other)
+    }
+
+    pub(crate) const fn mismatch(reason: ContinuationMismatch) -> Self {
         Self {
             code: error_codes::ADAPTER_CONTINUATION_MISMATCH,
             message: "the continuation belongs to a different model or source route",
             parameter: None,
-            diagnostic: None,
+            diagnostic: Some(AdapterDiagnostic::Continuation(reason)),
+        }
+    }
+
+    // Local usage only. Display and client-facing error envelopes stay generic.
+    pub(crate) fn mismatch_reason(&self) -> Option<ContinuationMismatch> {
+        match self.diagnostic {
+            Some(AdapterDiagnostic::Continuation(reason)) => Some(reason),
+            _ => None,
         }
     }
 
@@ -322,6 +385,28 @@ impl AdapterError {
             message: "the selected source adapter does not expose reasoning for this binding",
             parameter: None,
             diagnostic: None,
+        }
+    }
+
+    pub(crate) const fn persistent_clock_unavailable() -> Self {
+        Self {
+            message: "Persistent is temporarily unavailable: the provider rejected the clock tool. Select Max or refresh the model list.",
+            ..Self::reasoning_unsupported()
+        }
+    }
+
+    pub(crate) fn with_reasoning_rejection(
+        mut self,
+        detail: crate::usage::ReasoningRejection,
+    ) -> Self {
+        self.diagnostic = Some(AdapterDiagnostic::Reasoning(detail));
+        self
+    }
+
+    pub(crate) fn reasoning_rejection(&self) -> Option<crate::usage::ReasoningRejection> {
+        match self.diagnostic {
+            Some(AdapterDiagnostic::Reasoning(detail)) => Some(detail),
+            _ => None,
         }
     }
 

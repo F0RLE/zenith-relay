@@ -1,4 +1,10 @@
 //! The explicitly requested Anthropic Messages beta, not portable history.
+use crate::error_codes::{
+    THREAD_ALREADY_CONTINUED, THREAD_CONTINUE_IN_FLIGHT, THREAD_FINGERPRINT_MISMATCH,
+};
+pub(crate) use crate::error_codes::{
+    THREAD_NOT_FOUND as NOT_FOUND, THREAD_UNSUPPORTED_REQUEST as UNSUPPORTED,
+};
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -6,12 +12,20 @@ use sha2::{Digest, Sha256};
 pub(crate) const BETA: &str = "message-threads-2026-08-12";
 pub(crate) const VERSION: &str = "2026-10-21";
 pub(crate) const TTL_MS: u64 = 5 * 60_000;
-pub(crate) const NOT_FOUND: &str = "thread_not_found";
-pub(crate) const UNSUPPORTED: &str = "thread_unsupported_request";
+
+pub(crate) fn betas(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all("anthropic-beta")
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|flag| !flag.is_empty())
+}
 
 #[derive(Clone)]
 pub(crate) struct MessageThread {
     scope: [u8; 32],
+    settings: [u8; 32],
     previous: Option<String>,
 }
 
@@ -25,13 +39,11 @@ impl MessageThread {
         let Some(thread) = request.get("thread").filter(|value| !value.is_null()) else {
             return Ok(None);
         };
+        // Header order, repeated lines and object key order do not change
+        // the contract. Do not normalize the actual bytes sent upstream.
+        let flags = betas(headers).collect::<std::collections::BTreeSet<_>>();
         if crate::transport::is_connection_header(headers, "anthropic-beta")
-            || !headers.get_all("anthropic-beta").iter().any(|value| {
-                value
-                    .as_bytes()
-                    .split(|byte| *byte == b',')
-                    .any(|beta| beta.trim_ascii() == BETA.as_bytes())
-            })
+            || !flags.contains(BETA.as_bytes())
         {
             return Err("thread requires anthropic-beta: message-threads-2026-08-12");
         }
@@ -70,8 +82,18 @@ impl MessageThread {
             profile,
         ))
         .map_err(|_| "message thread authority is invalid")?;
+        let mut settings = Sha256::new();
+        for flag in flags {
+            settings.update((flag.len() as u64).to_be_bytes());
+            settings.update(flag);
+        }
+        settings.update(
+            crate::json_fingerprint::canonical_sha256(&request["cache_control"])
+                .map_err(|_| "message thread cache policy is invalid")?,
+        );
         let mut thread = Self {
             scope,
+            settings: settings.finalize().into(),
             previous: None,
         };
         thread.previous = previous.and_then(|id| thread.reference(id));
@@ -80,6 +102,25 @@ impl MessageThread {
 
     pub(crate) fn previous(&self) -> Option<&str> {
         self.previous.as_deref()
+    }
+
+    // Keep settings in the binding, not the lookup key: an ID reused with
+    // different settings must still collide, not create an alternate owner.
+    pub(crate) fn binding(&self, route: &str) -> String {
+        format!("{route}:{}", hex::encode(self.settings))
+    }
+
+    pub(crate) fn check_binding(&self, binding: &str, route: &str) -> crate::AdapterResult<bool> {
+        let Some((owner, settings)) = binding.split_once(':') else {
+            return Ok(false);
+        };
+        if owner != route {
+            return Ok(false);
+        }
+        if settings != hex::encode(self.settings) {
+            return Err(crate::AdapterError::message_thread_settings_changed());
+        }
+        Ok(true)
     }
 
     pub(crate) fn reference(&self, id: &str) -> Option<String> {
@@ -203,14 +244,12 @@ pub(crate) fn rejection_code(status: u16, body: &[u8]) -> Option<&'static str> {
     match (status, kind, code) {
         (404, "not_found_error", NOT_FOUND) => Some(NOT_FOUND),
         (400, "invalid_request_error", UNSUPPORTED) => Some(UNSUPPORTED),
-        (400, "invalid_request_error", "thread_already_continued") => {
-            Some("thread_already_continued")
+        (400, "invalid_request_error", THREAD_ALREADY_CONTINUED) => Some(THREAD_ALREADY_CONTINUED),
+        (400, "invalid_request_error", THREAD_CONTINUE_IN_FLIGHT) => {
+            Some(THREAD_CONTINUE_IN_FLIGHT)
         }
-        (400, "invalid_request_error", "thread_continue_in_flight") => {
-            Some("thread_continue_in_flight")
-        }
-        (400, "invalid_request_error", "thread_fingerprint_mismatch") => {
-            Some("thread_fingerprint_mismatch")
+        (400, "invalid_request_error", THREAD_FINGERPRINT_MISMATCH) => {
+            Some(THREAD_FINGERPRINT_MISMATCH)
         }
         _ => None,
     }

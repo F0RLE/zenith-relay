@@ -65,6 +65,7 @@ impl ModelProtocolRoute {
 #[derive(Default)]
 pub(super) struct ModelProtocolIndex {
     routes: BTreeMap<String, Vec<ModelProtocolRoute>>,
+    pub(super) api_windows: BTreeMap<String, u64>,
     endpoint_evidence: EndpointEvidenceIndex,
     cache_write_models: BTreeSet<String>,
     service_tiers: BTreeMap<String, Vec<crate::DefaultServiceTier>>,
@@ -72,6 +73,17 @@ pub(super) struct ModelProtocolIndex {
 
 impl ModelProtocolIndex {
     pub(super) fn new(sources: &[SourceSummary], accounts: &[AccountSummary]) -> Self {
+        Self::with_profiles(sources, accounts, None)
+    }
+
+    pub(super) fn with_profiles(
+        sources: &[SourceSummary],
+        accounts: &[AccountSummary],
+        profiles: Option<(
+            &crate::model_metadata::rules::ModelRulesMap,
+            &crate::model_metadata::ModelMetadataCatalog,
+        )>,
+    ) -> Self {
         let mut index = Self::default();
         for source in sources {
             let enabled =
@@ -98,8 +110,43 @@ impl ModelProtocolIndex {
                             .get(&key)
                             .and_then(|endpoints| endpoints.get(&upstream));
                         let declared = endpoint.and_then(|route| route.service_tiers.as_deref());
-                        index.insert_service_tiers(&key, upstream, false, declared);
-                        index.insert(key, binding.wire_api, upstream, endpoint.cloned());
+                        index.insert_service_tiers(&key, upstream, declared);
+                        let profile = profiles.and_then(|(profiles, catalog)| {
+                            let settings = profiles.get(&key)?;
+                            let rule = settings.sources.get(&source.id).unwrap_or(&settings.api);
+                            if rule == &Default::default() {
+                                return None;
+                            }
+                            let official = url::Url::parse(&source.base_url)
+                                .is_ok_and(|url| url.host_str() == Some("api.deepseek.com"));
+                            Some(Box::new(rule.for_wire(
+                                Some(catalog),
+                                catalog.capabilities_for(model),
+                                false,
+                                upstream,
+                                official,
+                            )))
+                        });
+                        if binding.wire_api == WireApi::Responses
+                            && let Some((_, catalog)) = profiles
+                        {
+                            let caps = profile
+                                .as_deref()
+                                .cloned()
+                                .unwrap_or_else(|| catalog.capabilities_for(model));
+                            let projected =
+                                caps.project_route(endpoint.map(AsRef::as_ref)).capabilities;
+                            if projected.streaming != Some(false)
+                                && let Some(limit) = projected.context_limit
+                            {
+                                index
+                                    .api_windows
+                                    .entry(key.clone())
+                                    .and_modify(|max| *max = (*max).min(limit))
+                                    .or_insert(limit);
+                            }
+                        }
+                        index.insert(key, binding.wire_api, upstream, endpoint.cloned(), profile);
                     }
                 }
             }
@@ -111,21 +158,33 @@ impl ModelProtocolIndex {
                 && account.secret_available
                 && account.proxy_available
         }) {
+            let Some(route) = account.model_route() else {
+                continue;
+            };
             let rules =
                 ModelRules::from_allow_deny(&account.allowed_models, &account.excluded_models);
             for model in account.models.iter().filter(|model| rules.allows(model)) {
-                index.insert_service_tiers(
-                    &crate::model_id_key(model),
-                    WireApi::Responses,
-                    account.oauth_client_kind
-                        == Some(crate::providers::chatgpt::OAuthClientKind::ExcelBps),
-                    None,
-                );
+                let key = crate::model_id_key(model);
+                index.insert_service_tiers(&key, route.upstream, route.service_tiers);
                 for client in WireApi::ALL_NATIVE
                     .into_iter()
-                    .filter(|client| SourceAdapter::between(*client, WireApi::Responses).is_some())
+                    .filter(|client| SourceAdapter::between(*client, route.upstream).is_some())
                 {
-                    index.insert(crate::model_id_key(model), client, WireApi::Responses, None);
+                    let profile = profiles.and_then(|(profiles, catalog)| {
+                        let method = match account.oauth_client_kind?.connector_id() {
+                            "openai.siwc" => "siwc",
+                            "openai.excel_bps" => "excel",
+                            "openai.codex" => "codex",
+                            _ => return None,
+                        };
+                        let rule = profiles.get(&key)?.subscriptions.get(method)?;
+                        Some(Box::new(rule.apply(
+                            Some(catalog),
+                            catalog.capabilities_for(model),
+                            true,
+                        )))
+                    });
+                    index.insert(key.clone(), client, route.upstream, None, profile);
                 }
             }
         }
@@ -138,9 +197,10 @@ impl ModelProtocolIndex {
         client: WireApi,
         upstream: WireApi,
         endpoint: EndpointEvidence,
+        profile: Option<Box<ModelCapabilities>>,
     ) {
         self.endpoint_evidence
-            .observe(&model, client, upstream, endpoint);
+            .observe(&model, client, upstream, endpoint, profile);
         let routes = self.routes.entry(model).or_default();
         if routes
             .iter()
@@ -186,17 +246,12 @@ impl ModelProtocolIndex {
         &mut self,
         model: &str,
         upstream: WireApi,
-        basis_points: bool,
         declared: Option<&[crate::DefaultServiceTier]>,
     ) {
         let available = self.service_tiers.entry(model.to_string()).or_default();
         for tier in crate::DefaultServiceTier::ALL {
-            if crate::catalog::transport_supports_service_tier(
-                tier,
-                upstream,
-                basis_points,
-                declared,
-            ) && !available.contains(&tier)
+            if crate::catalog::transport_supports_service_tier(tier, upstream, false, declared)
+                && !available.contains(&tier)
             {
                 available.push(tier);
             }

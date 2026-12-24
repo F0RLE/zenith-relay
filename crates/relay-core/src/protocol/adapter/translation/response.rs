@@ -136,7 +136,12 @@ pub(super) fn usage_from_counters(protocol: WireApi, usage_payload: &Value) -> U
                 output: counter(output),
                 total: counter("total_tokens"),
                 cached: if chat {
-                    cached.or_else(|| counter("prompt_cache_hit_tokens"))
+                    cached
+                        .or_else(|| {
+                            counter("cached_tokens")
+                                .filter(|&n| counter(input).is_some_and(|total| n <= total))
+                        })
+                        .or_else(|| counter("prompt_cache_hit_tokens"))
                 } else {
                     cached
                 },
@@ -153,9 +158,13 @@ pub(super) fn usage_from_counters(protocol: WireApi, usage_payload: &Value) -> U
         WireApi::Messages => {
             let cached = counter("cache_read_input_tokens");
             let writes = compatible_cache_writes(&cache_write::MESSAGES, usage_payload);
+            let input = messages_total_input(counter("input_tokens"), cached, writes.cache_write);
+            let output = counter("output_tokens");
             Usage {
-                input: messages_total_input(counter("input_tokens"), cached, writes.cache_write),
-                output: counter("output_tokens"),
+                input,
+                output,
+                // Messages splits reads/writes out of input, but thinking is already in output.
+                total: counter("total_tokens").or_else(|| input?.checked_add(output?)),
                 cached,
                 reasoning: output_reasoning_tokens(usage_payload),
                 ..writes
@@ -217,7 +226,7 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
             "output_tokens",
             "",
             "cache_read_input_tokens",
-            "",
+            "output_tokens_details",
         ),
         WireApi::Gemini => (
             "promptTokenCount",
@@ -267,13 +276,16 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
             },
         );
     }
+    // Messages reports thinking only as a subset of the inclusive output.
     if let Some(count) = usage.reasoning
-        && !reasoning.is_empty()
+        && (protocol != WireApi::Messages || output_count.is_some_and(|output| count <= output))
     {
         usage_payload.insert(
             reasoning.into(),
             if separate_thoughts {
                 count.into()
+            } else if protocol == WireApi::Messages {
+                json!({"thinking_tokens":count})
             } else {
                 json!({"reasoning_tokens":count})
             },
@@ -343,7 +355,7 @@ pub(super) fn encode(
     let mut reasoning = String::new();
     let mut refusal = String::new();
     let mut calls = Vec::new();
-    for (index, block) in response.blocks.iter().enumerate() {
+    for (block_index, block) in response.blocks.iter().enumerate() {
         // Display changes the public projection, never the retained conversation.
         // Chat reasoning also needs replay even though it has no opaque native item.
         if reasoning_display == Some(ReasoningDisplay::Omitted)
@@ -351,10 +363,12 @@ pub(super) fn encode(
         {
             continue;
         }
+        // Responses IDs follow the dense public output, not hidden supplier blocks.
+        let index = content.len();
         match (protocol, block) {
             (WireApi::Responses, Block::WebSearch(search)) => content.push(search.item(true)?),
             (WireApi::Responses, Block::Text(text)) => {
-                let annotations = response.citations.get(&index).map(|items| {
+                let annotations = response.citations.get(&block_index).map(|items| {
                     items.iter().map(citations::UrlCitation::responses_value).collect::<Vec<_>>()
                 }).unwrap_or_default();
                 content.push(json!({"type":"message","id":format!("msg_{}_{index}",response.id),"role":"assistant","status":"completed","content":[output_text(text, annotations)]}));

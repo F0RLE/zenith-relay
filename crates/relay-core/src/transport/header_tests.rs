@@ -1,4 +1,5 @@
 use super::*;
+use crate::WireApi;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,97 @@ fn singleton_reads_preserve_opaque_bytes_and_reject_even_identical_duplicates() 
     assert_eq!(single_header(&headers, "x-synthetic"), Some(&value));
     headers.append("x-synthetic", value);
     assert!(single_header(&headers, "x-synthetic").is_none());
+}
+
+#[test]
+fn inference_key_header_policy_keeps_wire_specific_alternatives() {
+    for (wire, hosted, local) in [
+        (
+            WireApi::Responses,
+            [true, false, false],
+            [true, false, false],
+        ),
+        (
+            WireApi::ChatCompletions,
+            [true, false, false],
+            [true, false, false],
+        ),
+        (WireApi::Messages, [true, true, false], [true, true, false]),
+        (WireApi::Gemini, [false, false, true], [true, false, true]),
+        (
+            WireApi::GeminiInteractions,
+            [false, false, true],
+            [true, false, true],
+        ),
+    ] {
+        let policy = InferenceKeyHeaders::for_protocol(wire);
+        let mut headers = HeaderMap::new();
+        assert_eq!(policy.read(&headers), None);
+        assert_eq!(policy.read_local(&headers), None);
+        for (i, (name, value)) in [
+            ("authorization", "bEaReR  synthetic"),
+            ("x-api-key", "synthetic"),
+            ("x-goog-api-key", "synthetic"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            headers.clear();
+            headers.insert(name, HeaderValue::from_static(value));
+            assert_eq!(policy.read(&headers), hosted[i].then_some("synthetic"));
+            assert_eq!(policy.read_local(&headers), local[i].then_some("synthetic"));
+        }
+    }
+}
+
+#[test]
+fn only_local_ingress_allows_tabs_in_bearer_scheme_separator() {
+    let policy = InferenceKeyHeaders::Bearer;
+    let mut headers = HeaderMap::new();
+    for value in ["Bearer\tsynthetic", "bEaReR \t synthetic"] {
+        headers.insert("authorization", HeaderValue::from_static(value));
+        assert_eq!(policy.read(&headers), None);
+        assert_eq!(policy.read_local(&headers), Some("synthetic"));
+    }
+}
+
+#[test]
+fn inference_key_headers_never_select_from_ambiguous_or_hop_local_credentials() {
+    let bearer = HeaderValue::from_static("Bearer synthetic");
+    for (policy, name, value) in [
+        (InferenceKeyHeaders::Bearer, "authorization", bearer.clone()),
+        (
+            InferenceKeyHeaders::Messages,
+            "x-api-key",
+            HeaderValue::from_static("synthetic"),
+        ),
+        (
+            InferenceKeyHeaders::Gemini,
+            "x-goog-api-key",
+            HeaderValue::from_static("synthetic"),
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.append(name, value.clone());
+        headers.append(name, value.clone());
+        assert!(policy.read(&headers).is_none());
+
+        headers.insert(name, value);
+        let other = if name == "authorization" {
+            "x-api-key"
+        } else {
+            "authorization"
+        };
+        headers.insert(other, bearer.clone());
+        assert!(policy.read(&headers).is_none());
+
+        headers.remove(other);
+        headers.append("connection", HeaderValue::from_static("upgrade"));
+        let mut nomination = b"\x80, ".to_vec();
+        nomination.extend_from_slice(name.to_ascii_uppercase().as_bytes());
+        headers.append("connection", HeaderValue::from_bytes(&nomination).unwrap());
+        assert!(policy.read(&headers).is_none());
+    }
 }
 
 #[test]

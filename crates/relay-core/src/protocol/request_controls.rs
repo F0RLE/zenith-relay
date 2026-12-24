@@ -1,6 +1,9 @@
 use crate::WireApi;
 use serde_json::Value;
 
+pub(crate) const MESSAGES_MIN_BUDGET: u64 = 1_024;
+pub(crate) const MESSAGES_REPLY_RESERVE: u64 = 1_024;
+
 // Relay's budget bridge mapping, not a provider capability or token limit.
 const REASONING_BUDGETS: &[(&str, u64)] = &[
     ("none", 0),

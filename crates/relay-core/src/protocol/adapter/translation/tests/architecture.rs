@@ -377,7 +377,7 @@ pub(super) fn append_tool_results(
         .iter()
         .filter_map(|block| {
             if let Block::ToolCall { id, name, .. } = block {
-                Some((id, name))
+                Some((id, name, format!("result:{id}")))
             } else {
                 None
             }
@@ -388,16 +388,20 @@ pub(super) fn append_tool_results(
     }
     if client == WireApi::Responses {
         request["previous_response_id"] = completed.response_id.clone().into();
-        request["input"] = calls.iter().map(|(id, _)|json!({"type":"function_call_output","call_id":id,"output":"synthetic result"})).collect::<Vec<_>>().into();
+        request["input"] = calls
+            .iter()
+            .map(|(id, _, result)| json!({"type":"function_call_output","call_id":id,"output":result}))
+            .collect::<Vec<_>>()
+            .into();
         return request;
     }
     if client == WireApi::GeminiInteractions {
         request["previous_interaction_id"] = completed.response_id.clone().into();
         request["input"] = calls
             .iter()
-            .map(|(id, name)| {
+            .map(|(id, name, result)| {
                 json!({
-                    "type":"function_result","call_id":id,"name":name,"result":"synthetic result"
+                    "type":"function_result","call_id":id,"name":name,"result":result
                 })
             })
             .collect::<Vec<_>>()
@@ -418,14 +422,24 @@ pub(super) fn append_tool_results(
     });
     if client == WireApi::ChatCompletions {
         messages.extend(
-            calls.iter().map(
-                |(id, _)| json!({"role":"tool","tool_call_id":id,"content":"synthetic result"}),
-            ),
+            calls
+                .iter()
+                .map(|(id, _, result)| json!({"role":"tool","tool_call_id":id,"content":result})),
         );
     } else if client == WireApi::Messages {
-        messages.push(json!({"role":"user","content":calls.iter().map(|(id, _)|json!({"type":"tool_result","tool_use_id":id,"content":"synthetic result"})).collect::<Vec<_>>()}));
+        let content = calls
+            .iter()
+            .map(|(id, _, result)| json!({"type":"tool_result","tool_use_id":id,"content":result}))
+            .collect::<Vec<_>>();
+        messages.push(json!({"role":"user","content":content}));
     } else {
-        messages.push(json!({"role":"user","parts":calls.iter().map(|(id, name)|json!({"functionResponse":{"id":id,"name":name,"response":{"output":"synthetic result"}}})).collect::<Vec<_>>()}));
+        let parts = calls
+            .iter()
+            .map(|(id, name, result)| {
+                json!({"functionResponse":{"id":id,"name":name,"response":{"output":result}}})
+            })
+            .collect::<Vec<_>>();
+        messages.push(json!({"role":"user","parts":parts}));
     }
     request
 }

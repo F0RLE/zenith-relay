@@ -3,6 +3,10 @@ use serde_json::{Map, json};
 
 mod tool_discovery;
 
+pub(super) fn chat_tool_turn(message: &Message) -> AdapterResult<Vec<Value>> {
+    parts::message_value(message, WireApi::ChatCompletions)
+}
+
 pub(super) fn request(
     request: &Request,
     protocol: WireApi,
@@ -28,8 +32,16 @@ pub(super) fn request(
     } else {
         BTreeMap::new()
     };
-    let (history, system) =
-        conversation(request, protocol, native_turns, capabilities, &additions)?;
+    let mut references =
+        super::tool_search::MessagesReferences::for_request(request, protocol, capabilities);
+    let (history, system) = conversation(
+        request,
+        protocol,
+        native_turns,
+        capabilities,
+        &additions,
+        references.as_mut(),
+    )?;
     request_fields.insert(
         match protocol {
             WireApi::Responses | WireApi::GeminiInteractions => "input",
@@ -64,6 +76,9 @@ pub(super) fn request(
         write_sampling(controls, request, protocol, capabilities)?;
     }
     write_tools(&mut request_fields, &mut generation, request, protocol)?;
+    if let Some(references) = references {
+        references.apply(&mut request_fields, request);
+    }
     if let Some(format) = &request.output_format {
         parts::output_format(&mut request_fields, &mut generation, format, protocol)?;
     }
@@ -98,6 +113,7 @@ fn conversation(
     native_turns: &BTreeMap<usize, Vec<Value>>,
     capabilities: Option<&crate::model_metadata::ModelCapabilities>,
     additions: &BTreeMap<usize, Value>,
+    mut references: Option<&mut super::tool_search::MessagesReferences>,
 ) -> AdapterResult<(Vec<Value>, Vec<Value>)> {
     let mut history: Vec<Value> = Vec::new();
     let mut system = Vec::new();
@@ -220,7 +236,11 @@ fn conversation(
         } else {
             let mut visible = message.clone();
             for block in &mut visible.blocks {
-                super::tool_search::lower_result(block, &request.client_tools)?;
+                super::tool_search::lower_result(
+                    block,
+                    &request.client_tools,
+                    references.as_deref_mut(),
+                )?;
             }
             if (request.origin == Some(WireApi::Responses)
                 && matches!(
@@ -476,7 +496,11 @@ fn write_reasoning(
     mode: MessagesReasoningMode,
     capabilities: Option<&crate::model_metadata::ModelCapabilities>,
 ) -> AdapterResult<()> {
-    if let Some(reasoning) = &request.reasoning {
+    let default_budget = capabilities
+        .filter(|caps| caps.reasoning != Some(false))
+        .and_then(|caps| caps.profile_budget_tokens)
+        .map(Reasoning::Budget);
+    if let Some(reasoning) = request.reasoning.as_ref().or(default_budget.as_ref()) {
         parts::thinking(
             request_fields,
             generation,

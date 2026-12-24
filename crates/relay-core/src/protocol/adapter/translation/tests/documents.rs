@@ -5,7 +5,9 @@ const PDF: &str = "JVBERi0xLjQK";
 fn request(client: WireApi) -> Value {
     let data = format!("data:application/pdf;base64,{PDF}");
     match client {
-        WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
+        WireApi::GeminiInteractions => {
+            json!({"model":"test","input":[{"type":"user_input","content":[{"type":"document","mime_type":"application/pdf","data":PDF}]}]})
+        }
         WireApi::Responses => {
             json!({"input":[{"role":"user","content":[{"type":"input_file","filename":"synthetic.pdf","file_data":data}]}]})
         }
@@ -21,28 +23,53 @@ fn request(client: WireApi) -> Value {
     }
 }
 
-#[test]
-fn pdf_documents_preserve_native_bytes_and_labels_across_all_twelve_conversions() {
-    for client in WireApi::ALL {
-        let original = request(client);
-        let decoded = decode::request(client, &original).unwrap();
-        assert!(
-            matches!(&decoded.messages[0].blocks[0], Block::Document { filename: Some(filename), .. } if filename == "synthetic.pdf")
-        );
-        for upstream in WireApi::ALL
-            .into_iter()
-            .filter(|upstream| *upstream != client)
-        {
-            for stream in [false, true] {
-                let prepared = prepare(client, upstream, &original, stream);
-                let converted = decode::request(upstream, prepared.upstream_body()).unwrap();
-                assert_eq!(
-                    converted.messages, decoded.messages,
-                    "{client:?} -> {upstream:?}"
-                );
-            }
+pub(super) fn check_pdf(client: WireApi, upstream: WireApi) -> &'static str {
+    let mut original = request(client);
+    let label = match client {
+        WireApi::Responses => Some(("/input/0/content/0", "filename")),
+        WireApi::ChatCompletions => Some(("/messages/0/content/0/file", "filename")),
+        WireApi::Messages => Some(("/messages/0/content/0", "title")),
+        WireApi::Gemini => Some(("/contents/0/parts/0/inlineData", "displayName")),
+        WireApi::GeminiInteractions => None,
+    };
+    let expected_name =
+        (label.is_some() && upstream != WireApi::GeminiInteractions).then_some("synthetic.pdf");
+    if let (WireApi::GeminiInteractions, Some((path, key))) = (upstream, label) {
+        for stream in [false, true] {
+            let err = try_convert(client, upstream, &original, stream).unwrap_err();
+            assert_eq!(
+                err.code(),
+                crate::error_codes::ADAPTER_PARAMETER_UNSUPPORTED
+            );
+            assert_eq!(err.parameter(), Some("document.filename"));
         }
-        assert_eq!(original, request(client));
+        original
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .shift_remove(key);
+    }
+    let decoded = decode::request(client, &original).unwrap();
+    let Block::Document { filename, url, .. } = &decoded.messages[0].blocks[0] else {
+        panic!("{client:?}: expected a PDF");
+    };
+    assert_eq!(filename.as_deref(), expected_name);
+    assert_eq!(url, &format!("data:application/pdf;base64,{PDF}"));
+    let before = original.clone();
+    for stream in [false, true] {
+        let prepared = prepare(client, upstream, &original, stream);
+        let converted = decode::request(upstream, prepared.upstream_body()).unwrap();
+        assert_eq!(
+            converted.messages, decoded.messages,
+            "{client:?} -> {upstream:?}"
+        );
+    }
+    assert_eq!(original, before);
+    match (label, expected_name) {
+        (None, _) => "bytes",
+        (_, Some(_)) => "named",
+        _ => "bytes; rejects name",
     }
 }
 

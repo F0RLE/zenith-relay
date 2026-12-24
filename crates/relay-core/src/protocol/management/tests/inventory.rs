@@ -31,10 +31,13 @@ fn model_summaries_keep_member_exclusions_and_apply_pool_hidden_state() {
         model_price_overrides: BTreeMap::new(),
         detected_model_prices: BTreeMap::new(),
         resolved_model_prices: BTreeMap::new(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         api_equivalent: ApiEquivalentSummary::default(),
         secret_available: true,
         last_error_code: None,
         refresh_revision: None,
+        catalog_issue: None,
         refresh_state: SourceRefreshState::default(),
         provider_stats: None,
     };
@@ -290,8 +293,8 @@ fn member_inventory_and_pool_share_binding_ids_but_not_rule_or_price_ids() {
 
 #[test]
 fn advisory_metadata_changes_only_presentation_fields_and_order() {
-    let source = source_summary("source", &["older", "newer"]);
-    let mut models = pool_model_summaries(std::slice::from_ref(&source), &[], &[]);
+    let mut sources = [source_summary("source", &["older", "newer"])];
+    let mut models = pool_model_summaries(&sources, &[], &[]);
     let original_state = models
         .iter()
         .map(|model| {
@@ -331,8 +334,15 @@ fn advisory_metadata_changes_only_presentation_fields_and_order() {
     )
     .unwrap();
 
-    apply_model_metadata(&mut models, &metadata);
-    apply_model_display_order_with_catalog(&mut models, &[], &metadata);
+    let mut display = ModelDisplayProjection::new(&metadata);
+    display.apply_metadata(&mut models);
+    display.apply_model_order(&mut models, &[]);
+    display.apply_member_order(&mut sources, &mut [], &[]);
+
+    assert_eq!(sources[0].models, ["newer", "older"]);
+    let identities = display.member_catalog(&sources, &[], &[]);
+    assert_eq!(identities["newer"].catalog_order, Some(0));
+    assert_eq!(identities["newer"].protocol_group.as_deref(), Some("test"));
 
     assert_eq!(
         models
@@ -429,10 +439,13 @@ fn source_summary_projects_every_catalog_model_to_all_client_protocols() {
         model_price_overrides: BTreeMap::new(),
         detected_model_prices: BTreeMap::new(),
         resolved_model_prices: BTreeMap::new(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         api_equivalent: ApiEquivalentSummary::default(),
         secret_available: true,
         last_error_code: None,
         refresh_revision: None,
+        catalog_issue: None,
         refresh_state: SourceRefreshState::default(),
         provider_stats: None,
     };

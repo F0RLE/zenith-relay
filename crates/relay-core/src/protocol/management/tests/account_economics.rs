@@ -5,7 +5,7 @@ fn connection(id: &str, kind: OAuthClientKind, micro_usd: u64) -> AccountSummary
     let mut account = account_summary(false, &[]);
     account.id = id.into();
     account.route_group_id = Some("linked".into());
-    account.oauth_client_kind = Some(kind);
+    account.oauth_client_kind = Some(kind.into());
     account.route_inactive = kind != OAuthClientKind::Siwc;
     account.api_equivalent = ApiEquivalentSummary {
         micro_usd,
@@ -110,6 +110,32 @@ fn account_economics_groups_repeated_clients_and_preserves_unknown_costs() {
     assert_eq!(shared.methods.len(), 1);
     assert_eq!(shared.methods[0].api_equivalent.micro_usd, 60);
     assert_eq!(shared.purchase_cost_micro_usd, None);
+}
+
+#[test]
+fn a_duplicate_history_row_cannot_reenter_the_method_breakdown() {
+    let mut accounts = vec![
+        connection("same", OAuthClientKind::Codex, 21),
+        connection("same", OAuthClientKind::Siwc, 21),
+        connection("reader", OAuthClientKind::ExcelBps, 30),
+    ];
+    project_account_economics(&mut accounts);
+    let shared = accounts[0].economics.as_ref().unwrap();
+    assert_eq!(shared.api_equivalent.micro_usd, 51);
+    assert_eq!(shared.methods.len(), 2);
+    assert_eq!(shared.methods[0].client_kind, OAuthClientKind::Codex.into());
+    assert_eq!(
+        shared.methods[1].client_kind,
+        OAuthClientKind::ExcelBps.into()
+    );
+    assert_eq!(
+        shared
+            .methods
+            .iter()
+            .map(|m| m.api_equivalent.micro_usd)
+            .sum::<u64>(),
+        51
+    );
 }
 
 #[test]

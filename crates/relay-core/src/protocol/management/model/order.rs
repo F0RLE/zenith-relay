@@ -59,6 +59,8 @@ impl ModelDisplayProjection<'_> {
 pub struct ModelCatalogIdentity {
     pub catalog_provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_order: Option<usize>,
@@ -108,12 +110,18 @@ impl ModelDisplayProjection<'_> {
             .into_iter()
             .enumerate()
             .map(|(position, model_id)| {
-                let identity = self.display.identity(&model_id);
+                let (identity, protocol_group) = self.display.identity(&model_id);
                 (
                     crate::model_id_key(&model_id),
                     ModelCatalogIdentity {
-                        catalog_provider: identity.provider.unwrap_or_else(|| "other".into()),
-                        catalog_family: (!identity.family.is_empty()).then_some(identity.family),
+                        protocol_group: protocol_group.map(str::to_owned),
+                        catalog_provider: identity
+                            .provider
+                            .as_deref()
+                            .unwrap_or("other")
+                            .to_owned(),
+                        catalog_family: (!identity.family.is_empty())
+                            .then(|| identity.family.clone()),
                         catalog_order: Some(position),
                     },
                 )
@@ -164,39 +172,48 @@ impl ModelDisplayProjection<'_> {
 }
 
 pub fn apply_model_metadata(models: &mut [ModelSummary], catalog: &ModelMetadataCatalog) {
-    for model in models {
-        // Snapshots can be refreshed in place by callers. Clear the complete
-        // presentation projection before applying the new catalog so a model
-        // removed from metadata cannot retain fields from an older snapshot.
-        let metadata = catalog.resolve(&model.id);
-        model.codex_display_name = catalog.codex_display_name(&model.id);
-        model.catalog_provider = catalog.display_provider_for(&model.id);
-        model.catalog_source_model_id = metadata.map(|metadata| metadata.source_model_id.clone());
-        model.catalog_canonical_model_id =
-            metadata.and_then(|metadata| metadata.canonical_model_id.clone());
-        model.catalog_family = metadata.and_then(|metadata| metadata.family.clone());
-        model.catalog_name = metadata.and_then(|metadata| metadata.name.clone());
-        model.catalog_release_date = metadata.and_then(|metadata| metadata.release_date.clone());
-        model.catalog_last_updated = metadata.and_then(|metadata| metadata.last_updated.clone());
-        model.catalog_status = metadata.and_then(|metadata| metadata.status.clone());
-        let capabilities = catalog.capabilities_for(&model.id);
-        model.catalog_capabilities = Some(capabilities.clone());
-        model.catalog_reasoning = capabilities.reasoning;
-        model.catalog_reasoning_method = capabilities.reasoning_method;
-        model.catalog_reasoning_effort_levels = capabilities.reasoning_effort_levels;
-        model.catalog_default_reasoning_effort = capabilities.default_reasoning_effort;
-        model.catalog_reasoning_budget_min_tokens = capabilities.reasoning_budget_min_tokens;
-        model.catalog_reasoning_budget_max_tokens = capabilities.reasoning_budget_max_tokens;
-        model.catalog_reasoning_budget_default_tokens =
-            capabilities.reasoning_budget_default_tokens;
-        model.catalog_tool_call = capabilities.tool_call;
-        model.catalog_structured_output = capabilities.structured_output;
-        model.catalog_attachment = capabilities.attachment;
-        model.catalog_open_weights = capabilities.open_weights;
-        model.catalog_input_modalities = capabilities.input_modalities;
-        model.catalog_output_modalities = capabilities.output_modalities;
-        model.catalog_context_limit = capabilities.context_limit;
-        model.catalog_input_limit = capabilities.input_limit;
-        model.catalog_output_limit = capabilities.output_limit;
+    ModelDisplayProjection::new(catalog).apply_metadata(models);
+}
+
+impl ModelDisplayProjection<'_> {
+    pub fn apply_metadata(&mut self, models: &mut [ModelSummary]) {
+        for model in models {
+            // Replace fields even when the current catalog no longer knows the model.
+            let presentation = self.display.model(&model.id);
+            let reference = presentation.reference;
+            let metadata = reference.metadata;
+            model.codex_display_name = reference.codex_display_name(&model.id);
+            model.catalog_provider = presentation.display_provider().map(str::to_owned);
+            model.catalog_source_model_id =
+                metadata.map(|metadata| metadata.source_model_id.clone());
+            model.catalog_canonical_model_id =
+                metadata.and_then(|metadata| metadata.canonical_model_id.clone());
+            model.catalog_family = metadata.and_then(|metadata| metadata.family.clone());
+            model.catalog_name = metadata.and_then(|metadata| metadata.name.clone());
+            model.catalog_release_date =
+                metadata.and_then(|metadata| metadata.release_date.clone());
+            model.catalog_last_updated =
+                metadata.and_then(|metadata| metadata.last_updated.clone());
+            model.catalog_status = metadata.and_then(|metadata| metadata.status.clone());
+            let capabilities = reference.capabilities();
+            model.catalog_capabilities = Some(capabilities.clone());
+            model.catalog_reasoning = capabilities.reasoning;
+            model.catalog_reasoning_method = capabilities.reasoning_method;
+            model.catalog_reasoning_effort_levels = capabilities.reasoning_effort_levels;
+            model.catalog_default_reasoning_effort = capabilities.default_reasoning_effort;
+            model.catalog_reasoning_budget_min_tokens = capabilities.reasoning_budget_min_tokens;
+            model.catalog_reasoning_budget_max_tokens = capabilities.reasoning_budget_max_tokens;
+            model.catalog_reasoning_budget_default_tokens =
+                capabilities.reasoning_budget_default_tokens;
+            model.catalog_tool_call = capabilities.tool_call;
+            model.catalog_structured_output = capabilities.structured_output;
+            model.catalog_attachment = capabilities.attachment;
+            model.catalog_open_weights = capabilities.open_weights;
+            model.catalog_input_modalities = capabilities.input_modalities;
+            model.catalog_output_modalities = capabilities.output_modalities;
+            model.catalog_context_limit = capabilities.context_limit;
+            model.catalog_input_limit = capabilities.input_limit;
+            model.catalog_output_limit = capabilities.output_limit;
+        }
     }
 }

@@ -482,6 +482,6 @@ fn conflicting_state_cannot_replace_a_valid_response_or_its_history_alias() {
         store
             .get("key", state.history_key().unwrap(), "source-test", 4)
             .unwrap_err(),
-        AdapterError::continuation_mismatch()
+        AdapterError::mismatch(crate::usage::ContinuationMismatch::AmbiguousHistory)
     );
 }

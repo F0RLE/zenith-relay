@@ -122,8 +122,10 @@ fn all_twenty_five_request_and_json_contracts() {
         }
     }
 }
+
 #[test]
-fn image_schema_and_reasoning_survive_all_protocol_pairs() {
+fn protocol_matrix_adapter_contracts() {
+    println!("\nAdapter client | upstream | image/schema/effort | PDF | cache TTL");
     let schema = json!({"type":"object","properties":{"caption":{"type":"string"}},"required":["caption"],"additionalProperties":false});
     for client in WireApi::ALL_NATIVE {
         let request = match client {
@@ -146,7 +148,8 @@ fn image_schema_and_reasoning_survive_all_protocol_pairs() {
             }
         };
         for upstream in WireApi::ALL_NATIVE {
-            let prepared = prepare(client, upstream, &request, false);
+            let adapter = SourceAdapter::between(client, upstream).expect("declared adapter");
+            assert_eq!(adapter.is_passthrough(), client == upstream);
             let (image, format, tokens, effort, expected_image) = match upstream {
                 WireApi::GeminiInteractions => (
                     "/input/0/content/0/data",
@@ -184,26 +187,30 @@ fn image_schema_and_reasoning_survive_all_protocol_pairs() {
                     "AA==",
                 ),
             };
-            let body = prepared.upstream_body();
-            assert_eq!(
-                body.pointer(image),
-                Some(&json!(expected_image)),
-                "{client:?} -> {upstream:?}"
-            );
-            assert_eq!(
-                body.pointer(format),
-                Some(&schema),
-                "{client:?} -> {upstream:?}"
-            );
-            assert_eq!(body.pointer(tokens), Some(&json!(128)));
-            assert_eq!(body.pointer(effort), Some(&json!("high")));
+            for stream in [false, true] {
+                let prepared = prepare(client, upstream, &request, stream);
+                let body = prepared.upstream_body();
+                let label = format!("{client:?} -> {upstream:?}, stream={stream}");
+                assert_eq!(body.pointer(image), Some(&json!(expected_image)), "{label}");
+                assert_eq!(body.pointer(format), Some(&schema), "{label}");
+                assert_eq!(body.pointer(tokens), Some(&json!(128)), "{label}");
+                assert_eq!(body.pointer(effort), Some(&json!("high")), "{label}");
+            }
+            let pdf = super::documents::check_pdf(client, upstream);
+            let ttl = if upstream == WireApi::Messages {
+                check_cache_write_ttl(client);
+                "5m+1h"
+            } else {
+                "-"
+            };
+            println!("{client:?} | {upstream:?} | JSON+SSE | {pdf} | {ttl}");
         }
     }
 }
-#[test]
-fn claude_cache_write_ttl_is_applied_for_every_client_protocol() {
-    for client in WireApi::ALL_NATIVE {
-        let request = input(client);
+
+fn check_cache_write_ttl(client: WireApi) {
+    let request = input(client);
+    for stream in [false, true] {
         for (ttl, expected) in [
             (CacheWriteTtl::FiveMinutes, "5m"),
             (CacheWriteTtl::OneHour, "1h"),
@@ -214,7 +221,7 @@ fn claude_cache_write_ttl_is_applied_for_every_client_protocol() {
                     client_wire_api: client,
                     request: &request,
                     model: "test",
-                    stream: false,
+                    stream,
                     reasoning_mode: MessagesReasoningMode::Adaptive,
                     cache_write_ttl: ttl,
                     previous: None,
@@ -236,8 +243,9 @@ fn native_messages_cache_ttl_keeps_automatic_and_explicit_breakpoints_consistent
     let request = json!({
         "model":"test",
         "max_tokens":64,
-        "cache_control":{"type":"ephemeral","ttl":"5m"},
-        "system":[{"type":"text","text":"policy","cache_control":{"type":"ephemeral","ttl":"5m"}}],
+        "cache_control":{"type":"ephemeral","ttl":"5m","scope":"workspace"},
+        "system":[{"type":"text","text":"policy","cache_control":{"type":"ephemeral","ttl":"5m","scope":"workspace"}}],
+        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
         "messages":[
             {"role":"user","content":"first"},
             {"role":"assistant","content":[
@@ -254,6 +262,10 @@ fn native_messages_cache_ttl_keeps_automatic_and_explicit_breakpoints_consistent
                 .as_object_mut()
                 .unwrap()
                 .shift_remove("cache_control");
+        } else {
+            request["tools"][0]["cache_control"] = json!({"type":"ephemeral","scope":"workspace"});
+            request["messages"][1]["content"][1]["cache_control"] =
+                json!({"type":"ephemeral","ttl":"5m","scope":"workspace"});
         }
         let prepared = SourceAdapter::Native
             .prepare_request(AdapterRequestContext {
@@ -272,6 +284,8 @@ fn native_messages_cache_ttl_keeps_automatic_and_explicit_breakpoints_consistent
         expected["cache_control"]["ttl"] = json!("1h");
         if explicit {
             expected["system"][0]["cache_control"]["ttl"] = json!("1h");
+            expected["tools"][0]["cache_control"]["ttl"] = json!("1h");
+            expected["messages"][1]["content"][1]["cache_control"]["ttl"] = json!("1h");
         }
         assert_eq!(prepared.upstream_body(), &expected);
     }
@@ -338,8 +352,96 @@ fn every_stream_conversion_emits_text_before_completion() {
     }
 }
 
+// Read only client-visible starts and deltas. The completed snapshot can be
+// correct even when the deltas assigned an argument to the wrong call.
+fn assert_streamed_calls(client: WireApi, frames: &[Value], label: &str) {
+    if client == WireApi::Gemini {
+        let calls = frames
+            .iter()
+            .filter_map(|frame| frame.pointer("/candidates/0/content/parts")?.as_array())
+            .flatten()
+            .filter_map(|part| part.get("functionCall"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                &json!({"id":"call_new_0","name":"lookup","args":{"value":0}}),
+                &json!({"id":"call_new_1","name":"lookup","args":{"value":1}})
+            ],
+            "{label}"
+        );
+        return;
+    }
+
+    let mut arguments = Vec::<String>::new();
+    let mut append = |index: &Value, id: &Value, name: &Value, delta: &Value| {
+        let index = index.as_u64().unwrap() as usize;
+        if !id.is_null() {
+            assert_eq!(index, arguments.len(), "{label}");
+            assert_eq!(id, &format!("call_new_{index}"), "{label}");
+            assert_eq!(name, "lookup", "{label}");
+            arguments.push(String::new());
+        }
+        if let Some(fragment) = delta.as_str() {
+            arguments[index].push_str(fragment);
+        }
+    };
+    for frame in frames {
+        match client {
+            WireApi::Responses => match frame["type"].as_str() {
+                Some("response.output_item.added") => append(
+                    &frame["output_index"],
+                    &frame["item"]["call_id"],
+                    &frame["item"]["name"],
+                    &frame["item"]["arguments"],
+                ),
+                Some("response.function_call_arguments.delta") => append(
+                    &frame["output_index"],
+                    &Value::Null,
+                    &Value::Null,
+                    &frame["delta"],
+                ),
+                _ => {}
+            },
+            WireApi::ChatCompletions => {
+                if let Some(calls) = frame["choices"][0]["delta"]["tool_calls"].as_array() {
+                    for call in calls {
+                        append(
+                            &call["index"],
+                            &call["id"],
+                            &call["function"]["name"],
+                            &call["function"]["arguments"],
+                        );
+                    }
+                }
+            }
+            WireApi::Messages if frame.get("index").is_some() => append(
+                &frame["index"],
+                &frame["content_block"]["id"],
+                &frame["content_block"]["name"],
+                &frame["delta"]["partial_json"],
+            ),
+            WireApi::GeminiInteractions if frame.get("index").is_some() => append(
+                &frame["index"],
+                &frame["step"]["id"],
+                &frame["step"]["name"],
+                &frame["delta"]["arguments"],
+            ),
+            _ => {}
+        }
+    }
+    assert_eq!(arguments.len(), 2, "{label}");
+    for (index, raw) in arguments.iter().enumerate() {
+        assert_eq!(
+            serde_json::from_str::<Value>(raw).ok(),
+            Some(json!({"value":index})),
+            "{label}: call {index}: {raw}"
+        );
+    }
+}
+
 #[test]
-fn every_stream_conversion_keeps_tool_ids_order_arguments_and_actual_usage() {
+fn protocol_matrix_every_stream_conversion_keeps_tool_ids_order_arguments_and_actual_usage() {
     for client in WireApi::ALL_NATIVE {
         for upstream in WireApi::ALL_NATIVE {
             let Some(mut bridge) =
@@ -383,13 +485,15 @@ fn every_stream_conversion_keeps_tool_ids_order_arguments_and_actual_usage() {
                 (result.usage.input, result.usage.output),
                 (Some(11), Some(7))
             );
-            let mut chunks = Vec::new();
-            while let Some(bytes) = bridge.pop_output() {
-                chunks.extend(bytes);
-            }
-            let events = String::from_utf8(chunks).unwrap();
-            assert!(events.contains("call_new_0") && events.contains("call_new_1"));
-            assert!(!events.contains("adapter_upstream_stream_invalid"));
+            let events = std::iter::from_fn(|| bridge.pop_output())
+                .filter_map(|frame| {
+                    let data = crate::protocol::sse_data(&frame);
+                    (data.as_ref() != b"[DONE]").then(|| serde_json::from_slice(&data).unwrap())
+                })
+                .collect::<Vec<Value>>();
+            let label = format!("{client:?} -> {upstream:?}");
+            assert!(!events.iter().any(|e| e.get("error").is_some()), "{label}");
+            assert_streamed_calls(client, &events, &label);
         }
     }
 }
