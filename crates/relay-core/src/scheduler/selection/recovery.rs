@@ -1,73 +1,85 @@
 use super::*;
+use std::collections::btree_map::Entry;
 
 impl PoolScheduler {
     pub fn record_success(&mut self, candidate_id: &str, model: &str, now_ms: u64) -> bool {
-        let Some(candidate) = self.candidates.get(candidate_id) else {
-            return false;
-        };
-        let expired = |scope: &str, deadline| {
-            deadline <= now_ms && (scope == "*" || scope.eq_ignore_ascii_case(model))
-        };
-        let recovered = candidate
-            .cooldowns
-            .values()
-            .all(|deadline| *deadline <= now_ms);
-        if !candidate
-            .cooldowns
-            .iter()
-            .any(|(scope, deadline)| expired(scope, *deadline))
-        {
-            self.candidates.record_used(candidate_id, now_ms);
-            return recovered;
-        }
-        let candidate = self
-            .candidates
-            .get_mut(candidate_id)
-            .expect("candidate is present");
-        candidate
-            .cooldowns
-            .retain(|scope, deadline| !expired(scope, *deadline));
-        candidate.last_used_at = Some(now_ms);
-        self.cooldown_metadata
-            .retain(|(cooled_candidate, scope), _| {
-                cooled_candidate != candidate_id || candidate.cooldowns.contains_key(scope)
-            });
-        recovered
+        self.candidates.record_success(candidate_id, model, now_ms)
     }
 
     pub fn set_cooldown(&mut self, candidate_id: &str, model: &str, retry_at_ms: u64) -> bool {
         self.set_cooldown_with_reason(candidate_id, model, retry_at_ms, CooldownReason::Mandatory)
     }
 
-    pub(crate) fn provider_backoff_for(
+    pub(crate) fn failure_state_for(
         &self,
         candidate_id: &str,
         model: &str,
         now_ms: u64,
-    ) -> Option<ProviderBackoff> {
-        self.candidates
-            .get(candidate_id)?
-            .cooldowns
-            .iter()
-            .filter(|(scope, effective_deadline)| {
-                **effective_deadline > now_ms
-                    && (scope.as_str() == "*" || scope.eq_ignore_ascii_case(model))
-            })
-            .filter_map(|(scope, effective_deadline)| {
-                let clock = self
-                    .cooldown_metadata
-                    .get(&(candidate_id.to_string(), scope.clone()))?
-                    .provider_clock?;
-                if clock.not_before_ms <= now_ms || clock.not_before_ms > *effective_deadline {
-                    return None;
+    ) -> (u32, Option<(String, u64)>, Option<ProviderBackoff>) {
+        let (streak, circuit_deadline) = self.circuit_state_for(candidate_id, model);
+        let priority = |scope: &str, at| (at, scope == "*");
+        let mut effective = None;
+        let mut provider: Option<(&str, ProviderClock)> = None;
+        if let Some(entry) = self.candidates.entry(candidate_id) {
+            for (scope, at) in entry.candidate.active_cooldowns(model, now_ms) {
+                if effective.is_none_or(|(previous, deadline)| {
+                    priority(scope, at) >= priority(previous, deadline)
+                }) {
+                    effective = Some((scope, at));
                 }
-                Some(ProviderBackoff {
-                    scope: scope.clone(),
-                    not_before_ms: clock.not_before_ms,
-                    observed_at_ms: clock.observed_at_ms,
-                })
+                if let Some(clock) = entry
+                    .cooldown_metadata
+                    .get(scope)
+                    .and_then(|metadata| metadata.provider_clock)
+                    .filter(|clock| now_ms < clock.not_before_ms && clock.not_before_ms <= at)
+                    && provider.is_none_or(|(previous, current)| {
+                        priority(scope, clock.not_before_ms)
+                            >= priority(previous, current.not_before_ms)
+                    })
+                {
+                    provider = Some((scope, clock));
+                }
+            }
+        }
+        // A member-wide block wins a tie with a model circuit.
+        let effective = effective
+            .into_iter()
+            .chain(
+                circuit_deadline
+                    .filter(|&at| at > now_ms)
+                    .map(|at| (model, at)),
+            )
+            .max_by_key(|&(scope, at)| priority(scope, at))
+            .map(|(scope, at)| (scope.to_owned(), at));
+        let provider = provider.map(|(scope, clock)| ProviderBackoff {
+            scope: scope.to_owned(),
+            not_before_ms: clock.not_before_ms,
+            observed_at_ms: clock.observed_at_ms,
+        });
+        (streak, effective, provider)
+    }
+
+    pub(super) fn cooldown_reason_for(
+        &self,
+        candidate_id: &str,
+        model: &str,
+        now_ms: u64,
+    ) -> CooldownReason {
+        let Some(entry) = self.candidates.entry(candidate_id) else {
+            return CooldownReason::Transient;
+        };
+        entry
+            .candidate
+            .active_cooldowns(model, now_ms)
+            .map(|(scope, _)| {
+                entry
+                    .cooldown_metadata
+                    .get(scope)
+                    .and_then(|metadata| metadata.reason)
+                    .unwrap_or(CooldownReason::Transient)
             })
-            .max_by_key(|backoff| (backoff.not_before_ms, backoff.scope == "*"))
+            .reduce(CooldownReason::merge)
+            .unwrap_or(CooldownReason::Transient)
     }
 
     pub(crate) fn set_cooldown_with_reason(
@@ -77,7 +89,7 @@ impl PoolScheduler {
         retry_at_ms: u64,
         reason: CooldownReason,
     ) -> bool {
-        self.set_cooldown_with_reason_inner(
+        self.set_cooldown_with_reason_for_model_at(
             candidate_id,
             CooldownRequest {
                 scope: model,
@@ -93,54 +105,39 @@ impl PoolScheduler {
         candidate_id: &str,
         request: CooldownRequest<'_>,
     ) -> bool {
-        self.set_cooldown_with_reason_inner(candidate_id, request)
-    }
-
-    fn set_cooldown_with_reason_inner(
-        &mut self,
-        candidate_id: &str,
-        request: CooldownRequest<'_>,
-    ) -> bool {
         // Transient health is reduced exactly once by the dispatched rotation
         // lease. This map stores only provider/mandatory rate deadlines.
         if request.reason == CooldownReason::Transient {
             return false;
         }
-        let scope = if request.scope == "*" {
-            "*".to_string()
-        } else {
-            request.scope.to_ascii_lowercase()
+        let Some(entry) = self.candidates.entry_mut(candidate_id) else {
+            return false;
         };
-        let existing_deadline = self
-            .candidates
-            .get(candidate_id)
-            .and_then(|candidate| candidate.cooldowns.get(&scope).copied());
-        let mut metadata = self
+        let scope = request.scope.to_ascii_lowercase();
+        let deadline = entry.candidate.cooldowns.entry(scope.clone());
+        let existing_deadline = match &deadline {
+            Entry::Occupied(slot) => Some(*slot.get()),
+            Entry::Vacant(_) => None,
+        };
+        let mut metadata = entry
             .cooldown_metadata
-            .get(&(candidate_id.to_string(), scope.clone()))
+            .get(&scope)
             .copied()
             .unwrap_or_default();
         let previous_reason = metadata.reason;
+        let payment = previous_reason.is_some_and(CooldownReason::is_payment);
         let should_store_reason = existing_deadline.is_none_or(|current_deadline| {
             request.retry_at_ms > current_deadline
-                || (request.retry_at_ms == current_deadline
-                    && request.reason.is_rate_limit()
-                    && previous_reason != Some(CooldownReason::Mandatory))
-                || (request.reason == CooldownReason::Mandatory
-                    && previous_reason != Some(CooldownReason::Mandatory))
+                || (!payment
+                    && previous_reason != Some(CooldownReason::Mandatory)
+                    && ((request.retry_at_ms == current_deadline
+                        && request.reason.is_rate_limit())
+                        || request.reason == CooldownReason::Mandatory))
+                || (request.reason.is_payment() && !payment)
         });
-        {
-            let Some(candidate) = self.candidates.get_mut(candidate_id) else {
-                return false;
-            };
-            candidate
-                .cooldowns
-                .entry(scope.clone())
-                .and_modify(|cooldown_deadline_ms| {
-                    *cooldown_deadline_ms = (*cooldown_deadline_ms).max(request.retry_at_ms)
-                })
-                .or_insert(request.retry_at_ms);
-        }
+        deadline
+            .and_modify(|at| *at = (*at).max(request.retry_at_ms))
+            .or_insert(request.retry_at_ms);
         if should_store_reason {
             metadata.reason = Some(request.reason);
         }
@@ -152,30 +149,16 @@ impl PoolScheduler {
             ),
         );
         if metadata.reason.is_some() || metadata.provider_clock.is_some() {
-            self.cooldown_metadata
-                .insert((candidate_id.to_string(), scope.clone()), metadata);
+            entry.cooldown_metadata.insert(scope, metadata);
         }
         true
     }
 
     pub fn clear_cooldown(&mut self, candidate_id: &str, model: &str) -> bool {
-        let removed = self
-            .candidates
-            .get_mut(candidate_id)
-            .map(|candidate| {
-                let previous_len = candidate.cooldowns.len();
-                candidate
-                    .cooldowns
-                    .retain(|candidate_model, _| !candidate_model.eq_ignore_ascii_case(model));
-                candidate.cooldowns.len() != previous_len
+        self.candidates
+            .entry_mut(candidate_id)
+            .is_some_and(|entry| {
+                entry.retain_cooldowns(|scope, _| !scope.eq_ignore_ascii_case(model))
             })
-            .unwrap_or(false);
-        if removed {
-            self.cooldown_metadata
-                .retain(|(cooled_candidate, scope), _| {
-                    cooled_candidate != candidate_id || !scope.eq_ignore_ascii_case(model)
-                });
-        }
-        removed
     }
 }

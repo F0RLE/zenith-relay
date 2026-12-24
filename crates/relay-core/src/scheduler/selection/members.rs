@@ -7,19 +7,17 @@ use std::cmp::Ordering;
 /// Physical member ids used by routing, refresh fences, and activity.
 /// Credential `secret_ref` values are a different namespace.
 pub fn account_member_key(account_id: &str) -> String {
-    format!("account:{account_id}")
+    PoolMemberKind::Account.member_key(account_id)
 }
 
 /// Source member id in the same namespace as [`account_member_key`].
 pub fn source_member_key(source_id: &str) -> String {
-    format!("source:{source_id}")
+    PoolMemberKind::Source.member_key(source_id)
 }
 
 pub(super) fn member_key(candidate: &RuntimeCandidate) -> String {
-    match identity(candidate) {
-        (PoolMemberKind::Account, id) => account_member_key(id),
-        (PoolMemberKind::Source, id) => source_member_key(id),
-    }
+    let (kind, id) = identity(candidate);
+    kind.member_key(id)
 }
 
 pub(super) fn identity(candidate: &RuntimeCandidate) -> (PoolMemberKind, &str) {
@@ -32,36 +30,50 @@ pub(super) fn identity(candidate: &RuntimeCandidate) -> (PoolMemberKind, &str) {
     }
 }
 
+/// A policy checked before entering the scheduler's publication step.
+pub(crate) struct ValidatedPoolRoutingPolicy(PoolRoutingPolicy);
+
+impl TryFrom<PoolRoutingPolicy> for ValidatedPoolRoutingPolicy {
+    type Error = crate::Error;
+
+    fn try_from(policy: PoolRoutingPolicy) -> crate::Result<Self> {
+        policy
+            .validate_activation()
+            .map_err(|message| crate::Error::Validation(message.into()))?;
+        Ok(Self(policy))
+    }
+}
+
 impl PoolScheduler {
-    pub(crate) fn member_key_for(&self, candidate_id: &str) -> Option<String> {
+    // Visibility, authorization and continuation still use the grant. Only
+    // concurrency, work and retry budgets follow the physical card.
+    pub(super) fn capacity_key(&self, candidate: &RuntimeCandidate) -> String {
+        self.account_resources
+            .capacity_cards
+            .get(&candidate.id)
+            .map_or_else(|| member_key(candidate), |id| account_member_key(id))
+    }
+
+    pub(super) fn member_key_for(&self, candidate_id: &str) -> Option<String> {
         self.candidates.get(candidate_id).map(member_key)
     }
 
     pub(crate) fn active_member_keys(&self, now_ms: u64, recent_ms: u64) -> BTreeSet<String> {
-        self.candidates
-            .values()
-            .filter(|candidate| {
-                self.activity
-                    .in_flight_count(&candidate.id, InFlightLane::Text)
-                    > 0
-                    || self
-                        .activity
-                        .in_flight_count(&candidate.id, InFlightLane::Image)
-                        > 0
-                    || candidate
+        // Pending sends and both lanes are counted from reservation until
+        // release, even if a route has since changed its registration.
+        let mut members: BTreeSet<_> = self.reservations.active_members().cloned().collect();
+        if recent_ms != 0 {
+            for candidate in self.candidates.values() {
+                if !self.retired_candidates.contains(&candidate.id)
+                    && candidate
                         .last_used_at
                         .is_some_and(|at| at <= now_ms && now_ms.saturating_sub(at) < recent_ms)
-            })
-            .map(member_key)
-            .collect()
-    }
-
-    pub(crate) fn routes_for_members(&self, members: &BTreeSet<String>) -> HashSet<String> {
-        self.candidates
-            .values()
-            .filter(|candidate| members.contains(&member_key(candidate)))
-            .map(|candidate| candidate.id.clone())
-            .collect()
+                {
+                    members.insert(self.capacity_key(candidate));
+                }
+            }
+        }
+        members
     }
 
     #[cfg(test)]
@@ -87,15 +99,16 @@ impl PoolScheduler {
         }
     }
     pub fn set_pool_routing(&mut self, policy: PoolRoutingPolicy) -> crate::Result<()> {
-        policy
-            .validate_activation()
-            .map_err(|message| crate::Error::Validation(message.into()))?;
+        self.apply_pool_routing(policy.try_into()?);
+        Ok(())
+    }
+
+    pub(crate) fn apply_pool_routing(&mut self, policy: ValidatedPoolRoutingPolicy) {
+        let ValidatedPoolRoutingPolicy(policy) = policy;
         if self.pool_routing.as_ref() != Some(&policy) {
-            if self
-                .pool_routing
-                .as_ref()
-                .is_none_or(|previous| previous.members != policy.members)
-            {
+            if self.pool_routing.as_ref().is_none_or(|previous| {
+                previous.members != policy.members || previous.conservative != policy.conservative
+            }) {
                 self.member_ranks.clear();
                 for (rank, member) in policy.members.iter().enumerate() {
                     self.member_ranks
@@ -108,7 +121,6 @@ impl PoolScheduler {
             self.pool_routing = Some(policy);
             self.sync_rotation_mode();
         }
-        Ok(())
     }
 
     /// Hosts supply the complete configured inventory, including unavailable
@@ -136,13 +148,31 @@ impl PoolScheduler {
         Some((rank, &self.pool_routing.as_ref()?.members[rank]))
     }
 
+    pub(super) fn conservative_mode(&self) -> bool {
+        self.pool_routing
+            .as_ref()
+            .is_some_and(|policy| policy.conservative)
+    }
+
+    pub(super) fn conservative_account(&self, candidate: &RuntimeCandidate) -> bool {
+        candidate.kind == CandidateKind::OAuthAccount && self.conservative_mode()
+    }
+
+    pub(super) fn session_affinity_enabled(&self, candidate: &RuntimeCandidate) -> bool {
+        candidate
+            .behavior
+            .is_none_or(|behavior| behavior.session_affinity)
+    }
+
     pub(super) fn member_capacity_allows(&self, candidate: &RuntimeCandidate) -> bool {
+        let active = self
+            .reservations
+            .member_active_count(&self.capacity_key(candidate));
+        if self.conservative_account(candidate) {
+            return active < 1;
+        }
         self.member_policy(candidate).is_none_or(|(_, member)| {
-            member.max_concurrency == 0
-                || self
-                    .member_activity
-                    .active_request_count(&member_key(candidate))
-                    < member.max_concurrency
+            member.max_concurrency == 0 || active < member.max_concurrency
         })
     }
 }

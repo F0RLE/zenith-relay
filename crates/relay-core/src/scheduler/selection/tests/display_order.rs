@@ -4,7 +4,7 @@ use super::*;
 fn ambiguous_routes_use_expiry_display_priority_without_fabricating_dispatch_order() {
     let mut scheduler = PoolScheduler::new();
     let now = 100;
-    for (id, quota) in [("ordinary", 10_000), ("urgent", 1_000)] {
+    for (id, quota) in [("ordinary", 10_000), ("urgent", 6_000)] {
         let mut member = oauth_candidate(id);
         member.models = BTreeSet::from([format!("model-{id}")]);
         member.quota = CandidateQuota::Available(quota);
@@ -90,7 +90,7 @@ fn subscription_expiry_display_orders_exact_dates_within_one_band() {
 }
 
 #[test]
-fn runtime_display_groups_nonurgent_dates_independently_of_reset_budgets() {
+fn runtime_display_follows_fresh_reset_pressure_not_arbitrary_date_bands() {
     let mut scheduler = PoolScheduler::new();
     for (id, quota) in [("a", 10_000), ("b", 1_100)] {
         let mut member = oauth_candidate(id);
@@ -113,7 +113,7 @@ fn runtime_display_groups_nonurgent_dates_independently_of_reset_budgets() {
         spend_deadlines: BTreeMap::from([("a".into(), later), ("b".into(), deadline)]),
         ..Default::default()
     });
-    assert_eq!(scheduler.runtime_order(100)[0].candidate_id, "b");
+    assert_eq!(scheduler.runtime_order(100)[0].candidate_id, "a");
     assert!(
         scheduler
             .runtime_order(100)
@@ -130,12 +130,16 @@ fn runtime_display_groups_nonurgent_dates_independently_of_reset_budgets() {
         ..Default::default()
     });
     assert_eq!(scheduler.runtime_order(100)[0].candidate_id, "b");
-    assert_eq!(scheduler.runtime_order(501)[0].candidate_id, "b");
+    assert_eq!(scheduler.runtime_order(501)[0].candidate_id, "a");
     assert_eq!(scheduler.runtime_order(1_001)[0].candidate_id, "a");
     scheduler
         .candidates
         .get_mut("a")
         .unwrap()
         .quota_updated_at_ms = None;
-    assert_eq!(scheduler.runtime_order(1_001)[0].candidate_id, "b");
+    let order = scheduler.runtime_order(1_001);
+    assert_eq!(order[0].candidate_id, "a", "missing telemetry is not zero");
+    let evidence = order[0].resource_headroom.as_ref().unwrap();
+    assert_eq!(evidence.quota_remaining_basis_points, None);
+    assert!(order.iter().all(|row| row.selection_rank.is_none()));
 }

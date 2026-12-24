@@ -1,50 +1,167 @@
-use super::{BTreeMap, BTreeSet, RuntimeCandidate};
+use super::{BTreeMap, BTreeSet, CooldownMetadata, RuntimeCandidate};
+use std::collections::btree_map::Entry;
+
+#[derive(Clone, Debug)]
+pub(super) struct CandidateEntry {
+    pub(super) candidate: RuntimeCandidate,
+    // Provider observations belong to this registration, not serialized candidates.
+    pub(super) cooldown_metadata: BTreeMap<String, CooldownMetadata>,
+}
+
+impl CandidateEntry {
+    pub(super) fn retain_cooldowns(&mut self, mut keep: impl FnMut(&str, u64) -> bool) -> bool {
+        let before = self.candidate.cooldowns.len();
+        self.candidate
+            .cooldowns
+            .retain(|scope, at| keep(scope, *at));
+        let changed = self.candidate.cooldowns.len() != before;
+        if changed {
+            self.reconcile_cooldown_metadata();
+        }
+        changed
+    }
+
+    fn reconcile_cooldown_metadata(&mut self) {
+        self.cooldown_metadata
+            .retain(|scope, _| self.candidate.cooldowns.contains_key(scope));
+    }
+}
 
 /// Mutations queue projection work under the same lock as admission. Activity
 /// stamps do not affect rotation and deliberately bypass invalidation.
 #[derive(Clone, Debug, Default)]
 pub(super) struct CandidateRegistry {
-    entries: BTreeMap<String, RuntimeCandidate>,
+    entries: BTreeMap<String, CandidateEntry>,
+    // Inventory changes go through insert/remove; observations never change
+    // model membership. This index narrows lookup, not authorization.
+    by_model: BTreeMap<String, BTreeSet<String>>,
     dirty: BTreeSet<String>,
 }
 
-impl std::ops::Deref for CandidateRegistry {
-    type Target = BTreeMap<String, RuntimeCandidate>;
+impl std::ops::Index<&str> for CandidateRegistry {
+    type Output = RuntimeCandidate;
 
-    fn deref(&self) -> &Self::Target {
-        &self.entries
+    fn index(&self, id: &str) -> &Self::Output {
+        &self.entries[id].candidate
     }
 }
 
 impl CandidateRegistry {
-    pub(super) fn insert(&mut self, candidate: RuntimeCandidate) {
+    fn unindex(&mut self, id: &str) {
+        for model in &self.entries[id].candidate.models {
+            let key = crate::model_id_key(model);
+            if let Some(ids) = self.by_model.get_mut(&key) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.by_model.remove(&key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn insert(&mut self, candidate: RuntimeCandidate, new_registration: bool) {
+        let previous = self.get(&candidate.id);
+        if previous.is_none_or(|old| old.models != candidate.models) {
+            if previous.is_some() {
+                self.unindex(&candidate.id);
+            }
+            for model in &candidate.models {
+                self.by_model
+                    .entry(crate::model_id_key(model))
+                    .or_default()
+                    .insert(candidate.id.clone());
+            }
+        }
         self.dirty.insert(candidate.id.clone());
-        self.entries.insert(candidate.id.clone(), candidate);
+        match self.entries.entry(candidate.id.clone()) {
+            Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                entry.candidate = candidate;
+                if new_registration {
+                    entry.cooldown_metadata.clear();
+                } else {
+                    entry.reconcile_cooldown_metadata();
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(CandidateEntry {
+                    candidate,
+                    cooldown_metadata: BTreeMap::new(),
+                });
+            }
+        }
     }
 
     pub(super) fn remove(&mut self, id: &str) -> Option<RuntimeCandidate> {
+        self.entries.get(id)?;
+        self.unindex(id);
         self.dirty.remove(id);
-        self.entries.remove(id)
+        self.entries.remove(id).map(|entry| entry.candidate)
     }
 
-    pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut RuntimeCandidate> {
-        let candidate = self.entries.get_mut(id)?;
+    pub(super) fn entry(&self, id: &str) -> Option<&CandidateEntry> {
+        self.entries.get(id)
+    }
+
+    pub(super) fn entry_mut(&mut self, id: &str) -> Option<&mut CandidateEntry> {
+        let entry = self.entries.get_mut(id)?;
         if !self.dirty.contains(id) {
             self.dirty.insert(id.to_owned());
         }
-        Some(candidate)
+        Some(entry)
     }
 
-    #[cfg(test)]
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut RuntimeCandidate> {
-        self.mark_where(|_| true);
-        self.entries.values_mut()
+    pub(super) fn get(&self, id: &str) -> Option<&RuntimeCandidate> {
+        self.entry(id).map(|entry| &entry.candidate)
+    }
+
+    pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut RuntimeCandidate> {
+        self.entry_mut(id).map(|entry| &mut entry.candidate)
+    }
+
+    pub(super) fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &RuntimeCandidate> {
+        self.entries.values().map(|entry| &entry.candidate)
+    }
+
+    pub(super) fn for_model(&self, model: &str) -> impl Iterator<Item = &RuntimeCandidate> {
+        let ids = self.by_model.get(&crate::model_id_key(model));
+        // Native image accounts can serve explicit IDs outside their catalogs.
+        // For a dense route the ordered map is cheaper than N separate lookups.
+        let scan = crate::runtime::is_image_model_id(model)
+            || ids.is_some_and(|ids| ids.len() == self.entries.len());
+        scan.then(|| self.values()).into_iter().flatten().chain(
+            ids.filter(|_| !scan)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.get(id)),
+        )
     }
 
     pub(super) fn record_used(&mut self, id: &str, now_ms: u64) {
-        if let Some(candidate) = self.entries.get_mut(id) {
-            candidate.last_used_at = Some(now_ms);
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.candidate.last_used_at = Some(now_ms);
         }
+    }
+
+    pub(super) fn record_success(&mut self, id: &str, model: &str, now_ms: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return false;
+        };
+        let mut recovered = true;
+        let changed = entry.retain_cooldowns(|scope, at| {
+            let expired = at <= now_ms;
+            recovered &= expired;
+            !expired || !super::cooldown_applies(scope, model)
+        });
+        entry.candidate.last_used_at = Some(now_ms);
+        if changed && !self.dirty.contains(id) {
+            self.dirty.insert(id.to_owned());
+        }
+        recovered
     }
 
     pub(super) fn mark_for_rotation(&mut self, id: &str) {
@@ -54,8 +171,8 @@ impl CandidateRegistry {
     }
 
     pub(super) fn mark_where(&mut self, mut matches: impl FnMut(&RuntimeCandidate) -> bool) {
-        for (id, candidate) in &self.entries {
-            if matches(candidate) {
+        for (id, entry) in &self.entries {
+            if matches(&entry.candidate) {
                 self.dirty.insert(id.clone());
             }
         }

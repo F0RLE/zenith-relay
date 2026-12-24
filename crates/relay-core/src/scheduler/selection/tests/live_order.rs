@@ -1,13 +1,19 @@
 use super::*;
 
-#[test]
-fn runtime_snapshot_keeps_the_management_wire_shape() {
-    let snapshot = CandidateRuntimeSnapshot {
+fn source_snapshot() -> CandidateRuntimeSnapshot {
+    CandidateRuntimeSnapshot {
         candidate_id: "source".into(),
+        member_key: "source:source".into(),
+        dispatch_slots: 1,
+        minute_wait: false,
+        runtime_wait: false,
+        affinity_work: 0,
+        display_rank: 0,
         kind: CandidateKind::ApiSource,
         available: true,
         quota_wait: false,
         linked_quota_wait: false,
+        balance_wait: false,
         capacity_wait: false,
         next_for_new_request: false,
         selection_rank: None,
@@ -18,14 +24,41 @@ fn runtime_snapshot_keeps_the_management_wire_shape() {
         active_request_count: 0,
         active_models: Vec::new(),
         model_retries: Vec::new(),
+        all_models_have_retry: false,
         last_used_at_ms: None,
         next_retry_at_ms: None,
         recovery_at_ms: None,
         half_open: false,
         dispatches: 0,
-    };
+    }
+}
 
-    let mut value = serde_json::to_value(snapshot).unwrap();
+#[test]
+fn model_readiness_keeps_waits_scoped_and_distinguishes_busy_from_quota() {
+    let mut row = source_snapshot();
+    row.model_retries.push(ModelRetryRuntime {
+        model: "Model-A".into(),
+        retry_at_ms: 100,
+    });
+    assert_eq!(row.model_readiness("model-a", 99), ModelReadiness::Retry);
+    assert_eq!(row.model_readiness("model-b", 99), ModelReadiness::Ready);
+    assert_eq!(row.model_readiness("model-a", 100), ModelReadiness::Ready);
+    row.available = false;
+    assert_eq!(
+        row.model_readiness("model-b", 99),
+        ModelReadiness::Unavailable
+    );
+    row.capacity_wait = true;
+    assert_eq!(row.model_readiness("model-b", 99), ModelReadiness::Busy);
+    assert_eq!(row.model_readiness("model-a", 99), ModelReadiness::Retry);
+    row.quota_wait = true;
+    assert_eq!(row.model_readiness("model-a", 99), ModelReadiness::Quota);
+}
+
+#[test]
+fn runtime_snapshot_keeps_the_management_wire_shape() {
+    let mut value = serde_json::to_value(source_snapshot()).unwrap();
+    assert_eq!(value["memberKey"], "source:source");
     assert_eq!(value["quotaWait"], false);
     assert_eq!(value["activeRequestCount"], 0);
     assert_eq!(value["activeModels"], serde_json::json!([]));
@@ -33,14 +66,88 @@ fn runtime_snapshot_keeps_the_management_wire_shape() {
     assert!(value.get("active_request_count").is_none());
     assert!(value.get("resourceHeadroom").is_none());
     assert!(value.get("linkedQuotaWait").is_none());
+    assert!(value.get("balanceWait").is_none());
+    assert!(value.get("allModelsHaveRetry").is_none());
     value.as_object_mut().unwrap().remove("quotaWait");
     value.as_object_mut().unwrap().remove("capacityWait");
+    value.as_object_mut().unwrap().remove("memberKey");
     let restored: CandidateRuntimeSnapshot = serde_json::from_value(value).unwrap();
+    assert!(restored.member_key.is_empty());
     assert!(!restored.quota_wait);
     assert!(!restored.linked_quota_wait);
+    assert!(!restored.balance_wait);
     assert!(!restored.capacity_wait);
+    assert!(!restored.all_models_have_retry);
     assert!(restored.resource_headroom.is_none());
     assert!(restored.selection_rank.is_none());
+}
+
+#[test]
+fn runtime_marks_timed_retries_covering_every_model_in_scope() {
+    let mut scheduler = PoolScheduler::new();
+    let mut account = oauth_candidate("account");
+    account
+        .models
+        .extend(["gpt-other".into(), "gpt-off".into()]);
+    scheduler.upsert(account);
+    let scope = CandidateScope::default();
+    let protocols = &[WireApi::Responses];
+    let rules = ModelRules::from_allow_deny(&[], &["gpt-off".into()]);
+    assert!(scheduler.set_cooldown_with_reason(
+        "account",
+        "gpt-5",
+        200,
+        CooldownReason::QuotaExhausted
+    ));
+    assert!(!scheduler.runtime_order_for(&scope, &rules, protocols, 100)[0].all_models_have_retry);
+    assert!(scheduler.set_cooldown_with_reason(
+        "account",
+        "gpt-other",
+        300,
+        CooldownReason::QuotaExhausted
+    ));
+    let full = scheduler
+        .runtime_order_for(&scope, &rules, protocols, 100)
+        .remove(0);
+    assert_eq!(full.model_retries.len(), 2);
+    assert!(full.all_models_have_retry);
+    assert_eq!(
+        serde_json::to_value(full).unwrap()["allModelsHaveRetry"],
+        true
+    );
+    assert!(!scheduler.runtime_order_for(&scope, &rules, protocols, 200)[0].all_models_have_retry);
+    assert!(
+        !scheduler.runtime_order_for(&scope, &ModelRules::default(), protocols, 100)[0]
+            .all_models_have_retry
+    );
+    let empty = ModelRules::from_allow_deny(&[], &["*".into()]);
+    let empty = scheduler
+        .runtime_order_for(&scope, &empty, protocols, 100)
+        .remove(0);
+    assert!(empty.model_retries.is_empty());
+    assert!(!empty.all_models_have_retry);
+}
+
+#[test]
+fn runtime_snapshots_use_owner_identity_independent_of_route_ids() {
+    let mut scheduler = PoolScheduler::new();
+    let mut account = oauth_candidate("account-route");
+    account.account_id = Some("shared::id".into());
+    scheduler.upsert(account);
+    for id in ["direct-source-route", "bridged::route"] {
+        let mut source = candidate(id);
+        source.source_id = "shared::id".into();
+        scheduler.upsert(source);
+    }
+    let keys = scheduler
+        .runtime_order(100)
+        .into_iter()
+        .map(|candidate| (candidate.candidate_id, candidate.member_key))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys["account-route"], "account:shared::id");
+    assert_eq!(keys["direct-source-route"], "source:shared::id");
+    assert_eq!(keys["bridged::route"], "source:shared::id");
 }
 
 #[test]
@@ -55,6 +162,7 @@ fn runtime_quota_wait_preserves_the_cause_without_inventing_missing_counters() {
         CooldownReason::Transient,
         CooldownReason::RateLimit,
         CooldownReason::QuotaExhausted,
+        CooldownReason::InsufficientBalance,
     ] {
         let mut paused = scheduler.clone();
         assert_eq!(
@@ -63,6 +171,10 @@ fn runtime_quota_wait_preserves_the_cause_without_inventing_missing_counters() {
         );
         let waiting = paused.runtime_order(100).remove(0);
         assert_eq!(waiting.quota_wait, reason == CooldownReason::QuotaExhausted);
+        assert_eq!(
+            waiting.balance_wait,
+            reason == CooldownReason::InsufficientBalance
+        );
         assert_eq!(waiting.available, reason == CooldownReason::Transient);
         assert_eq!(
             waiting.next_retry_at_ms,
@@ -71,6 +183,7 @@ fn runtime_quota_wait_preserves_the_cause_without_inventing_missing_counters() {
         let recovered = paused.runtime_order(200).remove(0);
         assert!(recovered.available);
         assert!(!recovered.quota_wait);
+        assert!(!recovered.balance_wait);
     }
     let member = scheduler.candidates.get_mut("member").unwrap();
     member.quota = CandidateQuota::Exhausted;
@@ -291,7 +404,7 @@ fn runtime_order_groups_parallel_requests_by_active_model() {
         .extend(["claude-opus-5".to_string(), "gpt-image-2".to_string()]);
     scheduler.upsert(first);
 
-    assert!(scheduler.reserve_for("first", "gpt-5", 50));
+    assert!(scheduler.reserve_for("first", "GPT-5", 50));
     assert!(scheduler.reserve_for("first", "gpt-5", 50));
     assert!(scheduler.reserve_for("first", "claude-opus-5", 50));
     assert!(scheduler.reserve_image_for("first", "gpt-image-2", 50));

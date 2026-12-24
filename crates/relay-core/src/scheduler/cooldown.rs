@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OrganizationMinuteLimit {
@@ -61,27 +60,60 @@ pub(super) struct CooldownMetadata {
 pub(crate) enum CooldownReason {
     Transient,
     RateLimit,
+    ProviderLimit(crate::error_codes::ProviderLimit),
     QuotaExhausted,
+    Billing,
+    InsufficientBalance,
     Mandatory,
 }
 
 impl CooldownReason {
+    pub(crate) fn blocking_category(self) -> Option<&'static str> {
+        match self {
+            Self::Billing => Some(crate::error_codes::UPSTREAM_BILLING_ERROR),
+            Self::InsufficientBalance => Some(crate::error_codes::UPSTREAM_INSUFFICIENT_BALANCE),
+            Self::ProviderLimit(limit) => Some(limit.category()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_payment(self) -> bool {
+        matches!(self, Self::Billing | Self::InsufficientBalance)
+    }
+
     pub(crate) fn is_rate_limit(self) -> bool {
-        matches!(self, Self::RateLimit | Self::QuotaExhausted)
+        matches!(
+            self,
+            Self::RateLimit | Self::QuotaExhausted | Self::ProviderLimit(_)
+        )
+    }
+
+    pub(super) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Billing, _) | (_, Self::Billing) => Self::Billing,
+            (Self::InsufficientBalance, _) | (_, Self::InsufficientBalance) => {
+                Self::InsufficientBalance
+            }
+            (Self::Mandatory, _) | (_, Self::Mandatory) => Self::Mandatory,
+            (Self::Transient, _) | (_, Self::Transient) => Self::Transient,
+            (Self::ProviderLimit(a), Self::ProviderLimit(b)) if a == b => self,
+            (Self::ProviderLimit(_), _) | (_, Self::ProviderLimit(_)) => Self::RateLimit,
+            (Self::QuotaExhausted, _) | (_, Self::QuotaExhausted) => Self::QuotaExhausted,
+            _ => Self::RateLimit,
+        }
+    }
+
+    /// A payment error describes the whole pool only if every waiting source
+    /// requires payment. Another source may recover without a billing change.
+    pub(super) fn shared(self, other: Self) -> Self {
+        if self.is_payment() != other.is_payment() {
+            Self::Mandatory
+        } else {
+            self.merge(other)
+        }
     }
 }
 
-pub(super) fn active_retry_at(
-    cooldowns: &BTreeMap<String, u64>,
-    model: &str,
-    now_ms: u64,
-) -> Option<u64> {
-    cooldowns
-        .iter()
-        .filter(|(candidate_model, retry_at)| {
-            (**retry_at > now_ms)
-                && (candidate_model.as_str() == "*" || candidate_model.eq_ignore_ascii_case(model))
-        })
-        .map(|(_, retry_at)| *retry_at)
-        .max()
+pub(super) fn cooldown_applies(scope: &str, model: &str) -> bool {
+    scope == "*" || scope.eq_ignore_ascii_case(model)
 }

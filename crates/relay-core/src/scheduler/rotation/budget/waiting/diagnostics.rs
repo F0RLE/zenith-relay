@@ -50,39 +50,50 @@ pub struct RequestWaitDiagnostics {
     /// Scheduler's proposed recovery delay, not a raw provider Retry-After.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_recovery_delay_ms: Option<u64>,
+    /// A proposed quota wait that did not fit. Never counted as time spent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_quota_delay_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<AdmissionStopReason>,
 }
 
 impl SharedRequestBudget {
     pub(crate) fn wait_diagnostics(&self) -> Option<RequestWaitDiagnostics> {
-        let waiting = crate::poison::mutex(&self.waiting);
-        if waiting.stats.iter().all(|stats| stats.count == 0) && waiting.stopped.is_none() {
+        self.with_waiting(|budget, waiting| waiting.diagnostics(budget.admission_stop))
+    }
+}
+
+impl super::QueueWaitBudget {
+    fn diagnostics(
+        &self,
+        stop_reason: Option<AdmissionStopReason>,
+    ) -> Option<RequestWaitDiagnostics> {
+        if self.stats.iter().all(|stats| stats.count == 0)
+            && stop_reason.is_none()
+            && self.skipped_quota_delay_ms.is_none()
+        {
             return None;
         }
-        let active = waiting
-            .started
-            .map_or(Duration::ZERO, |start| start.elapsed());
+        let active = self.started.map_or(Duration::ZERO, |start| start.elapsed());
         let summary = |index: usize| {
-            let stats = waiting.stats[index];
+            let stats = self.stats[index];
             (stats.count > 0).then(|| WaitSummary {
                 count: stats.count,
-                duration_ms: millis(stats.elapsed.saturating_add(
-                    if index == waiting.kind.index() {
-                        active
-                    } else {
-                        Duration::ZERO
-                    },
-                )),
+                duration_ms: millis(stats.elapsed.saturating_add(if index == self.kind.index() {
+                    active
+                } else {
+                    Duration::ZERO
+                })),
             })
         };
         Some(RequestWaitDiagnostics {
-            total_ms: millis(waiting.elapsed.saturating_add(active)),
+            total_ms: millis(self.elapsed.saturating_add(active)),
             capacity: summary(0),
             recovery: summary(1),
             pool_event: summary(2),
-            last_recovery_delay_ms: waiting.last_recovery_delay_ms,
-            stop_reason: waiting.stopped,
+            last_recovery_delay_ms: self.last_recovery_delay_ms,
+            skipped_quota_delay_ms: self.skipped_quota_delay_ms,
+            stop_reason,
         })
     }
 }

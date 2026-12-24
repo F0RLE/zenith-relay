@@ -75,7 +75,7 @@ fn availability_updates_take_effect_while_candidate_is_in_flight() {
     assert!(select(&mut scheduler, &HashSet::new()).is_none());
 }
 #[test]
-fn stale_oauth_quota_stays_probeable_unless_it_protects_the_chatgpt_reserve() {
+fn stale_oauth_quota_stays_probeable() {
     let mut scheduler = PoolScheduler::new();
     let mut account = oauth_candidate("account");
     account.quota = CandidateQuota::Available(5_000);
@@ -102,12 +102,6 @@ fn stale_oauth_quota_stays_probeable_unless_it_protects_the_chatgpt_reserve() {
         scheduler
             .select(request(101 + QUOTA_STALE_AFTER_MS))
             .is_some()
-    );
-    assert!(scheduler.set_protected_candidate(Some("account"), 100));
-    assert!(
-        scheduler
-            .select(request(101 + QUOTA_STALE_AFTER_MS))
-            .is_none()
     );
 }
 #[test]
@@ -304,6 +298,55 @@ fn mandatory_cooldown_dominates_aggregate_reason() {
         Some((10_000, CooldownReason::Mandatory))
     );
 }
+
+#[test]
+fn payment_pause_is_global_only_for_that_source_and_mixed_waits_keep_their_cause() {
+    let mut scheduler = PoolScheduler::new();
+    for id in ["empty", "healthy"] {
+        let mut source = candidate(id);
+        source.models.insert("synthetic-other".into());
+        scheduler.upsert(source);
+    }
+    scheduler.set_cooldown_with_reason("empty", "*", 20_000, CooldownReason::InsufficientBalance);
+    let scope = CandidateScope::default();
+    let tried = HashSet::new();
+    let request = |model| SelectionRequest {
+        model,
+        allowed_protocols: &[WireApi::Responses],
+        scope: &scope,
+        tried: &tried,
+        response_affinity_key: None,
+        prompt_affinity_key: None,
+        now_ms: 100,
+    };
+    for model in ["gpt-5", "synthetic-other"] {
+        assert!(scheduler.is_eligible("healthy", model, &[WireApi::Responses], &scope, 100));
+        assert!(!scheduler.is_eligible("empty", model, &[WireApi::Responses], &scope, 100));
+        assert_eq!(scheduler.all_applicable_cooldown(request(model)), None);
+    }
+    scheduler.set_cooldown_with_reason("healthy", "gpt-5", 10_000, CooldownReason::RateLimit);
+    assert_eq!(
+        scheduler.all_applicable_cooldown(request("gpt-5")),
+        Some((10_000, CooldownReason::Mandatory))
+    );
+    scheduler.set_cooldown_with_reason("healthy", "*", 20_000, CooldownReason::InsufficientBalance);
+    assert_eq!(
+        scheduler.all_applicable_cooldown(request("gpt-5")),
+        Some((20_000, CooldownReason::InsufficientBalance))
+    );
+    scheduler.set_cooldown_with_reason("empty", "*", 50_000, CooldownReason::RateLimit);
+    scheduler.set_cooldown_with_reason("empty", "*", 20_000, CooldownReason::InsufficientBalance);
+    assert_eq!(
+        scheduler.cooldown_reason_for("empty", "gpt-5", 100),
+        CooldownReason::InsufficientBalance
+    );
+    assert_eq!(scheduler.candidate("empty").unwrap().cooldowns["*"], 50_000);
+    scheduler.set_cooldown_with_reason("healthy", "*", 60_000, CooldownReason::Billing);
+    assert_eq!(
+        scheduler.all_applicable_cooldown(request("gpt-5")),
+        Some((50_000, CooldownReason::Billing))
+    );
+}
 #[test]
 fn earliest_retry_ignores_candidates_blocked_for_non_cooldown_reasons() {
     let mut scheduler = PoolScheduler::new();
@@ -448,50 +491,25 @@ fn explicit_empty_scope_selects_no_candidates() {
     );
 }
 #[test]
-fn protected_account_keeps_its_quota_reserve() {
+fn oauth_account_can_use_its_last_percent_until_exhausted() {
     let mut scheduler = PoolScheduler::new();
-    let mut protected = oauth_candidate("protected");
-    protected.quota = CandidateQuota::Available(100);
-    scheduler.upsert(protected);
-    let mut available = oauth_candidate("available");
-    available.quota = CandidateQuota::Available(5_000);
-    scheduler.upsert(available);
-    assert!(scheduler.set_protected_candidate(Some("protected"), 100));
-
-    assert_eq!(
-        select(&mut scheduler, &HashSet::new())
-            .unwrap()
-            .candidate_id,
-        "available"
-    );
-
-    assert!(scheduler.update_candidate_availability(
-        "protected",
-        true,
-        CandidateHealth::Healthy,
-        CandidateQuota::Available(200),
-    ));
-    assert_eq!(
-        scheduler.routing_quota_factor(scheduler.candidate("protected").unwrap()),
-        100
-    );
-}
-
-#[test]
-fn protected_reserve_requires_a_dated_nonfuture_quota_observation() {
-    for observed_at_ms in [None, Some(101), Some(1)] {
-        let mut scheduler = PoolScheduler::new();
-        scheduler.set_quota_stale_after_ms(10);
-        let mut account = oauth_candidate("protected");
-        account.quota = CandidateQuota::Available(5_000);
-        account.quota_updated_at_ms = observed_at_ms;
-        scheduler.upsert(account);
-        assert!(scheduler.set_protected_candidate(Some("protected"), 100));
-        assert!(!scheduler.quota_reserve_allows(scheduler.candidate("protected").unwrap(), 100));
+    scheduler.upsert(oauth_candidate("account"));
+    for remaining in [100, 1, 0] {
+        assert!(scheduler.update_candidate_availability_at(
+            "account",
+            true,
+            CandidateHealth::Healthy,
+            CandidateQuota::Available(remaining),
+            Some(100),
+        ));
+        assert_eq!(
+            select(&mut scheduler, &HashSet::new()).is_some(),
+            remaining > 0
+        );
     }
 }
 #[test]
-fn protected_account_with_provider_credits_and_remaining_window_is_routable() {
+fn account_with_provider_credits_keeps_its_remaining_window_routable() {
     use crate::quota::{QuotaSnapshot, QuotaWindow, QuotaWindowKind};
 
     let quota = QuotaSnapshot {
@@ -517,19 +535,22 @@ fn protected_account_with_provider_credits_and_remaining_window_is_routable() {
     account.quota = CandidateQuota::from_snapshot(&quota, 100, 60_000);
     account.quota_updated_at_ms = quota.updated_at_ms;
     scheduler.upsert(account);
-    assert!(scheduler.set_protected_candidate(Some("account"), 100));
-
-    assert_eq!(
-        scheduler.routing_quota_factor(scheduler.candidate("account").unwrap()),
-        4_100
-    );
     assert_eq!(
         select(&mut scheduler, &HashSet::new())
             .unwrap()
             .candidate_id,
         "account"
     );
-    assert!(scheduler.runtime_order(100)[0].available);
+    let order = scheduler.runtime_order(100);
+    assert!(order[0].available);
+    assert_eq!(
+        order[0]
+            .resource_headroom
+            .as_ref()
+            .unwrap()
+            .quota_remaining_basis_points,
+        Some(4_200)
+    );
 }
 #[test]
 fn shared_source_rate_deadline_is_visible_to_rotation_and_expires_without_another_observation() {

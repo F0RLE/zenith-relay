@@ -3,11 +3,86 @@ use super::*;
 mod cache_diagnostics;
 mod decision_trace;
 mod expiry_spending;
+mod internal_close;
 mod latency_diagnostics;
+mod pacing;
 mod priced;
 mod quota_affinity;
 mod scenarios;
 mod weighted_credit;
+
+#[test]
+fn exhausted_wire_budget_does_not_start_an_http_lease() {
+    let mut engine = engine_with([candidate("a", 0, 1)]);
+    let lease = engine.reserve(&request(1), 100).unwrap();
+    let mut budget = RequestBudget::with_limits(lease.request_id, 2, 1).unwrap();
+    assert_eq!(budget.start_wire_attempt(), Some(1));
+    assert_eq!(
+        engine.begin_transport_dispatch(
+            lease.lease_id,
+            &mut budget,
+            100,
+            DispatchCharge::GenerationAndWire,
+        ),
+        Err(DispatchStartError::BudgetExhausted)
+    );
+    assert_eq!(budget.dispatches(), 0);
+    assert_eq!(engine.leases[&lease.lease_id].attempt_id, None);
+    assert_eq!(
+        engine.begin_transport_dispatch(
+            lease.lease_id,
+            &mut budget,
+            100,
+            DispatchCharge::GenerationOnly,
+        ),
+        Ok(AttemptId(1))
+    );
+    assert_eq!(budget.wire_attempts(), 1);
+}
+
+#[test]
+fn behavior_profile_rpm_and_concurrency_limit_dispatch() {
+    let mut member = candidate("limited", 0, 1);
+    member.max_concurrency = 1;
+    member.requests_per_minute = 1;
+    let mut engine = engine_with([member]);
+    let lease = engine.reserve(&request(1), 100).unwrap();
+    let mut budget = RequestBudget::default_for(lease.request_id);
+    engine
+        .begin_dispatch_at(lease.lease_id, &mut budget, 100)
+        .unwrap();
+    engine.cancel(lease.lease_id, &budget, 100).unwrap();
+    assert!(engine.select(&request(2), 100).is_none());
+    assert!(engine.select(&request(2), 60_100).is_some());
+}
+
+#[test]
+fn one_physical_minute_survives_alias_and_limit_edits_and_only_spends_at_dispatch() {
+    let mut primary = candidate("primary", 0, 1).with_capacity("physical", 3);
+    primary.requests_per_minute = 2;
+    let alias = candidate("alias", 0, 1).with_capacity("physical", 3);
+    let mut engine = engine_with([primary.clone(), alias]);
+    let a = engine.reserve(&preferred_request(1, "alias"), 100).unwrap();
+    assert_eq!(a.candidate_id, "alias");
+    let b = engine.reserve(&request(2), 100).unwrap();
+    let mut first = RequestBudget::default_for(a.request_id);
+    let mut second = RequestBudget::default_for(b.request_id);
+    engine
+        .begin_dispatch_at(a.lease_id, &mut first, 101)
+        .unwrap();
+    primary.requests_per_minute = 1;
+    engine.upsert(primary).unwrap();
+    assert_eq!(
+        engine.begin_dispatch_at(b.lease_id, &mut second, 102),
+        Err(DispatchStartError::CandidateChanged)
+    );
+    engine.cancel(b.lease_id, &second, 102).unwrap();
+    engine.cancel(a.lease_id, &first, 102).unwrap();
+    for id in ["alias", "primary"] {
+        assert!(engine.minute_limited(id, 60_100));
+        assert!(!engine.minute_limited(id, 60_101));
+    }
+}
 
 fn candidate(id: &str, priority: i32, weight: u32) -> RotationCandidate {
     let mut candidate = RotationCandidate::new(id, "responses:gpt", "gpt-6");
@@ -45,6 +120,7 @@ fn record_ready_latency(
         engine.observe_first_output_latency(
             candidate_id,
             "responses:gpt",
+            None,
             Some(latency_ms),
             now_ms,
         );
@@ -207,14 +283,11 @@ fn cache_affinity_load_margin_does_not_override_health_or_latency() {
             record_ready_latency(&mut engine, "warm", 1_000, 100);
             record_ready_latency(&mut engine, "idle", 100, 100);
         } else {
-            engine.health.insert(
-                ("warm".into(), "responses:gpt".into()),
-                HealthRuntime {
-                    failure_score_milli: HEALTH_FAILURE_SWITCH_MARGIN_MILLI,
-                    observed_at_ms: Some(100),
-                    ..HealthRuntime::default()
-                },
-            );
+            *engine.health.ensure("warm", "responses:gpt") = HealthRuntime {
+                failure_score_milli: HEALTH_FAILURE_SWITCH_MARGIN_MILLI,
+                observed_at_ms: Some(100),
+                ..HealthRuntime::default()
+            };
         }
         let busy = engine.reserve(&request(1).with_owner("warm"), 100).unwrap();
         assert_eq!(
@@ -341,7 +414,7 @@ fn cache_owner_rebalance_uses_fresh_quota_margins_not_completion_order() {
         (Some(1_999), Some(1_000), false),
         (Some(2_000), Some(1_000), true),
         (Some(1_001), Some(1), true),
-        (Some(9_000), None, true),
+        (Some(9_000), None, false),
         (None, Some(8_000), false),
         (None, None, false),
     ] {
@@ -382,7 +455,7 @@ fn cache_owner_rebalance_uses_credit_margin_without_overriding_known_quota() {
         (Some(500_000_000), Some(499_000_000), false),
         (Some(500_000_000), Some(485_000_001), false),
         (Some(500_000_000), Some(485_000_000), true),
-        (Some(500_000_000), None, true),
+        (Some(500_000_000), None, false),
         (None, Some(500_000_000), false),
         (None, None, false),
     ] {
@@ -431,7 +504,7 @@ fn balanced_small_quota_differences_do_not_starve_equal_request_shares() {
     for id in 1..=20 {
         let lease = engine.reserve(&request(id), 100).unwrap();
         *counts.entry(lease.candidate_id.clone()).or_insert(0) += 1;
-        assert!(engine.release_unstarted(lease.lease_id));
+        assert!(engine.finish_external_reservation(lease.lease_id, ExternalOutcome::Unscored, 100));
     }
     assert_eq!(counts.get("a"), Some(&10));
     assert_eq!(counts.get("b"), Some(&10));
@@ -508,7 +581,7 @@ fn successful_traffic_reduces_the_soft_failure_score() {
     );
     let failed_score = engine
         .health
-        .get(&("a".to_owned(), "responses:gpt".to_owned()))
+        .get("a", "responses:gpt")
         .unwrap()
         .failure_score_milli;
 
@@ -521,7 +594,7 @@ fn successful_traffic_reduces_the_soft_failure_score() {
     );
     let recovered_score = engine
         .health
-        .get(&("a".to_owned(), "responses:gpt".to_owned()))
+        .get("a", "responses:gpt")
         .unwrap()
         .failure_score_milli;
 
@@ -540,11 +613,7 @@ fn soft_failure_score_decays_after_its_half_life() {
         },
         0,
     );
-    let health = engine
-        .health
-        .get(&("a".to_owned(), "responses:gpt".to_owned()))
-        .cloned()
-        .unwrap();
+    let health = engine.health.get("a", "responses:gpt").cloned().unwrap();
 
     assert_eq!(health.failure_score_milli, 250);
     assert_eq!(
@@ -599,7 +668,11 @@ fn latency_is_only_used_as_a_soft_tie_breaker_in_automatic_mode() {
     let selected = (43..=46)
         .map(|id| {
             let lease = engine.reserve(&request(id), 0).unwrap();
-            assert!(engine.release_unstarted(lease.lease_id));
+            assert!(engine.finish_external_reservation(
+                lease.lease_id,
+                ExternalOutcome::Unscored,
+                0
+            ));
             lease.candidate_id
         })
         .collect::<BTreeSet<_>>();
@@ -614,14 +687,11 @@ fn soft_health_uses_a_common_baseline_before_affinity_and_weights() {
         candidate("c", 0, 100),
     ]);
     for (id, failure_score) in [("a", 0), ("b", 180), ("c", 360)] {
-        engine.health.insert(
-            (id.to_owned(), "responses:gpt".to_owned()),
-            HealthRuntime {
-                failure_score_milli: failure_score,
-                observed_at_ms: Some(0),
-                ..Default::default()
-            },
-        );
+        *engine.health.ensure(id, "responses:gpt") = HealthRuntime {
+            failure_score_milli: failure_score,
+            observed_at_ms: Some(0),
+            ..Default::default()
+        };
     }
     assert_eq!(
         engine
@@ -645,11 +715,11 @@ fn soft_health_uses_a_common_baseline_before_affinity_and_weights() {
     assert_eq!(
         expected
             .iter()
-            .map(|candidate| &candidate.id)
+            .map(|candidate| &candidate.keys.id)
             .collect::<BTreeSet<_>>(),
         actual
             .iter()
-            .map(|candidate| &candidate.id)
+            .map(|candidate| &candidate.keys.id)
             .collect::<BTreeSet<_>>()
     );
 }
@@ -714,7 +784,7 @@ fn ignored_health_observations_do_not_mutate_the_failure_score() {
         },
         0,
     );
-    let before = engine.health[&("a".to_owned(), "responses:gpt".to_owned())].clone();
+    let before = engine.health.get("a", "responses:gpt").unwrap().clone();
     for observation in [
         HealthObservation::Cancelled,
         HealthObservation::Unknown,
@@ -723,7 +793,7 @@ fn ignored_health_observations_do_not_mutate_the_failure_score() {
     ] {
         engine.observe_health("a", "responses:gpt", observation, HEALTH_HALF_LIFE_MS * 2);
     }
-    let after = &engine.health[&("a".to_owned(), "responses:gpt".to_owned())];
+    let after = engine.health.get("a", "responses:gpt").unwrap();
     assert_eq!(after.failure_score_milli, before.failure_score_milli);
     assert_eq!(after.observed_at_ms, before.observed_at_ms);
 }
@@ -750,20 +820,16 @@ fn success_latency_uses_the_lease_route_and_does_not_update_sibling_operations()
         .unwrap();
 
     assert_eq!(
-        engine.health[&("a".to_owned(), "image:gpt".to_owned())].first_output_latency_ms,
+        engine.health.get("a", "image:gpt").unwrap().latency[&None].first_output_latency_ms,
         Some(100)
     );
-    assert!(
-        !engine
-            .health
-            .contains_key(&("a".to_owned(), "responses:gpt".to_owned()))
-    );
+    assert!(engine.health.get("a", "responses:gpt").is_none());
     assert_eq!(
         engine.settle_with_latency(lease.lease_id, observation, &budget, 20, Some(500), true),
         Err(SettlementError::UnknownLease)
     );
     assert_eq!(
-        engine.health[&("a".to_owned(), "image:gpt".to_owned())].first_output_latency_ms,
+        engine.health.get("a", "image:gpt").unwrap().latency[&None].first_output_latency_ms,
         Some(100)
     );
 }
@@ -833,11 +899,7 @@ fn removed_candidates_do_not_transfer_soft_health_to_readded_ids() {
     assert!(engine.remove("a").is_some());
     engine.upsert(candidate("a", 0, 1)).unwrap();
 
-    assert!(
-        !engine
-            .health
-            .contains_key(&("a".to_owned(), "responses:gpt".to_owned()))
-    );
+    assert!(engine.health.get("a", "responses:gpt").is_none());
 }
 
 #[test]
@@ -1020,7 +1082,11 @@ fn same_request_does_not_vote_twice_and_success_breaks_the_streak() {
     }
     assert_eq!(engine.circuit("a", "responses:gpt").failure_streak, 1);
     assert_eq!(
-        engine.health[&("a".to_owned(), "responses:gpt".to_owned())].failure_score_milli,
+        engine
+            .health
+            .get("a", "responses:gpt")
+            .unwrap()
+            .failure_score_milli,
         250
     );
     let request = request(2).with_owner("a");
@@ -1181,7 +1247,7 @@ fn late_success_does_not_clear_a_newer_failure() {
         )
         .unwrap();
     let before = engine.circuit("a", "responses:gpt");
-    let health_before = engine.health[&("a".to_owned(), "responses:gpt".to_owned())].clone();
+    let health_before = engine.health.get("a", "responses:gpt").unwrap().clone();
     engine
         .settle_with_latency(
             previous_lease.lease_id,
@@ -1196,13 +1262,13 @@ fn late_success_does_not_clear_a_newer_failure() {
         )
         .unwrap();
     assert_eq!(engine.circuit("a", "responses:gpt"), before);
-    let health_after = &engine.health[&("a".to_owned(), "responses:gpt".to_owned())];
+    let health_after = engine.health.get("a", "responses:gpt").unwrap();
     assert_eq!(
         health_after.failure_score_milli,
         health_before.failure_score_milli
     );
     assert_eq!(health_after.observed_at_ms, health_before.observed_at_ms);
-    assert_eq!(health_after.first_output_latency_ms, None);
+    assert!(health_after.latency.is_empty());
     assert_eq!(engine.in_flight("a"), 0);
 }
 

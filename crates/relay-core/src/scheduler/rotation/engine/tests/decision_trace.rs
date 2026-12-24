@@ -3,6 +3,120 @@ use super::*;
 const NOW: u64 = 1_000;
 const DAY: u64 = 86_400_000;
 
+#[test]
+fn quota_evidence_survives_cooldown_and_authorization_failure_without_granting_spend() {
+    use RotationExecutionStatus as Exec;
+    use RotationQuotaStatus as Quota;
+    let mut included = candidate("included", 0, 1);
+    included.provider_budget.quota = serde_json::from_value(serde_json::json!({
+        "observedAtMs":NOW,
+        "windows":[{"model":"gpt-6","unit":"basis_points","limit":10000,"remaining":7600,
+            "attribution":{"origin":"provider_counter","funding":"included"}}]
+    }))
+    .unwrap();
+    let mut engine = engine_with([included, candidate("unknown", 0, 1)]);
+    engine.set_quota_stale_after_ms(100);
+    let check = |engine: &RotationEngine, id: &str, at, quota, execution, remaining| {
+        let trace = engine.decision_trace(&request(1), at);
+        let row = trace
+            .candidates
+            .iter()
+            .find(|c| c.candidate_id == id)
+            .unwrap();
+        assert_eq!(row.quota_status, quota);
+        assert_eq!(row.execution_status, execution);
+        assert_eq!(row.quota_remaining_basis_points, remaining);
+        assert_eq!(row.fallback_rank.is_some(), execution == Exec::Ready);
+    };
+    check(&engine, "unknown", NOW, Quota::Unknown, Exec::Ready, None);
+    let limited = RateState::Limited {
+        not_before_ms: NOW + 50,
+    };
+    engine.set_rate("unknown", limited);
+    engine.set_rate("included", limited);
+    check(
+        &engine,
+        "unknown",
+        NOW,
+        Quota::Unknown,
+        Exec::RateLimited,
+        None,
+    );
+    check(
+        &engine,
+        "included",
+        NOW,
+        Quota::VerifiedAvailable,
+        Exec::RateLimited,
+        Some(7600),
+    );
+    assert!(engine.select(&request(1), NOW).is_none());
+    check(
+        &engine,
+        "included",
+        NOW + 50,
+        Quota::VerifiedAvailable,
+        Exec::Ready,
+        Some(7600),
+    );
+    engine.set_auth("included", AuthState::Blocked);
+    check(
+        &engine,
+        "included",
+        NOW + 50,
+        Quota::VerifiedAvailable,
+        Exec::AuthorizationRequired,
+        Some(7600),
+    );
+    engine.set_auth("included", AuthState::Ready);
+    check(
+        &engine,
+        "included",
+        NOW + 101,
+        Quota::Stale,
+        Exec::Ready,
+        None,
+    );
+    engine.set_enabled("included", false);
+    check(
+        &engine,
+        "included",
+        NOW + 101,
+        Quota::Stale,
+        Exec::Unavailable,
+        None,
+    );
+}
+
+#[test]
+fn quota_zero_is_not_proof_of_exhaustion_when_it_is_only_rounded() {
+    for confirmed in [false, true] {
+        let mut member = candidate("included", 0, 1);
+        member.provider_budget.quota = serde_json::from_value(serde_json::json!({
+            "observedAtMs":NOW,
+            "windows":[{"unit":"basis_points","limit":10000,"remaining":0,
+                "attribution":{"origin":"provider_counter","funding":"included",
+                    "confirmedExhaustion":confirmed}}]
+        }))
+        .unwrap();
+        let trace = engine_with([member]).decision_trace(&request(1), NOW);
+        let row = &trace.candidates[0];
+        assert_eq!(row.execution_status, RotationExecutionStatus::Unavailable);
+        assert_eq!(
+            row.quota_origin,
+            Some(crate::quota::QuotaOrigin::ProviderCounter)
+        );
+        assert_eq!(
+            row.quota_status,
+            if confirmed {
+                RotationQuotaStatus::VerifiedExhausted
+            } else {
+                RotationQuotaStatus::Unknown
+            }
+        );
+    }
+}
+
 fn expiring(id: &str, days: u64, resets: u32) -> RotationCandidate {
     let mut value = candidate(id, 0, 1);
     value.quota = QuotaState::Available;
@@ -50,12 +164,12 @@ fn explains_expiry_weighting_and_every_fallback_without_mutating_selection() {
     assert_eq!(trace.candidates[0].effective_weight, Some(8));
     assert_eq!(trace.candidates[0].rotation_score, Some(8));
     assert_eq!(trace.candidates[1].effective_weight, Some(4));
-    assert_eq!(
-        trace.candidates[2].eliminated_at,
-        Some(RotationDecisionStageKind::SubscriptionExpiry)
-    );
+    assert_eq!(trace.candidates[2].eliminated_at, None);
+    assert!(trace.stages.iter().any(|stage| {
+        stage.kind == RotationDecisionStageKind::ResourcePace && stage.remaining == 3
+    }));
     assert_eq!(trace.candidates[2].fallback_rank, Some(3));
-    assert_eq!(trace.candidates[2].effective_weight, None);
+    assert_eq!(trace.candidates[2].effective_weight, Some(3));
     assert_eq!(format!("{engine:?}"), before);
     assert_eq!(engine.decision_trace(&request, NOW), trace);
     let encoded = serde_json::to_string(&trace).unwrap();
@@ -162,7 +276,7 @@ fn trace_and_reserve_share_physical_capacity_and_weighted_credit() {
     }
     let second = engine.reserve(&next, NOW).unwrap();
     assert_eq!(Some(second.candidate_id), busy.selected_candidate_id);
-    assert!(engine.release_unstarted(first.lease_id));
+    assert!(engine.finish_external_reservation(first.lease_id, ExternalOutcome::Unscored, NOW));
     assert!(engine.release_unstarted(second.lease_id));
 
     let next = request(3);

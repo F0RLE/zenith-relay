@@ -51,7 +51,7 @@ struct Entry<T> {
 struct State<T> {
     coordinator: RefreshCoordinator,
     entries: BTreeMap<RefreshKey, Entry<T>>,
-    activity_groups: BTreeMap<String, Vec<String>>,
+    activity_groups: BTreeMap<String, Arc<[String]>>,
     stopped: bool,
 }
 

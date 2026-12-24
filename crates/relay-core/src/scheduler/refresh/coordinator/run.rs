@@ -2,30 +2,37 @@ use super::*;
 
 impl RefreshCoordinator {
     pub fn claim_due(&mut self, now_ms: u64) -> Option<RefreshJob> {
-        let key = self
-            .entries
-            .iter()
-            .filter(|(key, entry)| {
-                self.eligible_at(key.kind, entry)
-                    .is_some_and(|at| at <= now_ms)
-            })
-            .min_by_key(|(key, refresh_entry)| {
-                (
-                    self.class_distance(key.kind),
-                    refresh_entry.next_due_ms,
-                    *key,
-                )
-            })
-            .map(|(key, _)| key.clone())?;
+        if now_ms < self.next_start_ms || self.jobs.len() >= self.limits.concurrent {
+            return None;
+        }
+        // The map already visits equal-priority entries in key order. Avoid
+        // looking up origin capacity for rows that cannot beat the best one.
+        let mut best = None;
+        for (key, entry) in &self.entries {
+            let Some(due) = entry.next_due_ms.filter(|at| *at <= now_ms) else {
+                continue;
+            };
+            let order = (self.class_distance(key.kind), due);
+            if best.is_some_and(|(rank, _)| rank <= order) {
+                continue;
+            }
+            if self
+                .eligible_at(key.kind, entry)
+                .is_some_and(|at| at <= now_ms)
+            {
+                best = Some((order, key));
+                if order == (0, 0) {
+                    break;
+                }
+            }
+        }
+        let key = best?.1.clone();
         self.next_job_id = self.next_job_id.checked_add(1)?;
         self.advance_class(key.kind);
         let refresh_job_id = RefreshJobId(self.next_job_id);
         let refresh_entry = self.entries.get_mut(&key)?;
-        let due_at_ms = refresh_entry
-            .next_due_ms
-            .take()
-            .unwrap_or(now_ms)
-            .max(refresh_entry.not_before_ms);
+        let due_at_ms = refresh_entry.due_ms().unwrap_or(now_ms);
+        refresh_entry.next_due_ms = None;
         if refresh_entry.event_due_ms.is_some_and(|at| at <= now_ms) {
             refresh_entry.event_due_ms = None;
         } else {
@@ -39,6 +46,8 @@ impl RefreshCoordinator {
             refresh_entry.origin.clone(),
             now_ms.saturating_add(self.limits.origin_spacing_ms),
         );
+        self.capacity
+            .acquire(&refresh_entry.origin, key.kind.management_class());
         self.jobs.insert(
             refresh_job_id,
             RunningJob {
@@ -61,14 +70,15 @@ impl RefreshCoordinator {
         outcome: RefreshOutcome,
         now_ms: u64,
     ) -> RefreshCompletion {
-        let Some(running) = self.jobs.get(&job.id) else {
+        let Entry::Occupied(running) = self.jobs.entry(job.id) else {
             return RefreshCompletion::UnknownJob;
         };
-        if running.key.identity != job.identity || running.key.kind != job.kind {
+        if running.get().key.identity != job.identity || running.get().key.kind != job.kind {
             // An invalid completion must not steal capacity from the real job.
             return RefreshCompletion::Stale;
         }
-        let key = self.jobs.remove(&job.id).expect("known job").key;
+        let RunningJob { key, origin } = running.remove();
+        self.capacity.release(&origin, key.kind.management_class());
         self.prune_origins(now_ms);
         let Some(refresh_entry) = self.entries.get_mut(&key) else {
             return RefreshCompletion::Stale;
@@ -92,6 +102,9 @@ impl RefreshCoordinator {
         let next_due_at_ms = match outcome {
             RefreshOutcome::Success => {
                 refresh_entry.no_progress_count = 0;
+                if let Some(reader) = &mut refresh_entry.reader {
+                    reader.succeeded();
+                }
                 let periodic = if let Some(due) = passive_due {
                     // A read started before this newer persisted inference
                     // header. Host reducers will discard that older HTTP
@@ -100,9 +113,11 @@ impl RefreshCoordinator {
                 } else {
                     refresh_entry.last_success_ms = Some(now_ms);
                     refresh_entry.passive_quota_schedule = None;
-                    key.kind
-                        .interval_ms(refresh_entry.active)
-                        .map(|i| now_ms.saturating_add(i))
+                    refresh_entry
+                        .interval_ms(key.kind, refresh_entry.active)
+                        .map(|i| {
+                            staggered_due(&key.identity, key.kind, now_ms.saturating_add(i), false)
+                        })
                 }
                 .filter(|_| refresh_entry.automatic);
                 let scheduled = earliest(periodic, rescheduled);
@@ -118,6 +133,9 @@ impl RefreshCoordinator {
                     refresh_entry.no_progress_count = 0;
                     earliest(passive_due, rescheduled)
                 } else {
+                    if let Some(reader) = &mut refresh_entry.reader {
+                        reader.failed(now_ms);
+                    }
                     Some(refresh_entry.not_before_ms)
                 }
             }
@@ -148,15 +166,22 @@ impl RefreshCoordinator {
             .filter(|_| refresh_entry.automatic)
             .map(|at| at.max(refresh_entry.not_before_ms));
         RefreshCompletion::Applied {
-            next_due_ms: refresh_entry.next_due_ms,
+            next_due_ms: refresh_entry.due_ms(),
         }
     }
 
     pub fn invalidate(&mut self, identity: &RefreshIdentity) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|key, _| &key.identity != identity);
+        let obsolete = self
+            .entries
+            .range(RefreshKey::member_range(&identity.member_id))
+            .filter(|(key, _)| &key.identity == identity)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in &obsolete {
+            self.entries.remove(key);
+        }
         // Running old revisions continue charging capacity until they settle.
-        before.saturating_sub(self.entries.len())
+        obsolete.len()
     }
 
     pub fn remove_kind(&mut self, identity: &RefreshIdentity, kind: RefreshKind) -> bool {
@@ -230,20 +255,31 @@ impl RefreshCoordinator {
                 identity: identity.clone(),
                 kind,
             })
-            .and_then(|refresh_entry| {
-                refresh_entry
-                    .next_due_ms
-                    .map(|due| due.max(refresh_entry.not_before_ms))
-            })
+            .and_then(RefreshEntry::due_ms)
     }
 
     /// None when only a running job can unblock dispatch. Callers must wait on
     /// completion/config events rather than spin on an overdue blocked entry.
     pub fn next_wake(&self) -> Option<u64> {
-        self.entries
-            .iter()
-            .filter_map(|(key, entry)| self.eligible_at(key.kind, entry))
-            .min()
+        if self.jobs.len() >= self.limits.concurrent {
+            return None;
+        }
+        let mut wake = None;
+        for (key, entry) in &self.entries {
+            // Provider floors and reader backoff can only postpone the raw
+            // deadline. Skip origin lookups when it cannot improve the wake.
+            if entry
+                .next_due_ms
+                .is_none_or(|due| wake.is_some_and(|at| due >= at))
+            {
+                continue;
+            }
+            wake = earliest(wake, self.eligible_at(key.kind, entry));
+            if wake == Some(self.next_start_ms) {
+                break;
+            }
+        }
+        wake
     }
 
     pub fn freshness(
@@ -268,8 +304,8 @@ impl RefreshCoordinator {
             || refresh_entry
                 .passive_quota_schedule
                 .is_some_and(|schedule| now_ms >= schedule.due_at_ms)
-            || kind
-                .interval_ms(refresh_entry.active)
+            || refresh_entry
+                .interval_ms(kind, refresh_entry.active)
                 .is_some_and(|i| now_ms >= as_of_ms.saturating_add(i))
         {
             RefreshFreshness::Stale { as_of_ms }
@@ -279,13 +315,8 @@ impl RefreshCoordinator {
     }
 
     fn prune_origins(&mut self, now_ms: u64) {
-        let retained = self
-            .entries
-            .values()
-            .map(|refresh_entry| refresh_entry.origin.as_str())
-            .chain(self.jobs.values().map(|job| job.origin.as_str()))
-            .collect::<std::collections::BTreeSet<_>>();
-        self.origin_next_start
-            .retain(|origin, at| *at > now_ms || retained.contains(origin.as_str()));
+        // Times are monotonic. Elapsed spacing can no longer constrain any
+        // origin, including one that still has registered or running jobs.
+        self.origin_next_start.retain(|_, at| *at > now_ms);
     }
 }

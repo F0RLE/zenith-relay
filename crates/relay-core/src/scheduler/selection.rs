@@ -1,7 +1,9 @@
+mod admit;
 mod availability;
 mod candidates;
 mod lifecycle;
 mod members;
+pub(crate) use members::ValidatedPoolRoutingPolicy;
 pub use members::{account_member_key, source_member_key};
 mod inspection;
 mod ownership;
@@ -11,26 +13,29 @@ mod recovery;
 mod registry;
 mod reservations;
 mod snapshot;
+pub(crate) use availability::AdmissionMiss;
 pub use inspection::{RotationDebugCapture, RotationDebugSink};
 
 use candidates::CandidateRegistry;
 pub(crate) use reservations::ReservationId;
 use reservations::Reservations;
 
-use super::activity::{InFlightLane, SchedulerActivity};
+use super::activity::InFlightLane;
 use super::affinity::AffinityCache;
 use super::candidate::{
     CandidateHealth, CandidateKind, CandidateQuotaReference, CandidateQuotaState, CandidateScope,
     RuntimeCandidate,
 };
 use super::capacity::{CandidateQuota, QUOTA_STALE_AFTER_MS};
-use super::cooldown::{CooldownMetadata, CooldownReason, ProviderBackoff, ProviderClock};
+use super::cooldown::{
+    CooldownMetadata, CooldownReason, ProviderBackoff, ProviderClock, cooldown_applies,
+};
 use super::rotation::{
     AttemptId as RotationAttemptId, AttemptObservation as RotationAttemptObservation,
     AuthState as RotationAuthState, QuotaState as RotationQuotaState,
     RateState as RotationRateState, RequestBudget as RotationRequestBudget,
-    RequestId as RotationRequestId, RotationCandidate, RotationEngine, RotationLease, RotationMode,
-    RotationOperation, RotationRequest, RotationSettlement,
+    RequestId as RotationRequestId, RetryCandidate, RotationCandidate, RotationEngine,
+    RotationLease, RotationMode, RotationOperation, RotationRequest, RotationSettlement,
     SettlementError as RotationSettlementError,
 };
 use crate::WireApi;
@@ -38,8 +43,9 @@ use crate::quota::{AccountQuotaLimits, LinkedAccountQuotaEvidence, QuotaSpendDea
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use snapshot::{
-    ActiveModelRuntime, AttemptOutcome, CandidateResourceHeadroom, CandidateRuntimeSnapshot,
-    ModelRetryRuntime, RequestTiming, RequestTimingPhases, RoutingDiagnostics, SelectionReason,
+    ActiveModelRuntime, AttemptOutcome, AttemptTransition, CandidateResourceHeadroom,
+    CandidateRuntimeSnapshot, ConnectionMethod, ModelReadiness, ModelRetryRuntime, RecoveryProbe,
+    RequestTiming, RequestTimingPhases, RoutingDiagnostics, SelectionReason,
 };
 
 // Keep response ownership across busy personal pools without allowing an
@@ -60,6 +66,69 @@ pub struct SelectionRequest<'a> {
     pub now_ms: u64,
 }
 
+/// Local preparation excludes exact routes, sends exclude physical members,
+/// and an exact retry narrows eligibility without creating response ownership.
+pub(crate) struct SelectionQuery<'a> {
+    pub(crate) request: SelectionRequest<'a>,
+    pub(crate) reasoning: Option<crate::usage::ReasoningLevel>,
+    pub(crate) work: super::rotation::WorkEstimate,
+    // Only live admission owns a budget. Catalog and status projections
+    // must not acquire or change spending consent.
+    pub(crate) account_only: Option<&'a std::cell::Cell<bool>>,
+    pub(crate) retry: Option<&'a RetryCandidate>,
+    pub(crate) attempted_members: Option<&'a BTreeSet<String>>,
+}
+
+impl<'a> From<SelectionRequest<'a>> for SelectionQuery<'a> {
+    fn from(request: SelectionRequest<'a>) -> Self {
+        Self {
+            request,
+            reasoning: None,
+            work: Default::default(),
+            account_only: None,
+            retry: None,
+            attempted_members: None,
+        }
+    }
+}
+
+use super::candidate::SupplyClass;
+
+impl SelectionQuery<'_> {
+    fn initial_unowned_text(&self, operation: RotationOperation) -> bool {
+        operation == RotationOperation::Text
+            && self.request.response_affinity_key.is_none()
+            && !self.retry_wave()
+    }
+
+    fn retry_wave(&self) -> bool {
+        self.retry.is_some()
+            || !self.request.tried.is_empty()
+            || self
+                .attempted_members
+                .is_some_and(|members| !members.is_empty())
+    }
+
+    fn excludes_supply(&self, allowed: Option<SupplyClass>, kind: SupplyClass) -> bool {
+        (kind != SupplyClass::Subscription && self.account_only.is_some_and(std::cell::Cell::get))
+            || allowed.is_some_and(|required| required != kind)
+    }
+
+    fn retry_id(&self) -> Option<&str> {
+        self.retry.map(|retry| retry.candidate_id.as_str())
+    }
+
+    fn excludes_tried(&self, rotation: &RotationEngine, id: &str) -> bool {
+        self.retry_id() != Some(id)
+            && (self.request.tried.contains(id)
+                || self.attempted_members.is_some_and(|members| {
+                    rotation
+                        .candidate(id)
+                        .is_some_and(|candidate| members.contains(&candidate.capacity_key))
+                }))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CooldownRequest<'a> {
     pub(crate) scope: &'a str,
@@ -75,36 +144,106 @@ pub struct Selection {
     pub response_affinity_hit: bool,
     pub half_open_probe: bool,
     pub diagnostics: RoutingDiagnostics,
+    #[cfg(test)]
     pub(crate) rotation_request: RotationRequest,
 }
 
 /// Related account observations projected into routing together.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AccountSchedulingResources {
+    /// Physical account card by execution grant. A new grant can use the
+    /// same capacity, never the old authorization or its opaque responses.
+    pub capacity_cards: BTreeMap<String, String>,
+    /// Operator intent, independent of whether the executor can currently sign in.
+    pub configured_accounts: BTreeSet<String>,
+    /// A missing executor (e.g. a locked credential store) cannot authorize a
+    /// purchase. These records are never registered as dispatch candidates.
+    pub unavailable_accounts: BTreeMap<String, RuntimeCandidate>,
     pub quota_limits: BTreeMap<String, AccountQuotaLimits>,
     pub linked_quota_limit_readers: BTreeMap<String, Vec<LinkedAccountQuotaEvidence>>,
     pub quota_references: BTreeMap<String, CandidateQuotaReference>,
-    pub siwc_without_plan: BTreeSet<String>,
     pub spend_deadlines: BTreeMap<String, QuotaSpendDeadline>,
+}
+
+impl AccountSchedulingResources {
+    pub fn guard_unavailable_subscription(
+        &mut self,
+        id: &str,
+        access: crate::providers::keys::KeyAccess,
+        models: &[String],
+        bindings: &[crate::SourceProtocolBinding],
+        rules: crate::ModelRules,
+    ) {
+        if !access.connector.subscription() {
+            return;
+        }
+        let mut route = RuntimeCandidate::configured(
+            CandidateKind::ApiSource,
+            id.into(),
+            id.into(),
+            WireApi::Responses,
+        );
+        route.key_access = Some(access);
+        route.enabled = false;
+        route.secret_available = false;
+        route.models.extend(models.iter().cloned());
+        route.model_rules = rules;
+        for binding in bindings {
+            for model in &binding.model_ids {
+                route
+                    .model_protocols
+                    .entry(crate::model_id_key(model))
+                    .or_default()
+                    .insert(binding.wire_api);
+            }
+        }
+        if route.model_protocols.is_empty() {
+            // Broken catalog: protect configured models without creating a route.
+            for model in models {
+                route
+                    .model_protocols
+                    .insert(crate::model_id_key(model), WireApi::ALL_NATIVE.into());
+            }
+        }
+        self.unavailable_accounts.insert(id.into(), route);
+    }
+
+    pub fn guard_unavailable_account(
+        &mut self,
+        id: &str,
+        source: &str,
+        catalog: crate::AccountPoolCatalog<'_>,
+        rules: crate::ModelRules,
+    ) {
+        self.configured_accounts.insert(id.into());
+        let mut route = RuntimeCandidate::configured(
+            CandidateKind::OAuthAccount,
+            id.into(),
+            source.into(),
+            WireApi::Responses,
+        );
+        route.enabled = false;
+        route.secret_available = false;
+        route.models = catalog.model_ids().map(str::to_owned).collect();
+        route.native_images = catalog.native_images;
+        route.model_rules = rules;
+        self.unavailable_accounts.insert(id.into(), route);
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PoolScheduler {
     candidates: CandidateRegistry,
     account_resources: AccountSchedulingResources,
-    keep_unknown_quota_affinity: BTreeSet<String>,
-    cooldown_metadata: BTreeMap<(String, String), CooldownMetadata>,
     shared_rate_limits: BTreeMap<(String, String), rate_limits::RateLimitObservation>,
     response_affinity: AffinityCache,
     prompt_affinity: AffinityCache,
-    activity: SchedulerActivity,
-    member_activity: SchedulerActivity,
     pool_routing: Option<crate::PoolRoutingPolicy>,
+    pub(crate) rotate_mixed_supply: bool,
     member_ranks: BTreeMap<crate::PoolMemberKind, BTreeMap<String, usize>>,
     native_routes: BTreeSet<String>,
     reservations: Reservations,
     quota_stale_after_ms: u64,
-    protected_candidate: Option<(String, u64)>,
     execution_fences: BTreeMap<String, (u64, u32)>,
     next_execution_fence_epoch: u64,
     capability_blocks: BTreeSet<(String, String)>,
@@ -133,8 +272,6 @@ impl PoolScheduler {
         Self {
             candidates: CandidateRegistry::default(),
             account_resources: AccountSchedulingResources::default(),
-            keep_unknown_quota_affinity: BTreeSet::new(),
-            cooldown_metadata: BTreeMap::new(),
             shared_rate_limits: BTreeMap::new(),
             response_affinity: AffinityCache::new(
                 RESPONSE_AFFINITY_MAX_ENTRIES,
@@ -144,14 +281,12 @@ impl PoolScheduler {
                 PROMPT_AFFINITY_MAX_ENTRIES,
                 PROMPT_AFFINITY_TTL_MS,
             ),
-            activity: SchedulerActivity::default(),
-            member_activity: SchedulerActivity::default(),
             pool_routing: None,
+            rotate_mixed_supply: false,
             member_ranks: BTreeMap::new(),
             native_routes: BTreeSet::new(),
             reservations: Reservations::default(),
             quota_stale_after_ms: QUOTA_STALE_AFTER_MS,
-            protected_candidate: None,
             execution_fences: BTreeMap::new(),
             next_execution_fence_epoch: 0,
             capability_blocks: BTreeSet::new(),
@@ -171,142 +306,6 @@ impl PoolScheduler {
 
     pub(crate) fn is_retired(&self) -> bool {
         self.retired
-    }
-
-    pub fn select(&mut self, request: SelectionRequest<'_>) -> Option<Selection> {
-        self.select_for_operation(request, RotationOperation::Text, None, false)
-    }
-
-    pub(crate) fn select_image(&mut self, request: SelectionRequest<'_>) -> Option<Selection> {
-        self.select_for_operation(request, RotationOperation::Image, None, false)
-    }
-
-    pub(crate) fn select_compaction(&mut self, request: SelectionRequest<'_>) -> Option<Selection> {
-        self.select_for_operation(request, RotationOperation::Compaction, None, false)
-    }
-
-    pub(crate) fn select_with_rotation_capture(
-        &mut self,
-        request: SelectionRequest<'_>,
-        operation: RotationOperation,
-        capture: Option<&mut Option<RotationDebugCapture>>,
-    ) -> Option<Selection> {
-        self.select_for_operation(request, operation, capture, true)
-    }
-
-    fn select_for_operation(
-        &mut self,
-        request: SelectionRequest<'_>,
-        operation: RotationOperation,
-        capture: Option<&mut Option<RotationDebugCapture>>,
-        diagnostics_enabled: bool,
-    ) -> Option<Selection> {
-        let lane = operation.into();
-        let mut prepared = self.prepare_rotation_request(&request, operation);
-        if let Some(projected) = &mut prepared {
-            self.retain_free_lanes(projected);
-        }
-        if let Some(capture) = capture {
-            *capture = Some(self.capture_rotation(&request, prepared.as_ref(), lane, operation));
-        }
-        let rotation_request = prepared?;
-        let owner = rotation_request.owner.clone();
-        let selected = self.rotation.select(&rotation_request, request.now_ms)?;
-        let reason = if owner.is_none()
-            && !selected.recovery
-            && self.rotation.mode().is_adaptive()
-            && !matches!(
-                selected.reason,
-                super::rotation::RotationSelectionReason::QuotaHeadroom
-                    | super::rotation::RotationSelectionReason::ProviderCredits
-            )
-            && (rotation_request.preferred.as_deref() == Some(selected.candidate_id.as_str())
-                || rotation_request
-                    .warm_fallbacks
-                    .contains(&selected.candidate_id))
-        {
-            SelectionReason::PromptCacheAffinity
-        } else {
-            match selected.reason {
-                super::rotation::RotationSelectionReason::HardOwner if owner.is_some() => {
-                    SelectionReason::ResponseAffinity
-                }
-                super::rotation::RotationSelectionReason::LeastLoaded => {
-                    SelectionReason::ParallelLoad
-                }
-                super::rotation::RotationSelectionReason::QuotaHeadroom => {
-                    SelectionReason::QuotaHeadroom
-                }
-                super::rotation::RotationSelectionReason::ProviderCredits => {
-                    SelectionReason::ProviderCredits
-                }
-                super::rotation::RotationSelectionReason::SubscriptionExpiry => {
-                    SelectionReason::SubscriptionExpiry
-                }
-                super::rotation::RotationSelectionReason::SubscriptionPlan => {
-                    SelectionReason::SubscriptionPlan
-                }
-                super::rotation::RotationSelectionReason::ManualPriority => {
-                    SelectionReason::ManualPriority
-                }
-                super::rotation::RotationSelectionReason::WeightedRotation => {
-                    SelectionReason::FairRotation
-                }
-                super::rotation::RotationSelectionReason::Recovery => {
-                    SelectionReason::FallbackAttempt
-                }
-                super::rotation::RotationSelectionReason::HardOwner
-                | super::rotation::RotationSelectionReason::OnlyEligible => {
-                    SelectionReason::OnlyEligible
-                }
-            }
-        };
-        let mut diagnostics = self.diagnostics(
-            &selected.candidate_id,
-            reason,
-            usize::try_from(selected.eligible_candidates).unwrap_or(usize::MAX),
-            lane,
-        )?;
-        if diagnostics_enabled {
-            diagnostics.route_latency = Some(self.rotation.latency_diagnostics(
-                &selected.candidate_id,
-                &rotation_request.route_key,
-                request.now_ms,
-            ));
-        }
-        if let Some(key) = request.prompt_affinity_key.filter(|_| diagnostics_enabled) {
-            let preferred = rotation_request
-                .preferred
-                .as_deref()
-                .or_else(|| self.prompt_affinity.get(key, request.now_ms));
-            diagnostics.cache_affinity = self
-                .rotation
-                .cache_affinity_diagnostics(
-                    &rotation_request,
-                    preferred,
-                    &selected.candidate_id,
-                    request.now_ms,
-                )
-                .map(|mut evidence| {
-                    // Projection removes tried members from the allowed set;
-                    // preserve that known exclusion without changing admission.
-                    if evidence.owner_block_reason
-                        == Some(super::rotation::CandidateBlockReason::NotAllowed)
-                        && preferred.is_some_and(|id| request.tried.contains(id))
-                    {
-                        evidence.owner_block_reason =
-                            Some(super::rotation::CandidateBlockReason::AlreadyTried);
-                    }
-                    evidence
-                });
-        }
-        Some(Selection {
-            candidate_id: selected.candidate_id,
-            response_affinity_hit: owner.is_some(),
-            half_open_probe: selected.recovery,
-            diagnostics,
-            rotation_request,
-        })
     }
 }
 

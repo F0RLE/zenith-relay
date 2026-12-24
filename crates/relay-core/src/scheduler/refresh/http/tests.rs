@@ -37,12 +37,16 @@ async fn total_and_origin_limits_reserve_auth_without_blocking_other_origins() {
     let ordinary_b = gate.acquire(&b, HttpClass::Ordinary).await.unwrap();
 
     let third = gate.acquire(&a, HttpClass::Auth).await.unwrap();
-    assert_eq!(gate.state.lock().unwrap().total, 3);
-    assert_eq!(gate.state.lock().unwrap().origins.len(), 2);
-    assert_eq!(
-        gate.state.lock().unwrap().origins.keys().next().unwrap(),
-        "https://a.test"
-    );
+    {
+        let state = gate.state.lock().unwrap();
+        assert_eq!(state.capacity.occupied(), 3);
+        assert!(
+            state
+                .capacity
+                .origins()
+                .eq(["https://a.test", "https://b.test"])
+        );
+    }
 
     let waiting = tokio::spawn({
         let gate = gate.clone();
@@ -58,7 +62,7 @@ async fn total_and_origin_limits_reserve_auth_without_blocking_other_origins() {
     );
     drop(third);
     drop(ordinary_a);
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
 }
 
 #[tokio::test]
@@ -115,7 +119,7 @@ async fn bounded_waiters_cancel_and_timeout_release_metadata() {
     queued(&gate, 0).await;
     drop(auth);
     drop(ordinary);
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
 }
 
 #[tokio::test]
@@ -144,7 +148,7 @@ async fn ordinary_waiters_cannot_fill_the_auth_recovery_slot() {
     drop(recovered);
     drop(ordinary);
     drop(ordinary_waiter.await.unwrap().unwrap());
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
 }
 
 #[tokio::test]
@@ -156,7 +160,7 @@ async fn no_url_credentials_or_unbounded_origin_are_retained() {
             Some(HttpAdmissionError::InvalidOrigin)
         );
     }
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
 }
 
 #[tokio::test]
@@ -226,7 +230,7 @@ async fn send_holds_the_permit_until_the_response_body_is_read() {
     release.notify_one();
     assert_eq!(&slow_body.await.unwrap()[..], b"complete");
     assert_eq!(&fast_body.await.unwrap()[..], b"fast");
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
     server.abort();
 }
 
@@ -268,7 +272,7 @@ async fn post_401_retry_needs_a_new_permit() {
         drop(permit);
     }
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
     server.abort();
 }
 
@@ -316,6 +320,6 @@ async fn revision_changed_while_waiting_never_reaches_the_http_handler() {
     drop(blocker);
     assert!(matches!(pending.await.unwrap(), Err(HttpSendError::Stale)));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(gate.state.lock().unwrap().origins.is_empty());
+    assert!(gate.state.lock().unwrap().capacity.is_idle());
     server.abort();
 }

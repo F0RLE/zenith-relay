@@ -8,17 +8,13 @@ fn account_health_failures_remain_isolated_by_model_and_protocol_route() {
     let mut engine = engine(&["b"]);
     engine.upsert(candidate).unwrap();
     fail(&mut engine, "a", 1, 0);
-    assert!(
-        engine
-            .health
-            .contains_key(&("a".into(), "responses:text".into()))
-    );
+    assert!(engine.health.get("a", "responses:text").is_some());
     for (id, route, model) in [
         ("a", "messages:text", "text-model"),
         ("a", "responses:other", "other-model"),
         ("b", "responses:text", "text-model"),
     ] {
-        assert!(!engine.health.contains_key(&(id.into(), route.into())));
+        assert!(engine.health.get(id, route).is_none());
         let request = RotationRequest::new(RequestId(2), route, model).with_owner(id);
         assert!(matches!(
             engine.candidate_availability(&request, id, 0),
@@ -62,7 +58,11 @@ fn cancelling_one_dispatched_lease_never_releases_or_penalizes_a_live_peer() {
         .unwrap();
     assert_eq!(engine.active_leases(), 0);
     assert_eq!(
-        engine.health[&("a".into(), "responses:text".into())].failure_score_milli,
+        engine
+            .health
+            .get("a", "responses:text")
+            .unwrap()
+            .failure_score_milli,
         0
     );
 }
@@ -339,6 +339,44 @@ fn begin_dispatch_rechecks_new_quota_rate_auth_and_circuit_blocks() {
 }
 
 #[test]
+fn dispatch_rechecks_unchanged_rate_deadlines_at_the_current_time() {
+    let not_before_ms = 1_000;
+    for route_only in [false, true] {
+        let mut engine = engine(&["a"]);
+        let request = request(1);
+        let limited = RateState::Limited { not_before_ms };
+        if route_only {
+            engine.sync_candidate_route_rate("a", &request.route_key, limited);
+        } else {
+            engine.set_rate("a", limited);
+        }
+        let lease = engine.reserve(&request, not_before_ms).unwrap();
+        let mut budget = RequestBudget::default_for(lease.request_id);
+
+        let earlier = not_before_ms - 1;
+        assert_eq!(
+            engine.candidate_availability(&request, "a", earlier),
+            CandidateAvailability::WaitUntil {
+                at_ms: not_before_ms,
+                reason: CandidateBlockReason::RateLimited,
+            }
+        );
+        assert_eq!(
+            engine.begin_dispatch_at(lease.lease_id, &mut budget, earlier),
+            Err(DispatchStartError::CandidateChanged)
+        );
+        assert_eq!(budget.dispatches(), 0);
+        assert_eq!(
+            engine.begin_dispatch_at(lease.lease_id, &mut budget, not_before_ms),
+            Ok(AttemptId(1))
+        );
+        engine
+            .cancel(lease.lease_id, &budget, not_before_ms)
+            .unwrap();
+    }
+}
+
+#[test]
 fn model_replacement_clears_only_the_replaced_routes_rate_limit() {
     let mut member = RotationCandidate::new("a", "changed-route", "old-model");
     member.add_route("steady-route", "steady-model", RotationOperation::Text);
@@ -469,22 +507,20 @@ fn aliases_neither_double_weight_nor_accumulate_absent_debt() {
     for id in 1..=120 {
         let lease = engine.reserve(&request(id), 0).unwrap();
         *counts.entry(lease.candidate_id.clone()).or_insert(0) += 1;
+        let mut budget = RequestBudget::default_for(lease.request_id);
         engine
-            .cancel(
-                lease.lease_id,
-                &RequestBudget::default_for(lease.request_id),
-                0,
-            )
+            .begin_dispatch_at(lease.lease_id, &mut budget, 0)
             .unwrap();
+        engine.cancel(lease.lease_id, &budget, 0).unwrap();
     }
     assert_eq!(
         counts,
         BTreeMap::from([("a".to_owned(), 60), ("b".to_owned(), 60)])
     );
-    assert_eq!(engine.rotation_credit.len(), 2);
+    assert_eq!(engine.credits().count(), 2);
     engine.set_enabled("b", false);
     let lease = engine.reserve(&request(121), 0).unwrap();
-    assert_eq!(engine.rotation_credit.len(), 1);
+    assert_eq!(engine.credits().count(), 1);
     engine
         .cancel(
             lease.lease_id,

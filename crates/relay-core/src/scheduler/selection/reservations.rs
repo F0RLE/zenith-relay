@@ -1,5 +1,5 @@
+use super::super::activity::SchedulerActivity;
 use super::*;
-use crate::scheduler::rotation::RotationOperation;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ReservationId(u64);
@@ -8,7 +8,7 @@ pub(crate) struct ReservationId(u64);
 struct Reservation {
     candidate_id: String,
     member_key: String,
-    model: String,
+    model_key: String,
     lane: InFlightLane,
 }
 
@@ -16,23 +16,68 @@ struct Reservation {
 pub(super) struct Reservations {
     next_id: u64,
     active: BTreeMap<ReservationId, Reservation>,
+    by_candidate: SchedulerActivity,
+    // The saved member cap covers every live reservation, across aliases and lanes.
+    by_member: BTreeMap<String, u32>,
 }
 
 impl Reservations {
-    pub(super) fn remove_candidate(&mut self, candidate_id: &str) {
-        self.active
-            .retain(|_, reservation| reservation.candidate_id != candidate_id);
+    pub(super) fn remove_idle_candidate(&mut self, candidate_id: &str) {
+        debug_assert_eq!(self.by_candidate.active_request_count(candidate_id), 0);
+        self.by_candidate.remove_candidate(candidate_id);
+    }
+
+    pub(super) fn activity(&self) -> &SchedulerActivity {
+        &self.by_candidate
+    }
+
+    pub(super) fn member_active_count(&self, member_key: &str) -> u32 {
+        self.by_member.get(member_key).copied().unwrap_or_default()
+    }
+
+    pub(super) fn active_members(&self) -> impl Iterator<Item = &String> {
+        self.by_member.keys()
     }
 
     fn reserve(&mut self, reservation: Reservation) -> Option<ReservationId> {
         self.next_id = self.next_id.checked_add(1)?;
         let reservation_id = ReservationId(self.next_id);
+        self.by_candidate.reserve(
+            &reservation.candidate_id,
+            &reservation.model_key,
+            reservation.lane,
+        );
+        let count = self
+            .by_member
+            .entry(reservation.member_key.clone())
+            .or_default();
+        *count = count.saturating_add(1);
         self.active.insert(reservation_id, reservation);
         Some(reservation_id)
     }
 
+    fn record_dispatch(&mut self, reservation_id: ReservationId) -> Option<&str> {
+        let reservation = self.active.get(&reservation_id)?;
+        self.by_candidate
+            .record_dispatch(&reservation.candidate_id, reservation.lane);
+        Some(&reservation.candidate_id)
+    }
+
     fn release(&mut self, reservation_id: ReservationId) -> Option<Reservation> {
-        self.active.remove(&reservation_id)
+        let reservation = self.active.remove(&reservation_id)?;
+        let released = self.by_candidate.release(
+            &reservation.candidate_id,
+            &reservation.model_key,
+            reservation.lane,
+        );
+        debug_assert!(released, "active reservation has candidate activity");
+        if let Some(count) = self.by_member.get_mut(&reservation.member_key) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_member.remove(&reservation.member_key);
+            }
+        }
+        Some(reservation)
     }
 }
 
@@ -50,24 +95,15 @@ impl PoolScheduler {
         } else {
             RotationOperation::Text
         };
-        self.reserve_request_with_operation(
-            candidate_id,
-            model,
-            now_ms,
-            image,
-            operation,
-            None,
-            None,
-        )
+        self.reserve_request_with_operation(candidate_id, model, now_ms, operation, None, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn reserve_request_with_operation(
         &mut self,
         candidate_id: &str,
         model: &str,
         now_ms: u64,
-        image: bool,
         operation: RotationOperation,
         request_id: Option<RotationRequestId>,
         rotation_request: Option<&RotationRequest>,
@@ -75,16 +111,11 @@ impl PoolScheduler {
         if self.retired {
             return None;
         }
-        let lane = if image {
-            InFlightLane::Image
-        } else {
-            InFlightLane::Text
-        };
+        let lane = operation.into();
         let candidate = self.candidates.get(candidate_id)?;
         if !self.lane_allows(candidate, lane) {
             return None;
         }
-        let member_key = members::member_key(candidate);
         self.sync_rotation_candidates_for(model, operation);
         let mut prepared_rotation_request = rotation_request.cloned().unwrap_or_else(|| {
             self.rotation_request(
@@ -106,29 +137,43 @@ impl PoolScheduler {
             self.rotation.release_unstarted(rotation_lease.lease_id);
             return None;
         }
-        let Some(reservation) = self.reservations.reserve(Reservation {
-            candidate_id: candidate_id.to_owned(),
-            member_key: member_key.clone(),
-            model: model.to_owned(),
-            lane,
-        }) else {
-            let _ = self.rotation.release_unstarted(rotation_lease.lease_id);
+        self.track_reservation(rotation_lease, model, lane)
+    }
+
+    pub(super) fn track_reservation(
+        &mut self,
+        lease: RotationLease,
+        model: &str,
+        lane: InFlightLane,
+    ) -> Option<ReservationId> {
+        let reservation = self
+            .candidates
+            .get(&lease.candidate_id)
+            .map(|candidate| Reservation {
+                candidate_id: candidate.id.clone(),
+                member_key: self.capacity_key(candidate),
+                model_key: crate::model_id_key(model),
+                lane,
+            });
+        let Some(id) = reservation.and_then(|entry| self.reservations.reserve(entry)) else {
+            self.rotation.release_unstarted(lease.lease_id);
             return None;
         };
-        self.member_activity.reserve(&member_key, model, lane);
-        self.activity.reserve(candidate_id, model, lane);
-        self.rotation_leases.insert(reservation, rotation_lease);
-        Some(reservation)
+        self.rotation_leases.insert(id, lease);
+        Some(id)
+    }
+
+    pub(crate) fn reservation_member_key(&self, id: ReservationId) -> Option<&str> {
+        self.reservations
+            .active
+            .get(&id)
+            .map(|reservation| reservation.member_key.as_str())
     }
 
     pub(super) fn record_reservation_dispatch(&mut self, reservation_id: ReservationId) {
-        if let Some(reservation) = self.reservations.active.get(&reservation_id) {
-            self.activity
-                .record_dispatch(&reservation.candidate_id, reservation.lane);
-            self.member_activity
-                .record_dispatch(&reservation.member_key, reservation.lane);
+        if let Some(candidate_id) = self.reservations.record_dispatch(reservation_id) {
             self.candidates
-                .record_used(&reservation.candidate_id, crate::unix_time_ms());
+                .record_used(candidate_id, crate::unix_time_ms());
         }
     }
 
@@ -141,16 +186,6 @@ impl PoolScheduler {
         let Some(reservation) = self.reservations.release(reservation_id) else {
             return false;
         };
-        self.activity.release(
-            &reservation.candidate_id,
-            Some(&reservation.model),
-            reservation.lane,
-        );
-        self.member_activity.release(
-            &reservation.member_key,
-            Some(&reservation.model),
-            reservation.lane,
-        );
         self.finalize_retired_if_idle(&reservation.candidate_id);
         true
     }
@@ -203,6 +238,7 @@ impl PoolScheduler {
         model: Option<&str>,
         lane: InFlightLane,
     ) -> bool {
+        let model_key = model.map(crate::model_id_key);
         let reservation_id =
             self.reservations
                 .active
@@ -210,7 +246,9 @@ impl PoolScheduler {
                 .find_map(|(reservation_id, reservation)| {
                     (reservation.candidate_id == candidate_id
                         && reservation.lane == lane
-                        && model.is_none_or(|model| reservation.model.eq_ignore_ascii_case(model)))
+                        && model_key
+                            .as_ref()
+                            .is_none_or(|model| &reservation.model_key == model))
                     .then_some(*reservation_id)
                 });
         reservation_id.is_some_and(|reservation_id| self.release_reservation(reservation_id))
@@ -229,15 +267,20 @@ impl PoolScheduler {
     }
 
     pub(super) fn in_flight_count(&self, candidate_id: &str, lane: InFlightLane) -> u32 {
-        self.activity.in_flight_count(candidate_id, lane)
+        self.reservations
+            .activity()
+            .in_flight_count(candidate_id, lane)
     }
 
     pub(super) fn active_request_count(&self, candidate_id: &str) -> u32 {
-        self.activity.active_request_count(candidate_id)
+        self.reservations
+            .activity()
+            .active_request_count(candidate_id)
     }
 
     pub(super) fn active_models_for(&self, candidate_id: &str) -> Vec<ActiveModelRuntime> {
-        self.activity
+        self.reservations
+            .activity()
             .active_models_for(candidate_id)
             .into_iter()
             .map(|(model, request_count)| ActiveModelRuntime {
@@ -259,6 +302,8 @@ impl PoolScheduler {
     }
 
     pub(super) fn dispatch_count(&self, candidate_id: &str, lane: InFlightLane) -> u64 {
-        self.activity.dispatch_count(candidate_id, lane)
+        self.reservations
+            .activity()
+            .dispatch_count(candidate_id, lane)
     }
 }

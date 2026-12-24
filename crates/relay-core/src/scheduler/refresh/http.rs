@@ -2,13 +2,15 @@
 //! Only sanitized origins and bounded waiter metadata are retained here.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
 use url::Url;
 
+pub use super::capacity::ManagementClass as HttpClass;
+use super::capacity::OriginCapacity;
 use crate::{is_http_endpoint, url_has_userinfo};
 
 #[derive(Clone, Copy, Debug)]
@@ -33,16 +35,19 @@ impl Default for HttpLimits {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HttpClass {
-    Auth,
-    Ordinary,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpAdmissionError {
     InvalidOrigin,
     Full,
     TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpTransportPhase {
+    Build,
+    /// Connection setup of the failing attempt. Earlier sends are possible
+    /// if the caller's client follows redirects or retries.
+    Connect,
+    Exchange,
 }
 
 /// The transport error is deliberately not retained or rendered: reqwest may
@@ -51,13 +56,62 @@ pub enum HttpAdmissionError {
 pub enum HttpSendError {
     Admission(HttpAdmissionError),
     Stale,
-    Transport { timeout: bool },
+    Transport {
+        phase: HttpTransportPhase,
+        timeout: bool,
+    },
 }
 
 impl HttpSendError {
     pub fn is_timeout(self) -> bool {
-        matches!(self, Self::Transport { timeout: true })
+        matches!(self, Self::Transport { timeout: true, .. })
     }
+}
+
+/// Supplemental evidence only, never an input to admission or retry policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpConnectIssue {
+    ProxyAuthRequired,
+    ProxyTunnel,
+    Refused,
+    Reset,
+    Unreachable,
+}
+
+fn connect_issue(error: &reqwest::Error) -> Option<HttpConnectIssue> {
+    use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
+    use hyper_util::service::TowerToHyperService;
+    use std::error::Error;
+    use std::io::ErrorKind;
+    // A CONNECT rejection is a typed connector error, not an issuer response.
+    // Refer to the public service error type rather than parsing error text.
+    type TunnelService = TowerToHyperService<Tunnel<HttpConnector>>;
+    type TunnelError = <TunnelService as hyper::service::Service<hyper::Uri>>::Error;
+    let mut source = error.source();
+    for _ in 0..12 {
+        let cause = source?;
+        if let Some(tunnel) = cause.downcast_ref::<TunnelError>() {
+            match tunnel {
+                TunnelError::ProxyAuthRequired => return Some(HttpConnectIssue::ProxyAuthRequired),
+                TunnelError::TunnelUnsuccessful
+                | TunnelError::ProxyHeadersTooLong
+                | TunnelError::TunnelUnexpectedEof => return Some(HttpConnectIssue::ProxyTunnel),
+                _ => {}
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return Some(HttpConnectIssue::Refused),
+                ErrorKind::ConnectionReset => return Some(HttpConnectIssue::Reset),
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+                    return Some(HttpConnectIssue::Unreachable);
+                }
+                _ => {}
+            }
+        }
+        source = cause.source();
+    }
+    None
 }
 
 /// One gate per provider-facing process. Every management path, including
@@ -75,12 +129,21 @@ pub fn management_http_gate() -> Arc<ManagementHttpGate> {
 #[derive(Clone, Default)]
 pub struct ManagementHttpScope {
     freshness_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    hosted: Option<Arc<dyn crate::transport::HostedTransport>>,
 }
 
 impl ManagementHttpScope {
     pub fn checked(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             freshness_check: Some(Arc::new(check)),
+            hosted: None,
+        }
+    }
+
+    pub(crate) fn hosted(transport: Arc<dyn crate::transport::HostedTransport>) -> Self {
+        Self {
+            freshness_check: None,
+            hosted: Some(transport),
         }
     }
 
@@ -90,6 +153,25 @@ impl ManagementHttpScope {
         request: reqwest::RequestBuilder,
         class: HttpClass,
     ) -> Result<(reqwest::Response, HttpPermit), HttpSendError> {
+        if let Some(transport) = &self.hosted {
+            let request = request.build().map_err(|_| HttpSendError::Transport {
+                phase: HttpTransportPhase::Build,
+                timeout: false,
+            })?;
+            let permit = management_http_gate()
+                .acquire(request.url(), class)
+                .await
+                .map_err(HttpSendError::Admission)?;
+            let response =
+                transport
+                    .exchange(request)
+                    .await
+                    .map_err(|e| HttpSendError::Transport {
+                        phase: HttpTransportPhase::Exchange,
+                        timeout: e.kind() == std::io::ErrorKind::TimedOut,
+                    })?;
+            return Ok((response, permit));
+        }
         management_http_gate()
             .send_if_current(client, request, class, || {
                 self.freshness_check.as_ref().is_none_or(|check| check())
@@ -104,12 +186,9 @@ struct Waiter {
     class: HttpClass,
 }
 
-#[derive(Default)]
 struct State {
     next_id: u64,
-    total: usize,
-    ordinary: usize,
-    origins: BTreeMap<String, (usize, usize)>,
+    capacity: OriginCapacity,
     waiters: VecDeque<Waiter>,
 }
 
@@ -134,20 +213,26 @@ struct Waiting {
 
 impl ManagementHttpGate {
     pub fn new(limits: HttpLimits) -> Result<Arc<Self>, &'static str> {
-        if limits.concurrent <= limits.reserved_auth
-            || limits.per_origin <= limits.reserved_auth
-            || limits.per_origin > limits.concurrent
+        let invalid = "invalid management HTTP limits";
+        if limits.per_origin > limits.concurrent
             || limits.concurrent > 1_024
             || limits.max_waiters == 0
             || limits.max_waiters > 1_024
             || limits.max_wait.is_zero()
             || limits.max_wait > Duration::from_secs(120)
         {
-            return Err("invalid management HTTP limits");
+            return Err(invalid);
         }
+        let capacity =
+            OriginCapacity::new(limits.concurrent, limits.per_origin, limits.reserved_auth)
+                .ok_or(invalid)?;
         Ok(Arc::new(Self {
             limits,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                next_id: 0,
+                capacity,
+                waiters: VecDeque::new(),
+            }),
             changed: Notify::new(),
         }))
     }
@@ -180,8 +265,8 @@ impl ManagementHttpGate {
                 let turn = gate_state
                     .waiters
                     .iter()
-                    .find(|waiter| self.capacity(&gate_state, &waiter.origin, waiter.class));
-                if self.capacity(&gate_state, &origin, class)
+                    .find(|waiter| gate_state.capacity.allows(&waiter.origin, waiter.class));
+                if gate_state.capacity.allows(&origin, class)
                     && turn.is_none_or(|waiter| {
                         Some(waiter.id) == waiting.as_ref().map(|waiting: &Waiting| waiting.id)
                     })
@@ -192,15 +277,7 @@ impl ManagementHttpGate {
                             .retain(|queued_waiter| queued_waiter.id != waiter.id);
                         waiter.active = false;
                     }
-                    gate_state.total += 1;
-                    if class == HttpClass::Ordinary {
-                        gate_state.ordinary += 1;
-                    }
-                    let origin_counters = gate_state.origins.entry(origin.clone()).or_default();
-                    origin_counters.0 += 1;
-                    if class == HttpClass::Ordinary {
-                        origin_counters.1 += 1;
-                    }
+                    gate_state.capacity.acquire(&origin, class);
                     drop(gate_state);
                     self.changed.notify_waiters();
                     return Ok(HttpPermit {
@@ -265,36 +342,57 @@ impl ManagementHttpGate {
         class: HttpClass,
         is_current: impl Fn() -> bool,
     ) -> Result<(reqwest::Response, HttpPermit), HttpSendError> {
-        if !is_current() {
-            return Err(HttpSendError::Stale);
-        }
-        let built_request = request
-            .build()
-            .map_err(|_| HttpSendError::Transport { timeout: false })?;
+        self.send_checked(
+            client,
+            request,
+            class,
+            || is_current().then_some(()).ok_or(HttpSendError::Stale),
+            || Ok(()),
+            |error, _| error,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_checked<E>(
+        self: &Arc<Self>,
+        client: &reqwest::Client,
+        request: reqwest::RequestBuilder,
+        class: HttpClass,
+        check: impl Fn() -> Result<(), E>,
+        before_send: impl FnOnce() -> Result<(), E>,
+        map_error: impl Fn(HttpSendError, Option<HttpConnectIssue>) -> E,
+    ) -> Result<(reqwest::Response, HttpPermit), E> {
+        check()?;
+        let built_request = request.build().map_err(|_| {
+            map_error(
+                HttpSendError::Transport {
+                    phase: HttpTransportPhase::Build,
+                    timeout: false,
+                },
+                None,
+            )
+        })?;
         let permit = self
             .acquire(built_request.url(), class)
             .await
-            .map_err(HttpSendError::Admission)?;
-        if !is_current() {
-            return Err(HttpSendError::Stale);
-        }
-        let response =
-            client
-                .execute(built_request)
-                .await
-                .map_err(|error| HttpSendError::Transport {
+            .map_err(|error| map_error(HttpSendError::Admission(error), None))?;
+        check()?;
+        before_send()?;
+        let response = client.execute(built_request).await.map_err(|error| {
+            let (phase, issue) = if error.is_connect() {
+                (HttpTransportPhase::Connect, connect_issue(&error))
+            } else {
+                (HttpTransportPhase::Exchange, None)
+            };
+            map_error(
+                HttpSendError::Transport {
+                    phase,
                     timeout: error.is_timeout(),
-                })?;
+                },
+                issue,
+            )
+        })?;
         Ok((response, permit))
-    }
-
-    fn capacity(&self, state: &State, origin: &str, class: HttpClass) -> bool {
-        let (total, ordinary) = state.origins.get(origin).copied().unwrap_or_default();
-        state.total < self.limits.concurrent
-            && total < self.limits.per_origin
-            && (class == HttpClass::Auth
-                || (state.ordinary < self.limits.concurrent - self.limits.reserved_auth
-                    && ordinary < self.limits.per_origin - self.limits.reserved_auth))
     }
 }
 
@@ -315,21 +413,7 @@ impl Drop for Waiting {
 impl Drop for HttpPermit {
     fn drop(&mut self) {
         let mut gate_state = crate::poison::mutex(&self.gate.state);
-        gate_state.total -= 1;
-        if self.class == HttpClass::Ordinary {
-            gate_state.ordinary -= 1;
-        }
-        let origin_counters = gate_state
-            .origins
-            .get_mut(&self.origin)
-            .expect("permit origin is active");
-        origin_counters.0 -= 1;
-        if self.class == HttpClass::Ordinary {
-            origin_counters.1 -= 1;
-        }
-        if origin_counters.0 == 0 {
-            gate_state.origins.remove(&self.origin);
-        }
+        gate_state.capacity.release(&self.origin, self.class);
         drop(gate_state);
         self.gate.changed.notify_waiters();
     }

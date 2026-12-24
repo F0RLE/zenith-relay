@@ -1,5 +1,5 @@
 use super::*;
-use crate::PoolRoutingMember;
+use crate::{PoolMemberKind, PoolRoutingMember};
 use serde_json::json;
 
 fn policy() -> PoolRoutingPolicy {
@@ -15,6 +15,7 @@ fn policy() -> PoolRoutingPolicy {
             id: id.into(),
             weight: 4,
             max_concurrency: 2,
+            requests_per_minute: 0,
         })
         .collect(),
         ..PoolRoutingPolicy::default()
@@ -138,4 +139,35 @@ fn invalid_values_and_modes_reject_the_whole_batch() {
     }
     assert!(apply(&initial, json!([{ "type": "mode", "mode": "smart" }])).is_err());
     assert_eq!(initial, policy());
+}
+
+#[test]
+fn snapshots_and_edits_enforce_the_same_member_limits() {
+    let initial = policy();
+    for (field, value, accepted) in [
+        (RotationMemberField::Weight, 0, false),
+        (RotationMemberField::Weight, 1, true),
+        (RotationMemberField::Weight, 100, true),
+        (RotationMemberField::Weight, 101, false),
+        (RotationMemberField::MaxConcurrency, 0, true),
+        (RotationMemberField::MaxConcurrency, 1024, true),
+        (RotationMemberField::MaxConcurrency, 1025, false),
+        (RotationMemberField::RequestsPerMinute, 0, true),
+        (RotationMemberField::RequestsPerMinute, 1_000_000, true),
+        (RotationMemberField::RequestsPerMinute, 1_000_001, false),
+    ] {
+        let mut next = initial.clone();
+        match field {
+            RotationMemberField::Weight => next.members[1].weight = value,
+            RotationMemberField::MaxConcurrency => next.members[1].max_concurrency = value,
+            RotationMemberField::RequestsPerMinute => next.members[1].requests_per_minute = value,
+        }
+        assert_eq!(next.validate_activation().is_ok(), accepted);
+        let edited = initial.apply_edits(&[PoolRoutingEdit::Member {
+            member: "account:a".into(),
+            field,
+            value,
+        }]);
+        assert_eq!(edited, next.validate_activation().map(|()| next));
+    }
 }

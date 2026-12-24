@@ -1,25 +1,53 @@
 //! Dispatch and settlement bridge to the sole rotation lease owner.
 
 use super::*;
+use crate::scheduler::rotation::{
+    DispatchCharge, DispatchStartError, SettlementContext, SiwcIncident,
+};
 
 impl PoolScheduler {
+    pub(crate) fn siwc_incidents(&mut self, now_ms: u64) -> Vec<SiwcIncident> {
+        self.sync_all_rotation_candidates();
+        self.rotation.siwc_incidents(now_ms)
+    }
+
+    pub(crate) fn restore_siwc_incident(&mut self, incident: SiwcIncident) {
+        self.sync_all_rotation_candidates();
+        self.rotation.restore_siwc_incident(incident);
+    }
+
+    pub(crate) fn allows_quota_handoff(&self) -> bool {
+        self.rotation.mode() == RotationMode::Automatic
+    }
+
     pub(crate) fn begin_rotation_dispatch(
         &mut self,
         reservation_id: ReservationId,
         budget: &mut RotationRequestBudget,
         now_ms: u64,
-    ) -> Result<RotationAttemptId, crate::scheduler::rotation::DispatchStartError> {
+        charge: DispatchCharge,
+    ) -> Result<RotationAttemptId, DispatchStartError> {
         if self.retired {
-            return Err(crate::scheduler::rotation::DispatchStartError::CandidateChanged);
+            return Err(DispatchStartError::CandidateChanged);
         }
         self.sync_all_rotation_candidates();
         let lease = self
             .rotation_leases
             .get(&reservation_id)
-            .ok_or(crate::scheduler::rotation::DispatchStartError::UnknownLease)?;
-        let attempt = self
-            .rotation
-            .begin_transport_dispatch(lease.lease_id, budget, now_ms)?;
+            .ok_or(DispatchStartError::UnknownLease)?;
+        let account = self
+            .candidates
+            .get(&lease.candidate_id)
+            .is_some_and(|candidate| candidate.supply_class() == SupplyClass::Subscription);
+        if (budget.account_only && !account)
+            || (budget.quota_handoff() && !self.allows_quota_handoff())
+        {
+            return Err(DispatchStartError::CandidateChanged);
+        }
+        let attempt =
+            self.rotation
+                .begin_transport_dispatch(lease.lease_id, budget, now_ms, charge)?;
+        budget.account_only |= account && self.automatic_account_boundary();
         self.record_reservation_dispatch(reservation_id);
         Ok(attempt)
     }
@@ -52,30 +80,38 @@ impl PoolScheduler {
         budget: &RotationRequestBudget,
         now_ms: u64,
     ) -> Result<RotationSettlement, RotationSettlementError> {
-        self.settle_rotation_with_latency(reservation_id, observation, budget, now_ms, None, true)
+        self.settle_rotation_with_context(
+            reservation_id,
+            observation,
+            budget,
+            now_ms,
+            SettlementContext {
+                first_output_latency_ms: None,
+                observation_owner_current: true,
+                revision: None,
+            },
+        )
     }
 
-    pub(crate) fn settle_rotation_with_latency(
+    pub(crate) fn settle_rotation_with_context(
         &mut self,
         reservation_id: ReservationId,
         observation: RotationAttemptObservation,
         budget: &RotationRequestBudget,
         now_ms: u64,
-        first_output_latency_ms: Option<u64>,
-        observation_owner_current: bool,
+        context: SettlementContext<'_>,
     ) -> Result<RotationSettlement, RotationSettlementError> {
         let lease = self
             .rotation_leases
             .get(&reservation_id)
             .cloned()
             .ok_or(RotationSettlementError::UnknownLease)?;
-        let settlement = self.rotation.settle_with_latency(
+        let settlement = self.rotation.settle_with_context(
             lease.lease_id,
             observation,
             budget,
             now_ms,
-            first_output_latency_ms,
-            observation_owner_current,
+            context,
         )?;
         self.forget_rotation_lease(reservation_id);
         Ok(settlement)
@@ -88,7 +124,7 @@ impl PoolScheduler {
         now_ms: u64,
         observation_owner_current: bool,
     ) -> Result<RotationSettlement, RotationSettlementError> {
-        self.settle_rotation_with_latency(
+        self.settle_rotation_with_context(
             reservation_id,
             RotationAttemptObservation {
                 execution: crate::scheduler::rotation::ExecutionObservation::unknown(),
@@ -96,8 +132,11 @@ impl PoolScheduler {
             },
             budget,
             now_ms,
-            None,
-            observation_owner_current,
+            SettlementContext {
+                first_output_latency_ms: None,
+                observation_owner_current,
+                revision: None,
+            },
         )
     }
 

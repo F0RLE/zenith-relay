@@ -15,6 +15,7 @@ pub struct RotationDebugCapture {
     request: RotationRequest,
     blocks: BTreeMap<String, RotationConfigurationBlock>,
     observed_at_ms: u64,
+    operation: RotationOperation,
     pub preparation_blocked: bool,
     pub reserved: bool,
 }
@@ -27,7 +28,7 @@ impl RotationDebugCapture {
         &self.request.model
     }
     pub fn operation(&self) -> RotationOperation {
-        self.request.operation
+        self.operation
     }
 
     pub(crate) fn set_request_id(&mut self, id: RotationRequestId) {
@@ -51,11 +52,12 @@ impl RotationDebugCapture {
 impl PoolScheduler {
     pub(super) fn capture_rotation(
         &self,
-        request: &SelectionRequest<'_>,
+        query: &SelectionQuery<'_>,
         prepared: Option<&RotationRequest>,
-        lane: InFlightLane,
         operation: RotationOperation,
     ) -> RotationDebugCapture {
+        let request = &query.request;
+        let lane = operation.into();
         let mut rotation = prepared.cloned().unwrap_or_else(|| {
             self.rotation_request(
                 Some(RotationRequestId(0)),
@@ -65,7 +67,7 @@ impl PoolScheduler {
                 BTreeSet::new(),
             )
         });
-        rotation.tried.extend(request.tried.iter().cloned());
+        let retry_id = query.retry_id();
         if prepared.is_none() {
             rotation.owner = request.response_affinity_key.and_then(|key| {
                 self.response_affinity
@@ -73,18 +75,36 @@ impl PoolScheduler {
                     .map(|(owner, _)| owner.to_owned())
             });
         }
+        let supply = self.allowed_supply(
+            request.model,
+            request.allowed_protocols,
+            request.scope,
+            request.now_ms,
+        );
         let blocks = self
             .candidates
             .values()
             .filter_map(|candidate| {
+                if query.excludes_tried(&self.rotation, &candidate.id) {
+                    rotation.tried.insert(candidate.id.clone());
+                    return None;
+                }
+                // Other routes are not allowed during this retry, not physical aliases.
+                if retry_id.is_some_and(|id| id != candidate.id) {
+                    return None;
+                }
                 let block = self
                     .rotation_configuration_block(
                         candidate,
                         request.model,
                         request.allowed_protocols,
                         request.scope,
-                        request.now_ms,
                     )
+                    .or_else(|| {
+                        query
+                            .excludes_supply(supply, candidate.supply_class())
+                            .then_some(RotationConfigurationBlock::SupplyPolicy)
+                    })
                     .or_else(|| {
                         (!self.lane_allows(candidate, lane))
                             .then_some(RotationConfigurationBlock::LaneCapacity)
@@ -109,6 +129,7 @@ impl PoolScheduler {
             request: rotation,
             blocks,
             observed_at_ms: request.now_ms,
+            operation,
             preparation_blocked: prepared.is_none(),
             reserved: false,
         }

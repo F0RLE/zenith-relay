@@ -1,4 +1,5 @@
 use super::SharedRequestBudget;
+use super::shared::BudgetState;
 use crate::accounts::TokenDispatchRevision;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -30,32 +31,40 @@ impl std::fmt::Debug for RetryCandidate {
     }
 }
 
-impl SharedRequestBudget {
-    pub(crate) fn retry_candidate(&self) -> Option<RetryCandidate> {
-        crate::poison::mutex(&self.retry_candidate)
+impl BudgetState {
+    fn active_candidate_retry(&self) -> Option<&RetryCandidate> {
+        self.retry_candidate
             .as_ref()
             .filter(|candidate| candidate.active)
-            .cloned()
+    }
+}
+
+impl SharedRequestBudget {
+    pub(crate) fn retry_candidate(&self) -> Option<RetryCandidate> {
+        self.with_state(|state| state.active_candidate_retry().cloned())
     }
 
     pub(crate) fn retry_candidate_deadline(&self) -> Option<Instant> {
-        crate::poison::mutex(&self.retry_candidate)
-            .as_ref()
-            .filter(|candidate| candidate.active)
-            .map(|candidate| candidate.deadline)
+        self.with_state(|state| {
+            state
+                .active_candidate_retry()
+                .map(|candidate| candidate.deadline)
+        })
     }
 
     pub(crate) fn finish_candidate_retry(&self) {
-        if let Some(candidate) = crate::poison::mutex(&self.retry_candidate).as_mut() {
-            candidate.active = false;
-        }
+        self.with_state(|state| {
+            if let Some(candidate) = &mut state.retry_candidate {
+                candidate.active = false;
+            }
+        });
     }
 
     pub(crate) fn abandon_candidate_retry(&self, allow_fallback: bool) {
-        *crate::poison::mutex(&self.retry_candidate) = None;
-        if !allow_fallback {
-            self.with_budget(|budget| budget.replay_stopped = true);
-        }
+        self.with_state(|state| {
+            state.retry_candidate = None;
+            state.budget.replay_stopped |= !allow_fallback;
+        });
     }
 
     pub(crate) fn prefer_retry_candidate(
@@ -67,14 +76,14 @@ impl SharedRequestBudget {
         allow_fallback: bool,
         window_ms: u64,
     ) {
-        self.with_budget(|budget| {
+        self.with_state(|state| {
+            let budget = &mut state.budget;
             if !budget.can_dispatch() || budget.image_generation {
                 return;
             }
             let now = Instant::now();
-            let quota_due = budget.repeated_tpm_not_before();
-            let mut retained = crate::poison::mutex(&self.retry_candidate);
-            let previous = retained.as_ref().filter(|candidate| {
+            let quota_due = budget.repeated_tpm_not_before(now);
+            let previous = state.retry_candidate.as_ref().filter(|candidate| {
                 candidate.candidate_id == candidate_id
                     && candidate.model == model
                     && candidate.permission_revision == permission_revision
@@ -91,11 +100,11 @@ impl SharedRequestBudget {
             let deadline = quota_due.map_or(deadline, |due| deadline.max(due + window));
             if !allow_fallback && not_before >= deadline {
                 // No pool event can shorten request-local pacing or make another owner valid.
-                *retained = None;
+                state.retry_candidate = None;
                 budget.replay_stopped = true;
                 return;
             }
-            *retained = Some(RetryCandidate {
+            state.retry_candidate = Some(RetryCandidate {
                 candidate_id: candidate_id.into(),
                 model: model.into(),
                 permission_revision,

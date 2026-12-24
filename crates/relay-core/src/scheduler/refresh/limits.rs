@@ -16,7 +16,9 @@ pub struct RefreshLimits {
 impl Default for RefreshLimits {
     fn default() -> Self {
         Self {
-            max_entries: 8_192,
+            // Entries count work classes, not connections. Allow all six
+            // classes for 10k members without preallocating the map.
+            max_entries: 65_536,
             concurrent: 8,
             per_origin: 3,
             reserved_auth: 1,
@@ -51,45 +53,16 @@ impl RefreshCoordinator {
         self.class_cursor = (self.class_cursor + self.class_distance(kind) + 1) % CLASS_ORDER.len();
     }
 
-    fn capacity_available(&self, kind: RefreshKind, origin: &str) -> bool {
-        if self.jobs.len() >= self.limits.concurrent {
-            return false;
-        }
-        let origin_total = self
-            .jobs
-            .values()
-            .filter(|job| job.origin == origin)
-            .count();
-        if origin_total >= self.limits.per_origin {
-            return false;
-        }
-        if kind == RefreshKind::Auth {
-            return true;
-        }
-        let ordinary = self
-            .jobs
-            .values()
-            .filter(|job| job.key.kind != RefreshKind::Auth)
-            .count();
-        let origin_ordinary = self
-            .jobs
-            .values()
-            .filter(|job| job.origin == origin && job.key.kind != RefreshKind::Auth)
-            .count();
-        ordinary < self.limits.concurrent - self.limits.reserved_auth
-            && origin_ordinary < self.limits.per_origin - self.limits.reserved_auth
-    }
-
     pub(super) fn eligible_at(&self, kind: RefreshKind, entry: &RefreshEntry) -> Option<u64> {
-        let due = entry.next_due_ms?;
+        let due = entry.due_ms()?;
         if entry.in_flight.is_some()
             || entry.unsupported
-            || !self.capacity_available(kind, &entry.origin)
+            || !self.capacity.allows(&entry.origin, kind.management_class())
         {
             return None;
         }
         Some(
-            due.max(entry.not_before_ms).max(self.next_start_ms).max(
+            due.max(self.next_start_ms).max(
                 self.origin_next_start
                     .get(&entry.origin)
                     .copied()

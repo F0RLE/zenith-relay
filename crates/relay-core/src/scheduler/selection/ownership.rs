@@ -3,6 +3,12 @@
 use super::*;
 
 impl PoolScheduler {
+    pub(crate) fn observe_prompt_read(&mut self, key: &str, id: &str, observed: u64, units: u32) {
+        if !self.is_retired() && self.candidates.contains_key(id) {
+            self.prompt_affinity.record_read(key, id, observed, units);
+        }
+    }
+
     pub fn bind_response_affinity(
         &mut self,
         key: impl Into<String>,
@@ -22,7 +28,12 @@ impl PoolScheduler {
         candidate_id: &str,
         now_ms: u64,
     ) -> bool {
-        if self.is_retired() || !self.candidates.contains_key(candidate_id) {
+        if self.is_retired()
+            || !self
+                .candidates
+                .get(candidate_id)
+                .is_some_and(|candidate| self.session_affinity_enabled(candidate))
+        {
             return false;
         }
         self.prompt_affinity.bind(key, candidate_id, now_ms);
@@ -40,7 +51,12 @@ impl PoolScheduler {
         candidate_id: &str,
         now_ms: u64,
     ) -> bool {
-        if self.is_retired() || !self.candidates.contains_key(candidate_id) {
+        if self.is_retired()
+            || !self
+                .candidates
+                .get(candidate_id)
+                .is_some_and(|candidate| self.session_affinity_enabled(candidate))
+        {
             return false;
         }
         let key = key.into();
@@ -249,6 +265,7 @@ impl PoolScheduler {
     /// Reuse ordinary cache-aware admission for the current physical owner.
     /// The caller must materialize saved history before clearing
     /// its binding; this predicate never moves the request or spends a trial.
+    #[cfg(test)]
     pub(crate) fn automatic_response_owner_should_yield(
         &mut self,
         affinity_key: &str,
@@ -258,16 +275,6 @@ impl PoolScheduler {
         tried: &HashSet<String>,
         now_ms: u64,
     ) -> bool {
-        if !self.rotation.mode().is_adaptive() {
-            return false;
-        }
-        let Some(owner_id) = self
-            .response_affinity
-            .get(affinity_key, now_ms)
-            .map(str::to_owned)
-        else {
-            return false;
-        };
         let probe = SelectionRequest {
             model,
             allowed_protocols,
@@ -277,17 +284,38 @@ impl PoolScheduler {
             prompt_affinity_key: None,
             now_ms,
         };
-        let Some(mut request) = self.prepare_rotation_request(&probe, RotationOperation::Text)
+        self.response_owner_should_yield(affinity_key, probe.into(), RotationOperation::Text)
+    }
+
+    pub(crate) fn response_owner_should_yield(
+        &mut self,
+        affinity_key: &str,
+        mut query: SelectionQuery<'_>,
+        operation: RotationOperation,
+    ) -> bool {
+        if !self.rotation.mode().is_adaptive() {
+            return false;
+        }
+        let now_ms = query.request.now_ms;
+        let Some(owner_id) = self
+            .response_affinity
+            .get(affinity_key, now_ms)
+            .map(str::to_owned)
         else {
             return false;
         };
+        query.request.response_affinity_key = None;
+        let Some(mut request) = self.prepare_rotation_request(&query, operation) else {
+            return false;
+        };
+        self.retain_free_lanes(&mut request, drop);
         let Some(owner_member) = self.member_key_for(&owner_id) else {
             return false;
         };
         // The probe has no hard owner, so projection deduplicates protocol
         // aliases. Prefer the admitted route of the same physical member;
         // the saved opaque response binding itself must remain unchanged.
-        request.preferred = request.allowed_candidates.as_ref().and_then(|allowed| {
+        let preferred = request.allowed_candidates.as_ref().and_then(|allowed| {
             allowed
                 .iter()
                 .find(|candidate_id| {
@@ -295,6 +323,10 @@ impl PoolScheduler {
                 })
                 .cloned()
         });
+        if request.preferred != preferred {
+            request.cache_read_units = 0;
+            request.preferred = preferred;
+        }
         self.rotation
             .select(&request, now_ms)
             .is_some_and(|selected| {

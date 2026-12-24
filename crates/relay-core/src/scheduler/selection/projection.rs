@@ -1,24 +1,18 @@
 //! Configured route and request projections for rotation admission.
 
 use super::*;
+use crate::PoolSupply;
 
 impl PoolScheduler {
     pub(super) fn sync_rotation_mode(&mut self) {
         let mode = self
             .pool_routing
             .as_ref()
-            .map(|policy| match policy.mode {
-                crate::PoolRoutingMode::Automatic => RotationMode::Automatic,
-                crate::PoolRoutingMode::SubscriptionExpiry => RotationMode::SubscriptionExpiry,
-                crate::PoolRoutingMode::WeightedRoundRobin => RotationMode::WeightedRoundRobin,
-                crate::PoolRoutingMode::Failover => RotationMode::Failover,
-                crate::PoolRoutingMode::RoundRobin => RotationMode::RoundRobin,
-                // `set_pool_routing` validates activation before storing the
-                // policy. Smart is therefore a storage/import compatibility
-                // value only and must never silently select a runtime mode.
-                crate::PoolRoutingMode::Smart => {
-                    unreachable!("legacy rotation policy reached active scheduler")
-                }
+            .map(|policy| {
+                policy
+                    .mode
+                    .runtime_mode()
+                    .expect("legacy rotation policy reached active scheduler")
             })
             .unwrap_or(RotationMode::Automatic);
         self.rotation.set_mode(mode);
@@ -36,26 +30,56 @@ impl PoolScheduler {
         let primary_route_key = Self::rotation_route_key(&primary_model, RotationOperation::Text);
         let mut rotation_candidate =
             RotationCandidate::new(&candidate.id, primary_route_key, primary_model);
-        rotation_candidate.capacity_key = members::member_key(candidate);
+        rotation_candidate.capacity_key = self.capacity_key(candidate);
+        let conservative_account = self.conservative_account(candidate);
         if let Some((rank, member)) = self.member_policy(candidate) {
             rotation_candidate.priority = -i32::try_from(rank).unwrap_or(i32::MAX);
             rotation_candidate.weight = member.weight;
             rotation_candidate.capacity_limit = member.max_concurrency;
+            rotation_candidate.requests_per_minute = member.requests_per_minute;
         } else {
             rotation_candidate.priority = candidate.priority;
             rotation_candidate.weight = candidate.weight.clamp(1, 100);
         }
+        if conservative_account {
+            rotation_candidate.capacity_limit = 1;
+        }
+        if let Some(behavior) = candidate.behavior {
+            rotation_candidate.max_concurrency = u32::from(behavior.max_concurrency);
+            rotation_candidate.requests_per_minute = [
+                rotation_candidate.requests_per_minute,
+                behavior.requests_per_minute,
+            ]
+            .into_iter()
+            .filter(|n| *n != 0)
+            .min()
+            .unwrap_or_default();
+            rotation_candidate.jitter_ms = behavior.jitter_ms;
+            rotation_candidate.cooldown_ms = behavior.cooldown_ms;
+            rotation_candidate.session_affinity = behavior.session_affinity;
+        }
         rotation_candidate.enabled = candidate.enabled;
         rotation_candidate.draining = candidate.draining;
+        if let Some(access) = candidate.key_access {
+            rotation_candidate.grant_expires_at_ms = access.grant_expires_at_ms;
+            rotation_candidate.provider_budget = crate::quota::ProviderBudget {
+                quota: candidate.provider_quota.clone(),
+                reserve_basis_points: access.reserve_basis_points,
+            };
+        }
         let account_resources = &self.account_resources;
-        rotation_candidate.quota_limits = account_resources
+        let mut quota_limits = account_resources
             .quota_limits
             .get(&candidate.id)
             .copied()
             .unwrap_or_default();
+        if conservative_account {
+            quota_limits =
+                quota_limits.with_upper_bound(crate::quota::CONSERVATIVE_QUOTA_LIMIT_BASIS_POINTS);
+        }
+        rotation_candidate.quota_limits = quota_limits;
         rotation_candidate.quota_limit_evidence = candidate.quota_limit_evidence;
-        if !rotation_candidate.quota_limits.is_unlimited()
-            && !candidate.quota_limit_evidence.has_reported_base_quota()
+        if !candidate.quota_limit_evidence.has_reported_base_quota()
             && let Some(readers) = account_resources
                 .linked_quota_limit_readers
                 .get(&candidate.id)
@@ -68,10 +92,6 @@ impl PoolScheduler {
             .quota_references
             .get(&candidate.id)
             .cloned();
-        rotation_candidate.keep_unknown_quota_affinity =
-            self.keep_unknown_quota_affinity.contains(&candidate.id);
-        rotation_candidate.siwc_plan_unreported =
-            account_resources.siwc_without_plan.contains(&candidate.id);
         rotation_candidate.spend_deadline = account_resources
             .spend_deadlines
             .get(&candidate.id)
@@ -189,7 +209,7 @@ impl PoolScheduler {
             RotationAuthState::Blocked
         };
         let reset_at_ms = candidate.quota_reset_at_ms;
-        let (quota, remaining) = match self.routing_quota(candidate) {
+        let (quota, remaining) = match candidate.quota {
             CandidateQuota::Unknown => (RotationQuotaState::Unknown, None),
             CandidateQuota::CreditFallback => {
                 (RotationQuotaState::CreditFallback { reset_at_ms }, None)
@@ -202,41 +222,31 @@ impl PoolScheduler {
             }
             CandidateQuota::Stale => (RotationQuotaState::Stale, None),
         };
-        let cooldowns = candidate
-            .cooldowns
-            .iter()
-            .filter(|(scope, _)| {
-                self.cooldown_metadata
-                    .get(&(id.to_owned(), (*scope).clone()))
-                    .and_then(|metadata| metadata.reason)
-                    != Some(CooldownReason::Transient)
-            })
-            .collect::<Vec<_>>();
         let rate_state = |deadline: Option<u64>| {
             deadline.map_or(RotationRateState::Ready, |not_before_ms| {
                 RotationRateState::Limited { not_before_ms }
             })
         };
-        let global_rate = rate_state(
-            cooldowns
-                .iter()
-                .find_map(|(scope, at)| (scope.as_str() == "*").then_some(**at)),
-        );
+        let global_rate = rate_state(candidate.cooldowns.get("*").copied());
         let route_rates = projected
             .routes
             .iter()
             .map(|(key, route)| {
-                let deadline = cooldowns
-                    .iter()
-                    .filter(|(scope, _)| {
-                        scope.as_str() == "*" || scope.eq_ignore_ascii_case(&route.model)
-                    })
-                    .map(|(_, at)| **at)
+                let deadline = candidate
+                    .cooldowns_for_model(&route.model)
+                    .map(|(_, at)| at)
                     .max();
                 (key.clone(), rate_state(deadline))
             })
             .collect::<Vec<_>>();
-        if self.rotation.upsert(projected).is_err() {
+        let origin = candidate
+            .key_access
+            .and_then(|access| access.connector.plan_counter());
+        if self
+            .rotation
+            .upsert_with_counter(projected, origin)
+            .is_err()
+        {
             self.rotation.remove(id);
             return;
         }
@@ -270,6 +280,11 @@ impl PoolScheduler {
         operation: RotationOperation,
         allowed_candidate_ids: BTreeSet<String>,
     ) -> RotationRequest {
+        // Native token counting shares text-route admission, not generation health.
+        let operation = match operation {
+            RotationOperation::Metadata => RotationOperation::Text,
+            operation => operation,
+        };
         let mut rotation_request = RotationRequest::new(
             request_id.unwrap_or_else(RotationEngine::next_request_id),
             Self::rotation_route_key(model, operation),
@@ -285,26 +300,38 @@ impl PoolScheduler {
 
     pub(super) fn prepare_rotation_request(
         &mut self,
-        selection_request: &SelectionRequest<'_>,
+        query: &SelectionQuery<'_>,
         operation: RotationOperation,
     ) -> Option<RotationRequest> {
         if self.retired {
             return None;
         }
-        self.sync_rotation_candidates_for(selection_request.model, operation);
-        self.rotation_request_from_synced_state(selection_request, operation)
+        self.sync_rotation_candidates_for(query.request.model, operation);
+        self.rotation_request_from_synced_state(query, operation)
     }
 
     /// Build a request from a synchronized projection without rebuilding
     /// candidates between routes in a read-only catalog preview.
     pub(super) fn rotation_request_from_synced_state(
         &mut self,
-        selection_request: &SelectionRequest<'_>,
+        query: &SelectionQuery<'_>,
         operation: RotationOperation,
     ) -> Option<RotationRequest> {
         if self.retired {
             return None;
         }
+        let selection_request = &query.request;
+        let supply = self.admission_supply(query);
+        let candidates = query
+            .retry
+            .is_none()
+            .then(|| self.candidates.for_model(selection_request.model));
+        let retry_candidate = if let Some(retry) = query.retry {
+            let id = self.matching_retry_id(retry, selection_request.model)?;
+            Some(self.candidates.get(id)?)
+        } else {
+            None
+        };
         let affinity_candidate_id = selection_request.response_affinity_key.and_then(|key| {
             self.response_affinity
                 .get(key, selection_request.now_ms)
@@ -314,14 +341,14 @@ impl PoolScheduler {
         let mut members = BTreeMap::<_, &RuntimeCandidate>::new();
         // One physical member has one vote. Routes arrive in ID order, so
         // equal preferences keep the smallest ID without a second route set.
-        for candidate in self.candidates.values() {
-            if selection_request.tried.contains(&candidate.id)
+        for candidate in candidates.into_iter().flatten().chain(retry_candidate) {
+            if query.excludes_supply(supply, candidate.supply_class())
+                || query.excludes_tried(&self.rotation, &candidate.id)
                 || !self.rotation_visible(
                     candidate,
                     selection_request.model,
                     selection_request.allowed_protocols,
                     selection_request.scope,
-                    selection_request.now_ms,
                 )
             {
                 continue;
@@ -350,24 +377,32 @@ impl PoolScheduler {
             .prompt_affinity_key
             .and_then(|key| self.prompt_affinity.get(key, selection_request.now_ms))
             .and_then(|candidate_id| self.candidates.get(candidate_id))
+            .filter(|candidate| self.session_affinity_enabled(candidate))
             .and_then(|candidate| members.get(&members::identity(candidate)))
             .map(|candidate| candidate.id.clone());
         let mut warm_fallbacks = Vec::new();
+        let mut measured_fallbacks = Vec::new();
+        let allow_cache_priority = query.initial_unowned_text(operation);
         if let Some(key) = selection_request.prompt_affinity_key {
-            for candidate_id in self
+            for (candidate_id, units) in self
                 .prompt_affinity
-                .alternatives(key, selection_request.now_ms)
+                .warm_reads(key, selection_request.now_ms)
             {
                 let Some(candidate) = self
                     .candidates
-                    .get(&candidate_id)
+                    .get(candidate_id)
+                    .filter(|candidate| self.session_affinity_enabled(candidate))
                     .and_then(|candidate| members.get(&members::identity(candidate)))
                 else {
                     continue;
                 };
-                if prompt_preferred.as_deref() != Some(candidate.id.as_str())
-                    && !warm_fallbacks.contains(&candidate.id)
-                {
+                if prompt_preferred.as_deref() == Some(candidate.id.as_str()) {
+                    continue;
+                }
+                if allow_cache_priority && candidate_id == candidate.id && units > 0 {
+                    measured_fallbacks.push(candidate.id.clone());
+                }
+                if !warm_fallbacks.contains(&candidate.id) {
                     warm_fallbacks.push(candidate.id.clone());
                 }
             }
@@ -385,9 +420,161 @@ impl PoolScheduler {
             operation,
             allowed_candidate_ids,
         );
+        if let (Some(key), Some(id)) = (selection_request.prompt_affinity_key, &prompt_preferred) {
+            rotation_request.cache_read_units =
+                self.prompt_affinity
+                    .read_units(key, id, selection_request.now_ms);
+        }
+        // Tried routes and members were already filtered above. The engine
+        // cannot infer a first dispatch from its own empty `tried` set here.
+        rotation_request.allow_cache_priority = allow_cache_priority;
+        rotation_request.retry_wave = query.retry_wave();
         rotation_request.preferred = prompt_preferred;
+        rotation_request.reasoning = query.reasoning;
+        rotation_request.work = query.work;
         rotation_request.warm_fallbacks = warm_fallbacks;
+        rotation_request.measured_fallbacks = measured_fallbacks;
         Some(rotation_request)
+    }
+
+    pub(crate) fn matching_retry_id<'a>(
+        &self,
+        retry: &'a RetryCandidate,
+        model: &str,
+    ) -> Option<&'a str> {
+        (retry.model == model
+            && self.candidate_permission_revision(&retry.candidate_id) == retry.permission_revision)
+            .then_some(retry.candidate_id.as_str())
+    }
+
+    pub(super) fn automatic_account_boundary(&self) -> bool {
+        self.rotation.mode() == RotationMode::Automatic
+            && self
+                .pool_routing
+                .as_ref()
+                .is_none_or(|policy| policy.supply == PoolSupply::Mixed)
+    }
+
+    fn admission_supply(&self, query: &SelectionQuery<'_>) -> Option<SupplyClass> {
+        let request = &query.request;
+        let supply = self.allowed_supply(
+            request.model,
+            request.allowed_protocols,
+            request.scope,
+            request.now_ms,
+        );
+        // Pin before checking capacity, affinity, quota or availability. A
+        // later policy change cannot turn a wait into consent to buy API use.
+        if let Some(boundary) = query.account_only
+            && supply == Some(SupplyClass::Subscription)
+            && self.automatic_account_boundary()
+        {
+            boundary.set(true);
+        }
+        supply
+    }
+
+    pub(crate) fn pin_supply_before_wait(&self, query: SelectionQuery<'_>) {
+        self.admission_supply(&query);
+    }
+
+    /// Decide the supply kind before retry, capacity and affinity. Temporary
+    /// unavailability is neither absence of an account nor proof of exhaustion.
+    pub(super) fn allowed_supply(
+        &self,
+        model: &str,
+        protocols: &[WireApi],
+        scope: &CandidateScope,
+        now: u64,
+    ) -> Option<SupplyClass> {
+        let supply = self
+            .pool_routing
+            .as_ref()
+            .map_or(PoolSupply::Mixed, |p| p.supply);
+        let matches_scope = |candidate: &RuntimeCandidate| {
+            candidate.supply_class() == SupplyClass::Subscription
+                && !candidate.draining
+                && !self.retired_candidates.contains(&candidate.id)
+                && candidate
+                    .model_scope_block(model, protocols, scope)
+                    .is_none()
+        };
+        let accounts = || {
+            self.candidates.for_model(model).filter(|candidate| {
+                (candidate.enabled
+                    || self
+                        .account_resources
+                        .configured_accounts
+                        .contains(&candidate.id))
+                    && matches_scope(candidate)
+            })
+        };
+        let unavailable = || {
+            self.account_resources
+                .unavailable_accounts
+                .values()
+                .any(matches_scope)
+        };
+        match supply {
+            PoolSupply::Mixed if !self.rotate_mixed_supply && self.automatic_account_boundary() => {
+                Some(if accounts().next().is_some() || unavailable() {
+                    SupplyClass::Subscription
+                } else {
+                    SupplyClass::Metered
+                })
+            }
+            PoolSupply::Mixed => None,
+            PoolSupply::AccountsOnly => Some(SupplyClass::Subscription),
+            PoolSupply::ApiOnly => Some(SupplyClass::Metered),
+            PoolSupply::QuotaFallback => {
+                let mut accounts = accounts().peekable();
+                let exhausted = accounts.peek().is_some()
+                    && !unavailable()
+                    && accounts.all(|account| {
+                        account.enabled
+                            && account.secret_available
+                            && account.health.is_eligible()
+                            && !self.execution_fences.contains_key(&account.id)
+                            && self.confirmed_exhaustion(account, model, now)
+                    });
+                Some(if exhausted {
+                    SupplyClass::Metered
+                } else {
+                    SupplyClass::Subscription
+                })
+            }
+        }
+    }
+
+    fn confirmed_exhaustion(&self, account: &RuntimeCandidate, model: &str, now: u64) -> bool {
+        use crate::quota::{AccountQuotaLimits, AccountQuotaWindow};
+        // A stricter runtime freshness policy also fences paid dispatch. A
+        // longer display lifetime must never extend the purchase window.
+        let ttl = self.quota_stale_after_ms.min(QUOTA_STALE_AFTER_MS);
+        if account.key_access.is_some() {
+            return account
+                .provider_quota
+                .reading(model, now, ttl, 0)
+                .confirmed_empty;
+        }
+        match account.quota {
+            CandidateQuota::Exhausted | CandidateQuota::Available(0) => {
+                AccountQuotaWindow::ALL.into_iter().any(|window| {
+                    account
+                        .quota_limit_evidence
+                        .spend_window(window, AccountQuotaLimits::default(), now, ttl)
+                        .is_some_and(|(remaining, _, reset)| remaining == 0 && reset > now)
+                })
+            }
+            CandidateQuota::Unknown if !account.quota_limit_evidence.has_reported_base_quota() => {
+                self.account_resources
+                    .quota_references
+                    .get(&account.id)
+                    .and_then(|reference| reference.exhaustion_wait_until(now, ttl))
+                    .is_some()
+            }
+            _ => false,
+        }
     }
 
     /// Structural eligibility. Mutable auth, quota, rate and circuits belong
@@ -398,9 +585,8 @@ impl PoolScheduler {
         model: &str,
         allowed_protocols: &[WireApi],
         scope: &CandidateScope,
-        now_ms: u64,
     ) -> bool {
-        self.rotation_configuration_block(candidate, model, allowed_protocols, scope, now_ms)
+        self.rotation_configuration_block(candidate, model, allowed_protocols, scope)
             .is_none()
     }
 
@@ -410,7 +596,6 @@ impl PoolScheduler {
         model: &str,
         allowed_protocols: &[WireApi],
         scope: &CandidateScope,
-        now_ms: u64,
     ) -> Option<super::super::rotation::RotationConfigurationBlock> {
         use super::super::rotation::RotationConfigurationBlock as Block;
         if self.retired {
@@ -429,36 +614,6 @@ impl PoolScheduler {
         {
             return Some(Block::CapabilityBlocked);
         }
-        if !self.quota_reserve_allows(candidate, now_ms) {
-            return Some(Block::QuotaReserve);
-        }
         candidate.configuration_block(model, allowed_protocols, scope)
-    }
-}
-
-impl PoolScheduler {
-    pub(super) fn routing_quota_factor(&self, candidate: &RuntimeCandidate) -> u64 {
-        let reserve = self
-            .protected_candidate
-            .as_ref()
-            .filter(|(candidate_id, _)| candidate_id == &candidate.id)
-            .map_or(0, |(_, reserve)| *reserve);
-        match candidate.quota {
-            CandidateQuota::Available(remaining) => remaining.saturating_sub(reserve),
-            CandidateQuota::Unknown if reserve == 0 => 1,
-            CandidateQuota::Unknown
-            | CandidateQuota::CreditFallback
-            | CandidateQuota::Exhausted
-            | CandidateQuota::Stale => 0,
-        }
-    }
-
-    pub(super) fn routing_quota(&self, candidate: &RuntimeCandidate) -> CandidateQuota {
-        match candidate.quota {
-            CandidateQuota::Available(_) => {
-                CandidateQuota::Available(self.routing_quota_factor(candidate))
-            }
-            quota => quota,
-        }
     }
 }

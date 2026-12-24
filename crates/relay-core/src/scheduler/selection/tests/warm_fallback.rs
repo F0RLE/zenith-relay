@@ -35,6 +35,24 @@ fn equally_ready_spillovers_follow_completion_order_within_a_clock_tick() {
 }
 
 #[test]
+fn a_measured_spare_precedes_newer_hints_only_while_its_own_read_is_fresh() {
+    let mut scheduler = busy_owner();
+    let key = "cache:thread";
+    assert!(!scheduler.bind_prompt_affinity_sticky(key, "z-warm", 101));
+    scheduler.observe_prompt_read(key, "z-warm", 101, 1);
+    assert!(!scheduler.bind_prompt_affinity_sticky(key, "a-cold", 102));
+    assert_eq!(rotation::dispatch(&mut scheduler, 103, Some(key)), "z-warm");
+    scheduler.observe_prompt_read(key, "z-warm", 104, 0);
+    assert_eq!(rotation::dispatch(&mut scheduler, 105, Some(key)), "a-cold");
+    scheduler.observe_prompt_read(key, "z-warm", 106, 1);
+    assert_eq!(rotation::dispatch(&mut scheduler, 107, Some(key)), "z-warm");
+    assert_eq!(
+        rotation::dispatch(&mut scheduler, 300_106, Some(key)),
+        "a-cold"
+    );
+}
+
+#[test]
 fn repeated_spillovers_reuse_successful_alternative_without_moving_owner() {
     let mut scheduler = busy_owner();
     // A successful spillover is a soft reuse hint, not a durable owner move.
@@ -61,22 +79,11 @@ fn repeated_spillovers_reuse_successful_alternative_without_moving_owner() {
     );
 }
 
-#[test]
-fn siwc_chat_reuses_the_successful_spare_until_the_owner_cooldown_ends() {
-    use crate::scheduler::rotation::{
-        CacheAffinityReason, CacheAffinitySelection, CandidateBlockReason,
-    };
-
+fn linked_pool(members: impl IntoIterator<Item = (&'static str, u64)>) -> PoolScheduler {
     let mut scheduler = PoolScheduler::new();
     let mut estimates = BTreeMap::new();
-    for (id, remaining) in [
-        ("owner", 5_400),
-        ("spare", 900),
-        ("cold", 9_400),
-        ("low", 100),
-    ] {
+    for (id, remaining) in members {
         scheduler.upsert(oauth_candidate(id));
-        scheduler.keep_unknown_quota_affinity(id);
         estimates.insert(
             id.into(),
             crate::CandidateQuotaReference {
@@ -93,12 +100,54 @@ fn siwc_chat_reuses_the_successful_spare_until_the_owner_cooldown_ends() {
         quota_references: estimates,
         ..Default::default()
     });
+    scheduler
+}
+
+#[test]
+fn siwc_last_percent_is_reserved_for_its_own_chats_or_the_last_route() {
+    let mut scheduler = linked_pool([("owner", 5_400), ("a-low", 100), ("z-other", 300)]);
+    let chat = "cache:thread";
+    assert!(scheduler.bind_prompt_affinity(chat, "owner", 100));
+    assert!(scheduler.bind_prompt_affinity("cache:warm", "a-low", 100));
+    assert!(scheduler.set_cooldown("owner", "gpt-5", 200));
+    assert_eq!(rotation::dispatch(&mut scheduler, 101, None), "z-other");
+    assert_eq!(
+        rotation::dispatch(&mut scheduler, 102, Some(chat)),
+        "z-other"
+    );
+    assert_eq!(
+        rotation::dispatch(&mut scheduler, 103, Some("cache:warm")),
+        "a-low"
+    );
+    assert!(scheduler.set_cooldown("z-other", "gpt-5", 105));
+    assert_eq!(rotation::dispatch(&mut scheduler, 104, Some(chat)), "a-low");
+    assert!(!scheduler.bind_prompt_affinity_sticky(chat, "a-low", 104));
+    scheduler.observe_prompt_read(chat, "a-low", 104, 3);
+    assert_eq!(rotation::dispatch(&mut scheduler, 105, Some(chat)), "a-low");
+    assert_eq!(rotation::dispatch(&mut scheduler, 106, None), "z-other");
+    assert_eq!(rotation::dispatch(&mut scheduler, 200, Some(chat)), "owner");
+}
+
+#[test]
+fn siwc_chat_reuses_the_successful_spare_until_the_owner_cooldown_ends() {
+    use crate::scheduler::rotation::{
+        CacheAffinityReason, CacheAffinitySelection, CandidateBlockReason,
+    };
+
+    let mut scheduler = linked_pool([
+        ("owner", 5_400),
+        ("spare", 900),
+        ("cold", 9_400),
+        ("low", 100),
+    ]);
     let chat = Some("cache:thread");
     assert!(scheduler.bind_prompt_affinity("cache:thread", "owner", 100));
     assert!(scheduler.set_cooldown("owner", "gpt-5", 200));
     assert!(scheduler.set_cooldown("cold", "gpt-5", 102));
     assert_eq!(rotation::dispatch(&mut scheduler, 101, chat), "spare");
     assert!(!scheduler.bind_prompt_affinity_sticky("cache:thread", "spare", 101));
+    let binding = scheduler.prompt_affinity_snapshot("cache:thread", 101);
+    scheduler.observe_prompt_read("cache:thread", "spare", 101, 3);
 
     let selected = scheduler
         .select_with_rotation_capture(
@@ -122,6 +171,11 @@ fn siwc_chat_reuses_the_successful_spare_until_the_owner_cooldown_ends() {
     );
     let affinity = selected.diagnostics.cache_affinity.unwrap();
     assert_eq!(affinity.selection, CacheAffinitySelection::WarmAlternative);
+    assert_eq!(affinity.warm_ranking.unwrap().measured, 1);
+    assert_eq!(
+        scheduler.prompt_affinity_snapshot("cache:thread", 102),
+        binding
+    );
     assert_eq!(affinity.reason, CacheAffinityReason::OwnerUnavailable);
     assert_eq!(
         affinity.owner_block_reason,
@@ -213,8 +267,24 @@ fn successful_alternative_follows_its_admitted_physical_route() {
     scheduler.upsert(alias);
     scheduler.set_native_route("z-warm", true);
     assert!(!scheduler.bind_prompt_affinity_sticky("cache:thread", "z-warm::chat", 101));
-    assert_eq!(
-        rotation::dispatch(&mut scheduler, 102, Some("cache:thread")),
-        "z-warm"
-    );
+    scheduler.observe_prompt_read("cache:thread", "z-warm::chat", 101, 3);
+    let selected = scheduler
+        .select_with_rotation_capture(
+            SelectionRequest {
+                model: "gpt-5",
+                allowed_protocols: &[WireApi::Responses],
+                scope: &CandidateScope::default(),
+                tried: &HashSet::new(),
+                response_affinity_key: None,
+                prompt_affinity_key: Some("cache:thread"),
+                now_ms: 102,
+            },
+            RotationOperation::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(selected.candidate_id, "z-warm");
+    // The fallback hint can follow a physical route, but a measured cache
+    // read on the Chat alias is not proof of a read on Responses.
+    assert!(selected.rotation_request.measured_fallbacks.is_empty());
 }

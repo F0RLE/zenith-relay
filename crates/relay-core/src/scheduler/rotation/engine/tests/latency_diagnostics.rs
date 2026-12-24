@@ -37,11 +37,7 @@ fn reassigned_member_rejects_late_outcomes_from_its_previous_capacity_owner() {
         assert_eq!(engine.capacity_in_flight("new-member"), 1);
         assert_eq!(engine.in_flight("a"), 1);
         assert_eq!(engine.circuit("a", "responses:gpt").failure_streak, 0);
-        assert!(
-            !engine
-                .health
-                .contains_key(&("a".into(), "responses:gpt".into()))
-        );
+        assert!(engine.health.get("a", "responses:gpt").is_none());
         assert_eq!(engine.recovery_credits, 0);
         assert!(engine.release_unstarted(current_lease.lease_id));
         assert_eq!(engine.active_leases(), 0);
@@ -56,7 +52,7 @@ fn stale_or_future_latency_cannot_bias_a_fresh_measurement_window() {
         record_ready_latency(&mut engine, "warm", 60_000, previous_at);
         record_ready_latency(&mut engine, "warm", 100, now_ms);
         record_ready_latency(&mut engine, "other", 100, now_ms);
-        let diagnostics = engine.latency_diagnostics("warm", "responses:gpt", now_ms);
+        let diagnostics = engine.latency_diagnostics("warm", "responses:gpt", None, now_ms);
         assert_eq!(diagnostics.state, RouteLatencyState::Ready);
         assert_eq!(diagnostics.p95_ms, Some(100));
         assert_eq!(
@@ -106,7 +102,7 @@ fn superseded_authorization_releases_capacity_without_health_latency_or_recovery
         assert_eq!(engine.circuit("a", "responses:gpt").failure_streak, 0);
         assert_eq!(
             engine
-                .latency_diagnostics("a", "responses:gpt", 10)
+                .latency_diagnostics("a", "responses:gpt", None, 10)
                 .sample_count,
             0
         );
@@ -120,14 +116,14 @@ fn latency_diagnostics_isolate_candidates_and_routes() {
     a.add_route("image:gpt", "gpt-image", RotationOperation::Image);
     let mut engine = engine_with([a, candidate("b", 0, 1)]);
     for value in 1..=20 {
-        engine.observe_first_output_latency("a", "responses:gpt", Some(value), 100);
+        engine.observe_first_output_latency("a", "responses:gpt", None, Some(value), 100);
     }
-    engine.observe_first_output_latency("a", "responses:gpt", None, 100);
-    let ready = engine.latency_diagnostics("a", "responses:gpt", 100);
+    engine.observe_first_output_latency("a", "responses:gpt", None, None, 100);
+    let ready = engine.latency_diagnostics("a", "responses:gpt", None, 100);
     assert_eq!(ready.state, RouteLatencyState::Ready);
     assert_eq!((ready.sample_count, ready.unknown_count), (20, 1));
     for (candidate, route) in [("b", "responses:gpt"), ("a", "image:gpt")] {
-        let missing = engine.latency_diagnostics(candidate, route, 100);
+        let missing = engine.latency_diagnostics(candidate, route, None, 100);
         assert_eq!(missing.state, RouteLatencyState::Unknown);
         assert_eq!(missing.sample_count, 0);
     }
@@ -135,7 +131,7 @@ fn latency_diagnostics_isolate_candidates_and_routes() {
     engine.upsert(candidate("a", 0, 1)).unwrap();
     assert_eq!(
         engine
-            .latency_diagnostics("a", "responses:gpt", 100)
+            .latency_diagnostics("a", "responses:gpt", None, 100)
             .sample_count,
         0
     );
@@ -167,7 +163,12 @@ fn actual_dispatch_uses_the_current_incident_after_another_request_succeeds() {
             .unwrap();
         if retained {
             engine
-                .begin_transport_dispatch(pending.lease_id, &mut budget, 10)
+                .begin_transport_dispatch(
+                    pending.lease_id,
+                    &mut budget,
+                    10,
+                    DispatchCharge::GenerationOnly,
+                )
                 .unwrap();
         } else {
             engine
@@ -197,7 +198,7 @@ fn actual_dispatch_uses_the_current_incident_after_another_request_succeeds() {
 
 #[test]
 fn concurrent_successes_all_contribute_latency_and_recovery_credit() {
-    let mut engine = engine_with([candidate("a", 0, 1)]);
+    let mut engine = engine_with([candidate("a", 0, 1).with_capacity("a", 20)]);
     engine.recovery_credits = 0;
     engine.recovery_policy.successful_requests_per_credit = 20;
     let attempts = (1..=20)
@@ -222,7 +223,7 @@ fn concurrent_successes_all_contribute_latency_and_recovery_credit() {
             )
             .unwrap();
     }
-    let latency = engine.latency_diagnostics("a", "responses:gpt", 100);
+    let latency = engine.latency_diagnostics("a", "responses:gpt", None, 100);
     assert_eq!(latency.sample_count, 20);
     assert_eq!(latency.state, RouteLatencyState::Ready);
     assert_eq!(engine.recovery_credits(), 1);
@@ -261,7 +262,7 @@ fn intervening_failure_and_recovery_fence_an_old_concurrent_success() {
             )
             .unwrap();
     }
-    let before = engine.latency_diagnostics("a", "responses:gpt", 1_000);
+    let before = engine.latency_diagnostics("a", "responses:gpt", None, 1_000);
     assert_eq!(before.sample_count, 2);
     let circuit = engine.circuit("a", "responses:gpt");
     let successes = engine.successful_requests_since_recovery;
@@ -281,7 +282,7 @@ fn intervening_failure_and_recovery_fence_an_old_concurrent_success() {
     assert_eq!(engine.circuit("a", "responses:gpt"), circuit);
     assert_eq!(
         engine
-            .latency_diagnostics("a", "responses:gpt", 1_001)
+            .latency_diagnostics("a", "responses:gpt", None, 1_001)
             .sample_count,
         before.sample_count
     );
@@ -292,7 +293,7 @@ fn intervening_failure_and_recovery_fence_an_old_concurrent_success() {
 #[test]
 fn successful_unknown_ttft_is_counted_once_and_keeps_selection_ewma() {
     let mut engine = engine_with([candidate("a", 0, 1)]);
-    engine.observe_first_output_latency("a", "responses:gpt", Some(100), 0);
+    engine.observe_first_output_latency("a", "responses:gpt", None, Some(100), 0);
     let mut budget = RequestBudget::new(RequestId(1), 1).unwrap();
     let lease = engine.reserve(&request(1), 10).unwrap();
     engine.begin_dispatch(lease.lease_id, &mut budget).unwrap();
@@ -308,12 +309,12 @@ fn successful_unknown_ttft_is_counted_once_and_keeps_selection_ewma() {
             .settle_with_latency(lease.lease_id, success, &budget, 20, None, true)
             .is_err()
     );
-    let diagnostics = engine.latency_diagnostics("a", "responses:gpt", 20);
+    let diagnostics = engine.latency_diagnostics("a", "responses:gpt", None, 20);
     assert_eq!(
         (diagnostics.sample_count, diagnostics.unknown_count),
         (1, 1)
     );
-    let health = &engine.health[&("a".into(), "responses:gpt".into())];
+    let health = &engine.health.get("a", "responses:gpt").unwrap().latency[&None];
     assert_eq!(health.first_output_latency_ms, Some(100));
     assert_eq!(health.latency_observed_at_ms, Some(0));
 }
@@ -322,7 +323,7 @@ fn successful_unknown_ttft_is_counted_once_and_keeps_selection_ewma() {
 fn route_replacement_clears_samples_and_fences_the_previous_route() {
     let mut member = candidate("a", 0, 1);
     let mut engine = engine_with([member.clone()]);
-    engine.observe_first_output_latency("a", "responses:gpt", Some(100), 0);
+    engine.observe_first_output_latency("a", "responses:gpt", None, Some(100), 0);
     engine.observe_health(
         "a",
         "responses:gpt",
@@ -336,12 +337,16 @@ fn route_replacement_clears_samples_and_fences_the_previous_route() {
     member.priority = 10;
     engine.upsert(member.clone()).unwrap();
     assert_eq!(
-        engine.health[&("a".into(), "responses:gpt".into())].failure_score_milli,
+        engine
+            .health
+            .get("a", "responses:gpt")
+            .unwrap()
+            .failure_score_milli,
         HEALTH_EWMA_ALPHA_MILLI
     );
     assert_eq!(
         engine
-            .latency_diagnostics("a", "responses:gpt", 10)
+            .latency_diagnostics("a", "responses:gpt", None, 10)
             .sample_count,
         1
     );
@@ -362,22 +367,18 @@ fn route_replacement_clears_samples_and_fences_the_previous_route() {
         )
         .unwrap();
     assert!(!settlement.observation_current);
-    let diagnostics = engine.latency_diagnostics("a", "responses:gpt", 20);
+    let diagnostics = engine.latency_diagnostics("a", "responses:gpt", None, 20);
     assert_eq!(diagnostics.state, RouteLatencyState::Unknown);
     assert_eq!(
         (diagnostics.sample_count, diagnostics.unknown_count),
         (0, 0)
     );
-    assert!(
-        !engine
-            .health
-            .contains_key(&("a".into(), "responses:gpt".into()))
-    );
+    assert!(engine.health.get("a", "responses:gpt").is_none());
     let replacement_request = RotationRequest::new(RequestId(2), "responses:gpt", "gpt-other");
     assert!(engine.select(&replacement_request, 20).is_some());
-    engine.observe_first_output_latency("a", "responses:gpt", Some(200), 20);
-    let health = &engine.health[&("a".into(), "responses:gpt".into())];
-    assert_eq!(health.first_output_latency_ms, Some(200));
+    engine.observe_first_output_latency("a", "responses:gpt", None, Some(200), 20);
+    let health = engine.health.get("a", "responses:gpt").unwrap();
+    assert_eq!(health.latency[&None].first_output_latency_ms, Some(200));
     assert_eq!(health.failure_score_milli, 0);
 }
 
@@ -408,7 +409,7 @@ fn unsuccessful_attempts_do_not_become_latency_samples() {
                 true,
             )
             .unwrap();
-        let diagnostics = engine.latency_diagnostics("a", "responses:gpt", 10);
+        let diagnostics = engine.latency_diagnostics("a", "responses:gpt", None, 10);
         assert_eq!(diagnostics.state, RouteLatencyState::Unknown);
         assert_eq!(
             (diagnostics.sample_count, diagnostics.unknown_count),

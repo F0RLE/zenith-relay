@@ -51,13 +51,23 @@ fn credit_fallback_expires_while_reserved_and_between_transport_sends() {
         Ok(AttemptId(1))
     );
     assert_eq!(
-        engine.begin_transport_dispatch(lease.lease_id, &mut budget, 122),
+        engine.begin_transport_dispatch(
+            lease.lease_id,
+            &mut budget,
+            122,
+            DispatchCharge::GenerationOnly,
+        ),
         Err(DispatchStartError::CandidateChanged)
     );
     assert_eq!(budget.dispatches(), 1);
     engine.set_provider_credits("credit-only", None, true, Some(122));
     assert_eq!(
-        engine.begin_transport_dispatch(lease.lease_id, &mut budget, 122),
+        engine.begin_transport_dispatch(
+            lease.lease_id,
+            &mut budget,
+            122,
+            DispatchCharge::GenerationOnly,
+        ),
         Ok(AttemptId(2))
     );
     engine.cancel(lease.lease_id, &budget, 122).unwrap();
@@ -120,6 +130,113 @@ fn quota_candidate(id: &str, remaining: u64) -> RotationCandidate {
     member.quota_remaining_basis_points = Some(remaining);
     member.quota_observed_at_ms = Some(100);
     member
+}
+
+#[test]
+fn cold_last_percent_yields_before_load_but_remains_a_real_fallback() {
+    for remaining in [1, 99, 100, 101] {
+        let mut engine = engine_with([
+            quota_candidate("idle", remaining),
+            quota_candidate("peer", 101).with_capacity("peer", 4),
+        ]);
+        let mut req = request(1);
+        req.set_shared_load([("peer".into(), 1)]);
+        assert_eq!(
+            engine.candidate_availability(&req, "idle", 100),
+            CandidateAvailability::Ready { recovery: false }
+        );
+        let expected = if remaining <= 100 { "peer" } else { "idle" };
+        assert_eq!(engine.select(&req, 100).unwrap().candidate_id, expected);
+        let trace = engine.decision_trace(&req, 100);
+        assert_eq!(trace.selected_candidate_id.as_deref(), Some(expected));
+        let runner_up = &trace.candidates[1];
+        assert_eq!(runner_up.fallback_rank, Some(2));
+        assert_eq!(
+            runner_up.eliminated_at,
+            Some(if remaining <= 100 {
+                RotationDecisionStageKind::ColdQuotaReserve
+            } else {
+                RotationDecisionStageKind::ParallelLoad
+            })
+        );
+        let lease = engine.reserve(&req, 100).unwrap();
+        assert_eq!(lease.candidate_id, expected);
+        assert!(engine.release_unstarted(lease.lease_id));
+        req.tried.insert("peer".into());
+        assert_eq!(engine.select(&req, 100).unwrap().candidate_id, "idle");
+    }
+}
+
+#[test]
+fn cold_reserve_rechecks_both_readings_and_does_not_strand_low_peers() {
+    let mut engine = engine_with([
+        quota_candidate("idle", 100),
+        quota_candidate("other", 99),
+        quota_candidate("peer", 200),
+    ]);
+    engine.set_quota_stale_after_ms(10);
+    let mut req = request(1);
+    req.set_shared_load([("peer".into(), 1), ("other".into(), 1)]);
+    assert_eq!(engine.select(&req, 100).unwrap().candidate_id, "peer");
+    assert!(engine.set_quota_remaining("idle", Some(100), Some(111)));
+    assert!(engine.set_quota_remaining("other", Some(99), Some(111)));
+    assert_eq!(engine.select(&req, 111).unwrap().candidate_id, "idle");
+    assert!(engine.set_quota_remaining("peer", Some(200), Some(111)));
+    assert_eq!(engine.select(&req, 111).unwrap().candidate_id, "peer");
+    assert!(engine.set_quota_remaining("peer", Some(100), Some(112)));
+    assert_eq!(engine.select(&req, 112).unwrap().candidate_id, "idle");
+    assert!(engine.set_quota_remaining("peer", Some(200), Some(113)));
+    assert!(engine.set_quota_remaining("idle", Some(200), Some(113)));
+    assert_eq!(engine.select(&req, 113).unwrap().candidate_id, "idle");
+}
+
+#[test]
+fn cold_reserve_does_not_reorder_priced_or_non_text_work() {
+    for operation in [RotationOperation::Text, RotationOperation::Image] {
+        let mut engine = engine_with([
+            quota_candidate("low", 100).with_operation(operation),
+            quota_candidate("peer", 300).with_operation(operation),
+        ]);
+        let mut req = request(1).with_operation(operation);
+        req.set_shared_load([("peer".into(), 1)]);
+        let lease = if operation == RotationOperation::Text {
+            let costs = BTreeMap::from([("low".into(), 1), ("peer".into(), 1)]);
+            engine.reserve_priced(&req, &costs, 100)
+        } else {
+            engine.reserve(&req, 100)
+        }
+        .unwrap();
+        assert_eq!(lease.candidate_id, "low");
+        assert!(engine.release_unstarted(lease.lease_id));
+    }
+}
+
+#[test]
+fn admitted_member_without_readings_keeps_its_base_share_and_credit_affinity() {
+    for remaining in [Some(8_000), Some(100), None] {
+        let peer =
+            remaining.map_or_else(|| candidate("peer", 0, 1), |v| quota_candidate("peer", v));
+        let mut engine = engine_with([candidate("account", 0, 1), peer]);
+        if remaining.is_none() {
+            engine.set_provider_credits("peer", Some(1_000_000), false, Some(100));
+        }
+        let mut turns = 0;
+        for i in 1..=100 {
+            let warm = preferred_request(i, "account");
+            assert_eq!(engine.select(&warm, 100).unwrap().candidate_id, "account");
+            assert!(!engine.has_material_resource_lead("peer", "account", 100));
+            let lease = engine.reserve(&request(i), 100).unwrap();
+            turns += usize::from(lease.candidate_id == "account");
+            engine.confirm_external_claim(lease.lease_id);
+            assert!(engine.finish_external_reservation(
+                lease.lease_id,
+                ExternalOutcome::Unscored,
+                100
+            ));
+        }
+        assert_eq!(turns, 50, "{remaining:?}");
+        assert_eq!(engine.fresh_quota_observation("account", 100), None);
+    }
 }
 
 #[test]
@@ -188,9 +305,9 @@ fn low_quota_warm_owner_yields_only_at_a_ten_point_lead() {
 fn warm_owner_with_linked_quota_does_not_rebalance_early() {
     for (remaining, valid_until, quota, expected) in [
         (900, 200, QuotaState::Unknown, "owner"),
-        (1, 200, QuotaState::Unknown, "owner"),
+        (1, 200, QuotaState::Unknown, "other"),
         (0, 200, QuotaState::Unknown, "other"),
-        (900, 100, QuotaState::Unknown, "other"),
+        (900, 100, QuotaState::Unknown, "owner"),
         (900, 200, QuotaState::Available, "other"),
         (
             900,
@@ -219,7 +336,7 @@ fn warm_owner_with_linked_quota_does_not_rebalance_early() {
         assert_eq!(
             diagnostics.quota_low_water_basis_points,
             Some(if quota == QuotaState::Unknown {
-                0
+                200
             } else {
                 1_000
             })
@@ -235,7 +352,7 @@ fn warm_owner_with_linked_quota_does_not_rebalance_early() {
 }
 
 #[test]
-fn warm_siwc_quota_comparison_distinguishes_missing_evidence_from_fresh_zero() {
+fn warm_quota_comparison_distinguishes_missing_evidence_from_fresh_zero() {
     for mode in [RotationMode::Automatic, RotationMode::SubscriptionExpiry] {
         for (reference, should_keep) in [
             (None, true),
@@ -249,7 +366,6 @@ fn warm_siwc_quota_comparison_distinguishes_missing_evidence_from_fresh_zero() {
             (Some((0, 200)), false),
         ] {
             let mut owner = candidate("owner", 0, 1);
-            owner.keep_unknown_quota_affinity = true;
             owner.quota_reference =
                 reference.map(|(remaining, valid_until)| crate::CandidateQuotaReference {
                     block_when_exhausted: false,
@@ -267,7 +383,10 @@ fn warm_siwc_quota_comparison_distinguishes_missing_evidence_from_fresh_zero() {
             let diagnostics = engine
                 .cache_affinity_diagnostics(&warm, Some("owner"), expected, 100)
                 .unwrap();
-            assert_eq!(diagnostics.quota_low_water_basis_points, Some(200));
+            assert_eq!(
+                diagnostics.quota_low_water_basis_points,
+                Some(if reference.is_some() { 200 } else { 1_000 })
+            );
             assert_eq!(
                 engine.has_material_resource_lead("other", "owner", 100),
                 !should_keep
@@ -281,9 +400,8 @@ fn warm_siwc_quota_comparison_distinguishes_missing_evidence_from_fresh_zero() {
 }
 
 #[test]
-fn low_siwc_estimate_is_not_an_admission_block() {
+fn low_indirect_estimate_is_not_an_admission_block() {
     let mut owner = candidate("owner", 10, 1);
-    owner.keep_unknown_quota_affinity = true;
     owner.quota_reference = Some(crate::CandidateQuotaReference {
         block_when_exhausted: false,
         source_account_id: "synthetic-linked".into(),
@@ -307,12 +425,15 @@ fn low_siwc_estimate_is_not_an_admission_block() {
 
 fn quota_wait_with_spare(
     linked: Option<(u64, u64)>,
-    siwc: bool,
+    indirect: bool,
 ) -> (RotationEngine, RotationRequest) {
     let mut owner = candidate("owner", 0, 1);
     owner.quota = QuotaState::Exhausted { reset_at_ms: None };
-    let mut spare = candidate("spare", 0, 1);
-    spare.keep_unknown_quota_affinity = siwc;
+    let mut spare = if indirect {
+        candidate("spare", 0, 1)
+    } else {
+        quota_candidate("spare", linked.unwrap().0)
+    };
     spare.quota_reference = linked.map(|(remaining, until)| crate::CandidateQuotaReference {
         block_when_exhausted: false,
         source_account_id: "linked".into(),
@@ -386,9 +507,9 @@ fn a_weaker_cold_replacement_cannot_borrow_another_routes_lead_over_a_warm_spare
 }
 
 #[test]
-fn siwc_spare_ignores_only_an_indirect_quota_gap_during_owner_exhaustion() {
+fn warm_spare_uses_the_origin_of_the_reading_during_owner_exhaustion() {
     for mode in [RotationMode::Automatic, RotationMode::SubscriptionExpiry] {
-        for (linked, siwc, expected) in [
+        for (linked, indirect, expected) in [
             (Some((900, 200)), true, "spare"),
             (Some((100, 200)), true, "cold"),
             (None, true, "spare"),
@@ -396,7 +517,7 @@ fn siwc_spare_ignores_only_an_indirect_quota_gap_during_owner_exhaustion() {
             (Some((0, 200)), true, "cold"),
             (Some((900, 200)), false, "cold"),
         ] {
-            let (mut engine, chat) = quota_wait_with_spare(linked, siwc);
+            let (mut engine, chat) = quota_wait_with_spare(linked, indirect);
             engine.set_mode(mode);
             assert_eq!(engine.select(&chat, 100).unwrap().candidate_id, expected);
             let trace = engine.decision_trace(&chat, 100);
@@ -412,7 +533,7 @@ fn siwc_spare_ignores_only_an_indirect_quota_gap_during_owner_exhaustion() {
 }
 
 #[test]
-fn siwc_spare_still_requires_scope_load_health_and_its_own_admission() {
+fn warm_spare_still_requires_scope_load_health_and_its_own_admission() {
     let (mut engine, chat) = quota_wait_with_spare(Some((900, 200)), true);
     let hard_owner = chat.clone().with_owner("owner");
     assert!(engine.select(&hard_owner, 100).is_none());
@@ -462,7 +583,7 @@ fn quota_rebalance_margin_applies_to_every_replacement_not_just_the_best() {
             let (ready, _) = engine.selection_candidates(&request, 100);
             let admitted = engine.selection_group(&ready, &request, 100);
             assert_eq!(admitted.len(), 1);
-            assert_eq!(admitted[0].id, "best");
+            assert_eq!(admitted[0].keys.id, "best");
             let lease = engine.reserve(&request, 100).unwrap();
             assert_eq!(lease.candidate_id, "best");
             assert!(engine.release_unstarted(lease.lease_id));
@@ -482,8 +603,12 @@ fn wider_quota_band_applies_only_to_the_primary_preference() {
     let (ready, _) = engine.selection_candidates(&preferred, 100);
     let admitted = engine.selection_group(&ready, &preferred, 100);
     assert_eq!(admitted.len(), 2);
-    assert!(admitted.iter().any(|candidate| candidate.id == "owner"));
-    assert!(admitted.iter().any(|candidate| candidate.id == "best"));
+    assert!(
+        admitted
+            .iter()
+            .any(|candidate| candidate.keys.id == "owner")
+    );
+    assert!(admitted.iter().any(|candidate| candidate.keys.id == "best"));
     assert_eq!(
         engine.select(&preferred, 100).unwrap().candidate_id,
         "owner"
@@ -522,7 +647,7 @@ fn ordinary_quota_boundary_remains_five_points() {
 }
 
 #[test]
-fn wider_quota_band_requires_fresh_positive_owner_evidence() {
+fn absent_or_stale_evidence_preserves_affinity_but_a_direct_zero_blocks() {
     for (state, remaining, observed, now) in [
         (QuotaState::Unknown, Some(3_000), Some(100), 100),
         (QuotaState::Stale, Some(3_000), Some(100), 100),
@@ -542,26 +667,44 @@ fn wider_quota_band_requires_fresh_positive_owner_evidence() {
         engine.quota_stale_after_ms = 1_000;
         let request = preferred_request(1, "owner");
         let selected = engine.select(&request, now).unwrap();
-        assert_eq!(selected.candidate_id, "other");
+        let exhausted = remaining == Some(0);
+        let expected = if exhausted { "other" } else { "owner" };
+        assert_eq!(selected.candidate_id, expected);
         let diagnostics = engine
-            .cache_affinity_diagnostics(&request, Some("owner"), "other", now)
+            .cache_affinity_diagnostics(&request, Some("owner"), expected, now)
             .unwrap();
-        assert_eq!(diagnostics.reason, CacheAffinityReason::QuotaHeadroom);
+        assert_eq!(
+            diagnostics.reason,
+            if exhausted {
+                CacheAffinityReason::OwnerUnavailable
+            } else {
+                CacheAffinityReason::Retained
+            }
+        );
         assert_eq!(
             diagnostics.preferred.unwrap().quota_remaining_basis_points,
-            None
+            exhausted.then_some(0)
+        );
+        let trace = engine.decision_trace(&request, now);
+        let owner = trace
+            .candidates
+            .iter()
+            .find(|m| m.candidate_id == "owner")
+            .unwrap();
+        assert_eq!(owner.quota_unobserved, !exhausted);
+        assert_eq!(
+            owner.block_reason,
+            exhausted.then_some(CandidateBlockReason::QuotaExhausted)
         );
     }
 }
 
 #[test]
 fn wider_quota_band_never_overrides_owner_admission_gates() {
-    for siwc in [false, true] {
+    for unmeasured in [false, true] {
         for gate in ["disabled", "draining", "auth", "quota", "rate"] {
-            let mut owner = if siwc {
-                let mut owner = candidate("owner", 0, 1);
-                owner.keep_unknown_quota_affinity = true;
-                owner
+            let mut owner = if unmeasured {
+                candidate("owner", 0, 1)
             } else {
                 quota_candidate("owner", 3_000)
             };

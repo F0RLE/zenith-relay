@@ -173,9 +173,11 @@ fn successful_quota_rebalance_moves_prompt_affinity_to_the_warmed_member() {
     );
     let next = select(&mut scheduler, 104);
     assert_eq!(next.candidate_id, rebalanced.candidate_id);
-    // The lower-quota member is still filtered out, so resource headroom
-    // remains the diagnostic even though affinity chooses between the leaders.
-    assert_eq!(next.diagnostics.reason, SelectionReason::QuotaHeadroom);
+    // Quota moved the first turn; affinity chose between the two leaders here.
+    assert_eq!(
+        next.diagnostics.reason,
+        SelectionReason::PromptCacheAffinity
+    );
 }
 
 #[test]

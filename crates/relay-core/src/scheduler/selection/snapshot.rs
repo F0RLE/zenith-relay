@@ -27,6 +27,21 @@ pub struct CandidateResourceHeadroom {
 #[serde(rename_all = "camelCase")]
 pub struct CandidateRuntimeSnapshot {
     pub candidate_id: String,
+    /// Physical owner of this route, including its member kind.
+    #[serde(default)]
+    pub member_key: String,
+    /// Current physical admission window; existing work may still be draining.
+    #[serde(default)]
+    pub dispatch_slots: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minute_wait: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runtime_wait: bool,
+    #[serde(skip)]
+    pub affinity_work: u32,
+    /// Position in this snapshot, including when routes disagree on a next turn.
+    #[serde(skip)]
+    pub display_rank: usize,
     pub kind: CandidateKind,
     pub available: bool,
     /// All usable routes are waiting for quota or a provider rate limit.
@@ -34,6 +49,9 @@ pub struct CandidateRuntimeSnapshot {
     pub quota_wait: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linked_quota_wait: bool,
+    /// A payment refusal, not a timed rate or subscription quota limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balance_wait: bool,
     /// Admission is waiting for a physical capacity or recovery lease.
     #[serde(default)]
     pub capacity_wait: bool,
@@ -59,6 +77,9 @@ pub struct CandidateRuntimeSnapshot {
     /// deadline remains useful for global cooldowns.
     #[serde(default)]
     pub model_retries: Vec<ModelRetryRuntime>,
+    /// Every model in this route's configured scope has a timed retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_models_have_retry: bool,
     pub last_used_at_ms: Option<u64>,
     pub next_retry_at_ms: Option<u64>,
     /// Input to the member-level display projection, not a scheduler wakeup.
@@ -66,6 +87,34 @@ pub struct CandidateRuntimeSnapshot {
     pub(crate) recovery_at_ms: Option<u64>,
     pub half_open: bool,
     pub dispatches: u64,
+}
+
+/// Point-in-time status for one model, not a grant or a scheduler reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelReadiness {
+    Ready,
+    Quota,
+    Retry,
+    Busy,
+    Unavailable,
+}
+
+impl CandidateRuntimeSnapshot {
+    pub fn model_readiness(&self, model_key: &str, now_ms: u64) -> ModelReadiness {
+        if !self.available && self.quota_wait {
+            ModelReadiness::Quota
+        } else if self.model_retries.iter().any(|retry| {
+            retry.retry_at_ms > now_ms && crate::model_id_key(&retry.model) == model_key
+        }) {
+            ModelReadiness::Retry
+        } else if self.available {
+            ModelReadiness::Ready
+        } else if self.capacity_wait {
+            ModelReadiness::Busy
+        } else {
+            ModelReadiness::Unavailable
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -83,18 +132,66 @@ pub enum SelectionReason {
     ProviderCredits,
     SubscriptionExpiry,
     SubscriptionPlan,
+    ResourcePace,
+    Stability,
+    PurchaseCost,
     ManualPriority,
     FairRotation,
+    RecoveryProbe,
+    /// Legacy name for a recovery selection, not proof of a second send.
     FallbackAttempt,
     StableTieBreak,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryProbe {
+    Circuit,
+    SiwcInternalClose,
+}
+
+/// Relationship to the preceding physical send of the same request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptTransition {
+    RouteSwitch,
+    SameRouteRetry,
+    DiscoveryFollowup,
+}
+
+/// Closed categories only: no source label, URL, subject or arbitrary fields.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMethod {
+    CompatibleSource,
+    ApiKey,
+    SubscriptionKey,
+    ServiceAccount,
+    DeviceAuthorization,
+    OAuthAccount,
+    Codex,
+    Siwc,
+    ExcelBps,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingDiagnostics {
     pub reason: SelectionReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_probe: Option<RecoveryProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_transition: Option<AttemptTransition>,
     pub eligible_candidates: u32,
     pub quota_remaining_basis_points: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<crate::providers::keys::KeyConnector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_method: Option<ConnectionMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_origin: Option<crate::quota::QuotaOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_freshness: Option<crate::quota::QuotaFreshness>,
     pub in_flight_before: u32,
     pub dispatches_before: u64,
     /// Safe endpoint classification populated once the executor has resolved
@@ -164,6 +261,13 @@ pub struct RequestTimingPhases {
     pub cache_context_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_selection_ms: Option<u64>,
+    /// Both observations are included in candidate_selection_ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_compatibility_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reservation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reservation: Option<Box<crate::usage::RouteReservationDiagnostics>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_preparation_ms: Option<u64>,
 }
@@ -211,10 +315,9 @@ impl PoolScheduler {
             .into_runtime_order(scope, |model| models.allows(model), protocols, now_ms)
     }
 
-    /// Own a cloned scheduler so the live lock can be released before preview.
-    /// Preview must not advance credits, circuits, or recovery on the scheduler
-    /// that is serving requests.
-    pub(crate) fn into_runtime_order(
+    /// Status-only consumers need the same gates as the cards, but never
+    /// simulate a queue of subsequent requests.
+    pub(crate) fn into_runtime_statuses(
         mut self,
         scope: &CandidateScope,
         allows_model: impl Fn(&str) -> bool,
@@ -222,31 +325,41 @@ impl PoolScheduler {
         now_ms: u64,
     ) -> Vec<CandidateRuntimeSnapshot> {
         self.sync_all_rotation_candidates();
-        let selection_order = self.preview_selection_order(scope, &allows_model, protocols, now_ms);
-        let selection_ranks = selection_order
-            .iter()
-            .enumerate()
-            .map(|(rank, id)| (members::member_key(&self.candidates[id]), rank))
-            .collect::<BTreeMap<_, _>>();
-        let mut snapshots = self
-            .candidates
+        self.runtime_statuses(scope, &allows_model, protocols, now_ms)
+    }
+
+    fn runtime_statuses(
+        &self,
+        scope: &CandidateScope,
+        allows_model: &impl Fn(&str) -> bool,
+        protocols: &[WireApi],
+        now_ms: u64,
+    ) -> Vec<CandidateRuntimeSnapshot> {
+        let mut supply = BTreeMap::new();
+        self.candidates
             .values()
             .map(|candidate| {
                 let mut available = false;
                 let mut quota_wait = false;
+                let mut balance_wait_models = 0;
                 let mut linked_quota_wait = false;
                 let mut capacity_wait = false;
                 let mut half_open = false;
                 let mut retries = BTreeMap::<String, u64>::new();
+                let mut scoped_models = 0;
                 let linked_quota_wait_reference =
                     self.rotation.active_linked_quota_wait(&candidate.id, now_ms);
                 let mut recovery_at_ms: Option<u64> = None;
                 for model in &candidate.models {
                     if !allows_model(model)
-                        || !self.rotation_visible(candidate, model, protocols, scope, now_ms)
+                        || !self.rotation_visible(candidate, model, protocols, scope)
+                        || supply.entry(model).or_insert_with(|| {
+                            self.allowed_supply(model, protocols, scope, now_ms)
+                        }).is_some_and(|kind| kind != candidate.supply_class())
                     {
                         continue;
                     }
+                    scoped_models += 1;
                     let operation = Self::model_operation(model);
                     let candidate_request = self.rotation_request(
                         None,
@@ -276,14 +389,20 @@ impl PoolScheduler {
                             at_ms,
                             reason,
                         } => {
-                            let linked = reason
-                                == super::super::rotation::CandidateBlockReason::LinkedQuotaExhausted;
+                            balance_wait_models += usize::from(
+                                self.cooldown_reason_for(&candidate.id, model, now_ms)
+                                    .is_payment(),
+                            );
+                            // A longer local cooldown can win the wake-up race
+                            // without invalidating a confirmed shared zero.
+                            let linked = linked_quota_wait_reference.is_some()
+                                || reason == super::super::rotation::CandidateBlockReason::LinkedQuotaExhausted;
                             linked_quota_wait |= linked;
                             quota_wait |= linked || reason
                                 == super::super::rotation::CandidateBlockReason::QuotaExhausted
                                 || (reason
                                     == super::super::rotation::CandidateBlockReason::RateLimited
-                                    && self.cooldown_reason_for(candidate, model, now_ms)
+                                    && self.cooldown_reason_for(&candidate.id, model, now_ms)
                                         == CooldownReason::QuotaExhausted);
                             retries
                                 .entry(model.clone())
@@ -313,17 +432,24 @@ impl PoolScheduler {
                     .collect::<Vec<_>>();
                 model_retries.sort_by_key(|retry| retry.retry_at_ms);
                 let provider_credits = self.rotation.fresh_provider_credits(&candidate.id, now_ms);
+                let member_key = members::member_key(candidate);
+                let capacity_key = self.capacity_key(candidate);
                 CandidateRuntimeSnapshot {
                     candidate_id: candidate.id.clone(),
+                    selection_rank: None,
+                    dispatch_slots: self.rotation.dispatch_slots(&capacity_key, now_ms),
+                    minute_wait: !available && self.rotation.minute_limited(&candidate.id, now_ms),
+                    runtime_wait: !available && capacity_wait && self.rotation.runtime_capacity_full(),
+                    affinity_work: self.rotation.recent_affinity_work(&capacity_key, now_ms),
+                    display_rank: 0,
+                    member_key,
                     kind: candidate.kind,
                     available,
                     quota_wait: quota_wait && !available,
                     linked_quota_wait: linked_quota_wait && !available,
+                    balance_wait: !available && scoped_models > 0 && balance_wait_models == scoped_models,
                     capacity_wait: capacity_wait && !available,
-                    next_for_new_request: selection_order.first() == Some(&candidate.id),
-                    selection_rank: selection_ranks
-                        .get(&members::member_key(candidate))
-                        .copied(),
+                    next_for_new_request: false,
                     resource_headroom: Some(CandidateResourceHeadroom {
                         quota_remaining_basis_points: self
                             .rotation
@@ -340,19 +466,53 @@ impl PoolScheduler {
                     active_models: self.active_models_for(&candidate.id),
                     next_retry_at_ms: model_retries.first().map(|retry| retry.retry_at_ms),
                     recovery_at_ms: if available || capacity_wait { None } else { recovery_at_ms },
+                    all_models_have_retry: scoped_models > 0 && model_retries.len() == scoped_models,
                     model_retries,
                     last_used_at_ms: candidate.last_used_at,
                     half_open,
                     dispatches: self.dispatch_count(&candidate.id, InFlightLane::Text),
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// Own a cloned scheduler so the live lock can be released before preview.
+    /// Preview must not advance credits, circuits, or recovery on the scheduler
+    /// that is serving requests.
+    pub(crate) fn into_runtime_order(
+        mut self,
+        scope: &CandidateScope,
+        allows_model: impl Fn(&str) -> bool,
+        protocols: &[WireApi],
+        now_ms: u64,
+    ) -> Vec<CandidateRuntimeSnapshot> {
+        self.sync_all_rotation_candidates();
+        let mut snapshots = self.runtime_statuses(scope, &allows_model, protocols, now_ms);
+        let selection_order = self.preview_selection_order(scope, &allows_model, protocols, now_ms);
+        let selection_ranks = selection_order
+            .iter()
+            .enumerate()
+            .map(|(rank, id)| (members::member_key(&self.candidates[id]), rank))
+            .collect::<BTreeMap<_, _>>();
+        for row in &mut snapshots {
+            row.selection_rank = selection_ranks.get(&row.member_key).copied();
+            row.next_for_new_request = selection_order.first() == Some(&row.candidate_id);
+        }
         let automatic = self
             .pool_routing
             .as_ref()
             .is_none_or(|policy| policy.mode.is_adaptive());
-        let prioritize_unreported_siwc = self.rotation.mode() == RotationMode::Automatic;
+        // If models disagree on the next member, a missing reading is
+        // not a zero. Keep the saved order for otherwise unranked peers.
+        let neutral_order = self.rotation.mode() == RotationMode::Automatic
+            && snapshots.iter().any(|row| {
+                row.available
+                    && row.selection_rank.is_none()
+                    && self.rotation.unmeasured(&row.candidate_id, now_ms)
+            });
         snapshots.sort_by_cached_key(|snapshot| {
+            let compare_resources =
+                automatic && (!neutral_order || snapshot.selection_rank.is_some());
             let resources = snapshot.resource_headroom.as_ref();
             let quota = resources
                 .and_then(|headroom| headroom.quota_remaining_basis_points)
@@ -368,13 +528,7 @@ impl PoolScheduler {
                 !snapshot.active_request_count.gt(&0),
                 !snapshot.available,
                 snapshot.selection_rank.unwrap_or(usize::MAX),
-                !(prioritize_unreported_siwc
-                    && snapshot.available
-                    && self
-                        .account_resources
-                        .siwc_without_plan
-                        .contains(&snapshot.candidate_id)),
-                if automatic {
+                if compare_resources {
                     self.rotation
                         .expiry_priority_key(&snapshot.candidate_id, now_ms)
                         .unwrap_or(u64::MAX)
@@ -382,13 +536,20 @@ impl PoolScheduler {
                     0
                 },
                 if automatic { snapshot.in_flight } else { 0 },
-                std::cmp::Reverse(if automatic { quota } else { 0 }),
-                std::cmp::Reverse(if automatic && quota == 0 { credits } else { 0 }),
+                std::cmp::Reverse(if compare_resources { quota } else { 0 }),
+                std::cmp::Reverse(if compare_resources && quota == 0 {
+                    credits
+                } else {
+                    0
+                }),
                 self.member_policy(&self.candidates[&snapshot.candidate_id])
                     .map_or(usize::MAX, |(rank, _)| rank),
                 snapshot.candidate_id.clone(),
             )
         });
+        for (rank, row) in snapshots.iter_mut().enumerate() {
+            row.display_rank = rank;
+        }
         snapshots
     }
 
@@ -429,12 +590,12 @@ impl PoolScheduler {
         // The cloned snapshot is fixed: prepare admission once per route, but
         // only when reached. Divergent model routes often make the first rank
         // ambiguous, so do not prepare the rest of the catalog in that case.
-        let mut requests = Vec::new();
+        let mut previews = Vec::new();
         let mut order = Vec::new();
         loop {
             let mut selected_candidate_id: Option<String> = None;
             for (route_index, (model, protocol)) in routes.iter().enumerate() {
-                if route_index == requests.len() {
+                if route_index == previews.len() {
                     let Some(mut request) = self.rotation_request_from_synced_state(
                         &SelectionRequest {
                             model,
@@ -444,73 +605,30 @@ impl PoolScheduler {
                             response_affinity_key: None,
                             prompt_affinity_key: None,
                             now_ms,
-                        },
+                        }
+                        .into(),
                         RotationOperation::Text,
                     ) else {
                         return order;
                     };
-                    self.retain_free_lanes(&mut request);
-                    requests.push(request);
+                    self.retain_free_lanes(&mut request, drop);
+                    previews.push(self.rotation.preview_route(request, now_ms));
                 }
-                let request = &requests[route_index];
-                let Some(selected) = self.rotation.select(request, now_ms) else {
+                let Some(selected) = previews[route_index].next(&self.rotation) else {
                     return order;
                 };
                 if selected_candidate_id.as_ref().is_some_and(|previous| {
-                    members::member_key(&self.candidates[previous])
-                        != members::member_key(&self.candidates[&selected.candidate_id])
+                    members::identity(&self.candidates[previous])
+                        != members::identity(&self.candidates[&selected])
                 }) {
                     return order;
                 }
-                selected_candidate_id.get_or_insert(selected.candidate_id);
+                selected_candidate_id.get_or_insert(selected);
             }
             let Some(selected) = selected_candidate_id else {
                 return order;
             };
-            let member = members::member_key(&self.candidates[&selected]);
-            // Exclude every binding of the physical member, without reserving
-            // requests or advancing the live rotation cursor/weighted credits.
-            for request in &mut requests {
-                if let Some(allowed) = &mut request.allowed_candidates {
-                    allowed.retain(|id| members::member_key(&self.candidates[id]) != member);
-                }
-            }
             order.push(selected);
         }
-    }
-}
-
-impl PoolScheduler {
-    pub(super) fn diagnostics(
-        &self,
-        candidate_id: &str,
-        reason: SelectionReason,
-        eligible_candidates: usize,
-        lane: InFlightLane,
-    ) -> Option<RoutingDiagnostics> {
-        let candidate = self.candidates.get(candidate_id)?;
-        Some(RoutingDiagnostics {
-            reason,
-            eligible_candidates: u32::try_from(eligible_candidates).unwrap_or(u32::MAX),
-            quota_remaining_basis_points: match candidate.quota {
-                CandidateQuota::Available(remaining) => Some(remaining),
-                CandidateQuota::Unknown
-                | CandidateQuota::CreditFallback
-                | CandidateQuota::Exhausted
-                | CandidateQuota::Stale => None,
-            },
-            in_flight_before: self.in_flight_count(candidate_id, lane),
-            dispatches_before: self.dispatch_count(candidate_id, lane),
-            endpoint_kind: None,
-            upstream_response_model: None,
-            images: None,
-            transport: None,
-            cache_context: None,
-            cache_affinity: None,
-            attempt_outcome: None,
-            request_timing: None,
-            route_latency: None,
-            provider_backoff: None,
-        })
     }
 }

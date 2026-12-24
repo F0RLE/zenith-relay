@@ -3,17 +3,17 @@ use std::collections::btree_map::Entry;
 
 impl RefreshCoordinator {
     pub fn new(limits: RefreshLimits) -> Result<Self, &'static str> {
-        if limits.max_entries == 0
-            || limits.concurrent == 0
-            || limits.per_origin == 0
-            || limits.reserved_auth >= limits.concurrent
-            || limits.reserved_auth >= limits.per_origin
-        {
-            return Err("refresh limits must leave capacity for ordinary work");
+        let invalid = "refresh limits must leave capacity for ordinary work";
+        if limits.max_entries == 0 {
+            return Err(invalid);
         }
+        let capacity =
+            OriginCapacity::new(limits.concurrent, limits.per_origin, limits.reserved_auth)
+                .ok_or(invalid)?;
         Ok(Self {
             entries: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            capacity,
             next_job_id: 0,
             limits,
             next_start_ms: 0,
@@ -43,15 +43,22 @@ impl RefreshCoordinator {
         active: bool,
         due_now: bool,
     ) -> bool {
+        let identity_for_spread = identity.clone();
         let Some(entry) = self.register_entry(RefreshKey { identity, kind }, Some(origin), active)
         else {
             return false;
         };
         let due = if due_now {
-            Some(now_ms)
+            Some(staggered_due(&identity_for_spread, kind, now_ms, true))
         } else {
-            kind.interval_ms(active)
-                .map(|interval| now_ms.saturating_add(interval))
+            entry.interval_ms(kind, active).map(|interval| {
+                staggered_due(
+                    &identity_for_spread,
+                    kind,
+                    now_ms.saturating_add(interval),
+                    false,
+                )
+            })
         };
         // Registration is reconciliation, not an observation dirty event.
         // Repeated startup/manual registrations join existing work.
@@ -105,23 +112,35 @@ impl RefreshCoordinator {
             if &key.identity != identity || refresh_entry.active == active {
                 continue;
             }
+            if refresh_entry.reader.is_some() && refresh_entry.in_flight.is_some() {
+                // Completion uses the new cadence. Do not queue an extra read
+                // or misclassify a saved startup schedule as an incoming header.
+                refresh_entry.active = active;
+                changed = true;
+                continue;
+            }
             if key.kind == RefreshKind::Quota
                 && refresh_entry.automatic
                 && !refresh_entry.unsupported
                 && let Some(schedule) = refresh_entry.passive_quota_schedule
             {
-                let interval = RefreshKind::Quota
-                    .interval_ms(active)
+                let interval = refresh_entry
+                    .interval_ms(RefreshKind::Quota, active)
                     .expect("quota has a cadence");
                 refresh_entry.set_passive_quota_schedule(schedule.with_interval(now_ms, interval));
             } else if active && refresh_entry.automatic {
                 // Only the idle -> active transition can accelerate a periodic job.
-                refresh_entry.schedule(key.kind.interval_ms(true).map(|i| {
-                    refresh_entry
-                        .last_success_ms
-                        .unwrap_or(now_ms)
-                        .saturating_add(i)
-                        .max(now_ms)
+                refresh_entry.schedule(refresh_entry.interval_ms(key.kind, true).map(|i| {
+                    staggered_due(
+                        &key.identity,
+                        key.kind,
+                        refresh_entry
+                            .last_success_ms
+                            .unwrap_or(now_ms)
+                            .saturating_add(i),
+                        false,
+                    )
+                    .max(now_ms)
                 }));
             }
             refresh_entry.active = active;
@@ -166,16 +185,24 @@ impl RefreshCoordinator {
         age_ms: u64,
         observed_at_wall_ms: u64,
     ) -> bool {
+        self.observe_passive_remaining(identity, now_ms, age_ms, observed_at_wall_ms, None)
+    }
+
+    pub(super) fn observe_passive_remaining(
+        &mut self,
+        identity: &RefreshIdentity,
+        now_ms: u64,
+        age_ms: u64,
+        observed_at_wall_ms: u64,
+        remaining: Option<u16>,
+    ) -> bool {
         let Some(refresh_entry) = self.entries.get_mut(&RefreshKey {
             identity: identity.clone(),
             kind: RefreshKind::Quota,
         }) else {
             return false;
         };
-        let interval = RefreshKind::Quota
-            .interval_ms(refresh_entry.active)
-            .expect("quota has a cadence");
-        if !refresh_entry.automatic || refresh_entry.unsupported || age_ms >= interval {
+        if !refresh_entry.automatic || refresh_entry.unsupported {
             return false;
         }
         if refresh_entry
@@ -184,9 +211,21 @@ impl RefreshCoordinator {
         {
             return false;
         }
+        let previous_low = refresh_entry.low_quota;
+        refresh_entry.low_quota = reader::low_quota(remaining);
+        let interval = refresh_entry
+            .interval_ms(RefreshKind::Quota, refresh_entry.active)
+            .expect("quota has a cadence");
+        if age_ms >= interval {
+            refresh_entry.low_quota = previous_low;
+            return false;
+        }
         refresh_entry.passive_observation_wall_ms = Some(observed_at_wall_ms);
         refresh_entry.last_success_ms = Some(now_ms.saturating_sub(age_ms));
         refresh_entry.failed = false;
+        if let Some(reader) = &mut refresh_entry.reader {
+            reader.succeeded();
+        }
         refresh_entry
             .set_passive_quota_schedule(PassiveQuotaSchedule::new(now_ms, age_ms, interval));
         true

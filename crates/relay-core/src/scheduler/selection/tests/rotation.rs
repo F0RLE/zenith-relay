@@ -23,7 +23,6 @@ pub(super) fn dispatch(scheduler: &mut PoolScheduler, now: u64, affinity: Option
             &selection.candidate_id,
             "gpt-5",
             now,
-            false,
             RotationOperation::Text,
             Some(budget.request_id()),
             Some(&selection.rotation_request),
@@ -31,7 +30,7 @@ pub(super) fn dispatch(scheduler: &mut PoolScheduler, now: u64, affinity: Option
         .unwrap();
     budget.with_budget(|budget| {
         scheduler
-            .begin_rotation_dispatch(reservation, budget, now)
+            .begin_rotation_dispatch(reservation, budget, now, GenerationOnly)
             .unwrap();
         scheduler
             .settle_rotation(

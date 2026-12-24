@@ -4,6 +4,11 @@ use super::*;
 use crate::quota::{QuotaSpendDeadline, QuotaSpendResets};
 
 const DAY_MS: u64 = 86_400_000;
+const MODES: [RotationMode; 3] = [
+    RotationMode::Automatic,
+    RotationMode::SubscriptionExpiry,
+    RotationMode::RoundRobin,
+];
 
 #[derive(Debug, Default)]
 struct ScenarioMetrics {
@@ -77,7 +82,7 @@ fn dated_member(id: &str, days: u64) -> RotationCandidate {
 
 #[test]
 fn compare_mixed_warm_chats_and_independent_work() {
-    for mode in [RotationMode::Automatic, RotationMode::RoundRobin] {
+    for mode in MODES {
         let mut engine = engine_with([dated_member("near", 2), dated_member("warm", 12)]);
         engine.set_mode(mode);
         let mut metrics = ScenarioMetrics::default();
@@ -91,10 +96,19 @@ fn compare_mixed_warm_chats_and_independent_work() {
         }
         println!("mixed warm/new {mode:?}: {metrics:?}");
         assert_eq!(metrics.served.values().sum::<u64>(), 200);
-        if mode == RotationMode::Automatic {
+        if mode.is_adaptive() {
             assert_eq!(metrics.affinity_hits, 100);
             assert_eq!(metrics.switches, 0);
-            assert_eq!(metrics.served["near"], 100);
+            assert_eq!(
+                metrics.served["near"],
+                if mode == RotationMode::Automatic {
+                    // The expiry share starts at 4:1. As retained work
+                    // accumulates on "warm", the bonus grows to 3x.
+                    91
+                } else {
+                    100
+                }
+            );
         }
         assert_eq!(engine.active_leases(), 0);
     }
@@ -128,7 +142,7 @@ fn warm_quota_run_keeps_cache_until_the_low_water_mark() {
 
 #[test]
 fn compare_quota_left_on_the_earliest_subscription() {
-    for mode in [RotationMode::Automatic, RotationMode::RoundRobin] {
+    for mode in MODES {
         let mut engine = engine_with([dated_member("near", 2), dated_member("later", 12)]);
         engine.set_mode(mode);
         let mut remaining = BTreeMap::from([
@@ -143,10 +157,10 @@ fn compare_quota_left_on_the_earliest_subscription() {
         assert_eq!(metrics.served.values().sum::<u64>(), 100);
         assert_eq!(
             remaining["near"],
-            if mode == RotationMode::Automatic {
-                0
-            } else {
-                5_000
+            match mode {
+                RotationMode::Automatic => 2_800,
+                RotationMode::SubscriptionExpiry => 0,
+                _ => 5_000,
             }
         );
         assert_eq!(engine.active_leases(), 0);
@@ -156,8 +170,8 @@ fn compare_quota_left_on_the_earliest_subscription() {
 #[test]
 fn a_single_fast_output_does_not_eliminate_other_measured_members() {
     let mut engine = engine_with([candidate("steady", 0, 1), candidate("fast", 0, 1)]);
-    engine.observe_first_output_latency("steady", "responses:gpt", Some(1_000), 100);
-    engine.observe_first_output_latency("fast", "responses:gpt", Some(1), 100);
+    engine.observe_first_output_latency("steady", "responses:gpt", None, Some(1_000), 100);
+    engine.observe_first_output_latency("fast", "responses:gpt", None, Some(1), 100);
     let mut metrics = ScenarioMetrics::default();
     for id in 1..=20 {
         metrics.complete(&mut engine, &request(id), 100);
@@ -171,8 +185,8 @@ fn a_single_fast_output_does_not_eliminate_other_measured_members() {
 }
 
 #[test]
-fn confirmed_reset_budgets_keep_nearest_group_useful() {
-    for mode in [RotationMode::Automatic, RotationMode::RoundRobin] {
+fn confirmed_reset_budgets_raise_shares_but_do_not_spend_the_cold_reserve() {
+    for mode in MODES {
         let mut near = dated_member("near", 2);
         let mut resets = 2_u32;
         let mut engine = engine_with([near.clone(), dated_member("later", 12)]);
@@ -198,6 +212,17 @@ fn confirmed_reset_budgets_keep_nearest_group_useful() {
             });
             engine.upsert(near.clone()).unwrap();
             metrics.spend_turn(&mut engine, &mut remaining, id);
+            if mode == RotationMode::Automatic {
+                let balances = (remaining["near"], remaining["later"], resets);
+                match id {
+                    100 => assert!(metrics.served["near"] > metrics.served["later"]),
+                    // Every cold turn costs 1%. The first refill has to wait
+                    // until neither candidate has more than that left.
+                    198 => assert_eq!(balances, (100, 100, 2)),
+                    200 => assert_eq!(balances, (9_900, 100, 1)),
+                    _ => {}
+                }
+            }
         }
         let expiring_allowance = remaining["near"] + u64::from(resets) * 10_000;
         println!(
@@ -206,10 +231,10 @@ fn confirmed_reset_budgets_keep_nearest_group_useful() {
         assert_eq!(metrics.served.values().sum::<u64>(), 250);
         assert_eq!(
             (expiring_allowance, resets),
-            if mode == RotationMode::Automatic {
-                (5_000, 0)
-            } else {
-                (15_000, 1)
+            match mode {
+                RotationMode::Automatic => (14_900, 1),
+                RotationMode::SubscriptionExpiry => (5_000, 0),
+                _ => (15_000, 1),
             },
         );
         assert_eq!(engine.active_leases(), 0);
@@ -266,7 +291,7 @@ fn incomplete_latency_evidence_preserves_warm_sessions() {
     let mut engine = engine_with([candidate("steady", 0, 1), candidate("fast", 0, 1)]);
     record_ready_latency(&mut engine, "fast", 1, 100);
     for _ in 0..19 {
-        engine.observe_first_output_latency("steady", "responses:gpt", Some(1_000), 100);
+        engine.observe_first_output_latency("steady", "responses:gpt", None, Some(1_000), 100);
     }
     assert_eq!(
         engine
@@ -275,7 +300,7 @@ fn incomplete_latency_evidence_preserves_warm_sessions() {
             .candidate_id,
         "steady",
     );
-    engine.observe_first_output_latency("steady", "responses:gpt", Some(1_000), 100);
+    engine.observe_first_output_latency("steady", "responses:gpt", None, Some(1_000), 100);
     assert_eq!(
         engine
             .select(&preferred_request(2, "steady"), 100)

@@ -7,14 +7,21 @@
 
 use std::collections::BTreeMap;
 
+mod capacity;
 mod coordinator;
 pub mod http;
 mod limits;
+mod reader;
 pub mod service;
+use capacity::{ManagementClass, OriginCapacity};
 pub use limits::RefreshLimits;
+pub use reader::QuotaReaderSchedule;
 
 const ACTIVE_QUOTA_INTERVAL_MS: u64 = 5 * 60 * 1_000;
 const IDLE_QUOTA_INTERVAL_MS: u64 = 15 * 60 * 1_000;
+const QUOTA_PERIODIC_SPREAD_MS: u64 = 30_000;
+const MODELS_PERIODIC_SPREAD_MS: u64 = 10 * 60 * 1_000;
+const STARTUP_SPREAD_MS: u64 = 30_000;
 const RESET_PROPAGATION_RETRY_MS: u64 = 30_000;
 const RESET_PROPAGATION_WINDOW_MS: u64 = 5 * 60 * 1_000;
 const ACTIVE_MODELS_INTERVAL_MS: u64 = 8 * 60 * 60 * 1_000;
@@ -44,6 +51,15 @@ pub enum RefreshKind {
 }
 
 impl RefreshKind {
+    const fn management_class(self) -> ManagementClass {
+        match self {
+            Self::Auth => ManagementClass::Auth,
+            Self::Quota | Self::Models | Self::Balance | Self::Metadata | Self::Prices => {
+                ManagementClass::Ordinary
+            }
+        }
+    }
+
     /// Returns the periodic cadence. Auth is intentionally expiry/event driven
     /// and therefore has no polling cadence.
     pub const fn interval_ms(self, active: bool) -> Option<u64> {
@@ -58,6 +74,23 @@ impl RefreshKind {
             (Self::Metadata, true) => Some(ACTIVE_METADATA_INTERVAL_MS),
             (Self::Metadata, false) => Some(IDLE_METADATA_INTERVAL_MS),
             (Self::Prices, _) => Some(PRICES_INTERVAL_MS),
+        }
+    }
+
+    /// Bounded deterministic offset for account-scoped periodic work. Startup
+    /// and periodic reads use separate windows so a process restart does not
+    /// release every account against the provider in one burst.
+    const fn spread_ms(self, startup: bool) -> u64 {
+        if startup {
+            return match self {
+                Self::Quota | Self::Models => STARTUP_SPREAD_MS,
+                _ => 0,
+            };
+        }
+        match self {
+            Self::Quota => QUOTA_PERIODIC_SPREAD_MS,
+            Self::Models => MODELS_PERIODIC_SPREAD_MS,
+            _ => 0,
         }
     }
 }
@@ -145,6 +178,19 @@ pub fn source_stats_outcome(stats: &crate::SourceProviderStats, now_ms: u64) -> 
     }
 }
 
+fn account_spread(account_id: &str, range_ms: u64) -> u64 {
+    if range_ms == 0 {
+        return 0;
+    }
+    account_id.bytes().fold(0_u64, |hash, byte| {
+        hash.wrapping_mul(16_777_619) ^ u64::from(byte)
+    }) % range_ms
+}
+
+fn staggered_due(identity: &RefreshIdentity, kind: RefreshKind, at_ms: u64, startup: bool) -> u64 {
+    at_ms.saturating_add(account_spread(&identity.member_id, kind.spread_ms(startup)))
+}
+
 /// Schedule a quota verification shortly after the provider's reported reset.
 /// The stable per-account jitter spreads simultaneous resets without replacing
 /// the ordinary cadence or shortening a provider Retry-After floor.
@@ -155,25 +201,51 @@ pub fn quota_reset_delay(
     quota: &crate::quota::QuotaSnapshot,
     now_ms: u64,
 ) -> Option<u64> {
-    let jitter = 5_000
-        + account_id.bytes().fold(0_u64, |hash, byte| {
-            hash.wrapping_mul(16_777_619) ^ u64::from(byte)
-        }) % 10_000;
+    let jitter = 5_000 + account_spread(account_id, 10_000);
     quota
         .standard_windows()
         .filter_map(|window| {
-            let reset_at_ms = window.reset_at_ms?;
-            let verification_at_ms = reset_at_ms.saturating_add(jitter);
-            if window.observed_at_ms < verification_at_ms {
-                return Some(verification_at_ms.saturating_sub(now_ms));
+            reset_delay(window.reset_at_ms?, window.observed_at_ms, jitter, now_ms)
+        })
+        .min()
+}
+
+fn reset_delay(reset: u64, observed: u64, jitter: u64, now: u64) -> Option<u64> {
+    let verify = reset.saturating_add(jitter);
+    if observed < verify {
+        return Some(verify.saturating_sub(now));
+    }
+    let end = reset.saturating_add(RESET_PROPAGATION_WINDOW_MS);
+    (now < end && observed < end).then(|| {
+        observed
+            .saturating_add(RESET_PROPAGATION_RETRY_MS)
+            .saturating_sub(now)
+    })
+}
+
+/// One scheduled read covers all the provider's counters, including model
+/// families. A partial response cannot turn an old retained block into a poll loop.
+pub fn provider_quota_verification_delay(
+    source: &str,
+    quota: &crate::quota::ProviderQuota,
+    now: u64,
+) -> Option<u64> {
+    if !quota.valid() || quota.observed_at_ms > now {
+        return None;
+    }
+    let jitter = 5_000 + account_spread(source, 10_000);
+    quota
+        .windows
+        .iter()
+        .filter_map(|w| {
+            let reset = w
+                .reset_at_ms
+                .and_then(|at| reset_delay(at, quota.observed_at_ms, jitter, now));
+            if w.remaining > 0 && u128::from(w.remaining) * 100 <= u128::from(w.limit) {
+                earliest(reset, Some(REFRESH_FAILURE_RETRY_MS))
+            } else {
+                reset
             }
-            let retry_until_ms = reset_at_ms.saturating_add(RESET_PROPAGATION_WINDOW_MS);
-            (now_ms < retry_until_ms && window.observed_at_ms < retry_until_ms).then(|| {
-                window
-                    .observed_at_ms
-                    .saturating_add(RESET_PROPAGATION_RETRY_MS)
-                    .saturating_sub(now_ms)
-            })
         })
         .min()
 }
@@ -281,6 +353,8 @@ struct RefreshEntry {
     passive_observation_wall_ms: Option<u64>,
     passive_quota_schedule: Option<PassiveQuotaSchedule>,
     passive_during_job_due_ms: Option<u64>,
+    reader: Option<reader::ReaderState>,
+    low_quota: bool,
     failed: bool,
     unsupported: bool,
     no_progress_count: u32,
@@ -303,6 +377,8 @@ impl RefreshEntry {
             passive_observation_wall_ms: None,
             passive_quota_schedule: None,
             passive_during_job_due_ms: None,
+            reader: None,
+            low_quota: false,
             failed: false,
             unsupported: false,
             no_progress_count: 0,
@@ -348,6 +424,7 @@ struct RunningJob {
 pub struct RefreshCoordinator {
     entries: BTreeMap<RefreshKey, RefreshEntry>,
     jobs: BTreeMap<RefreshJobId, RunningJob>,
+    capacity: OriginCapacity,
     next_job_id: u64,
     limits: RefreshLimits,
     next_start_ms: u64,

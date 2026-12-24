@@ -1,5 +1,29 @@
 use super::*;
 
+#[test]
+fn supply_edits_round_trip_and_legacy_inventory_remains_mixed() {
+    let original = policy();
+    let json = serde_json::to_value(&original).unwrap();
+    assert!(json.get("supply").is_none());
+    assert_eq!(
+        serde_json::from_value::<PoolRoutingPolicy>(json).unwrap(),
+        original
+    );
+    for value in ["accounts_only", "api_only", "quota_fallback", "mixed"] {
+        let change = serde_json::json!({ "type": "supply", "supply": value });
+        let updated = original
+            .apply_edits(&[serde_json::from_value(change).unwrap()])
+            .unwrap();
+        assert_eq!(updated.members, original.members);
+        assert_eq!(serde_json::to_value(updated.supply).unwrap(), value);
+        let stored = serde_json::to_value(&updated).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PoolRoutingPolicy>(stored).unwrap(),
+            updated
+        );
+    }
+}
+
 fn policy() -> PoolRoutingPolicy {
     resolve_pool_routing(
         None,
@@ -99,12 +123,15 @@ fn old_policy_upgrade_is_idempotent_and_preserves_order_weights_and_limits() {
     for mode in [PoolRoutingMode::Smart, PoolRoutingMode::RoundRobin] {
         let legacy_policy = PoolRoutingPolicy {
             version: 1,
+            supply: Default::default(),
             mode,
+            conservative: false,
             members: vec![PoolRoutingMember {
                 kind: PoolMemberKind::Source,
                 id: "source".into(),
                 weight: 9,
                 max_concurrency: 7,
+                requests_per_minute: 0,
             }],
         };
         let inventory = vec![(PoolMemberKind::Source, "source".into(), -1_000_000, 2)];

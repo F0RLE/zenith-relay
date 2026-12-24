@@ -33,6 +33,84 @@ fn quota(remaining: f64, observed_at_ms: u64, reset_ms: u64) -> CandidateQuotaSt
 }
 
 #[test]
+fn paid_backup_needs_current_exhaustion_of_every_authorized_account_even_on_retry() {
+    use crate::PoolSupply;
+    let mut scheduler = policy::mixed(crate::PoolRoutingMode::Automatic);
+    scheduler.upsert(oauth_candidate("peer"));
+    let mut policy = scheduler.migrated_pool_routing();
+    policy.supply = PoolSupply::QuotaFallback;
+    scheduler.set_pool_routing(policy.clone()).unwrap();
+    let retry = HashSet::from(["account".into(), "peer".into()]);
+    let api_allowed = |scheduler: &PoolScheduler, at| {
+        scheduler.dispatch_visible(
+            "api-a",
+            "gpt-5",
+            &[WireApi::Responses],
+            &CandidateScope::default(),
+            at,
+        )
+    };
+    assert!(!api_allowed(&scheduler, 100));
+    assert!(select(&mut scheduler, &retry).is_none());
+    for id in ["account", "peer"] {
+        scheduler.candidates.get_mut(id).unwrap().quota = CandidateQuota::Exhausted;
+    }
+    assert!(!api_allowed(&scheduler, 100), "a bare error is not proof");
+    for id in ["account", "peer"] {
+        assert!(!api_allowed(&scheduler, 100));
+        scheduler
+            .candidates
+            .get_mut(id)
+            .unwrap()
+            .quota_limit_evidence = quota(0.0, 100, 500).quota_limit_evidence;
+    }
+    assert!(api_allowed(&scheduler, 100));
+    assert!(
+        select(&mut scheduler, &retry)
+            .unwrap()
+            .candidate_id
+            .starts_with("api-")
+    );
+    assert!(!api_allowed(&scheduler, 500));
+    scheduler.set_quota_stale_after_ms(10);
+    assert!(api_allowed(&scheduler, 105));
+    assert!(!api_allowed(&scheduler, 111));
+    scheduler.set_quota_stale_after_ms(QUOTA_STALE_AFTER_MS);
+    let api_scope = CandidateScope {
+        source_ids: Some(BTreeSet::from(["api-a".to_owned()])),
+        ..Default::default()
+    };
+    assert!(!scheduler.dispatch_visible("api-a", "gpt-5", &[WireApi::Responses], &api_scope, 100));
+    scheduler
+        .candidates
+        .get_mut("peer")
+        .unwrap()
+        .secret_available = false;
+    assert!(!api_allowed(&scheduler, 100));
+    scheduler
+        .candidates
+        .get_mut("peer")
+        .unwrap()
+        .secret_available = true;
+    scheduler.candidates.get_mut("peer").unwrap().health = CandidateHealth::ReauthRequired;
+    assert!(!api_allowed(&scheduler, 100));
+    scheduler.candidates.get_mut("peer").unwrap().health = CandidateHealth::Healthy;
+    scheduler.candidates.get_mut("peer").unwrap().quota = CandidateQuota::Available(8_000);
+    assert!(
+        !api_allowed(&scheduler, 100),
+        "dispatch must recheck recovered peers"
+    );
+    assert_eq!(policy::dispatch(&mut scheduler), "peer");
+    policy.supply = PoolSupply::ApiOnly;
+    scheduler.set_pool_routing(policy.clone()).unwrap();
+    assert!(policy::dispatch(&mut scheduler).starts_with("api-"));
+    policy.supply = PoolSupply::AccountsOnly;
+    scheduler.set_pool_routing(policy).unwrap();
+    assert!(!api_allowed(&scheduler, 100));
+    assert!(select(&mut scheduler, &retry).is_none());
+}
+
+#[test]
 fn linked_quota_cap_uses_per_window_evidence_at_reservation_and_dispatch() {
     let account = "siwc";
     let reader = "linked-excel";
@@ -52,7 +130,7 @@ fn linked_quota_cap_uses_per_window_evidence_at_reservation_and_dispatch() {
                 windows: quota(remaining, observed_at_ms, 300)
                     .quota_limit_evidence
                     .with_source_expiry(200),
-                excel_bps: true,
+                authoritative: true,
             }],
         )]),
         ..Default::default()
@@ -75,7 +153,6 @@ fn linked_quota_cap_uses_per_window_evidence_at_reservation_and_dispatch() {
             account,
             "gpt-5",
             100,
-            false,
             RotationOperation::Text,
             Some(budget.request_id()),
             None,
@@ -84,7 +161,7 @@ fn linked_quota_cap_uses_per_window_evidence_at_reservation_and_dispatch() {
     assert!(scheduler.set_account_scheduling_resources(resources(50.0, 101)));
     budget.with_budget(|budget| {
         assert_eq!(
-            scheduler.begin_rotation_dispatch(reservation, budget, 101),
+            scheduler.begin_rotation_dispatch(reservation, budget, 101, GenerationOnly),
             Err(DispatchStartError::CandidateChanged)
         );
         assert_eq!(budget.dispatches(), 0);
@@ -100,7 +177,7 @@ fn linked_quota_cap_uses_per_window_evidence_at_reservation_and_dispatch() {
         .push(LinkedAccountQuotaEvidence {
             source_account_id: "linked-codex".into(),
             windows: quota(85.0, 102, 400).quota_limit_evidence,
-            excel_bps: false,
+            authoritative: false,
         });
     assert!(scheduler.set_account_scheduling_resources(with_fallback));
     assert!(available(&mut scheduler, 200)); // The fresh Codex reader needs no new projection.
@@ -128,7 +205,7 @@ fn direct_siwc_quota_cannot_be_overridden_by_linked_quota_for_caps() {
             vec![LinkedAccountQuotaEvidence {
                 source_account_id: "linked-codex".into(),
                 windows: quota(100.0, 100, 300).quota_limit_evidence,
-                excel_bps: false,
+                authoritative: false,
             }],
         )]),
         ..Default::default()
@@ -145,7 +222,7 @@ fn quota_limit_rechecks_reserved_dispatch_and_keeps_the_continuation_owner() {
     let account = "limited";
     let mut scheduler = PoolScheduler::new();
     scheduler.upsert(oauth_candidate(account));
-    scheduler.upsert(candidate("backup"));
+    scheduler.upsert(oauth_candidate("backup"));
     scheduler.bind_response_affinity("owned-response", account, 100);
     let mut limits = AccountQuotaLimits::default();
     limits
@@ -159,7 +236,6 @@ fn quota_limit_rechecks_reserved_dispatch_and_keeps_the_continuation_owner() {
             account,
             "gpt-5",
             100,
-            false,
             RotationOperation::Text,
             Some(budget.request_id()),
             None,
@@ -168,7 +244,7 @@ fn quota_limit_rechecks_reserved_dispatch_and_keeps_the_continuation_owner() {
     assert!(scheduler.update_candidate_quota_at(account, quota(50.0, 101, 200)));
     budget.with_budget(|budget| {
         assert_eq!(
-            scheduler.begin_rotation_dispatch(reservation, budget, 101),
+            scheduler.begin_rotation_dispatch(reservation, budget, 101, GenerationOnly),
             Err(DispatchStartError::CandidateChanged)
         );
         assert_eq!(budget.dispatches(), 0);

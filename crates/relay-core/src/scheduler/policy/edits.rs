@@ -1,4 +1,4 @@
-use super::{PoolMemberKind, PoolRoutingMode, PoolRoutingPolicy};
+use super::{PoolRoutingMode, PoolRoutingPolicy, RotationMemberField};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -7,13 +7,6 @@ pub enum RotationPreset {
     Recommended,
     Even,
     AccountsFirst,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RotationMemberField {
-    Weight,
-    MaxConcurrency,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -26,6 +19,9 @@ pub enum RotationPlacement {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum PoolRoutingEdit {
+    Supply {
+        supply: super::PoolSupply,
+    },
     Mode {
         mode: PoolRoutingMode,
     },
@@ -83,15 +79,9 @@ impl PoolRoutingPolicy {
             return Err("too many pool routing edits");
         }
         let mut policy = self.clone();
-        let key = |kind, id: &str| {
-            let kind = match kind {
-                PoolMemberKind::Account => "account",
-                PoolMemberKind::Source => "source",
-            };
-            format!("{kind}:{id}")
-        };
         for edit in edits {
             match edit {
+                PoolRoutingEdit::Supply { supply } => policy.supply = *supply,
                 PoolRoutingEdit::Mode { mode } => policy.mode = *mode,
                 PoolRoutingEdit::Preset { preset } => {
                     policy.mode = match preset {
@@ -112,21 +102,18 @@ impl PoolRoutingPolicy {
                     field,
                     value,
                 } => {
-                    let valid = match field {
-                        RotationMemberField::Weight => (1..=100).contains(value),
-                        RotationMemberField::MaxConcurrency => *value <= 1024,
-                    };
-                    if !valid {
-                        return Err("pool member weight or concurrency limit is invalid");
-                    }
+                    field.validate(*value)?;
                     if let Some(rule) = policy
                         .members
                         .iter_mut()
-                        .find(|rule| key(rule.kind, &rule.id) == *member)
+                        .find(|rule| rule.kind.member_id(member) == Some(rule.id.as_str()))
                     {
                         match field {
                             RotationMemberField::Weight => rule.weight = *value,
                             RotationMemberField::MaxConcurrency => rule.max_concurrency = *value,
+                            RotationMemberField::RequestsPerMinute => {
+                                rule.requests_per_minute = *value
+                            }
                         }
                     }
                 }
@@ -142,7 +129,7 @@ impl PoolRoutingPolicy {
                         policy
                             .members
                             .iter()
-                            .position(|rule| key(rule.kind, &rule.id) == id)
+                            .position(|rule| rule.kind.member_id(id) == Some(rule.id.as_str()))
                     };
                     if let (Some(from), Some(to)) = (position(member), position(target)) {
                         let rule = policy.members.remove(from);

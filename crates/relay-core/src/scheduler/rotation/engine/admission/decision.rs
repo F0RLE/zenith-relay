@@ -7,13 +7,17 @@ impl RotationEngine {
     /// method reads a fixed snapshot; it acquires no leases or recovery permits.
     pub fn decision_trace(&self, request: &RotationRequest, now_ms: u64) -> RotationDecisionTrace {
         let mut candidates = Vec::with_capacity(self.candidates.len());
-        let availability = self.candidates.values().map(|runtime| {
+        let availability = self.candidates.values().filter_map(|runtime| {
             let candidate = &runtime.candidate;
-            let availability = self.candidate_availability(request, &candidate.id, now_ms);
+            let result = self.scoped_admission(request, &candidate.id, now_ms);
+            let availability = match &result {
+                Ok(entry) => entry.availability(),
+                Err(state) => *state,
+            };
             candidates.push(self.candidate_decision(candidate, availability, request, now_ms));
-            (candidate.id.as_str(), availability)
+            result.ok()
         });
-        let ready = self.collect_ready_members(availability, &request.route_key, now_ms);
+        let mut ready = self.collect_ready_members(availability, request, now_ms, None);
         let mut stages = vec![RotationDecisionStage {
             kind: RotationDecisionStageKind::Eligibility,
             remaining: candidates
@@ -24,7 +28,7 @@ impl RotationEngine {
         let observe = |kind, remaining: &[ReadyCandidate]| {
             let ids = remaining
                 .iter()
-                .map(|candidate| candidate.id.as_str())
+                .map(|candidate| candidate.keys.id.as_str())
                 .collect::<BTreeSet<_>>();
             for candidate in &mut candidates {
                 if candidate.eliminated_at.is_none()
@@ -40,42 +44,44 @@ impl RotationEngine {
         };
         let RankedCandidates {
             group, selected, ..
-        } = self.rank_candidates_observed(ready, request, now_ms, observe);
+        } = self.plan(ready.clone(), request, now_ms, None, observe);
         let weights = (self.mode.is_adaptive() || self.mode == RotationMode::WeightedRoundRobin)
             .then(|| WeightRound::new(&group));
-        for candidate in &mut candidates {
-            let Some(member) = group
-                .iter()
-                .find(|member| member.id == candidate.candidate_id)
-            else {
-                continue;
-            };
+        let indexes: BTreeMap<_, _> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| (candidate.candidate_id.clone(), index))
+            .collect();
+        let credits = self.rotation_credit.get(&request.route_key);
+        for member in &group {
+            let candidate = &mut candidates[indexes[&member.keys.id]];
             candidate.effective_weight = Some(member.weight);
             candidate.rotation_score =
-                weights.map(|round| self.rotation_score(&request.route_key, member, round));
+                weights.map(|round| Self::rotation_score(credits, member, round));
         }
 
-        let selected_candidate_id = selected.as_ref().map(|member| member.id.clone());
+        let selected_candidate_id = selected.as_ref().map(|member| member.keys.id.clone());
         let mut next = selected;
-        let mut fallback = request.clone();
         let mut rank = 1;
-        // Bound repeated selection work on unusually large diagnostic pools.
+        let mut fallback = request.clone();
+        fallback.retry_wave = true;
+        // Reuse the physical snapshots. After the first choice, a due
+        // quarantine probe is not a fallback, even if it has a recovery credit.
         while let Some(member) = next.as_ref().filter(|_| rank <= MAX_FALLBACK_RANKS) {
-            if let Some(candidate) = candidates
-                .iter_mut()
-                .find(|candidate| candidate.candidate_id == member.id)
-            {
-                candidate.fallback_rank = Some(rank);
-            }
-            for runtime in self
-                .candidates
-                .values()
-                .filter(|runtime| runtime.candidate.capacity_key == member.capacity_key)
-            {
-                fallback.tried.insert(runtime.candidate.id.clone());
-            }
+            candidates[indexes[&member.keys.id]].fallback_rank = Some(rank);
+            ready.retain(|m| {
+                m.keys.capacity_key != member.keys.capacity_key
+                    && !(rank == 1
+                        && m.recovery
+                        && self
+                            .circuits
+                            .get(&m.keys.id, &request.route_key)
+                            .is_some_and(|c| c.internal_closes.quarantined()))
+            });
             rank += 1;
-            next = self.rank_candidates(&fallback, now_ms).selected;
+            next = self
+                .plan(ready.clone(), &fallback, now_ms, None, |_, _| {})
+                .selected;
         }
         candidates.sort_by(|left, right| {
             left.fallback_rank
@@ -117,8 +123,53 @@ impl RotationEngine {
                 (RotationDecisionAvailability::Blocked, Some(reason), None)
             }
         };
-        let quota_remaining = self.fresh_quota_observation(&candidate.id, now_ms);
-        let credits = self.fresh_provider_credits(&candidate.id, now_ms);
+        use crate::quota::{QuotaFreshness, QuotaOrigin};
+        use RotationExecutionStatus as Execution;
+        use RotationQuotaStatus as Quota;
+        let budget =
+            candidate
+                .provider_budget
+                .reading(&request.model, now_ms, self.quota_stale_after_ms);
+        let verified_zero = budget.verified_zero;
+        let retained_block = budget.wait_until.is_some() && budget.remaining != Some(0);
+        let (quota_remaining, mut quota_origin, freshness) =
+            self.combined_quota(candidate, budget, now_ms);
+        // An expired sample can still block until its reset, but cannot
+        // substantiate a positive balance from a different window.
+        let quota_status = match candidate.quota {
+            QuotaState::Exhausted { reset_at_ms } | QuotaState::CreditFallback { reset_at_ms } => {
+                quota_origin = Some(QuotaOrigin::NativeAccount);
+                if reset_at_ms.is_some_and(|at| at <= now_ms) {
+                    Quota::Stale
+                } else {
+                    Quota::VerifiedExhausted
+                }
+            }
+            _ if verified_zero => Quota::VerifiedExhausted,
+            _ if candidate
+                .linked_quota_wait_until(now_ms, self.quota_stale_after_ms)
+                .is_some() =>
+            {
+                quota_origin = Some(QuotaOrigin::LinkedAccount);
+                Quota::VerifiedExhausted
+            }
+            _ if retained_block || freshness == QuotaFreshness::Stale => Quota::Stale,
+            _ if quota_remaining == Some(0) && quota_origin == Some(QuotaOrigin::NativeAccount) => {
+                Quota::VerifiedExhausted
+            }
+            _ if quota_remaining.is_some_and(|bp| bp > 0) => Quota::VerifiedAvailable,
+            _ => Quota::Unknown,
+        };
+        let execution_status = match block_reason {
+            None => Execution::Ready,
+            Some(CandidateBlockReason::AuthRequired | CandidateBlockReason::AuthBlocked) => {
+                Execution::AuthorizationRequired
+            }
+            Some(CandidateBlockReason::RateLimited) => Execution::RateLimited,
+            _ => Execution::Unavailable,
+        };
+        let credits = self.member_credits(candidate, now_ms);
+        let load = self.member_load(candidate);
         let expiry = candidate.spend_deadline.and_then(|deadline| {
             Some(RotationExpiryEvidence {
                 expires_at_ms: deadline.expires_at_ms,
@@ -133,17 +184,33 @@ impl RotationEngine {
             candidate_id: candidate.id.clone(),
             fallback_rank: None,
             availability,
+            execution_status,
+            quota_status,
+            quota_origin,
             block_reason,
             configuration_block: None,
             retry_at_ms,
+            siwc_internal_close: self
+                .circuits
+                .get(&candidate.id, &request.route_key)
+                .and_then(|c| c.internal_close_evidence(now_ms)),
             eliminated_at: (availability != RotationDecisionAvailability::Ready)
                 .then_some(RotationDecisionStageKind::Eligibility),
             priority: candidate.priority,
             configured_weight: candidate.weight,
             effective_weight: None,
             rotation_score: None,
-            in_flight: self.capacity_in_flight(&candidate.capacity_key),
-            effective_capacity: self.effective_capacity(&candidate.capacity_key),
+            in_flight: load.in_flight,
+            effective_capacity: self.dispatch_slots(&candidate.capacity_key, now_ms),
+            load_target: load.target(now_ms),
+            affinity_work: load.affinity_work(request, &candidate.capacity_key, now_ms),
+            reserve_guard: self.near_reserve(&candidate.capacity_key, now_ms)
+                || self
+                    .model_guard(&candidate.capacity_key, &request.model, now_ms)
+                    .is_some(),
+            quota_unobserved: candidate.quota_unobserved(quota_remaining),
+            active_work: load.active_work(request, &candidate.capacity_key, self.mode),
+            requested_work: self.predicted_work(request, &candidate.id, now_ms),
             quota_remaining_basis_points: quota_remaining,
             provider_credits_micro_units: credits.filter(|credits| *credits != u64::MAX),
             provider_credits_unlimited: credits == Some(u64::MAX),

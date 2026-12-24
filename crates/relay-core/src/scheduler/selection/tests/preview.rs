@@ -3,6 +3,12 @@ use super::policy::{dispatch, mixed};
 use super::*;
 use crate::PoolRoutingMode;
 
+fn add_models(scheduler: &mut PoolScheduler, id: &str, models: &[&str]) {
+    let mut member = scheduler.candidates[id].clone();
+    member.models.extend(models.iter().map(|s| s.to_string()));
+    scheduler.upsert(member);
+}
+
 fn next(order: &[CandidateRuntimeSnapshot]) -> Option<&str> {
     order
         .iter()
@@ -51,7 +57,8 @@ fn eager_preview(mut scheduler: PoolScheduler, now_ms: u64) -> Vec<String> {
                 response_affinity_key: None,
                 prompt_affinity_key: None,
                 now_ms,
-            },
+            }
+            .into(),
             RotationOperation::Text,
         ) else {
             return Vec::new();
@@ -89,6 +96,108 @@ fn eager_preview(mut scheduler: PoolScheduler, now_ms: u64) -> Vec<String> {
 }
 
 #[test]
+fn full_order_matches_eager_on_large_equal_and_changing_groups() {
+    for mode in [
+        PoolRoutingMode::Automatic,
+        PoolRoutingMode::WeightedRoundRobin,
+        PoolRoutingMode::RoundRobin,
+    ] {
+        let mut pool = PoolScheduler::new();
+        for n in 0..80 {
+            let mut account = oauth_candidate(&format!("member-{n:03}"));
+            if n != 0 {
+                account.quota = CandidateQuota::Available(8_000);
+                account.quota_updated_at_ms = Some(100);
+            }
+            pool.upsert(account);
+        }
+        let mut routing = pool.migrated_pool_routing();
+        routing.mode = mode;
+        pool.set_pool_routing(routing.clone()).unwrap();
+        for step in 0..6 {
+            match step {
+                1 => {
+                    dispatch(&mut pool);
+                }
+                2 => {
+                    for n in 0..9 {
+                        assert!(pool.reserve_for(&format!("member-{n:03}"), "gpt-5", 100));
+                    }
+                }
+                3 => {
+                    for (n, member) in routing.members.iter_mut().enumerate() {
+                        member.weight = 1 + (n % 5) as u32;
+                    }
+                    pool.set_pool_routing(routing.clone()).unwrap();
+                    for _ in 0..23 {
+                        dispatch(&mut pool);
+                    }
+                }
+                4 => {
+                    for n in 1..40 {
+                        pool.candidates
+                            .get_mut(&format!("member-{n:03}"))
+                            .unwrap()
+                            .quota = CandidateQuota::Available(100 + n * 120);
+                    }
+                }
+                5 => {
+                    for n in 0..80 {
+                        add_models(&mut pool, &format!("member-{n:03}"), &["other"]);
+                    }
+                    pool.set_cooldown("member-055", "other", 201);
+                }
+                _ => {}
+            }
+            let expected = eager_preview(pool.clone(), 100);
+            let mut ranked = pool.runtime_order(100);
+            ranked.retain(|row| row.selection_rank.is_some());
+            ranked.sort_by_key(|row| row.selection_rank);
+            let ids = ranked
+                .into_iter()
+                .map(|row| row.candidate_id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected, "{mode:?} step {step}");
+        }
+    }
+}
+
+#[test]
+fn status_only_matches_every_operational_field_without_previewing_a_turn() {
+    let mut pool = mixed(PoolRoutingMode::WeightedRoundRobin);
+    add_models(&mut pool, "account", &["hidden"]);
+    pool.set_cooldown("account", "hidden", 600);
+    pool.candidates.get_mut("api-b").unwrap().quota = CandidateQuota::Exhausted;
+    let scope = CandidateScope::default();
+    let allows = |model: &str| model != "hidden";
+    for busy in [false, true] {
+        if busy {
+            assert!(pool.reserve_for("account", "gpt-5", 100));
+            add_models(&mut pool, "account", &["other"]);
+            pool.set_cooldown("account", "other", 500);
+            let mut alias = candidate("api-a::chat");
+            alias.source_id = "api-a".into();
+            alias.protocol = WireApi::ChatCompletions;
+            pool.upsert(alias);
+        }
+        let mut ordered =
+            pool.clone()
+                .into_runtime_order(&scope, allows, &WireApi::ALL_NATIVE, 100);
+        assert_eq!(ordered.iter().any(|row| row.next_for_new_request), !busy);
+        for row in &mut ordered {
+            row.next_for_new_request = false;
+            row.selection_rank = None;
+            row.display_rank = 0;
+        }
+        ordered.sort_by(|a, b| a.candidate_id.cmp(&b.candidate_id));
+        let statuses =
+            pool.clone()
+                .into_runtime_statuses(&scope, allows, &WireApi::ALL_NATIVE, 100);
+        assert_eq!(statuses, ordered);
+    }
+}
+
+#[test]
 fn lazy_preview_matches_eager_admission_across_modes_and_live_state_changes() {
     for mode in [
         PoolRoutingMode::Automatic,
@@ -99,19 +208,12 @@ fn lazy_preview_matches_eager_admission_across_modes_and_live_state_changes() {
     ] {
         for change in 0..7 {
             let mut scheduler = mixed(mode);
-            for candidate in scheduler.candidates.values_mut() {
-                candidate
-                    .models
-                    .extend(["model-b".into(), "model-c".into()]);
+            for id in ["account", "api-a", "api-b"] {
+                add_models(&mut scheduler, id, &["model-b", "model-c"]);
             }
             match change {
                 1 => {
-                    scheduler
-                        .candidates
-                        .get_mut("api-b")
-                        .unwrap()
-                        .models
-                        .insert("model-d".into());
+                    add_models(&mut scheduler, "api-b", &["model-d"]);
                 }
                 2 => {
                     scheduler
@@ -199,8 +301,8 @@ fn measure_large_routing_preview() {
 #[test]
 fn one_sync_preview_matches_per_route_sync_after_member_changes() {
     let mut scheduler = mixed(PoolRoutingMode::Failover);
-    for member in scheduler.candidates.values_mut() {
-        member.models.extend(["model-b".into(), "model-c".into()]);
+    for id in ["account", "api-a", "api-b"] {
+        add_models(&mut scheduler, id, &["model-b", "model-c"]);
     }
     scheduler
         .candidates
@@ -215,7 +317,7 @@ fn one_sync_preview_matches_per_route_sync_after_member_changes() {
     for model in ["gpt-5", "model-b", "model-c"] {
         let scope = CandidateScope::default();
         let tried = HashSet::new();
-        let request = SelectionRequest {
+        let query = SelectionQuery::from(SelectionRequest {
             model,
             allowed_protocols: &[WireApi::Responses],
             scope: &scope,
@@ -223,12 +325,12 @@ fn one_sync_preview_matches_per_route_sync_after_member_changes() {
             response_affinity_key: None,
             prompt_affinity_key: None,
             now_ms: 100,
-        };
+        });
         let expected = scheduler
-            .prepare_rotation_request(&request, RotationOperation::Text)
+            .prepare_rotation_request(&query, RotationOperation::Text)
             .unwrap();
         let actual = synced
-            .rotation_request_from_synced_state(&request, RotationOperation::Text)
+            .rotation_request_from_synced_state(&query, RotationOperation::Text)
             .unwrap();
         assert_eq!(actual.allowed_candidates, expected.allowed_candidates);
         assert_eq!(
@@ -288,7 +390,11 @@ fn display_preference_matches_fallback_selection_in_every_mode() {
                 .filter(|candidate| candidate.selection_rank.is_some())
                 .collect::<Vec<_>>();
             ranked.sort_by_key(|candidate| candidate.selection_rank);
-            assert_eq!(ranked.len(), 3);
+            let automatic = mode == PoolRoutingMode::Automatic;
+            assert_eq!(ranked.len(), if automatic { 1 } else { 3 });
+            if automatic {
+                assert_eq!(ranked[0].candidate_id, "account");
+            }
             let mut tried = HashSet::new();
             for (rank, candidate) in ranked.iter().enumerate() {
                 assert_eq!(candidate.selection_rank, Some(rank));
@@ -360,12 +466,7 @@ fn display_preference_omits_blocked_members_and_stops_at_ambiguous_fallbacks() {
 
     let mut scheduler = mixed(PoolRoutingMode::Failover);
     for id in ["account", "api-b"] {
-        scheduler
-            .candidates
-            .get_mut(id)
-            .unwrap()
-            .models
-            .insert("other-model".into());
+        add_models(&mut scheduler, id, &["other-model"]);
     }
     let snapshots = scheduler.runtime_order(100);
     assert_eq!(next(&snapshots), Some("account"));
@@ -412,12 +513,7 @@ fn preview_keeps_a_busy_primary_until_its_member_capacity_is_full() {
 #[test]
 fn preview_does_not_guess_a_single_candidate_for_different_model_routes() {
     let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
-    scheduler
-        .candidates
-        .get_mut("api-b")
-        .unwrap()
-        .models
-        .insert("other-model".into());
+    add_models(&mut scheduler, "api-b", &["other-model"]);
     assert!(next(&scheduler.runtime_order(100)).is_none());
     assert!(
         scheduler

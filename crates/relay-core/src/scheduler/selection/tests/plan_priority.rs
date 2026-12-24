@@ -28,37 +28,43 @@ fn scheduler(mode: PoolRoutingMode) -> PoolScheduler {
                 reset_credits: None,
             },
         )]),
-        siwc_without_plan: BTreeSet::from(["siwc".into(), "source".into()]),
         ..Default::default()
     });
     scheduler
 }
 
 #[test]
-fn automatic_prioritizes_unreported_siwc_in_preview_and_dispatch() {
+fn missing_siwc_readings_get_base_turns_without_claiming_quota_or_expiry_priority() {
     let mut scheduler = scheduler(PoolRoutingMode::Automatic);
-    assert!(
-        !scheduler
-            .account_resources
-            .siwc_without_plan
-            .contains("source")
-    );
+    let mut turns = 0;
+    for _ in 0..90 {
+        let order = scheduler.runtime_order(100);
+        let siwc = order.iter().find(|m| m.candidate_id == "siwc").unwrap();
+        let evidence = siwc.resource_headroom.as_ref().unwrap();
+        assert_eq!(evidence.quota_remaining_basis_points, None);
+        let next = policy::dispatch(&mut scheduler);
+        assert_eq!(order[0].candidate_id, next);
+        turns += usize::from(next == "siwc");
+    }
+    assert!((10..45).contains(&turns), "SIWC turns: {turns}");
+}
+
+#[test]
+fn missing_plan_never_forces_an_independent_turn_in_preview_or_dispatch() {
+    let mut scheduler = scheduler(PoolRoutingMode::Automatic);
     let order = scheduler.runtime_order(100);
-    assert_eq!(order[0].candidate_id, "siwc");
+    assert_eq!(order[0].candidate_id, "dated");
     assert!(order[0].next_for_new_request);
 
     let active = scheduler
         .reserve_request("siwc", "gpt-5", 100, false)
         .unwrap();
     let selection = select(&mut scheduler, &HashSet::new()).unwrap();
-    assert_eq!(
-        selection.diagnostics.reason,
-        SelectionReason::SubscriptionPlan
-    );
-    assert_eq!(policy::dispatch(&mut scheduler), "siwc");
+    assert_eq!(selection.diagnostics.reason, SelectionReason::ParallelLoad);
+    assert_eq!(selection.diagnostics.eligible_candidates, 2);
+    assert_eq!(policy::dispatch(&mut scheduler), "dated");
 
-    let mut resources = scheduler.account_resources.clone();
-    resources.siwc_without_plan.clear();
+    let resources = scheduler.account_resources.clone();
     assert!(!scheduler.set_account_scheduling_resources(resources));
     assert_eq!(policy::dispatch(&mut scheduler), "dated");
     assert!(scheduler.release_reservation(active));
@@ -66,9 +72,17 @@ fn automatic_prioritizes_unreported_siwc_in_preview_and_dispatch() {
 }
 
 #[test]
-fn unreported_siwc_is_first_in_the_backend_order_when_text_routes_disagree() {
+fn missing_plan_does_not_jump_the_backend_order_when_text_routes_disagree() {
     let mut scheduler = scheduler(PoolRoutingMode::Automatic);
-    scheduler.candidates.get_mut("source").unwrap().models = BTreeSet::from(["other-model".into()]);
+    let mut source = candidate("source");
+    source.models = BTreeSet::from(["other-model".into()]);
+    scheduler.upsert(source);
+    let order = scheduler.runtime_order(100);
+    assert!(order.iter().all(|member| member.selection_rank.is_none()));
+    assert_eq!(order[0].candidate_id, "dated");
+    let mut policy = scheduler.migrated_pool_routing();
+    policy.members.sort_by_key(|m| m.id != "siwc");
+    scheduler.set_pool_routing(policy).unwrap();
     let order = scheduler.runtime_order(100);
     assert!(order.iter().all(|member| member.selection_rank.is_none()));
     assert_eq!(order[0].candidate_id, "siwc");
