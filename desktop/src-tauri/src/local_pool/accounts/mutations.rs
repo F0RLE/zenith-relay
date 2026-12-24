@@ -7,8 +7,7 @@ pub(in crate::local_pool) mod rollback;
 
 #[cfg(test)]
 pub(in crate::local_pool::accounts) use delete::{
-    ensure_accounts_exist, prune_account_task_selectors, restore_bound_account_profiles,
-    rollback_deleted_account_side_effects,
+    ensure_accounts_exist, restore_bound_account_profiles, rollback_deleted_account_side_effects,
 };
 
 #[derive(Deserialize)]
@@ -29,6 +28,7 @@ pub struct UpdateAccountInput {
     pub(super) draining: Option<bool>,
     #[serde(default)]
     pub(super) purchase_cost_micro_usd: Option<u64>,
+    pub(super) sale_pricing: Option<zenith_relay_core::pricing::AccountSalePricing>,
 }
 
 #[derive(Deserialize)]

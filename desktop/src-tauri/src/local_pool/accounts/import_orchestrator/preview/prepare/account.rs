@@ -1,41 +1,32 @@
 use super::super::super::ImportedCredentialMaterial;
 use super::super::*;
 use super::{PreviewItemFailure, mark_preview_quota_failed, reject_preview_item};
-use serde_json::{Map, Value};
+use crate::local_pool::accounts::proxy::proxy_timezone;
+use crate::local_pool::accounts::records;
+use zenith_relay_core::accounts::{ImportPreviewRow, ParsedImportItem};
 use zenith_relay_core::providers::chatgpt::parse_subscription_timestamp_text;
-
-pub(super) enum AccountPreviewStep {
-    Skipped {
-        credentials_changed: bool,
-    },
-    Prepared {
-        prepared_json: Value,
-        credentials_changed: bool,
-    },
-}
 
 pub(super) struct AccountPreviewInput<'a> {
     pub(super) state: &'a DesktopState,
     pub(super) credentials: &'a CredentialStore<NativeSecretBackend>,
-    pub(super) settings: &'a crate::local_pool::models::GatewaySettings,
+    pub(super) inventory: &'a ImportAccountInventory,
     pub(super) probe_quota: bool,
     pub(super) now_ms: u64,
     pub(super) session_hash: &'a str,
     pub(super) item_hash: &'a str,
     pub(super) index: usize,
-    pub(super) row: &'a mut zenith_relay_core::accounts::ImportPreviewRow,
-    pub(super) import_item: zenith_relay_core::accounts::ParsedImportItem,
-    pub(super) original_json: Map<String, Value>,
+    pub(super) row: &'a mut ImportPreviewRow,
+    pub(super) import_item: &'a ParsedImportItem,
     pub(super) prepared_identity_keys: &'a mut HashSet<String>,
 }
 
 pub(super) async fn prepare_account_preview_item(
     input: AccountPreviewInput<'_>,
-) -> CommandResult<AccountPreviewStep> {
+) -> CommandResult<Option<ImportedCredentialMaterial>> {
     let AccountPreviewInput {
         state,
         credentials,
-        settings,
+        inventory,
         probe_quota,
         now_ms,
         session_hash,
@@ -43,13 +34,14 @@ pub(super) async fn prepare_account_preview_item(
         index,
         row,
         import_item,
-        original_json,
         prepared_identity_keys,
     } = input;
-    let mut credentials_changed = false;
     let plan_hint = row.plan.clone();
-    let proxy = import_proxy(state, credentials, settings, &import_item)
-        .map_err(import_item_command_error)?;
+    let settings = &inventory.gateway;
+    let proxy = import_proxy(credentials, settings, import_item, |identity| {
+        inventory.find_account(identity)
+    })
+    .map_err(import_item_command_error)?;
     let import_proxy = proxy.as_ref();
     if let Err(error) = ensure_account_proxy(settings, import_proxy) {
         reject_preview_item(
@@ -63,12 +55,8 @@ pub(super) async fn prepare_account_preview_item(
                 index,
             },
         );
-        return Ok(AccountPreviewStep::Skipped {
-            credentials_changed,
-        });
+        return Ok(None);
     }
-    credentials_changed |= import_item.secrets().access_token().is_none()
-        && import_item.secrets().refresh_token().is_some();
     crate::diagnostics::breadcrumb(
         "account-import",
         "identity_lookup_started",
@@ -104,9 +92,7 @@ pub(super) async fn prepare_account_preview_item(
                     index,
                 },
             );
-            return Ok(AccountPreviewStep::Skipped {
-                credentials_changed,
-            });
+            return Ok(None);
         }
     };
     crate::diagnostics::breadcrumb(
@@ -130,9 +116,7 @@ pub(super) async fn prepare_account_preview_item(
                 index,
             },
         );
-        return Ok(AccountPreviewStep::Skipped {
-            credentials_changed,
-        });
+        return Ok(None);
     };
     // Some account exports contain the same credentials more than once,
     // while their cached account_id/email fields differ. The initial
@@ -160,9 +144,7 @@ pub(super) async fn prepare_account_preview_item(
                 index,
             },
         );
-        return Ok(AccountPreviewStep::Skipped {
-            credentials_changed,
-        });
+        return Ok(None);
     }
     row.identity = masked_account_identity(provider_account_id);
     row.oauth_client_kind = Some(material.oauth_client_kind);
@@ -172,15 +154,15 @@ pub(super) async fn prepare_account_preview_item(
         .subscription_active_until_ms
         .and_then(timestamp_from_ms)
         .or_else(|| row.subscription_expires_at.clone());
-    let existing_account = find_existing_account(
-        state,
-        credentials,
+    let identity = records::credential_identity_hash(
+        material.oauth_client_kind,
         provider_account_id,
         material.provider_user_id.as_deref(),
         material.email.as_deref(),
-        material.oauth_client_kind,
-    )
-    .map_err(import_item_command_error)?;
+    );
+    let existing_account = inventory
+        .find_account(&identity)
+        .map_err(import_item_command_error)?;
     if existing_account.is_some() {
         row.mark_existing();
     }
@@ -189,7 +171,8 @@ pub(super) async fn prepare_account_preview_item(
             AccountPreviewQuota {
                 credentials,
                 settings,
-                existing_account: existing_account.as_ref(),
+                existing_account,
+                initial_proxy: proxy,
                 material: &material,
                 provider_account_id,
                 now_ms,
@@ -199,7 +182,6 @@ pub(super) async fn prepare_account_preview_item(
         .await?;
     }
     material.plan_type = row.plan.clone();
-    let prepared_json = parsed_item_json_with_material(original_json, &material);
     crate::diagnostics::breadcrumb(
         "account-import",
         "prepare_item_completed",
@@ -209,16 +191,14 @@ pub(super) async fn prepare_account_preview_item(
             ("index", index.to_string()),
         ],
     );
-    Ok(AccountPreviewStep::Prepared {
-        prepared_json,
-        credentials_changed,
-    })
+    Ok(Some(material))
 }
 
 struct AccountPreviewQuota<'a> {
     credentials: &'a CredentialStore<NativeSecretBackend>,
     settings: &'a crate::local_pool::models::GatewaySettings,
     existing_account: Option<&'a crate::local_pool::models::LocalAccountRecord>,
+    initial_proxy: Option<zenith_relay_core::ProxyConfig>,
     material: &'a ImportedCredentialMaterial,
     provider_account_id: &'a str,
     now_ms: u64,
@@ -226,22 +206,41 @@ struct AccountPreviewQuota<'a> {
 
 async fn probe_account_preview_quota(
     probe: AccountPreviewQuota<'_>,
-    row: &mut zenith_relay_core::accounts::ImportPreviewRow,
+    row: &mut ImportPreviewRow,
 ) -> CommandResult<()> {
     let AccountPreviewQuota {
         credentials,
         settings,
         existing_account,
+        initial_proxy,
         material,
         provider_account_id,
         now_ms,
     } = probe;
-    let proxy = account_import_proxy(credentials, settings, existing_account)
-        .map_err(import_item_command_error)?;
+    // Authenticated identity lookup can reveal an existing account. Otherwise
+    // keep the approved import route, including its explicit direct choice.
+    let proxy = if existing_account.is_some() {
+        account_import_proxy(credentials, settings, existing_account)
+            .map_err(import_item_command_error)?
+    } else {
+        initial_proxy
+    };
     ensure_account_proxy(settings, proxy.as_ref())?;
     let request_timeout = Duration::from_secs(settings.quota_request_timeout_seconds);
+    let device_profile_id = existing_account.map_or_else(
+        || format!("import-preview:{provider_account_id}"),
+        |account| {
+            settings
+                .account_device_profile_id(&account.account.id)
+                .to_owned()
+        },
+    );
     let quota = CodexQuotaClient::new_with_proxy_and_timeout(proxy.as_ref(), request_timeout)
-        .map_err(|_| LocalPoolError::new(ErrorCode::InvalidState, "quota client is unavailable"))?;
+        .map_err(|_| LocalPoolError::new(ErrorCode::InvalidState, "quota client is unavailable"))?
+        .with_account_device_identity(
+            zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(&device_profile_id),
+        )
+        .with_proxy_timezone(proxy_timezone(proxy.as_ref()));
     match tokio::time::timeout(
         request_timeout.saturating_add(QUOTA_COMMAND_TIMEOUT_OVERHEAD),
         quota.refresh_data_with_subscription_authorization(

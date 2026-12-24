@@ -5,7 +5,7 @@ use crate::storage_paths::StoragePaths;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zenith_relay_core::WireApi;
+use zenith_relay_core::{SourceProtocolResolution, WireApi, model_metadata::ModelMetadataCatalog};
 use zenith_relay_hosted_device::{
     CopyInput, CopyKey, CopyPlan, CopyProxy, Destination, MAX_COPY_BATCH, MAX_REVIEW_CODE,
     valid_copy_plans,
@@ -34,8 +34,14 @@ fn plan(
     target: &Destination,
     operation_id: Uuid,
     proxy: Option<CopyProxy>,
+    catalog: &ModelMetadataCatalog,
 ) -> Option<CopyPlan> {
-    let bindings = source.effective_protocol_bindings().ok()?;
+    if source.personal_subscription() || source.expiring_grant() {
+        return None;
+    }
+    let bindings = source
+        .resolved_protocol_bindings_with_catalog(Some(catalog))
+        .ok()?;
     // A physical Responses endpoint can also have local client-side adapters.
     // Copy the native route, not an adapter that only looks like Responses.
     if !bindings
@@ -65,13 +71,14 @@ pub(crate) fn choices(
     state: &DesktopState,
     target: &Destination,
 ) -> Result<Vec<SourceChoice>, &'static str> {
+    let catalog = state.model_metadata_catalog();
     let store = state.store().map_err(|_| STORAGE)?;
     Ok(store
         .sources()
         .iter()
         .filter_map(|source| {
             // The list is intentionally metadata only; the selected source resolves its actual route.
-            let p = plan(source, target, target.device(), None)?;
+            let p = plan(source, target, target.device(), None, &catalog)?;
             Some(SourceChoice {
                 id: p.source_id,
                 label: p.label,
@@ -118,12 +125,22 @@ pub(crate) fn snapshot(
     } else {
         (None, None)
     };
-    let plan = plan(&source, target, operation, route).ok_or(UNAVAILABLE)?;
+    let plan = plan(
+        &source,
+        target,
+        operation,
+        route,
+        &state.model_metadata_catalog(),
+    )
+    .ok_or(UNAVAILABLE)?;
     let provider = Zeroizing::new(
         secret_store::load_read_only(&root, &source.secret_ref)
             .map_err(|_| STORAGE)?
             .ok_or(UNAVAILABLE)?,
     );
+    if zenith_relay_core::providers::keys::not_metered_key(provider.as_bytes()) {
+        return Err(UNAVAILABLE);
+    }
     Ok(CopyInput {
         plan,
         provider,

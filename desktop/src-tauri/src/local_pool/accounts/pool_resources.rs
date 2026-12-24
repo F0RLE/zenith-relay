@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use zenith_relay_core::accounts::{AccountAuthState, AccountHealthState};
 use zenith_relay_core::{
+    accounts::linked_quota::shares_quota,
     automations::reset_resources::{self, ResetScope, ResetTarget},
-    providers::chatgpt::{OAuthClientKind, connector::reset_credits::supports_reset_credits},
+    providers::chatgpt::connector::reset_credits::supports_reset_credits,
 };
 
 pub(in crate::local_pool) fn linked_credential_facts<'a>(
@@ -31,13 +32,8 @@ fn linked_credential_scope<'a>(
 ) -> impl Iterator<Item = &'a str> + 'a {
     let mut scope = HashSet::new();
     for id in account_ids {
-        if scope.contains(id) {
-            continue;
-        }
-        if let Some(group) = settings.account_route_group(id) {
-            scope.extend(group.account_ids.iter().map(String::as_str));
-        } else {
-            scope.insert(id);
+        if !scope.contains(id) {
+            scope.extend(settings.account_route_scope(id).connection_ids());
         }
     }
     accounts
@@ -46,9 +42,7 @@ fn linked_credential_scope<'a>(
         .filter(move |id| scope.contains(id))
 }
 
-/// Saved native connections in the explicit group, including access-only
-/// credentials whose expiry still needs to be reflected in their auth state.
-pub(in crate::local_pool) fn linked_quota_connections<'a>(
+pub(in crate::local_pool) fn linked_account_connections<'a>(
     group: &'a AccountRouteGroup,
     requesting_id: &'a str,
     accounts: &'a [LocalAccountRecord],
@@ -56,36 +50,43 @@ pub(in crate::local_pool) fn linked_quota_connections<'a>(
 ) -> impl Iterator<Item = (&'a LocalAccountRecord, AccountCredentialFacts)> + 'a {
     accounts.iter().filter_map(move |record| {
         let id = &record.account.id;
-        if id == requesting_id
-            || !group.account_ids.contains(id)
-            || record.account.draining
-            || !record.can_monitor_quota()
-        {
+        if id == requesting_id || !group.contains(id) {
             return None;
         }
         let facts = *credentials.get(id)?.as_ref()?;
-        (matches!(
-            facts.oauth_client_kind,
-            OAuthClientKind::Codex | OAuthClientKind::ExcelBps
-        ) && (facts.has_oauth || facts.agent_identity))
-            .then_some((record, facts))
+        Some((record, facts))
     })
 }
 
-pub(in crate::local_pool) fn linked_quota_readers<'a>(
-    group: &'a AccountRouteGroup,
-    requesting_id: &'a str,
-    accounts: &'a [LocalAccountRecord],
-    credentials: &'a HashMap<String, Option<AccountCredentialFacts>>,
+pub(in crate::local_pool) fn can_monitor_linked_quota(
+    record: &LocalAccountRecord,
+    facts: AccountCredentialFacts,
+) -> bool {
+    shares_quota(facts.oauth_client_kind)
+        && (facts.has_oauth || facts.agent_identity)
+        && !record.account.draining
+        && record.can_monitor_quota()
+}
+
+pub(in crate::local_pool) fn can_read_linked_quota(
+    record: &LocalAccountRecord,
+    facts: AccountCredentialFacts,
     now_ms: u64,
-) -> impl Iterator<Item = (&'a LocalAccountRecord, AccountCredentialFacts)> + 'a {
-    linked_quota_connections(group, requesting_id, accounts, credentials).filter(
-        move |(_, facts)| {
-            facts
-                .access_only_expiry_ms()
-                .is_none_or(|expiry| expiry > now_ms)
-        },
-    )
+) -> bool {
+    can_monitor_linked_quota(record, facts)
+        && facts
+            .access_only_expiry_ms()
+            .is_none_or(|expiry| expiry > now_ms)
+}
+
+/// Stored metadata may be historical. Quota decisions apply their own
+/// observation and window freshness checks after this connection gate.
+pub(in crate::local_pool) fn can_share_linked_metadata(
+    record: &LocalAccountRecord,
+    facts: AccountCredentialFacts,
+    now_ms: u64,
+) -> bool {
+    can_read_linked_quota(record, facts, now_ms) && record.account.candidate_health().is_eligible()
 }
 
 fn reset_capability(
@@ -138,6 +139,7 @@ pub(crate) fn weekly_reset_targets<'a>(
 pub(in crate::local_pool) mod tests {
     use super::*;
     use crate::local_pool::refresh::tests::account;
+    use zenith_relay_core::providers::chatgpt::OAuthClientKind;
 
     #[test]
     fn linked_credential_scope_only_reads_saved_members_of_requested_groups() {
@@ -205,6 +207,7 @@ pub(in crate::local_pool) mod tests {
                         oauth_client_kind: OAuthClientKind::Codex,
                         has_oauth: true,
                         has_refresh_token: true,
+                        gateway_binding_available: false,
                         plan_use_enabled: true,
                         expires_at_ms: None,
                         agent_identity: false,
@@ -216,6 +219,37 @@ pub(in crate::local_pool) mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn linked_metadata_gate_does_not_require_pool_membership_or_fresh_quota() {
+        use zenith_relay_core::{error_codes, quota::QuotaErrorState};
+        use {AccountAuthState as Auth, AccountHealthState as Health};
+
+        let mut record = account();
+        record.account.in_pool = false;
+        record.account.quota.error = Some(QuotaErrorState::new("quota_timeout", 1));
+        let facts = native_facts(std::slice::from_ref(&record))[&record.account.id].unwrap();
+        assert!(can_share_linked_metadata(&record, facts, 100));
+
+        for (enabled, draining, health, auth) in [
+            (false, false, Health::Healthy, Auth::Active),
+            (true, true, Health::Healthy, Auth::Active),
+            (true, false, Health::Blocked, Auth::Active),
+            (true, false, Health::Unhealthy, Auth::Active),
+            (true, false, Health::Healthy, Auth::Error),
+        ] {
+            let mut unavailable = record.clone();
+            unavailable.account.enabled = enabled;
+            unavailable.account.draining = draining;
+            unavailable.account.health = health;
+            unavailable.account.auth_state = auth;
+            assert!(!can_share_linked_metadata(&unavailable, facts, 100));
+        }
+        record.account.last_error_code =
+            Some(error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED.into());
+        assert!(can_monitor_linked_quota(&record, facts));
+        assert!(!can_share_linked_metadata(&record, facts, 100));
     }
 
     #[test]

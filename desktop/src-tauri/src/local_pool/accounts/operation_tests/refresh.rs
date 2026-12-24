@@ -1,5 +1,8 @@
 use super::*;
-use zenith_relay_core::providers::chatgpt::{OAuthClientKind, connector::observations};
+use zenith_relay_core::providers::chatgpt::{
+    OAuthClientKind,
+    connector::{import::account_model_state_is_valid, observations},
+};
 
 fn apply_model_discovery(
     account: &mut LocalAccountRecord,
@@ -16,43 +19,6 @@ fn apply_model_discovery(
     account.effective_models() != previous
 }
 
-#[tokio::test]
-async fn bulk_quota_refresh_keeps_a_small_future_and_reports_every_failed_account() {
-    let root = crate::files::test_temp_root("relay-quota-batch");
-    let state = DesktopState::open(root.clone()).unwrap();
-    let ids = (0..QUOTA_REFRESH_BATCH_SIZE + 2)
-        .map(|_| format!("missing_{}", Uuid::new_v4().simple()))
-        .collect::<Vec<_>>();
-    let refresh = refresh_account_quotas(&state, ids.clone());
-
-    // Tauri constructs command futures on the Windows UI thread (1 MiB).
-    // Embedding five complete refreshes in this future multiplies its stack
-    // footprint again in the generated IPC dispatcher, even for other commands.
-    assert!(
-        std::mem::size_of_val(&refresh) < 16 * 1024,
-        "bulk quota refresh must keep concurrent account futures off the IPC stack"
-    );
-    let results = refresh.await;
-    assert_eq!(results.len(), ids.len());
-    for (result, id) in results.iter().zip(&ids) {
-        assert_eq!(&result.account_id, id);
-        assert_eq!(result.status, AccountQuotaRefreshStatus::Failed);
-        assert!(result.response.is_none());
-        assert!(result.error.is_some());
-        assert!(!state.quota_refresh_in_flight(id).unwrap());
-    }
-    assert!(refresh_account_quotas(&state, Vec::new()).await.is_empty());
-    drop(state);
-    std::fs::remove_dir_all(root).unwrap();
-}
-#[test]
-fn imported_model_lists_are_trimmed_deduplicated_and_validated() {
-    assert_eq!(
-        normalize_models(vec![" gpt-test ".into(), "GPT-test".into(), "   ".into(),]).unwrap(),
-        vec!["gpt-test"]
-    );
-    assert!(normalize_models(vec!["model\nid".into()]).is_err());
-}
 #[test]
 fn quota_refresh_preserves_a_failure_observed_while_it_was_in_flight() {
     let before_refresh = account_record("account-race");

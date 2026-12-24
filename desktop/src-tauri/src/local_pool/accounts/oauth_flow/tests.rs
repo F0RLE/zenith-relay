@@ -17,6 +17,210 @@ use url::Url;
 static TEST_OAUTH_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
+async fn card_profiles_survive_draft_reopen_and_explicit_method_linking() {
+    let root = test_root("card-profile-reopen");
+    let secrets = MemorySecrets::default();
+    let manager = OAuthFlowManager::new(root.clone(), secrets.clone(), Events::default());
+    let oauth = CodexOAuthClient::new().unwrap();
+    let scope = |device_profile_id| SignInScope {
+        target_account_id: None,
+        sign_in_proxy_id: None,
+        notes_account_id: None,
+        route_digest: [0; 32],
+        quota_owner: None,
+        device_profile_id,
+    };
+    let draft = |device_profile_id| manager.start_scoped(&oauth, scope(device_profile_id));
+    let first = draft(Some("account_reserved")).await.unwrap();
+    let reopened = draft(Some("account_reserved")).await.unwrap();
+    assert_eq!(first.device_profile_id.as_deref(), Some("account_reserved"));
+    assert_eq!(reopened.device_profile_id, first.device_profile_id);
+    let changed = draft(Some("account_other")).await.unwrap();
+    assert_eq!(changed.login_id, first.login_id);
+    assert_eq!(
+        changed.device_profile_id.as_deref(),
+        Some("account_reserved")
+    );
+    assert!(manager.allows_login_draft(&first.login_id).unwrap());
+    manager.cancel(&first.login_id).await.unwrap();
+
+    for scoped in [
+        SignInScope {
+            target_account_id: Some("account_card"),
+            ..scope(None)
+        },
+        SignInScope {
+            notes_account_id: Some("account_card"),
+            quota_owner: Some("account_card"),
+            ..scope(None)
+        },
+        SignInScope {
+            target_account_id: Some("account_reader"),
+            quota_owner: Some("account_card"),
+            ..scope(None)
+        },
+    ] {
+        let attempt = manager.start_scoped(&oauth, scoped).await.unwrap();
+        assert!(!manager.allows_login_draft(&attempt.login_id).unwrap());
+        manager.cancel(&attempt.login_id).await.unwrap();
+    }
+
+    let oauth = CodexOAuthClient::new_with_proxy_for_kind(OAuthClientKind::Siwc, None)
+        .unwrap()
+        .with_siwc_registration("urn:uuid:synthetic-card".into(), None)
+        .unwrap();
+    let linked_scope = |device_profile_id| SignInScope {
+        target_account_id: None,
+        sign_in_proxy_id: None,
+        notes_account_id: Some("account_card"),
+        route_digest: [0; 32],
+        quota_owner: None,
+        device_profile_id,
+    };
+    let linked = manager
+        .start_scoped(&oauth, linked_scope(Some("account_card")))
+        .await
+        .unwrap();
+    let reopened = manager
+        .start_scoped(&oauth, linked_scope(Some("account_card")))
+        .await
+        .unwrap();
+    assert_eq!(linked.device_profile_id.as_deref(), Some("account_card"));
+    assert_eq!(reopened.device_profile_id, linked.device_profile_id);
+    assert_eq!(reopened.notes_account_id.as_deref(), Some("account_card"));
+    assert!(!manager.allows_login_draft(&linked.login_id).unwrap());
+    manager.cancel(&linked.login_id).await.unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn partner_loopback_consumes_only_the_registered_return_and_releases_the_port() {
+    use zenith_relay_core::providers::partner::{Access, Challenge, Login};
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = occupied.local_addr().unwrap();
+    let redirect = format!("http://{address}/partner/return");
+    let app = serde_json::from_value(serde_json::json!({
+        "provider":"claude", "client_id":"fixture", "access":"sign_in", "redirect_uri":redirect
+    }))
+    .unwrap();
+    let (login, challenge) = Login::start(app, Access::Desktop, "fixture", &reqwest::Client::new())
+        .await
+        .unwrap();
+    let Challenge::Browser {
+        authorization_url, ..
+    } = challenge
+    else {
+        panic!()
+    };
+    let url = Url::parse(&authorization_url).unwrap();
+    let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+    let (callback, deadline) = login.browser_callback().unwrap();
+    assert!(partner_listener(callback.clone(), deadline).await.is_err());
+    drop(occupied);
+    let start = || partner_listener(callback.clone(), deadline);
+    let mut rx = start().await.unwrap();
+    assert!(start().await.is_err());
+    let target = format!("/partner/return?state={state}&code=synthetic");
+    let get = format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    for bad in [
+        get.replace("127.0.0.1", "example.invalid"),
+        get.replace("Host:", &format!("Host: {address}\r\nHost:")),
+        get.replace("/partner/", "/other/"),
+        get.replace(state.as_ref(), "foreign"),
+        get.replace("code=synthetic", "code=a&code=b"),
+    ] {
+        let result = send_raw(&redirect, &bad).await;
+        assert!(result.starts_with("HTTP/1.1 400"));
+        assert!(!result.contains(state.as_ref()));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    let result = send_raw(&redirect, &get).await;
+    assert!(result.starts_with("HTTP/1.1 200") && result.contains("Cache-Control: no-store"));
+    assert!(!result.contains("synthetic") && !result.contains(state.as_ref()));
+    assert_eq!(
+        rx.await.unwrap().as_str(),
+        format!("http://{address}{target}")
+    );
+    let cancelled = start().await.unwrap();
+    let _partial = TcpStream::connect(address).await.unwrap();
+    drop(cancelled);
+    let expired = partner_listener(callback, std::time::Instant::now())
+        .await
+        .unwrap();
+    assert!(expired.await.is_err());
+    assert!(TcpListener::bind(address).await.is_ok());
+}
+
+fn device_snapshot() -> PendingSnapshot {
+    let id = Uuid::new_v4().to_string();
+    serde_json::from_value(serde_json::json!({
+        "version": SNAPSHOT_VERSION,
+        "loginId": id,
+        "callbackSecretRef": callback_secret_ref(&id),
+        "authorizationUrl": "https://auth.openai.com/codex/device",
+        "status": "pending",
+        "pending": {
+            "redirectUri": "https://auth.openai.com/deviceauth/callback",
+            "state": "", "codeVerifier": "", "createdAtMs": now_ms()
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn device_sign_in_cancels_the_poller_and_resumes_only_a_saved_checkpoint() {
+    let root = test_root("device-checkpoint");
+    let secrets = MemorySecrets::default();
+    let manager = OAuthFlowManager::new(root.clone(), secrets.clone(), Events::default());
+    let starting = manager.claim_device_start().unwrap();
+    assert!(manager.clone().claim_device_start().is_none());
+    drop(starting);
+    assert!(manager.claim_device_start().is_some());
+    let first = device_snapshot();
+    let id = first.login_id.clone();
+    let (finish, reply) = oneshot::channel::<String>();
+    manager
+        .start_device_poll(first, async { reply.await.ok() })
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.device_status(&id).unwrap(),
+        OAuthFlowStatus::Pending
+    );
+    assert!(manager.resume(&id).await.is_err());
+    let second = device_snapshot();
+    let next = second.login_id.clone();
+    manager
+        .start_device_poll(second, async { Some("synthetic-checkpoint".into()) })
+        .await
+        .unwrap();
+    assert!(finish.send("late".into()).is_err());
+    assert!(manager.status(&id).is_err());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.device_status(&next).unwrap() == OAuthFlowStatus::Pending {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    manager.shutdown().await;
+    let restored = OAuthFlowManager::new(root.clone(), secrets.clone(), Events::default());
+    assert_eq!(
+        restored.device_status(&next).unwrap(),
+        OAuthFlowStatus::CallbackReceived
+    );
+    let file = fs::read(snapshot_path(&root, &next).unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&file).contains("synthetic-checkpoint"));
+    assert!(restored.exchange_material(&next).is_err());
+    restored.complete(&next).await.unwrap();
+    assert!(lock(&secrets.0).is_empty());
+    remove_root(&root);
+}
+
+#[tokio::test]
 async fn diagnostic_events_have_closed_fields_and_stop_after_cancellation() {
     let root = test_root("safe-stage-diagnostics");
     let events = Events::default();
@@ -59,18 +263,18 @@ async fn route_notes_context_is_not_a_reauthentication_target_and_survives_resum
     )
     .unwrap();
     let first = manager
-        .start_for_account_with_notes(&oauth, None, None, Some("source_one"))
+        .start_for_account_on_route(&oauth, None, None, Some("source_one"), [1; 32])
         .await
         .unwrap();
     assert_eq!(first.notes_account_id.as_deref(), Some("source_one"));
     assert!(first.target_account_id.is_none());
     let same = manager
-        .start_for_account_with_notes(&oauth, None, None, Some("source_one"))
+        .start_for_account_on_route(&oauth, None, None, Some("source_one"), [1; 32])
         .await
         .unwrap();
     assert_eq!(first.login_id, same.login_id);
     let other = manager
-        .start_for_account_with_notes(&oauth, None, None, Some("source_two"))
+        .start_for_account_on_route(&oauth, None, None, Some("source_two"), [2; 32])
         .await
         .unwrap();
     let ordinary = manager.start_for_account(&oauth, None, None).await.unwrap();
@@ -79,13 +283,28 @@ async fn route_notes_context_is_not_a_reauthentication_target_and_survives_resum
     let resumed = manager.resume(&first.login_id).await.unwrap();
     assert_eq!(resumed.notes_account_id, first.notes_account_id);
     assert!(resumed.target_account_id.is_none());
+    assert_eq!(
+        manager.sign_in_route(&first.login_id).unwrap().1,
+        Some([1; 32])
+    );
+    assert!(
+        !serde_json::to_string(&resumed)
+            .unwrap()
+            .contains("signInRouteDigest")
+    );
     let mut snapshot = read_snapshot(&root, &first.login_id).unwrap();
     snapshot.target_account_id = Some("foreign_target".into());
     assert!(validate_snapshot(&snapshot, &first.login_id).is_err());
     snapshot.target_account_id = None;
     snapshot.notes_account_id = Some(" ".into());
     assert!(validate_snapshot(&snapshot, &first.login_id).is_err());
-    for started in [first, other, ordinary] {
+    let changed = manager
+        .start_for_account_on_route(&oauth, None, None, Some("source_one"), [3; 32])
+        .await
+        .unwrap();
+    assert_ne!(first.login_id, changed.login_id);
+    assert!(manager.status(&first.login_id).is_err());
+    for started in [changed, other, ordinary] {
         manager.cancel(&started.login_id).await.unwrap();
     }
     remove_root(&root);
@@ -167,7 +386,11 @@ async fn loopback_callback_validates_state_and_stores_only_secret_material() {
     let (pending, callback) = material.into_parts();
     assert_eq!(pending.redirect_uri(), start.redirect_uri);
     assert!(!format!("{pending:?} {callback:?}").contains("authorization-code"));
-    let snapshot = fs::read_to_string(snapshot_path(&root, &start.login_id).unwrap()).unwrap();
+    let bytes = fs::read(snapshot_path(&root, &start.login_id).unwrap()).unwrap();
+    let snapshot = String::from_utf8_lossy(&bytes);
+    assert!(!snapshot.contains("codeVerifier"));
+    assert!(!snapshot.contains("authorizationUrl"));
+    assert!(!snapshot.contains("state="));
     assert!(!snapshot.contains("authorization-code"));
     assert!(!snapshot.contains("access-token"));
     assert!(!format!("{manager:?} {start:?}").contains("authorization-code"));
@@ -510,11 +733,33 @@ fn persisted_authorization_url_is_strictly_validated() {
         exchange_started: false,
         target_account_id: None,
         notes_account_id: None,
+        device_profile_id: None,
         sign_in_proxy_id: None,
+        sign_in_route_digest: None,
+        quota_owner: None,
         callback_proxy_hint: None,
         pending,
     };
     validate_snapshot(&snapshot, &login_id).unwrap();
+    let root = test_root("authenticated-snapshot");
+    write_snapshot(&root, &snapshot).unwrap();
+    let path = snapshot_path(&root, &login_id).unwrap();
+    assert_eq!(
+        read_snapshot(&root, &login_id).unwrap().authorization_url,
+        snapshot.authorization_url
+    );
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(read_snapshot(&root, &login_id).is_err());
+    let plaintext = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&path, &plaintext).unwrap();
+    assert!(read_snapshot(&root, &login_id).is_err());
+    fs::write(path.with_extension("json"), plaintext).unwrap();
+    retire_legacy(&root).unwrap();
+    assert!(!path.with_extension("json").exists());
+    assert!(path.exists());
+    remove_root(&root);
     let mut bad_proxy = snapshot.clone();
     bad_proxy.sign_in_proxy_id = Some("not a proxy".to_string());
     assert_eq!(
@@ -601,56 +846,49 @@ async fn exchange_material_requires_received_callback_and_redacts_all_secrets() 
 }
 
 #[tokio::test]
-async fn pending_sign_in_proxy_can_change_until_the_callback_arrives() {
+async fn changing_the_proxy_retires_the_previous_login_and_callback() {
     let _port_guard = TEST_OAUTH_PORT_LOCK.lock().await;
     let root = test_root("sign-in-proxy");
     let manager = OAuthFlowManager::new(root.clone(), MemorySecrets::default(), Events::default());
     let oauth = CodexOAuthClient::new().unwrap();
     let start = manager
-        .start_for_account(&oauth, None, Some("proxy_one"))
+        .start_for_account_on_route(&oauth, None, Some("proxy_one"), None, [1; 32])
         .await
         .unwrap();
     assert_eq!(
-        manager
-            .sign_in_proxy_id(&start.login_id)
-            .unwrap()
-            .as_deref(),
-        Some("proxy_one")
+        manager.sign_in_route(&start.login_id).unwrap(),
+        (Some("proxy_one".into()), Some([1; 32]))
     );
 
     let again = manager
-        .start_for_account(&oauth, None, Some("proxy_two"))
+        .start_for_account_on_route(&oauth, None, Some("proxy_two"), None, [2; 32])
         .await
         .unwrap();
-    assert_eq!(again.login_id, start.login_id);
+    assert_ne!(again.login_id, start.login_id);
+    assert!(manager.status(&start.login_id).is_err());
     assert_eq!(
-        manager
-            .sign_in_proxy_id(&start.login_id)
-            .unwrap()
-            .as_deref(),
-        Some("proxy_two")
+        manager.sign_in_route(&again.login_id).unwrap(),
+        (Some("proxy_two".into()), Some([2; 32]))
     );
 
-    let callback = callback_url_for(&start, "proxy-code", None);
+    let callback = callback_url_for(&again, "proxy-code", None);
     manager
-        .submit_window_callback(&start.login_id, callback.as_str(), None)
+        .submit_window_callback(&again.login_id, callback.as_str(), None)
         .await
         .unwrap();
     let locked = manager
-        .start_for_account(&oauth, None, Some("proxy_three"))
+        .start_for_account_on_route(&oauth, None, Some("proxy_three"), None, [3; 32])
         .await
         .unwrap();
-    assert_eq!(locked.login_id, start.login_id);
-    assert_eq!(locked.status, OAuthFlowStatus::CallbackReceived);
+    assert_ne!(locked.login_id, again.login_id);
+    assert_eq!(locked.status, OAuthFlowStatus::Pending);
+    assert!(manager.status(&again.login_id).is_err());
     assert_eq!(
-        manager
-            .sign_in_proxy_id(&start.login_id)
-            .unwrap()
-            .as_deref(),
-        Some("proxy_two")
+        manager.sign_in_route(&locked.login_id).unwrap(),
+        (Some("proxy_three".into()), Some([3; 32]))
     );
 
-    manager.complete(&start.login_id).await.unwrap();
+    manager.cancel(&locked.login_id).await.unwrap();
     remove_root(&root);
 }
 

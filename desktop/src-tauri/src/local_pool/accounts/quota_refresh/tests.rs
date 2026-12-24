@@ -2,6 +2,47 @@ use super::*;
 
 mod siwc_permissions;
 
+#[tokio::test]
+async fn manual_quota_checks_only_fill_a_missing_catalog_on_the_selected_connection() {
+    use crate::local_pool::{
+        models::AccountRouteGroup,
+        refresh::tests::{account, cleanup, state},
+    };
+    use zenith_relay_core::providers::chatgpt::OAuthClientKind;
+    let state = state();
+    let mut selected = account();
+    selected.oauth_client_kind = Some(OAuthClientKind::Siwc);
+    let mut reader = account();
+    reader.oauth_client_kind = Some(OAuthClientKind::ExcelBps);
+    let ids = vec![selected.account.id.clone(), reader.account.id.clone()];
+    {
+        let mut store = state.store().unwrap();
+        store.upsert_account(selected.clone()).unwrap();
+        store.upsert_account(reader).unwrap();
+        let mut gateway = store.gateway().clone();
+        gateway.account_routes.push(AccountRouteGroup {
+            account_ids: ids.clone(),
+            selected_account_id: selected.account.id.clone(),
+            notes_account_id: None,
+        });
+        store.replace_gateway(gateway).unwrap();
+    }
+    let missing = || missing_model_targets(&state, ids.clone()).unwrap();
+    assert_eq!(missing(), &ids[..1]);
+    selected.discovered_models = Some(Vec::new());
+    state
+        .store()
+        .unwrap()
+        .upsert_account(selected.clone())
+        .unwrap();
+    assert!(missing().is_empty());
+    selected.discovered_models = None;
+    selected.account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    state.store().unwrap().upsert_account(selected).unwrap();
+    assert!(missing().is_empty());
+    cleanup(state).await;
+}
+
 #[test]
 fn successful_refresh_only_clears_credential_owned_error_codes() {
     assert!(is_credential_refresh_error_code("invalid_grant"));

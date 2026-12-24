@@ -3,7 +3,7 @@ use crate::local_pool::{
         NativeSecretBackend,
         credentials::{CredentialStore, credential_local_error},
         oauth::{CodexOAuthClient, OAuthClientKind},
-        oauth_flow::{OAuthFlowStart, OAuthFlowStatus},
+        oauth_flow::{OAuthFlowStart, OAuthFlowStatus, SignInScope},
         proxy::{
             ProxyPool, common_proxy_url, effective_proxy_url, ensure_account_proxy, is_proxy_id,
         },
@@ -13,20 +13,36 @@ use crate::local_pool::{
     state::DesktopState,
 };
 
-use tauri::{AppHandle, State};
-use zenith_relay_core::ProxyConfig;
+use tauri::{AppHandle, Manager, State};
+use zenith_relay_core::{
+    ProxyConfig,
+    providers::connectors::{AccountConnector, AuthAttempt, AuthDecision, AuthPurpose, AuthTarget},
+};
 
 mod account;
 mod checkpoint;
 mod completion;
+pub(crate) mod device;
 mod flow;
+mod route;
+#[cfg(windows)]
+pub(crate) mod window;
+#[cfg(not(windows))]
 mod window;
+
+pub(crate) use window::{ApplicationBridge, ConnectionCheck};
+
+#[cfg(windows)]
+pub(crate) use window::{PrivateSignInPane, private_sign_in_supported, public_sign_in_page};
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(super) use completion::commit_synthetic_card_login;
 use completion::complete_oauth;
 use flow::{flow_error, oauth_error, validate_oauth_target, validated_authorization_url};
+use route::SignInRoute;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
@@ -72,16 +88,41 @@ pub struct OAuthStartResponse {
     sign_in_network: Option<SignInNetwork>,
 }
 
-#[tauri::command]
-pub async fn start_codex_oauth(
-    app: AppHandle,
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SignInRequest {
     presentation: Option<SignInPresentationRequest>,
     account_id: Option<String>,
     proxy_id: Option<String>,
     client_kind: Option<OAuthClientKind>,
     automatic_login: Option<AutomaticLoginRequest>,
-    state: State<'_, DesktopState>,
+    route_account_id: Option<String>,
+    quota_owner: Option<String>,
+}
+
+#[tauri::command]
+pub async fn start_codex_oauth(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
 ) -> CommandResult<OAuthStartResponse> {
+    // Keep the flat IPC contract, but reject unknown routing fields rather
+    // than silently starting an unscoped sign-in.
+    let invalid = || LocalPoolError::invalid_state("Invalid sign-in request");
+    let tauri::ipc::InvokeBody::Json(body) = request.body() else {
+        return Err(invalid().into());
+    };
+    let SignInRequest {
+        presentation,
+        account_id,
+        proxy_id,
+        client_kind,
+        automatic_login,
+        route_account_id,
+        quota_owner,
+    } = serde::Deserialize::deserialize(body).map_err(|_| invalid())?;
+    let state = app
+        .try_state::<DesktopState>()
+        .ok_or_else(|| LocalPoolError::invalid_state("Account storage is not ready"))?;
     let _mutation = state.setup_guard().await;
     let requested = presentation.unwrap_or(SignInPresentationRequest {
         embedded: false,
@@ -100,17 +141,9 @@ pub async fn start_codex_oauth(
         )],
     );
     let requested_proxy_id = normalized_proxy_id(proxy_id.as_deref())?;
-    let requested_proxy_url = match requested_proxy_id.as_deref() {
-        Some(proxy_id) => Some(http_sign_in_proxy_url(proxy_id)?),
-        None => None,
-    };
-    let (automatic_requested, notes_account_id) = match automatic_login {
-        Some(AutomaticLoginRequest::Route { notes_account_id }) => (true, Some(notes_account_id)),
-        Some(AutomaticLoginRequest::Enabled(enabled)) => (enabled, None),
-        None => (false, None),
-    };
+    let (automatic_requested, source) = route::sign_in_source(automatic_login, route_account_id)?;
     let target_account_id = validate_oauth_target(&state, account_id.as_deref())?;
-    let notes_account_id = validate_oauth_target(&state, notes_account_id.as_deref())?;
+    let notes_account_id = validate_oauth_target(&state, source.as_deref())?;
     let sign_in_network = if let Some(account_id) = target_account_id.as_deref() {
         state
             .store()?
@@ -122,11 +155,17 @@ pub async fn start_codex_oauth(
     if target_account_id.is_some() && notes_account_id.is_some() {
         return Err(LocalPoolError::new(
             crate::local_pool::error::ErrorCode::InvalidState,
-            "Route sign-in notes cannot replace a reauthentication target",
+            "A sign-in source cannot replace a reauthentication target",
         )
         .into());
     }
     let client_kind = oauth_client_kind(target_account_id.as_deref(), client_kind)?;
+    if target_account_id.is_some() && requested_proxy_id.is_some() {
+        return Err(LocalPoolError::invalid_state(
+            "Reauthentication uses the saved connection route",
+        )
+        .into());
+    }
     let automatic_login = automatic_requested
         .then(|| {
             window::automatic_login::LoginNotes::load(
@@ -138,15 +177,26 @@ pub async fn start_codex_oauth(
         })
         .transpose()?
         .flatten();
-    let client_proxy_url = match requested_proxy_url {
-        Some(url) => Some(url),
-        None => oauth_proxy_url(
-            &state,
-            target_account_id.as_deref().or(notes_account_id.as_deref()),
-        )?,
-    };
-    let proxy = parsed_proxy(client_proxy_url.as_deref())?;
-    let mut oauth = CodexOAuthClient::new_with_proxy_for_kind(client_kind, proxy.as_ref())
+    let route = SignInRoute::resolve(
+        &state,
+        target_account_id.as_deref().or(notes_account_id.as_deref()),
+        requested_proxy_id.as_deref(),
+    )?;
+    let binding = route.binding(
+        &state,
+        client_kind,
+        target_account_id.as_deref(),
+        notes_account_id.as_deref(),
+        quota_owner.as_deref(),
+        None,
+    )?;
+    let device_profile_id = route::device_profile_id(
+        &state,
+        target_account_id.as_deref(),
+        notes_account_id.as_deref(),
+    )?
+    .unwrap_or_else(|| format!("account_{}", uuid::Uuid::new_v4().simple()));
+    let mut oauth = CodexOAuthClient::new_with_proxy_for_kind(client_kind, route.proxy.as_ref())
         .map_err(oauth_error)?;
     if client_kind == OAuthClientKind::Siwc {
         let credentials = target_account_id
@@ -156,7 +206,7 @@ pub async fn start_codex_oauth(
             .map_err(credential_local_error)?
             .flatten();
         let registration = credentials.as_ref().and_then(|c| c.siwc_registration());
-        let host_id = siwc_host_id()?;
+        let host_id = siwc_host_id(&device_profile_id);
         oauth = oauth
             .with_siwc_registration(host_id, registration)
             .and_then(|oauth| {
@@ -165,23 +215,20 @@ pub async fn start_codex_oauth(
             .map_err(oauth_error)?;
     }
     let flow = state.oauth_flow();
-    let mut start = if let Some(notes_account_id) = notes_account_id.as_deref() {
-        flow.start_for_account_with_notes(
+    let mut start = flow
+        .start_scoped(
             &oauth,
-            None,
-            requested_proxy_id.as_deref(),
-            Some(notes_account_id),
+            SignInScope {
+                target_account_id: target_account_id.as_deref(),
+                sign_in_proxy_id: requested_proxy_id.as_deref(),
+                notes_account_id: notes_account_id.as_deref(),
+                route_digest: binding,
+                quota_owner: quota_owner.as_deref(),
+                device_profile_id: Some(&device_profile_id),
+            },
         )
         .await
-    } else {
-        flow.start_for_account(
-            &oauth,
-            target_account_id.as_deref(),
-            requested_proxy_id.as_deref(),
-        )
-        .await
-    }
-    .map_err(flow_error)?;
+        .map_err(flow_error)?;
     if automatic_requested {
         start.automatic_login = Some(automatic_login.is_some());
     }
@@ -189,8 +236,8 @@ pub async fn start_codex_oauth(
     let page_state = if start.status == OAuthFlowStatus::Pending
         && requested.should_open_page(automatic_login.is_some())
     {
-        let proxy_url = match sign_in_flow_proxy_url(&state, &start) {
-            Ok(url) => url,
+        let route = match SignInRoute::for_attempt(&state, &start) {
+            Ok(route) => route,
             Err(error) => {
                 let _ = flow.cancel(&start.login_id).await;
                 return Err(error.into());
@@ -200,7 +247,7 @@ pub async fn start_codex_oauth(
             &app,
             &authorization_url,
             &start,
-            proxy_url.as_deref(),
+            route.url(),
             automatic_login,
             presentation,
         )
@@ -215,7 +262,7 @@ pub async fn start_codex_oauth(
                     let _ = flow.cancel(&start.login_id).await;
                     return Err(error.into());
                 }
-                // Keep the issued attempt available for retry or copying its link.
+                // Retry in the private window only.
                 start.automatic_login = Some(false);
                 SignInPageState::Failed
             }
@@ -244,25 +291,24 @@ pub async fn resume_codex_oauth(
         "resume",
         &[("login", crate::diagnostics::hash_identifier(&login_id))],
     );
-    let start = state
-        .oauth_flow()
-        .resume(&login_id)
-        .await
-        .map_err(flow_error)?;
+    let flow = state.oauth_flow();
+    let saved = flow.status(&login_id).map_err(flow_error)?;
+    oauth_client_kind(saved.target_account_id.as_deref(), Some(saved.client_kind))?;
+    let start = flow.resume(&login_id).await.map_err(flow_error)?;
     let authorization_url = validated_authorization_url(&start)?;
     if start.status == OAuthFlowStatus::Pending {
+        let route = SignInRoute::for_attempt(&state, &start)?;
         let presentation = window::Presentation::requested(embedded.unwrap_or(false));
         if window::continue_automatic_login_manually(&app, &login_id)
             || (presentation.is_embedded() && window::focus_embedded_sign_in(&login_id))
         {
             return Ok(start);
         }
-        let proxy_url = sign_in_flow_proxy_url(&state, &start)?;
         window::open_sign_in_window(
             &app,
             &authorization_url,
             &start,
-            proxy_url.as_deref(),
+            route.url(),
             None,
             presentation,
         )
@@ -275,12 +321,20 @@ fn oauth_client_kind(
     account_id: Option<&str>,
     requested: Option<OAuthClientKind>,
 ) -> Result<OAuthClientKind, LocalPoolError> {
+    authorized_client_kind(account_id, requested, None)
+}
+
+fn authorized_client_kind(
+    account_id: Option<&str>,
+    requested: Option<OAuthClientKind>,
+    flow: Option<zenith_relay_core::providers::connectors::AccountSignInFlow>,
+) -> Result<OAuthClientKind, LocalPoolError> {
     let stored = account_id
         .map(|account_id| CredentialStore::from_backend(NativeSecretBackend).load(account_id))
         .transpose()
         .map_err(credential_local_error)?
         .flatten();
-    if let Some(stored) = stored {
+    let kind = if let Some(stored) = stored {
         let kind = stored.oauth_client_kind();
         if requested.is_some_and(|requested| requested != kind) {
             return Err(LocalPoolError::new(
@@ -288,55 +342,23 @@ fn oauth_client_kind(
                 "Reauthenticate with the original OAuth client. Add another connection to use a different client.",
             ));
         }
-        return Ok(kind);
-    }
-    Ok(requested.unwrap_or(OAuthClientKind::Codex))
-}
-
-fn siwc_host_id() -> Result<String, LocalPoolError> {
-    use crate::local_pool::accounts::import_session::SecretBackend;
-    const KEY: &str = "siwc-host-id";
-    let error = || {
-        LocalPoolError::new(
-            crate::local_pool::error::ErrorCode::SecretStoreUnavailable,
-            "SIWC host identity storage is unavailable",
-        )
+        kind
+    } else {
+        requested.unwrap_or(OAuthClientKind::Codex)
     };
-    if let Some(host) = NativeSecretBackend.load(KEY).map_err(|_| error())? {
-        if host.starts_with("urn:uuid:") && uuid::Uuid::parse_str(&host[9..]).is_ok() {
-            return Ok(host);
-        }
-        return Err(error());
-    }
-    let host = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    NativeSecretBackend.save(KEY, &host).map_err(|_| error())?;
-    if NativeSecretBackend
-        .load(KEY)
-        .map_err(|_| error())?
-        .as_deref()
-        != Some(&host)
+    use zenith_relay_core::providers::connectors::{AccountConnector, account_sign_in};
+    if !zenith_relay_core::providers::access::AuthSwitches::desktop_account(kind)
+        || account_sign_in(kind.connector_id(), flow).is_none()
+        || (flow.is_none() && !kind.descriptor().supports_private_sign_in())
     {
-        return Err(error());
+        return Err(LocalPoolError::invalid_state("sign-in method disabled"));
     }
-    Ok(host)
+    Ok(kind)
 }
 
-fn oauth_proxy_url(
-    state: &DesktopState,
-    account_id: Option<&str>,
-) -> Result<Option<String>, LocalPoolError> {
-    let settings = state.store()?.gateway().clone();
-    if let Some(account_id) = account_id {
-        let credentials = CredentialStore::from_backend(NativeSecretBackend)
-            .load(account_id)
-            .map_err(credential_local_error)?;
-        if let Some(credentials) = credentials.as_ref() {
-            return effective_proxy_url(&settings, credentials);
-        }
-    }
-    let proxy = common_proxy_url(&settings)?;
-    ensure_account_proxy(&settings, proxy.as_ref())?;
-    Ok(proxy)
+pub(in crate::local_pool) fn siwc_host_id(device_profile_id: &str) -> String {
+    zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(device_profile_id)
+        .siwc_host_id()
 }
 
 fn normalized_proxy_id(proxy_id: Option<&str>) -> Result<Option<String>, LocalPoolError> {
@@ -355,47 +377,15 @@ fn normalized_proxy_id(proxy_id: Option<&str>) -> Result<Option<String>, LocalPo
     Ok(Some(proxy_id.to_string()))
 }
 
-pub(super) fn http_sign_in_proxy_url(proxy_id: &str) -> Result<String, LocalPoolError> {
+pub(super) fn sign_in_proxy_url(proxy_id: &str) -> Result<String, LocalPoolError> {
     if !is_proxy_id(proxy_id) {
         return Err(LocalPoolError::new(
             crate::local_pool::error::ErrorCode::InvalidState,
             "stored proxy id is invalid",
         ));
     }
-    let url = ProxyPool::load()?.stored_url(proxy_id)?;
-    let parsed = url::Url::parse(&url).map_err(|_| {
-        LocalPoolError::new(
-            crate::local_pool::error::ErrorCode::InvalidState,
-            "stored proxy URL is invalid",
-        )
-    })?;
-    if parsed.scheme() != "http" {
-        return Err(LocalPoolError::new(
-            crate::local_pool::error::ErrorCode::InvalidState,
-            "The sign-in window cannot use an HTTPS proxy. Use an HTTP proxy for this account.",
-        ));
-    }
-    Ok(url)
-}
-
-fn sign_in_flow_proxy_url(
-    state: &DesktopState,
-    start: &OAuthFlowStart,
-) -> Result<Option<String>, LocalPoolError> {
-    match state
-        .oauth_flow()
-        .sign_in_proxy_id(&start.login_id)
-        .map_err(flow_error)?
-    {
-        Some(proxy_id) => http_sign_in_proxy_url(&proxy_id).map(Some),
-        None => oauth_proxy_url(
-            state,
-            start
-                .target_account_id
-                .as_deref()
-                .or(start.notes_account_id.as_deref()),
-        ),
-    }
+    // Route::new validates the stored endpoint for all three route modes.
+    ProxyPool::load()?.stored_url(proxy_id)
 }
 
 fn parsed_proxy(proxy_url: Option<&str>) -> Result<Option<ProxyConfig>, LocalPoolError> {
@@ -413,6 +403,10 @@ fn parsed_proxy(proxy_url: Option<&str>) -> Result<Option<ProxyConfig>, LocalPoo
 
 pub(crate) fn close_sign_in_window(login_id: &str) {
     window::close_sign_in_window(login_id);
+}
+
+pub(crate) fn has_sign_in_window() -> bool {
+    window::has_sign_in_window()
 }
 
 #[cfg(windows)]
@@ -462,16 +456,43 @@ pub async fn cancel_codex_oauth(
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthCompletionResponse {
+    #[serde(flatten)]
+    record: LocalAccountRecord,
+    notes_save_failed: bool,
+}
+
 #[tauri::command]
 pub async fn complete_codex_oauth(
     login_id: String,
+    draft_revision: Option<String>,
     state: State<'_, DesktopState>,
-) -> CommandResult<LocalAccountRecord> {
+) -> CommandResult<OAuthCompletionResponse> {
     let _mutation = state.setup_guard().await;
     crate::diagnostics::breadcrumb(
         "oauth",
         "complete",
         &[("login", crate::diagnostics::hash_identifier(&login_id))],
     );
-    complete_oauth(&login_id, &state).await.map_err(Into::into)
+    // Completion consumes the native attempt. Check its scope beforehand,
+    // but never consume a draft for a failed or rolled-back account write.
+    let attach = draft_revision.is_some()
+        && state
+            .oauth_flow()
+            .allows_login_draft(&login_id)
+            .map_err(flow_error)?;
+    let record = complete_oauth(&login_id, &state).await?;
+    let notes_save_failed = if let Some(revision) = draft_revision.filter(|_| attach) {
+        crate::local_pool::accounts::login::draft::attach(&record.account.id, &revision, &state)
+            .await
+            .is_err()
+    } else {
+        false
+    };
+    Ok(OAuthCompletionResponse {
+        record,
+        notes_save_failed,
+    })
 }

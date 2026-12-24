@@ -56,7 +56,8 @@ impl WakeExecutionErrorCode {
 #[serde(rename_all = "camelCase")]
 pub struct WakeExecutionFailure {
     pub code: WakeExecutionErrorCode,
-    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     pub latency_ms: u64,
@@ -65,13 +66,13 @@ pub struct WakeExecutionFailure {
 impl WakeExecutionFailure {
     pub(super) fn runtime(
         code: WakeExecutionErrorCode,
-        retryable: bool,
+        retry_after_ms: Option<u64>,
         http_status: Option<u16>,
         latency_ms: u64,
     ) -> Self {
         Self {
             code,
-            retryable,
+            retry_after_ms,
             http_status,
             latency_ms,
         }
@@ -107,7 +108,11 @@ pub fn completion_from_execution(
             error_code: None,
         },
         Err(failure) => WakeCompletion {
-            outcome: WakeCompletionOutcome::Failed,
+            outcome: failure
+                .retry_after_ms
+                .map_or(WakeCompletionOutcome::Failed, |retry_after_ms| {
+                    WakeCompletionOutcome::RetryableBeforeDispatch { retry_after_ms }
+                }),
             completed_at_ms,
             latency_ms: Some(failure.latency_ms),
             input_tokens: None,

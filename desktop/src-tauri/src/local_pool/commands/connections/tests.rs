@@ -1,7 +1,101 @@
 use super::*;
 
+mod direct_lifecycle;
+
+/// The child test process uses the same disposable vault and in-memory
+/// keyring value across restarts, never the installed Desktop profile.
+pub(super) fn reopen_vault() -> DesktopState {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let cwd = std::env::current_dir().unwrap();
+    assert!(
+        cwd.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("relay-test-grants-")
+    );
+    let root = cwd.join("profile");
+    let paths = crate::storage_paths::StoragePaths::from_root(&root);
+    crate::key_storage::save_named_secret(
+        "local-vault-master-key-v1",
+        &URL_SAFE_NO_PAD.encode([42; 32]),
+    )
+    .unwrap();
+    crate::local_pool::store::secret_store::initialize(
+        &paths.vault_root(),
+        &paths.migration_root(),
+    )
+    .unwrap();
+    DesktopState::open(root).unwrap()
+}
+
 fn source_record() -> ProviderSourceRecord {
     crate::local_pool::models::synthetic_responses_source()
+}
+
+#[test]
+fn subscription_cost_requires_an_explicit_action_and_never_changes_dispatch() {
+    use edit::SubscriptionCost;
+    let parse = serde_json::from_str::<SubscriptionCost>;
+    assert!(matches!(
+        parse(r#"{"action":"set","microUsd":0}"#),
+        Ok(SubscriptionCost::Set { micro_usd: 0 })
+    ));
+    assert!(matches!(
+        parse(r#"{"action":"clear"}"#),
+        Ok(SubscriptionCost::Clear {})
+    ));
+    for invalid in [
+        "{}",
+        r#"{"action":"delete"}"#,
+        r#"{"action":"set"}"#,
+        r#"{"action":"clear","microUsd":10}"#,
+        r#"{"action":"set","microUsd":-1}"#,
+        r#"{"action":"set","microUsd":null}"#,
+    ] {
+        assert!(parse(invalid).is_err());
+    }
+    let before = source_record();
+    let mut after = before.clone();
+    after.purchase_cost_micro_usd = Some(0);
+    assert!(after.validate_price_overrides().is_err());
+    let effects = SourceEditEffects::between(&before, &after);
+    assert!(!effects.transport_changed);
+    assert!(!effects.fence_dispatch);
+    assert!(!effects.catalog_visibility_changed);
+}
+
+#[test]
+fn named_plan_is_not_a_membership_or_a_secret_and_rejects_rebinding() {
+    use zenith_relay_core::providers::keys::KeyConnector;
+    let input: CreateSourceInput = serde_json::from_value(serde_json::json!({
+        "name":"test", "baseUrl":"https://api.kimi.ai/coding/v1", "apiKey":"sk-kimi-test",
+        "keyAccess":{"connector":"kimi_code", "extraUsageDisabled":true, "reserveBasisPoints":125},
+    }))
+    .unwrap();
+    let mut source =
+        ProviderSourceRecord::new("one".into(), input.name, input.base_url, input.wire_api);
+    source.key_access = input.key_access;
+    assert!(!source.in_pool);
+    source_connection::validate_key_access(&source, &input.api_key).unwrap();
+    let stored = serde_json::to_string(&source).unwrap();
+    assert!(!stored.contains(&input.api_key));
+    let mut restored: ProviderSourceRecord = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        restored.key_access.unwrap().connector,
+        KeyConnector::KimiCode
+    );
+    assert!(!restored.in_pool);
+    source_connection::validate_subscription_slot(std::slice::from_ref(&restored), &source)
+        .unwrap();
+    source.id = "two".into();
+    source_connection::validate_subscription_slot(std::slice::from_ref(&restored), &source)
+        .unwrap();
+    restored.in_pool = true;
+    source.in_pool = true;
+    assert!(source_connection::validate_subscription_slot(&[restored], &source).is_err());
+    assert!(source_connection::validate_key_access(&source, "metered").is_err());
+    source.base_url = "https://api.moonshot.ai/v1".into();
+    assert!(source_connection::validate_key_access(&source, &input.api_key).is_err());
 }
 
 #[test]
@@ -43,16 +137,8 @@ fn source_wide_catalog_binding_is_preserved_when_validated() {
 
 #[test]
 fn failed_automatic_discovery_keeps_the_source_without_advertising_models() {
-    let source = ProviderSource {
-        id: "source".into(),
-        name: "Provider".into(),
-        base_url: "https://provider.test/v1".into(),
-        api_key: "secret".into(),
-        wire_api: WireApi::Responses,
-        models: Vec::new(),
-        proxy_url: None,
-    };
-    let configured = vec![SourceProtocolBinding {
+    let mut source = source_record();
+    source.protocol_bindings = vec![SourceProtocolBinding {
         wire_api: WireApi::Responses,
         adapter: SourceAdapter::Native,
         reasoning_mode: MessagesReasoningMode::Disabled,
@@ -60,11 +146,33 @@ fn failed_automatic_discovery_keeps_the_source_without_advertising_models() {
         model_ids: vec!["stale-model".into()],
     }];
 
-    let discovery = empty_source_discovery(&source, &configured).unwrap();
+    initialize_failed_source_catalog(&mut source, &zenith_relay_core::Error::UpstreamStatus(403))
+        .unwrap();
 
-    assert!(discovery.models.is_empty());
-    assert_eq!(discovery.protocol_bindings.len(), 1);
-    assert!(discovery.protocol_bindings[0].model_ids.is_empty());
+    assert!(source.models.is_empty());
+    assert_eq!(source.protocol_bindings.len(), 1);
+    assert!(source.protocol_bindings[0].model_ids.is_empty());
+    assert_eq!(source.last_test_status.as_deref(), Some("error"));
+    assert_eq!(source.last_error.as_deref(), Some("models_forbidden"));
+    assert_eq!(source.effective_catalog_issue().unwrap().status, Some(403));
+    assert!(source.last_test_at.is_some());
+}
+
+#[test]
+fn manually_configured_models_are_saved_without_discovery_evidence() {
+    let mut source = source_record();
+    source.models.push(" model-a ".into());
+
+    source.use_manual_catalog().unwrap();
+
+    assert!(source.has_manual_catalog());
+    assert_eq!(source.models, ["model-a"]);
+    assert!(!source.protocol_bindings.is_empty());
+    assert!(source.protocol_config.capabilities.is_empty());
+    assert!(source.detected_model_prices.is_empty());
+    assert!(source.last_test_at.is_some());
+    assert!(source.last_error.is_none());
+    assert!(source.effective_catalog_issue().is_none());
 }
 
 #[test]
@@ -122,6 +230,38 @@ fn source_details_invalidate_only_changed_upstream_evidence() {
     .unwrap();
     assert!(source.detected_model_prices.is_empty());
     assert_eq!(source.protocol_config.revision, 4);
+}
+
+#[test]
+fn group_protocol_edit_is_persistent_fences_dispatch_and_omission_is_not_reset() {
+    let mut source = source_record();
+    let update = |source: &mut ProviderSourceRecord, patch: serde_json::Value| {
+        let mut input = serde_json::json!({
+            "sourceId":source.id,"name":source.name,"baseUrl":source.base_url,"models":source.models,
+            "wireApi":source.wire_api,"weight":1,"priority":0
+        });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        edit::apply_source_details(source, serde_json::from_value(input).unwrap())
+    };
+    let before = source.clone();
+    let select = serde_json::json!({"groupProtocolOverrides":{"anthropic":"messages"}});
+    update(&mut source, select).unwrap();
+    assert!(SourceEditEffects::between(&before, &source).fence_dispatch);
+    let mut restored: ProviderSourceRecord =
+        serde_json::from_value(serde_json::to_value(source).unwrap()).unwrap();
+    update(&mut restored, serde_json::json!({})).unwrap();
+    assert_eq!(
+        restored.protocol_config.group_overrides["anthropic"],
+        WireApi::Messages
+    );
+    let invalid = serde_json::json!({"groupProtocolOverrides":{" ":"messages"}});
+    assert!(update(&mut restored, invalid).is_err());
+    let reset = serde_json::json!({"groupProtocolOverrides":{}});
+    update(&mut restored, reset).unwrap();
+    assert!(restored.protocol_config.group_overrides.is_empty());
 }
 
 #[test]
@@ -211,6 +351,57 @@ fn source_catalog_refreshes_for_pool_membership_changes() {
         assert!(effects.fence_dispatch);
         assert!(!effects.transport_changed);
     }
+}
+
+#[tokio::test]
+async fn discovery_releases_setup_but_rechecks_the_listener_before_commit() {
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Notify, time::timeout};
+
+    let root = crate::files::test_temp_root("source-create-fence");
+    let state = DesktopState::open(root.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get({
+            let started = started.clone();
+            let resume = resume.clone();
+            move || async move {
+                started.notify_one();
+                resume.notified().await;
+                axum::Json(serde_json::json!({"data":[{"id":"fixture"}]}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let input = serde_json::from_value(serde_json::json!({
+        "name":"Fixture", "baseUrl":format!("http://{address}/v1"), "apiKey":"synthetic"
+    }))
+    .unwrap();
+    let change = async {
+        started.notified().await;
+        let _guard = state.setup_guard().await;
+        let mut store = state.store().unwrap();
+        let mut gateway = store.gateway().clone();
+        gateway.port = address.port();
+        store.replace_gateway(gateway).unwrap();
+        resume.notify_one();
+    };
+    let (created, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(edit::create_source(input, &state), change)
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(created.unwrap_err().code, ErrorCode::Conflict);
+    assert!(state.store().unwrap().sources().is_empty());
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

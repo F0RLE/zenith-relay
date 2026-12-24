@@ -1,5 +1,5 @@
 use super::super::import_session::SecretBackend;
-use super::super::oauth::{CODEX_OAUTH_CALLBACK_PORTS, OAuthPendingSession};
+use super::super::oauth::OAuthPendingSession;
 use super::{
     CALLBACK_PATH, OAuthFlowError, OAuthFlowErrorCode, OAuthFlowEvent, OAuthFlowEventSink,
     OAuthFlowFailureReason, OAuthFlowInner, OAuthFlowProgress, OAuthFlowStatus, PendingSnapshot,
@@ -11,6 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use url::Url;
+use zenith_relay_core::providers::partner::BrowserCallback;
+use zeroize::Zeroizing;
 
 pub(super) fn callback_success_html() -> String {
     render_callback_success_html(crate::platform::localization::current().as_ref())
@@ -120,7 +122,7 @@ where
     B: SecretBackend,
     E: OAuthFlowEventSink,
 {
-    let request = match read_request(&mut stream).await {
+    let request = match read_request(&mut stream, None).await {
         Ok(request) => request,
         Err(RequestReadError::TooLarge) => {
             let _ = write_response(&mut stream, 413, "OAuth callback request is too large.").await;
@@ -172,13 +174,16 @@ struct CallbackRequest {
     target: String,
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<CallbackRequest, RequestReadError> {
+async fn read_request(
+    stream: &mut TcpStream,
+    expected_host: Option<&str>,
+) -> Result<CallbackRequest, RequestReadError> {
     let read = async {
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
+        let mut request = Zeroizing::new(Vec::new());
+        let mut buffer = Zeroizing::new([0_u8; 1024]);
         loop {
             let count = stream
-                .read(&mut buffer)
+                .read(&mut buffer[..])
                 .await
                 .map_err(|_| RequestReadError::Io)?;
             if count == 0 {
@@ -209,6 +214,20 @@ async fn read_request(stream: &mut TcpStream) -> Result<CallbackRequest, Request
         if !target.starts_with('/') || target.bytes().any(|byte| byte.is_ascii_control()) {
             return Err(RequestReadError::Invalid);
         }
+        if let Some(expected) = expected_host {
+            let mut host = None;
+            for field in header.split("\r\n").skip(1).take_while(|s| !s.is_empty()) {
+                let (name, value) = field.split_once(':').ok_or(RequestReadError::Invalid)?;
+                if name.trim() != name
+                    || (name.eq_ignore_ascii_case("host") && host.replace(value.trim()).is_some())
+                {
+                    return Err(RequestReadError::Invalid);
+                }
+            }
+            if host != Some(expected) {
+                return Err(RequestReadError::Invalid);
+            }
+        }
         Ok(CallbackRequest {
             target: target.to_string(),
         })
@@ -216,6 +235,60 @@ async fn read_request(stream: &mut TcpStream) -> Result<CallbackRequest, Request
     tokio::time::timeout(REQUEST_READ_TIMEOUT, read)
         .await
         .map_err(|_| RequestReadError::Io)?
+}
+
+/// The owner holds the only receiver. Dropping it cancels even a partial read.
+/// Never expose the verifier, return URL or issuer response to the renderer.
+pub(crate) async fn partner_listener(
+    callback: BrowserCallback,
+    deadline: std::time::Instant,
+) -> io::Result<oneshot::Receiver<Zeroizing<String>>> {
+    let redirect = Url::parse(callback.redirect_uri()).map_err(io::Error::other)?;
+    let port = redirect.port().ok_or(io::ErrorKind::InvalidInput)?;
+    let host = match redirect.host_str() {
+        Some(name @ ("127.0.0.1" | "localhost")) => format!("{name}:{port}"),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    // Let a just-cancelled attempt release this same registered port.
+    let listener = match TcpListener::bind(address).await {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            TcpListener::bind(address).await?
+        }
+        result => result?,
+    };
+    let (mut sender, receiver) = oneshot::channel();
+    tokio::spawn(async move {
+        let wait = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.ok()?;
+                let Ok(request) = read_request(&mut stream, Some(&host)).await else {
+                    let _ = write_response(&mut stream, 400, "Invalid callback.").await;
+                    continue;
+                };
+                let target = Zeroizing::new(request.target);
+                let url = Zeroizing::new(format!("http://{host}{}", target.as_str()));
+                if callback.accepts(&url) {
+                    return Some((stream, url));
+                }
+                let _ = write_response(&mut stream, 400, "Invalid callback.").await;
+            }
+        };
+        let received = tokio::select! {
+            biased;
+            _ = sender.closed() => return,
+            _ = tokio::time::sleep_until(deadline.into()) => return,
+            value = wait => value,
+        };
+        drop(listener);
+        if let Some((mut stream, url)) = received
+            && sender.send(url).is_ok()
+        {
+            let _ = write_response(&mut stream, 200, "Return to Zenith Relay.").await;
+        }
+    });
+    Ok(receiver)
 }
 
 fn callback_url(pending: &OAuthPendingSession, target: &str) -> Result<String, OAuthFlowError> {
@@ -277,23 +350,4 @@ async fn write_http_response(
     );
     stream.write_all(response.as_bytes()).await?;
     stream.shutdown().await
-}
-
-pub(super) async fn bind_callback_listener() -> Result<TcpListener, OAuthFlowError> {
-    let mut listener_error = false;
-    for port in CODEX_OAUTH_CALLBACK_PORTS {
-        match TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(listener) => return Ok(listener),
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
-            Err(_) => listener_error = true,
-        }
-    }
-    Err(OAuthFlowError::new(
-        if listener_error {
-            OAuthFlowErrorCode::ListenerUnavailable
-        } else {
-            OAuthFlowErrorCode::CallbackPortUnavailable
-        },
-        "OAuth callback ports 1455 and 1457 are unavailable",
-    ))
 }

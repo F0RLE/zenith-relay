@@ -23,6 +23,14 @@ pub(in crate::local_pool) async fn read_account_quota_once(
 ) -> LocalResult<AccountQuotaRefreshResponse> {
     let quota_lock = state.quota_account_lock(&scope.fence.account_id)?;
     let _quota_guard = quota_lock.lock().await;
+    scope.validate(state)?;
+    let (_, grant) = AccountUse::open(state, &scope.fence.account_id, AccountAction::Prepare)?;
+    if zenith_relay_core::accounts::linked_quota::uses_linked_quota(grant.oauth_client_kind()) {
+        return Ok(DesktopMonitor { state, scope }.skipped());
+    }
+    scope
+        .initial_account
+        .authorize_grant(&grant, AccountAction::ReadQuota)?;
     let result =
         monitoring::refresh_quota(&DesktopMonitor { state, scope }, force_subscription_refresh)
             .await;
@@ -142,11 +150,15 @@ impl QuotaMonitorHost for DesktopMonitor<'_> {
         let timeout =
             Duration::from_secs(self.state.store()?.gateway().quota_request_timeout_seconds);
         Ok(subscription::request_account_quota_metadata(
+            self.state,
+            &self.scope.fence.account_id,
             auth,
             timeout,
             current_time_ms(),
             previous,
-            &self.scope.http_scope(self.state),
+            &self
+                .scope
+                .http_scope(self.state, auth, AccountAction::ReadQuota),
         )
         .await?
         .unwrap_or_else(|_| QuotaRefreshOutcome::Failed {
@@ -155,7 +167,24 @@ impl QuotaMonitorHost for DesktopMonitor<'_> {
         }))
     }
 
-    async fn can_read_subscription(&self) -> LocalResult<bool> {
+    async fn can_read_subscription(
+        &self,
+        subscription: &Subscription,
+        quota: &QuotaRefreshOutcome,
+    ) -> LocalResult<bool> {
+        {
+            let store = self.state.store()?;
+            let account = store
+                .account(&self.scope.fence.account_id)
+                .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "account not found"))?;
+            if account.account.auth_state.requires_fresh_login()
+                || refresh::ExcelReader::resolve(&store, account).is_some_and(|reader| {
+                    !reader.subscription_due(subscription, quota, current_time_ms())
+                })
+            {
+                return Ok(false);
+            }
+        }
         let mut guard = self.state.subscription_refresh_guard().await;
         self.validate()?;
         Ok(guard.can_refresh(&self.scope.fence.identity(), self.state.refresh.now_ms()))
@@ -166,17 +195,24 @@ impl QuotaMonitorHost for DesktopMonitor<'_> {
         auth: &Self::Authorization,
         observed_at_ms: u64,
     ) -> Result<Option<CodexSubscriptionRead>, QuotaRefreshFailure> {
-        let timeout = self
-            .state
-            .store()
-            .map_err(|_| QuotaRefreshFailure::new(error_codes::SUBSCRIPTION_CONFIGURATION, false))?
-            .gateway()
-            .quota_request_timeout_seconds;
+        let (timeout, device_identity) = {
+            let store = self.state.store().map_err(|_| {
+                QuotaRefreshFailure::new(error_codes::SUBSCRIPTION_CONFIGURATION, false)
+            })?;
+            let gateway = store.gateway();
+            (
+                gateway.quota_request_timeout_seconds,
+                gateway.account_device_identity(&self.scope.fence.account_id),
+            )
+        };
         subscription::request_subscription_metadata(
             auth,
+            device_identity,
             Duration::from_secs(timeout),
             observed_at_ms,
-            &self.scope.http_scope(self.state),
+            &self
+                .scope
+                .http_scope(self.state, auth, AccountAction::ReadSubscription),
         )
         .await
     }
@@ -256,7 +292,9 @@ impl ModelMonitorHost for DesktopMonitor<'_> {
             self.state,
             &self.scope.fence.account_id,
             auth,
-            &self.scope.http_scope(self.state),
+            &self
+                .scope
+                .http_scope(self.state, auth, AccountAction::ReadModels),
         )
         .await
     }

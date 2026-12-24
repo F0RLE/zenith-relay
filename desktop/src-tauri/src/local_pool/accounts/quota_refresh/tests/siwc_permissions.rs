@@ -7,6 +7,7 @@ use crate::local_pool::accounts::{
 use std::path::PathBuf;
 use zenith_relay_core::accounts::{AccountAuthMode, AccountAuthState};
 
+mod access;
 mod recovery;
 
 struct Fixture {
@@ -164,15 +165,12 @@ async fn siwc_prepare_accepts_a_valid_authorized_grant_without_refreshing() {
     assert!(unchanged);
 }
 
-#[tokio::test]
-async fn linked_quota_refresh_recognizes_an_expired_native_session_without_touching_siwc() {
-    use crate::local_pool::models::AccountRouteGroup;
-    use zenith_relay_core::accounts::ReauthReason;
+impl Fixture {
+    fn link_expired_reader(&self, kind: OAuthClientKind) -> (String, LocalAccountRecord) {
+        use crate::local_pool::models::AccountRouteGroup;
 
-    for kind in [OAuthClientKind::ExcelBps, OAuthClientKind::Codex] {
         let now = current_time_ms();
-        let fixture = Fixture::new(&["resource.invoke", "chatgpt.tokens.use.direct"], now);
-        let siwc_id = fixture.saved.local_account_id();
+        let siwc_id = self.saved.local_account_id();
         let reader_id = format!("quota_reader_{}", uuid::Uuid::new_v4().simple());
         let reader = StoredCodexCredentials::new(
             &reader_id,
@@ -191,10 +189,11 @@ async fn linked_quota_refresh_recognizes_an_expired_native_session_without_touch
         )
         .unwrap()
         .with_oauth_client_kind(kind);
-        fixture.store.save(&reader).unwrap();
+        self.store.save(&reader).unwrap();
         let selected = {
-            let mut store = fixture.state.store().unwrap();
-            let selected = store.account(siwc_id).unwrap().clone();
+            let mut store = self.state.store().unwrap();
+            let mut selected = store.account(siwc_id).unwrap().clone();
+            selected.account.in_pool = true;
             let native = records::new_account_record(
                 &reader,
                 AccountAuthMode::ImportedToken,
@@ -215,13 +214,52 @@ async fn linked_quota_refresh_recognizes_an_expired_native_session_without_touch
                 .unwrap();
             selected
         };
+        (reader_id, selected)
+    }
+}
+
+#[tokio::test]
+async fn linked_quota_refresh_recognizes_an_expired_native_session_without_touching_siwc() {
+    use super::super::quota::refresh_quota_batch;
+    use zenith_relay_core::accounts::ReauthReason;
+
+    for (kind, batch) in [
+        (OAuthClientKind::ExcelBps, false),
+        (OAuthClientKind::Codex, false),
+        (OAuthClientKind::ExcelBps, true),
+        (OAuthClientKind::Codex, true),
+    ] {
+        let fixture = Fixture::new(
+            &["resource.invoke", "chatgpt.tokens.use.direct"],
+            current_time_ms(),
+        );
+        let siwc_id = fixture.saved.local_account_id();
+        let (reader_id, selected) = fixture.link_expired_reader(kind);
 
         // There is no refresh grant, so preparing this expired reader cannot
         // call a provider. The ordinary authority should require a new login.
-        let result = refresh_manual_account_quota(&fixture.state, siwc_id).await;
+        if batch {
+            let error = refresh_quota_batch(&fixture.state, Some(std::slice::from_ref(&reader_id)))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            let requested = [siwc_id.to_owned(), siwc_id.to_owned()];
+            let (account_ids, results) = refresh_quota_batch(&fixture.state, Some(&requested))
+                .await
+                .unwrap();
+            assert_eq!(account_ids, [siwc_id]);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].account_id, siwc_id);
+            assert_eq!(results[0].status, AccountQuotaRefreshStatus::Failed);
+        } else {
+            assert!(
+                refresh_manual_account_quota(&fixture.state, siwc_id)
+                    .await
+                    .is_err()
+            );
+        }
         {
             let store = fixture.state.store().unwrap();
-            assert!(result.is_err());
             assert_eq!(
                 store.account(&reader_id).unwrap().account.auth_state,
                 AccountAuthState::RequiresReauth(ReauthReason::AccessTokenExpired),

@@ -1,7 +1,9 @@
 use serde::Serialize;
 use std::{fmt, fs, path::PathBuf};
 use uuid::Uuid;
-use zenith_relay_core::accounts::{ImportError, ImportErrorCode, ImportPreview, ParsedImportItem};
+use zenith_relay_core::accounts::{
+    ImportAuthMode, ImportError, ImportErrorCode, ImportPreview, ImportPreviewRow, ParsedImportItem,
+};
 use zenith_relay_core::unix_time_ms;
 
 const IMPORT_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -13,10 +15,9 @@ mod snapshot;
 mod tests;
 
 use snapshot::{
-    SNAPSHOT_VERSION, SessionSnapshot, parse_stable, prepared_secret_ref, prepared_snapshot_path,
-    preview_value, read_snapshot, remove_snapshot_file, secret_ref, selectable_row_count,
-    session_from_parsed, snapshot_path, snapshot_temp_path, validate_preview, validate_session_id,
-    write_snapshot_new,
+    SNAPSHOT_VERSION, SessionSnapshot, prepared_secret_ref, prepared_snapshot_path, preview_value,
+    read_snapshot, remove_snapshot_file, secret_ref, session_from_parsed, snapshot_path,
+    snapshot_temp_path, validate_preview, validate_session_id, write_snapshot_new,
 };
 
 pub use zenith_relay_core::accounts::{SecretBackend, SecretBackendError};
@@ -64,11 +65,13 @@ impl ImportSessionError {
         self.session_id = Some(session_id.to_string());
         self
     }
+}
 
-    pub(super) fn from_import(error: ImportError) -> Self {
+impl From<ImportError> for ImportSessionError {
+    fn from(error: ImportError) -> Self {
         Self {
             code: ImportSessionErrorCode::ImportInvalid,
-            message: "import content is invalid".to_string(),
+            message: error.message,
             session_id: None,
             import_code: Some(error.code),
         }
@@ -89,6 +92,33 @@ pub struct ImportSession {
     pub prepared: bool,
     pub preview: ImportPreview,
     pub items: Vec<ParsedImportItem>,
+}
+
+impl ImportSession {
+    pub(in crate::local_pool::accounts) fn has_selectable_accounts(&self) -> bool {
+        self.preview
+            .rows
+            .iter()
+            .any(|row| row.selectable && row.auth_mode != ImportAuthMode::ApiKey)
+    }
+
+    pub(in crate::local_pool::accounts) fn selectable_items(
+        &self,
+    ) -> impl Iterator<Item = (&ImportPreviewRow, &ParsedImportItem)> {
+        self.preview
+            .rows
+            .iter()
+            .filter(|row| row.selectable)
+            .zip(&self.items)
+    }
+
+    pub(in crate::local_pool::accounts) fn matches_selectable_items(&self) -> bool {
+        let rows = self.preview.rows.iter().filter(|row| row.selectable);
+        self.items
+            .iter()
+            .map(|item| &item.item_id)
+            .eq(rows.map(|row| &row.item_id))
+    }
 }
 
 impl fmt::Debug for ImportSession {

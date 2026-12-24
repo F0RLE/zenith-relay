@@ -1,10 +1,12 @@
 mod callback;
 mod manager;
 mod snapshot;
+pub(in crate::local_pool) use snapshot::retire_legacy;
 
 use super::import_session::SecretBackend;
 use super::oauth::CodexOAuthClient;
-use callback::{bind_callback_listener, run_listener};
+pub(crate) use callback::partner_listener;
+use callback::run_listener;
 use sha2::{Digest, Sha256};
 pub(crate) use shared::callback_secret_ref;
 use shared::{AttemptHost, CALLBACK_PATH, PendingSnapshot, SNAPSHOT_VERSION};
@@ -34,6 +36,15 @@ pub struct OAuthFlowManager<B, E> {
     inner: Arc<OAuthFlowInner<B, E>>,
 }
 
+pub(crate) struct SignInScope<'a> {
+    pub target_account_id: Option<&'a str>,
+    pub sign_in_proxy_id: Option<&'a str>,
+    pub notes_account_id: Option<&'a str>,
+    pub route_digest: [u8; 32],
+    pub quota_owner: Option<&'a str>,
+    pub device_profile_id: Option<&'a str>,
+}
+
 impl<B, E> Clone for OAuthFlowManager<B, E> {
     fn clone(&self) -> Self {
         Self {
@@ -57,6 +68,7 @@ struct OAuthFlowInner<B, E> {
     secrets: B,
     events: E,
     listeners: Mutex<HashMap<String, ListenerControl>>,
+    device_start: tokio::sync::Mutex<()>,
     window_callback: Mutex<Option<WindowCallback>>,
     mutation: Mutex<()>,
 }

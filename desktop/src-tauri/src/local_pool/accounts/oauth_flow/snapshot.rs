@@ -3,14 +3,53 @@ use super::{
     CALLBACK_PATH, OAuthFlowError, OAuthFlowErrorCode, OAuthFlowStatus, PendingSnapshot,
     SNAPSHOT_VERSION,
 };
+use crate::files::{self, EnsureDirectoryError};
+use crate::local_pool::store::secret_store;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use url::Url;
 use uuid::Uuid;
 use zenith_relay_core::url_has_userinfo;
+use zenith_relay_vault_envelope::{Envelope, OVERHEAD};
+use zeroize::Zeroizing;
 
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024;
+
+// Never resume unauthenticated checkpoints from older versions. Only retire
+// recognized attempts; leave unrelated files and damaged state for recovery.
+pub(in crate::local_pool) fn retire_legacy(root: &Path) -> Result<(), OAuthFlowError> {
+    let directory = pending_directory(root);
+    ensure_pending_directory(&directory)?;
+    for entry in fs::read_dir(&directory).map_err(|_| snapshot_io())? {
+        let entry = entry.map_err(|_| snapshot_io())?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+            continue;
+        };
+        if validate_login_id(id).as_deref() != Ok(id) {
+            continue;
+        }
+        let bytes = Zeroizing::new(
+            files::read_regular_file_bounded(&entry.path(), MAX_SNAPSHOT_BYTES)
+                .map_err(|_| snapshot_io())?,
+        );
+        let Ok(snapshot) = serde_json::from_slice::<PendingSnapshot>(&bytes) else {
+            continue;
+        };
+        if validate_snapshot(&snapshot, id).is_err() {
+            continue;
+        }
+        if !snapshot_path(root, id)?
+            .try_exists()
+            .map_err(|_| snapshot_io())?
+        {
+            secret_store::delete(&callback_secret_ref(id)).map_err(|_| snapshot_io())?;
+        }
+        remove_snapshot(&entry.path()).map_err(|_| snapshot_io())?;
+    }
+    Ok(())
+}
 
 pub(super) fn load_snapshots(root: &Path) -> Result<Vec<PendingSnapshot>, OAuthFlowError> {
     let directory = pending_directory(root);
@@ -37,7 +76,7 @@ pub(super) fn load_snapshots(root: &Path) -> Result<Vec<PendingSnapshot>, OAuthF
             remove_snapshot(&directory.join(name)).map_err(|_| recovery_required())?;
             continue;
         }
-        let login_id = name.strip_suffix(".json").ok_or_else(recovery_required)?;
+        let login_id = name.strip_suffix(".sealed").ok_or_else(recovery_required)?;
         let login_id = validate_login_id(login_id).map_err(|_| recovery_required())?;
         snapshots.push(read_snapshot(root, &login_id)?);
     }
@@ -51,28 +90,38 @@ pub(super) fn read_snapshot(
 ) -> Result<PendingSnapshot, OAuthFlowError> {
     let login_id = validate_login_id(login_id)?;
     let path = snapshot_path(root, &login_id)?;
-    let metadata = fs::symlink_metadata(&path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            OAuthFlowError::new(
-                OAuthFlowErrorCode::RecoveryRequired,
-                "OAuth pending snapshot was not found",
-            )
+    let bytes = files::read_regular_file_bounded(&path, MAX_SNAPSHOT_BYTES + OVERHEAD as u64)
+        .map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::NotFound => OAuthFlowError::new(
+                    OAuthFlowErrorCode::RecoveryRequired,
+                    "OAuth pending snapshot was not found",
+                ),
+                io::ErrorKind::InvalidData => recovery_required(),
+                _ => snapshot_io(),
+            }
             .for_login(&login_id)
-        } else {
-            snapshot_io().for_login(&login_id)
-        }
-    })?;
-    if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.len() > MAX_SNAPSHOT_BYTES
-    {
-        return Err(recovery_required().for_login(&login_id));
-    }
-    let bytes = fs::read(&path).map_err(|_| snapshot_io().for_login(&login_id))?;
+        })?;
+    let key = snapshot_key(false, &login_id)?;
+    let plaintext = Envelope::Desktop
+        .open(&key, &bytes)
+        .map_err(|_| recovery_required().for_login(&login_id))?;
     let snapshot: PendingSnapshot =
-        serde_json::from_slice(&bytes).map_err(|_| recovery_required().for_login(&login_id))?;
+        serde_json::from_slice(&plaintext).map_err(|_| recovery_required().for_login(&login_id))?;
     validate_snapshot(&snapshot, &login_id)?;
     Ok(snapshot)
+}
+
+fn snapshot_key(create: bool, id: &str) -> Result<Zeroizing<[u8; 32]>, OAuthFlowError> {
+    secret_store::oauth_pending_key(create)
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            OAuthFlowError::new(
+                OAuthFlowErrorCode::SecretStoreUnavailable,
+                "OAuth pending key is unavailable",
+            )
+            .for_login(id)
+        })
 }
 
 pub(super) fn validate_snapshot(
@@ -88,6 +137,15 @@ pub(super) fn validate_snapshot(
     }
     if snapshot.login_id != expected_login_id
         || (snapshot.target_account_id.is_some() && snapshot.notes_account_id.is_some())
+        || snapshot.quota_owner.as_deref().is_some_and(|id| {
+            snapshot.pending.is_device()
+                || id.trim().is_empty()
+                || id.len() > 256
+                || id.chars().any(char::is_control)
+                || snapshot.target_account_id.as_deref() == Some(id)
+                || (snapshot.target_account_id.is_none()
+                    && snapshot.notes_account_id.as_deref() != Some(id))
+        })
         || snapshot.notes_account_id.as_deref().is_some_and(|id| {
             id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
         })
@@ -98,7 +156,14 @@ pub(super) fn validate_snapshot(
         )
         || (snapshot.exchange_started && snapshot.status != OAuthFlowStatus::CallbackReceived)
         || snapshot.pending.created_at_ms() == 0
+        || (snapshot.pending.is_device()
+            && (snapshot.notes_account_id.is_some()
+                || snapshot.sign_in_route_digest.is_some()
+                || snapshot.callback_proxy_hint.is_some()
+                || (snapshot.status == OAuthFlowStatus::CallbackReceived
+                    && !snapshot.exchange_started)))
         || (snapshot.pending.client_kind().is_local_callback()
+            && !snapshot.pending.is_device()
             && callback_port(&snapshot.pending).is_err())
     {
         return Err(recovery_required().for_login(expected_login_id));
@@ -126,33 +191,32 @@ pub(super) fn write_snapshot(
     ensure_pending_directory(path.parent().ok_or_else(recovery_required)?)?;
     ensure_regular_or_missing(&path)?;
     ensure_regular_or_missing(&path.with_extension("tmp"))?;
-    let mut content = serde_json::to_string_pretty(snapshot).map_err(|_| recovery_required())?;
-    content.push('\n');
+    let content = Zeroizing::new(serde_json::to_vec(snapshot).map_err(|_| recovery_required())?);
     if content.len() as u64 > MAX_SNAPSHOT_BYTES {
         return Err(recovery_required().for_login(&snapshot.login_id));
     }
-    crate::files::atomic_write(&path, &content)
+    let key = snapshot_key(true, &snapshot.login_id)?;
+    let sealed = Envelope::Desktop
+        .seal(&key, &content)
+        .map_err(|_| snapshot_io().for_login(&snapshot.login_id))?;
+    crate::files::atomic_write_bytes(&path, &sealed)
         .map_err(|_| snapshot_io().for_login(&snapshot.login_id))
 }
 
 pub(super) fn ensure_pending_directory(path: &Path) -> Result<(), OAuthFlowError> {
-    fs::create_dir_all(path).map_err(|_| snapshot_io())?;
-    let metadata = fs::symlink_metadata(path).map_err(|_| snapshot_io())?;
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        Err(recovery_required())
-    } else {
-        Ok(())
-    }
+    files::ensure_real_directory(path).map_err(|error| match error {
+        EnsureDirectoryError::NotRealDirectory => recovery_required(),
+        _ => snapshot_io(),
+    })
 }
 
 fn ensure_regular_or_missing(path: &Path) -> Result<(), OAuthFlowError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+    match files::symlink_metadata_if_present(path).map_err(|_| snapshot_io())? {
+        Some(metadata) if metadata.is_file() && !files::is_link_or_reparse_point(&metadata) => {
             Ok(())
         }
-        Ok(_) => Err(recovery_required()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(snapshot_io()),
+        Some(_) => Err(recovery_required()),
+        None => Ok(()),
     }
 }
 
@@ -162,7 +226,7 @@ pub(super) fn remove_snapshot(path: &Path) -> Result<(), ()> {
 
 pub(super) fn snapshot_path(root: &Path, login_id: &str) -> Result<PathBuf, OAuthFlowError> {
     let login_id = validate_login_id(login_id)?;
-    Ok(pending_directory(root).join(format!("{login_id}.json")))
+    Ok(pending_directory(root).join(format!("{login_id}.sealed")))
 }
 
 pub(super) fn pending_directory(root: &Path) -> PathBuf {
@@ -226,6 +290,34 @@ fn recovery_required() -> OAuthFlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_snapshot_reads_preserve_recovery_and_login_context() {
+        let root = crate::files::test_temp_root("oauth-pending-read");
+        let login_id = "49ed8f83-b772-4dfd-b436-db8eb9416754";
+        let path = snapshot_path(&root, login_id).unwrap();
+        let missing = read_snapshot(&root, login_id).err().unwrap();
+        assert_eq!(missing.code, OAuthFlowErrorCode::RecoveryRequired);
+        assert_eq!(missing.login_id.as_deref(), Some(login_id));
+        assert!(missing.message.contains("was not found"));
+
+        let assert_recovery = || {
+            assert_eq!(
+                read_snapshot(&root, login_id).err().unwrap(),
+                recovery_required().for_login(login_id)
+            );
+        };
+        ensure_pending_directory(path.parent().unwrap()).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_recovery();
+        fs::remove_dir(&path).unwrap();
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_SNAPSHOT_BYTES + OVERHEAD as u64 + 1)
+            .unwrap();
+        assert_recovery();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cleanup_removes_only_known_staging_files() {

@@ -77,6 +77,7 @@ struct Selected {
     record: LocalAccountRecord,
     credentials: StoredCodexCredentials,
     proxy_url: Option<String>,
+    device_profile_id: String,
 }
 
 fn select(root: &Path, expected: Option<&str>) -> Result<Selected, &'static str> {
@@ -106,7 +107,9 @@ fn select(root: &Path, expected: Option<&str>) -> Result<Selected, &'static str>
         if proxy_url.is_none() && !credentials.bypass_common_proxy() {
             continue;
         }
+        let device_profile_id = super::load_device_profile(root, &record.account.id)?;
         return Ok(Selected {
+            device_profile_id,
             record,
             credentials,
             proxy_url,
@@ -123,6 +126,8 @@ fn still_current(root: &Path, selected: &Selected) -> bool {
         eligible(record)
             && record.account.id == selected.record.account.id
             && same_registration(record, &selected.record)
+            && super::load_device_profile(root, &record.account.id)
+                .is_ok_and(|profile| profile == selected.device_profile_id)
             && load_credentials(root, &record.account.id)
                 .is_ok_and(|credentials| credentials.matches_snapshot(&selected.credentials))
     })
@@ -152,6 +157,11 @@ async fn probe(
         account_id,
         selected.credentials.provider_user_id(),
         selected.credentials.basis_points_headers(),
+        Some(
+            &zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(
+                &selected.device_profile_id,
+            ),
+        ),
     );
     let mut builder = reqwest::Client::builder()
         .no_proxy()

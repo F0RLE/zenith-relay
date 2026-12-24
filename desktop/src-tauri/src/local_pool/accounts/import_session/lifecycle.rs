@@ -1,5 +1,28 @@
+use super::snapshot::validate_snapshot;
 use super::*;
-use std::{borrow::Cow, path::Path};
+use std::path::Path;
+use zenith_relay_core::accounts::{
+    ParsedImport, parse_import, parse_import_documents_for_snapshot, parse_import_for_snapshot,
+};
+
+fn bind_prepared_items(
+    session_id: &str,
+    items: &mut [ParsedImportItem],
+    preview: &ImportPreview,
+) -> Result<(), ImportSessionError> {
+    let rows = preview.rows.iter().filter(|row| row.selectable);
+    if rows.clone().count() != items.len() {
+        return Err(ImportSessionError::new(
+            ImportSessionErrorCode::SnapshotMismatch,
+            "prepared import preview does not match its secret",
+        )
+        .for_session(session_id));
+    }
+    for (item, row) in items.iter_mut().zip(rows) {
+        item.item_id.clone_from(&row.item_id);
+    }
+    Ok(())
+}
 
 impl<B: SecretBackend> ImportSessionStore<B> {
     pub fn new(root: PathBuf, secrets: B) -> Self {
@@ -10,17 +33,28 @@ impl<B: SecretBackend> ImportSessionStore<B> {
         &self,
         content: &str,
         source_file: Option<&str>,
-        existing_identity_keys: &[String],
     ) -> Result<ImportSession, ImportSessionError> {
         let session_id = Uuid::new_v4().hyphenated().to_string();
-        self.start_with_id(&session_id, content, source_file, existing_identity_keys)
+        self.start_with_id(&session_id, content, source_file)
     }
 
-    pub fn resume(
+    pub fn start_documents(
         &self,
-        session_id: &str,
-        existing_identity_keys: &[String],
+        documents: &[String],
     ) -> Result<ImportSession, ImportSessionError> {
+        if let [document] = documents {
+            return self.start(document.trim(), None);
+        }
+        let (parsed, content) = parse_import_documents_for_snapshot(documents)?;
+        self.start_parsed(
+            Uuid::new_v4().hyphenated().to_string(),
+            &content,
+            parsed,
+            None,
+        )
+    }
+
+    pub fn resume(&self, session_id: &str) -> Result<ImportSession, ImportSessionError> {
         let session_id = validate_session_id(session_id)?;
         let snapshot = match read_snapshot(&self.root, &session_id, true) {
             Ok(snapshot) => snapshot,
@@ -30,7 +64,7 @@ impl<B: SecretBackend> ImportSessionStore<B> {
             Err(error) => return Err(error),
         };
         let content = self.load_secret(&snapshot.secret_ref, &session_id)?;
-        let (mut parsed, _) = parse_stable(&content, snapshot.source_file.as_deref())?;
+        let mut parsed = parse_import(&content, snapshot.source_file.as_deref(), &[])?;
         let reparsed_preview = preview_value(&parsed.preview)?;
         if reparsed_preview != snapshot.preview {
             return Err(ImportSessionError::new(
@@ -49,23 +83,8 @@ impl<B: SecretBackend> ImportSessionStore<B> {
                     )
                     .for_session(&session_id)
                 })?;
-            if selectable_row_count(&final_preview) != parsed.items.len() {
-                return Err(ImportSessionError::new(
-                    ImportSessionErrorCode::SnapshotMismatch,
-                    "prepared import preview does not match its secret",
-                )
-                .for_session(&session_id));
-            }
-            for (item, row) in parsed
-                .items
-                .iter_mut()
-                .zip(final_preview.rows.iter().filter(|row| row.selectable))
-            {
-                item.item_id = row.item_id.clone();
-            }
+            bind_prepared_items(&session_id, &mut parsed.items, &final_preview)?;
             parsed.preview = final_preview;
-        } else {
-            parsed.mark_existing_identities(existing_identity_keys);
         }
         Ok(session_from_parsed(
             session_id,
@@ -77,46 +96,46 @@ impl<B: SecretBackend> ImportSessionStore<B> {
 
     pub fn prepare(
         &self,
-        session_id: &str,
+        mut session: ImportSession,
         new_content: Option<&str>,
-        final_preview: ImportPreview,
-        existing_identity_keys: &[String],
     ) -> Result<ImportSession, ImportSessionError> {
-        let session_id = validate_session_id(session_id)?;
-        let original = read_snapshot(&self.root, &session_id, false)?;
-        self.clear_prepared(&session_id)?;
-        let content = match new_content {
-            Some(content) => Cow::Borrowed(content),
-            None => Cow::Owned(self.load_secret(&original.secret_ref, &session_id)?),
-        };
-        let (base, stable_source_file) = parse_stable(&content, original.source_file.as_deref())?;
-        if base.items.len() != selectable_row_count(&final_preview) {
+        let session_id = &session.session_id;
+        let mut snapshot = read_snapshot(&self.root, session_id, false)?;
+        if session.prepared || session.created_at_ms != snapshot.created_at_ms {
             return Err(ImportSessionError::new(
                 ImportSessionErrorCode::SnapshotMismatch,
-                "prepared import preview does not match prepared credentials",
+                "import session changed during preparation",
             )
-            .for_session(&session_id));
+            .for_session(session_id));
         }
-        let preview = preview_value(&base.preview)?;
-        let final_preview = preview_value(&final_preview)?;
-        validate_preview(&final_preview)?;
-        let secret_ref = if new_content.is_some() {
-            prepared_secret_ref(&session_id)
-        } else {
-            original.secret_ref
-        };
-        let snapshot = SessionSnapshot {
-            version: SNAPSHOT_VERSION,
-            session_id: session_id.clone(),
-            created_at_ms: original.created_at_ms,
-            source_file: stable_source_file,
-            secret_ref,
-            preview,
-            final_preview: Some(final_preview),
-        };
-        let path = prepared_snapshot_path(&self.root, &session_id)?;
+        let path = prepared_snapshot_path(&self.root, session_id)?;
+        if path.exists() {
+            return Err(ImportSessionError::new(
+                ImportSessionErrorCode::SessionCollision,
+                "prepared import session already exists",
+            )
+            .for_session(session_id));
+        }
+        if let Some(content) = new_content {
+            let (mut parsed, source_file) =
+                parse_import_for_snapshot(content, snapshot.source_file.as_deref())?;
+            bind_prepared_items(session_id, &mut parsed.items, &session.preview)?;
+            session.items = parsed.items;
+            snapshot.source_file = source_file;
+            snapshot.secret_ref = prepared_secret_ref(session_id);
+            snapshot.preview = preview_value(&parsed.preview)?;
+        } else if !session.matches_selectable_items() {
+            return Err(ImportSessionError::new(
+                ImportSessionErrorCode::SnapshotMismatch,
+                "prepared import preview does not match its secret",
+            )
+            .for_session(session_id));
+        }
+        snapshot.final_preview = Some(preview_value(&session.preview)?);
+        validate_snapshot(&snapshot, session_id, true)?;
         self.persist_snapshot(&path, &snapshot, new_content)?;
-        self.resume(&session_id, existing_identity_keys)
+        session.prepared = true;
+        Ok(session)
     }
 
     pub fn cancel(&self, session_id: &str) -> Result<(), ImportSessionError> {
@@ -190,10 +209,19 @@ impl<B: SecretBackend> ImportSessionStore<B> {
         session_id: &str,
         content: &str,
         source_file: Option<&str>,
-        existing_identity_keys: &[String],
     ) -> Result<ImportSession, ImportSessionError> {
         let session_id = validate_session_id(session_id)?;
-        let (mut parsed, stable_source_file) = parse_stable(content, source_file)?;
+        let (parsed, stable_source_file) = parse_import_for_snapshot(content, source_file)?;
+        self.start_parsed(session_id, content, parsed, stable_source_file)
+    }
+
+    fn start_parsed(
+        &self,
+        session_id: String,
+        content: &str,
+        parsed: ParsedImport,
+        source_file: Option<String>,
+    ) -> Result<ImportSession, ImportSessionError> {
         let preview = preview_value(&parsed.preview)?;
         validate_preview(&preview)?;
         let created_at_ms = now_ms();
@@ -202,12 +230,11 @@ impl<B: SecretBackend> ImportSessionStore<B> {
             version: SNAPSHOT_VERSION,
             session_id: session_id.clone(),
             created_at_ms,
-            source_file: stable_source_file,
+            source_file,
             secret_ref: secret_ref.clone(),
             preview,
             final_preview: None,
         };
-        parsed.mark_existing_identities(existing_identity_keys);
         let path = snapshot_path(&self.root, &session_id)?;
         if path.exists() {
             return Err(ImportSessionError::new(

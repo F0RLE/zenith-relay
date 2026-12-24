@@ -4,89 +4,21 @@ use crate::local_pool::{
         NativeSecretBackend,
         authority::{ProcessAccountLocks, ProcessLockConfig},
         credentials::{CredentialStore, StoredCodexCredentials},
-        login::login_notes_owner_id,
     },
-    models::{GatewaySettings, LocalAccountRecord},
+    models::LocalAccountRecord,
     state::DesktopState,
 };
-use std::collections::HashMap;
 use zenith_relay_core::{
-    accounts::{AccountQuotaOutcome, ParsedImportItem},
+    accounts::{AccountQuotaOutcome, ImportAuthMode, ImportPreviewRow, ParsedImportItem},
     error_codes,
-    providers::chatgpt::{OAuthClientKind, connector::import::ImportedAccount},
+    providers::chatgpt::connector::import::ImportedAccount,
 };
 
-type SavedConnections =
-    HashMap<OAuthClientKind, HashMap<String, Vec<(LocalAccountRecord, StoredCodexCredentials)>>>;
-
-pub(super) struct BundleNoteTargets {
-    groups: SavedConnections,
-    gateway: GatewaySettings,
+pub(super) fn is_zenith_account(row: &ImportPreviewRow) -> bool {
+    row.source_name == "zenith" && row.auth_mode != ImportAuthMode::ApiKey
 }
 
-impl BundleNoteTargets {
-    pub(super) fn load(
-        state: &DesktopState,
-        credentials: &CredentialStore<NativeSecretBackend>,
-    ) -> ItemResult<Self> {
-        let (accounts, gateway) = {
-            let store = state.store().map_err(|_| unavailable())?;
-            (store.accounts().to_vec(), store.gateway().clone())
-        };
-        let mut groups = SavedConnections::new();
-        for account in accounts
-            .into_iter()
-            .filter(|record| record.recovery.is_none())
-        {
-            let Some(stored) = credentials
-                .load(&account.account.id)
-                .map_err(credential_item_error)?
-            else {
-                continue;
-            };
-            if let Some(workspace) = stored.provider_account_id() {
-                groups
-                    .entry(stored.oauth_client_kind())
-                    .or_default()
-                    .entry(workspace.to_owned())
-                    .or_default()
-                    .push((account, stored));
-            }
-        }
-        Ok(Self { groups, gateway })
-    }
-
-    pub(super) fn find(
-        &self,
-        item: &ParsedImportItem,
-    ) -> ItemResult<Option<(&LocalAccountRecord, &str)>> {
-        let Some(workspace) = item.account_id.as_deref() else {
-            return Ok(None);
-        };
-        let kind = item.secrets().oauth_client_kind().unwrap_or_default();
-        let mut matches = self
-            .groups
-            .get(&kind)
-            .and_then(|workspaces| workspaces.get(workspace))
-            .into_iter()
-            .flatten()
-            .filter(|(_, stored)| same_grant(stored, item));
-        let Some((account, _)) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(ImportItemError::recovery(
-                "multiple saved connections match this import",
-            ));
-        }
-        Ok(Some((
-            account,
-            login_notes_owner_id(&self.gateway, &account.account.id),
-        )))
-    }
-}
-
-fn same_grant(stored: &StoredCodexCredentials, item: &ParsedImportItem) -> bool {
+pub(super) fn same_grant(stored: &StoredCodexCredentials, item: &ParsedImportItem) -> bool {
     // A user ID, workspace, or email copied into a file isn't proof that the
     // file is allowed to supply notes for an existing local connection.
     if stored
@@ -122,9 +54,9 @@ pub(super) async fn restore_bundle_notes(
     state: &DesktopState,
     credentials: &CredentialStore<NativeSecretBackend>,
     item: &ParsedImportItem,
-    targets: &BundleNoteTargets,
+    target: Option<(&LocalAccountRecord, &str)>,
 ) -> ItemResult<ImportedAccount<LocalAccountRecord>> {
-    let (account, notes_id) = targets.find(item)?.ok_or_else(|| {
+    let (account, notes_id) = target.ok_or_else(|| {
         ImportItemError::new(
             error_codes::ACCOUNT_CHANGED,
             "saved connection changed; preview the file again",

@@ -116,6 +116,17 @@ pub(super) async fn delete_proxies(
         );
     }
     let result = apply_changes(state, credentials, old_pool, choices, proxy_ids).await?;
+    state
+        .application_proxies
+        .revoke(|id| proxy_ids.iter().any(|removed| removed == id));
+    let retained = result
+        .pool
+        .entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    // Optional cache failures must not undo a committed proxy deletion.
+    let _ = super::speed::history::update(&state.cache_root(), &retained, None);
     Ok(result.pool)
 }
 

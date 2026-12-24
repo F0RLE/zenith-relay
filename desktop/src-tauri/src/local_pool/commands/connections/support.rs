@@ -4,31 +4,22 @@ use zenith_relay_core::{PoolParticipant, SourceTransportRecord};
 /// Keeps an API source editable after an automatic catalog request fails.
 /// Its routes remain configured, but are intentionally model-less until a
 /// later successful refresh confirms upstream capabilities.
-pub(super) fn empty_source_discovery(
-    source: &ProviderSource,
-    protocol_bindings: &[SourceProtocolBinding],
-) -> LocalResult<SourceDiscovery> {
-    let protocol_bindings = normalize_source_protocol_bindings(
-        protocol_bindings
-            .iter()
-            .cloned()
-            .map(|mut binding| {
-                binding.model_ids.clear();
-                binding
-            })
-            .collect(),
-        source.wire_api,
-        &[],
-    )
-    .map_err(LocalPoolError::invalid_state)?;
-    Ok(SourceDiscovery {
-        models: Vec::new(),
-        protocol_bindings,
-        resolved_base_url: None,
-        detected_model_prices: BTreeMap::new(),
-        capabilities: Vec::new(),
-        ..Default::default()
-    })
+pub(super) fn initialize_failed_source_catalog(
+    source: &mut ProviderSourceRecord,
+    error: &zenith_relay_core::Error,
+) -> LocalResult<()> {
+    let mut bindings = std::mem::take(&mut source.protocol_bindings);
+    for binding in &mut bindings {
+        binding.model_ids.clear();
+    }
+    source.protocol_bindings = normalize_source_protocol_bindings(bindings, source.wire_api, &[])
+        .map_err(LocalPoolError::invalid_state)?;
+    source.models.clear();
+    source
+        .normalize_and_validate_catalog()
+        .map_err(LocalPoolError::invalid_state)?;
+    source.record_catalog_failure(error);
+    Ok(())
 }
 
 pub(super) struct SourceEditEffects {
@@ -39,7 +30,8 @@ pub(super) struct SourceEditEffects {
 
 impl SourceEditEffects {
     pub(super) fn between(previous: &ProviderSourceRecord, updated: &ProviderSourceRecord) -> Self {
-        let transport_changed = previous.transport_identity() != updated.transport_identity();
+        let transport_changed = previous.transport_identity() != updated.transport_identity()
+            || previous.key_access != updated.key_access;
         let before_access = previous.pool_access();
         let after_access = updated.pool_access();
         Self {

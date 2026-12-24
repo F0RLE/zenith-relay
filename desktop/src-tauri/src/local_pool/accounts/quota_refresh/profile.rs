@@ -1,10 +1,95 @@
 use super::*;
 use zenith_relay_core::providers::chatgpt::connector::import::imported_identity;
 
+/// Hints can reject a conflicting renewal, never select a different login.
+pub(super) fn check_gateway_login(grant: &StoredCodexCredentials) -> LocalResult<()> {
+    let identity = imported_identity(grant.id_token(), Some(grant.access_token()));
+    if grant.id_token().is_none()
+        || identity
+            .account_id_hints
+            .iter()
+            .any(|hint| Some(hint.as_str()) != grant.provider_account_id())
+        || identity
+            .provider_user_id
+            .as_deref()
+            .zip(grant.provider_user_id())
+            .is_some_and(|(actual, expected)| actual != expected)
+    {
+        return Err(
+            LocalPoolError::invalid_state("Missing or inconsistent Codex login").with_diagnostic(
+                crate::local_pool::error::ErrorDiagnostics {
+                    reason: Some("codex_login_missing".into()),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gateway_login_rejects_missing_identity_or_another_account_after_renewal() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let check = |identity: Option<(&str, &str)>| {
+        let id = identity.map(|(account, user)| {
+            let claims = serde_json::json!({"https://api.openai.com/auth": {
+                "chatgpt_account_id": account, "chatgpt_user_id": user
+            }});
+            format!("a.{}.b", URL_SAFE_NO_PAD.encode(claims.to_string()))
+        });
+        let grant = StoredCodexCredentials::new(
+            "fixture",
+            "access".into(),
+            Some("renewed".into()),
+            id,
+            None,
+            10,
+            2,
+            None,
+            Some("workspace".into()),
+            Some("user".into()),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        check_gateway_login(&grant)
+    };
+    assert!(check(Some(("workspace", "user"))).is_ok());
+    for identity in [None, Some(("other", "user")), Some(("workspace", "other"))] {
+        let failure = check(identity).unwrap_err();
+        assert_eq!(
+            failure.diagnostic.unwrap().reason.as_deref(),
+            Some("codex_login_missing")
+        );
+    }
+}
+
 pub(crate) async fn sync_managed_account_profile(
     state: &DesktopState,
     account_id: &str,
 ) -> LocalResult<bool> {
+    // An old binding can be present during a restore even when the method
+    // was disabled at startup. Never import it as a new authorization.
+    if state
+        .store()?
+        .account(account_id)
+        .is_none_or(|account| account.recovery.is_some() || !account.sign_in_enabled())
+    {
+        return Ok(false);
+    }
+    let scope = match AccountUse::open(state, account_id, AccountAction::NativeProfile) {
+        Ok((scope, _)) => scope,
+        Err(error) if matches!(error.code, ErrorCode::Conflict | ErrorCode::InvalidState) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    sync_for_scope(state, &scope).await
+}
+
+pub(super) async fn sync_for_scope(state: &DesktopState, scope: &AccountUse) -> LocalResult<bool> {
+    let account_id = scope.id();
     // Desktop login, explicit refresh, and automatic refresh all rotate the
     // same credential set. Serialize the credential snapshot and persistence
     // with the automatic refresh adapter's cross-process lock.
@@ -30,12 +115,7 @@ pub(crate) async fn sync_managed_account_profile(
         }
     };
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let stored = credentials
-        .require(account_id)
-        .map_err(credential_local_error)?;
-    if stored.oauth_client_kind() != zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex {
-        return Ok(false);
-    }
+    let stored = scope.reload(state)?;
     let provider_account_id = stored
         .provider_account_id()
         .map(str::to_string)
@@ -86,30 +166,22 @@ pub(crate) async fn sync_managed_account_profile(
             "managed ChatGPT profile tokens are invalid",
         )
     })?;
-    let account_before = state
-        .store()?
-        .account(account_id)
-        .cloned()
-        .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "account not found"))?;
-    if account_before.account.token_version() > tokens.version() {
-        return Ok(false);
-    }
     let updated = stored
         .with_token_set(&tokens)
         .map_err(credential_local_error)?;
-    credentials.save(&updated).map_err(credential_local_error)?;
-    let account_write = (|| -> LocalResult<()> {
+    let account_write = {
+        scope.check(state, &stored)?;
         let (mut store, mut account) = super::load_stored_account(state, account_id)?;
+        store.ensure_account_refresh_current(&scope.fence)?;
+        account.authorize_grant(&stored, AccountAction::NativeProfile)?;
         if account.account.token_version() > tokens.version() {
-            return Err(LocalPoolError::new(
-                ErrorCode::RecoveryRequired,
-                "managed ChatGPT profile token generation changed during synchronization",
-            ));
+            return Ok(false);
         }
+        credentials.save(&updated).map_err(credential_local_error)?;
         account.account.set_token_version(tokens.version());
         account.account.auth_state = AccountAuthState::Active;
         store.upsert_account(account)
-    })();
+    };
     if account_write.is_err() {
         drop(profile_sync_guard);
         return Err(crate::local_pool::runtime::fail_closed(
@@ -123,6 +195,7 @@ pub(crate) async fn sync_managed_account_profile(
     // authority to keep the global lock order acyclic. A conditional register
     // prevents a just-finished automatic refresh from being rolled back.
     drop(profile_sync_guard);
+    scope.check(state, &updated)?;
     let authorization = super::register_and_read_authorization(
         state,
         account_id,
@@ -132,6 +205,7 @@ pub(crate) async fn sync_managed_account_profile(
         "managed ChatGPT authorization disappeared",
     )
     .await?;
+    scope.check(state, &updated)?;
     project_registered_account(
         state,
         account_id,
@@ -160,6 +234,7 @@ pub(crate) async fn sync_managed_account_profile(
             ));
         }
     };
+    scope.check_tokens(state, &authorization.tokens)?;
     super::credentials::sync_codex_profile_bindings(
         state,
         account_id,

@@ -24,6 +24,9 @@ use zenith_relay_core::accounts::{
     TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind,
 };
 use zenith_relay_core::providers::chatgpt::AgentIdentityCredential;
+use zenith_relay_core::providers::chatgpt::connector::authority::{
+    CredentialLocks, RenewalAttempt,
+};
 use zenith_relay_core::unix_time_ms as now_ms;
 
 mod lock_recovery;
@@ -101,6 +104,8 @@ impl CodexRefreshClient for RefreshOnce {
 struct CaptureMetadata {
     generation_calls: AtomicUsize,
     fail_generation: AtomicBool,
+    pause_generation: AtomicBool,
+    resume_generation: tokio::sync::Notify,
     generations: Mutex<Vec<(String, u64, u64)>>,
     auth_states: Mutex<Vec<(String, AccountAuthState)>>,
 }
@@ -114,6 +119,9 @@ impl AccountMetadataSink for CaptureMetadata {
     ) -> Pin<Box<dyn Future<Output = Result<(), MetadataSinkError>> + Send + 'a>> {
         Box::pin(async move {
             self.generation_calls.fetch_add(1, Ordering::SeqCst);
+            if self.pause_generation.load(Ordering::SeqCst) {
+                self.resume_generation.notified().await;
+            }
             if self.fail_generation.load(Ordering::SeqCst) {
                 return Err(MetadataSinkError);
             }
@@ -139,6 +147,71 @@ impl AccountMetadataSink for CaptureMetadata {
             Ok(())
         })
     }
+}
+
+#[tokio::test]
+async fn codex_login_completes_only_the_selected_renewable_import_once() {
+    let root = temp_root("complete-codex-login");
+    let store = CredentialStore::new(Arc::new(MemorySecrets::default()));
+    let id = "relay_account_1";
+    let initial = StoredCodexCredentials::new(
+        id,
+        "valid-access".into(),
+        Some("old-refresh-secret".into()),
+        None,
+        None,
+        1,
+        7,
+        None,
+        Some("provider-private-id".into()),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    store.save(&initial).unwrap();
+    let client = Arc::new(RefreshOnce {
+        calls: AtomicUsize::new(0),
+    });
+    let adapter = refresh_adapter_with_config(
+        root.clone(),
+        store.clone(),
+        client.clone(),
+        0,
+        fast_lock_config(),
+    )
+    .unwrap();
+    let authority = TokenAuthority::new(1).unwrap();
+    let tokens = initial.to_token_set().unwrap();
+    authority
+        .register(id, tokens.clone(), AccountAuthState::Active)
+        .await
+        .unwrap();
+    let persistence = credential_persistence(
+        store.clone(),
+        Arc::new(CaptureMetadata::default()),
+        root.clone(),
+    );
+    let normal = authority
+        .prepare_and_persist(id, 10, 0, &adapter, &persistence)
+        .await
+        .unwrap();
+    assert_eq!(normal.status, PrepareStatus::Ready);
+    assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+    let adapter = adapter.for_codex_login(&initial);
+    assert!(!adapter.needs_grant_completion("other", &tokens));
+    for expected in [PrepareStatus::Refreshed, PrepareStatus::Ready] {
+        let prepared = authority
+            .prepare_and_persist(id, 11, 0, &adapter, &persistence)
+            .await
+            .unwrap();
+        assert_eq!(prepared.status, expected);
+        assert_eq!(prepared.tokens.id_token(), Some("new-id-secret"));
+    }
+    assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.require(id).unwrap().id_token(), Some("new-id-secret"));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -178,6 +251,49 @@ async fn twenty_concurrent_refreshes_make_one_network_rotation() {
     assert_eq!(stored.refresh_token(), Some("new-refresh-secret"));
     assert_eq!(stored.generation(), 8);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn issuer_replacement_during_lock_wait_prevents_renewal_and_checkpoint() {
+    use crate::local_pool::accounts::{oauth::OAuthClientKind, records::new_account_record};
+    use zenith_relay_core::accounts::AccountAuthMode;
+    for management in [false, true] {
+        let root = temp_root("refresh-issuer-replacement");
+        let state = DesktopState::open(root.clone()).unwrap();
+        let before = expired_credentials();
+        let id = before.local_account_id();
+        let backend = Arc::new(MemorySecrets::default());
+        let store = CredentialStore::new(backend.clone());
+        store.save(&before).unwrap();
+        let original = backend.values.lock().unwrap().clone();
+        let mut row = new_account_record(&before, AccountAuthMode::OAuth, vec![], 0, 1).unwrap();
+        state.store().unwrap().upsert_account(row.clone()).unwrap();
+        let fence = state.store().unwrap().account_refresh_fence(id).unwrap();
+        let client = Arc::new(RefreshOnce {
+            calls: AtomicUsize::new(0),
+        });
+        let adapter = account_refresh_adapter(
+            &state,
+            store,
+            client.clone(),
+            0,
+            management.then_some(fence),
+        )
+        .unwrap();
+        let locks =
+            ProcessAccountLocks::with_config(state.transient_root(), Default::default()).unwrap();
+        let held = locks.acquire(id).await.unwrap();
+        let mut pending = adapter.refresh(id, "unused", 10);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        row.oauth_client_kind = Some(OAuthClientKind::ExcelBps);
+        state.store().unwrap().upsert_account(row).unwrap();
+        drop(held);
+        assert_eq!(pending.await.unwrap_err().code, "credential_superseded");
+        assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+        assert!(*backend.values.lock().unwrap() == original);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -572,6 +688,67 @@ fn expired_credentials() -> StoredCodexCredentials {
 struct RetryRefresh {
     calls: AtomicUsize,
     failure_kind: TokenRefreshFailureKind,
+}
+
+struct ObservedLocks {
+    locks: ProcessAccountLocks,
+    failures: Mutex<Vec<(RenewalAttempt, TokenRefreshFailure)>>,
+}
+
+impl CredentialLocks for ObservedLocks {
+    fn acquire<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<Box<dyn Send>, ProcessLockError>> {
+        CredentialLocks::acquire(&self.locks, id)
+    }
+
+    fn renewal_failed(&self, id: &str, attempt: RenewalAttempt, failure: &TokenRefreshFailure) {
+        assert!(self.locks.try_acquire(id).unwrap().is_some());
+        self.failures
+            .lock()
+            .unwrap()
+            .push((attempt, failure.clone()));
+    }
+}
+
+impl ObservedLocks {
+    fn assert_reported_once(&self, before: &StoredCodexCredentials, failure: &TokenRefreshFailure) {
+        let reports = self.failures.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        let (attempt, observed) = &reports[0];
+        assert_eq!(observed, failure);
+        assert_eq!(attempt.client_kind, before.oauth_client_kind());
+        assert_eq!(attempt.loaded_generation, before.generation());
+        assert!(attempt.lock_wait <= attempt.elapsed);
+    }
+}
+
+#[tokio::test]
+async fn native_grant_failures_report_the_issuing_client_once_after_unlocking() {
+    use super::super::oauth::OAuthClientKind;
+    for kind in [OAuthClientKind::Codex, OAuthClientKind::ExcelBps] {
+        let root = temp_root("native-renewal-diagnostics");
+        let store = CredentialStore::from_backend(MemorySecrets::default());
+        let before = expired_credentials().with_oauth_client_kind(kind);
+        store.save(&before).unwrap();
+        let locks = Arc::new(ObservedLocks {
+            locks: ProcessAccountLocks::with_config(root.clone(), fast_lock_config()).unwrap(),
+            failures: Mutex::default(),
+        });
+        let client = Arc::new(RetryRefresh {
+            calls: AtomicUsize::new(0),
+            failure_kind: TokenRefreshFailureKind::InvalidGrant,
+        });
+        let adapter = StoredRefreshAdapter::new(store, client, locks.clone(), 0, |_, _| true);
+        let failure = adapter
+            .refresh(before.local_account_id(), "ignored", 1_000)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, TokenRefreshFailureKind::InvalidGrant);
+        locks.assert_reported_once(&before, &failure);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 impl CodexRefreshClient for RetryRefresh {

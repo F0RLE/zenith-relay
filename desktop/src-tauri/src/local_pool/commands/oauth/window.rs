@@ -19,15 +19,20 @@ use zenith_relay_core::accounts::AccountProxyHint;
 pub(super) mod automatic_login;
 #[cfg(windows)]
 mod embedded;
+mod page_issue;
 #[cfg(windows)]
-mod private_profile;
+pub(crate) mod private_profile;
 mod proxy;
 
 #[cfg(windows)]
 pub use embedded::SignInBounds;
+#[cfg(windows)]
+pub(crate) use embedded::{PrivateSignInPane, public_sign_in_page};
+pub(crate) use proxy::application::{ApplicationBridge, ConnectionCheck};
 use proxy::{ProxyBridge, webview_proxy};
 
 const SIGN_IN_WINDOW: &str = "codex-sign-in";
+const SIGN_IN_NETWORK_POLICY: &str = include_str!("window/network_policy.js");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Presentation {
@@ -94,6 +99,31 @@ impl SignInSurface {
             Self::Embedded(view) => view.evaluate(script, callback),
         }
     }
+
+    async fn evaluate_json<T: serde::de::DeserializeOwned>(&self, script: String) -> Option<T> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let send = Mutex::new(Some(send));
+        if !self.evaluate(script, move |result| {
+            if let Some(send) = zenith_relay_core::poison::mutex(&send).take() {
+                let _ = send.send(result);
+            }
+        }) {
+            return None;
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), receive)
+            .await
+            .ok()?
+            .ok()?;
+        serde_json::from_str(&result).ok()
+    }
+}
+
+fn trusted_origin(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("auth.openai.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 struct SignInAttempt {
@@ -137,7 +167,7 @@ pub(super) async fn open_sign_in_window(
     static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _opening = OPENING.lock().await;
     #[cfg(windows)]
-    if !tauri::webview_version().is_ok_and(|version| supports_private_sign_in(&version)) {
+    if !private_sign_in_supported() {
         return Err(LocalPoolError::new(
             ErrorCode::InvalidState,
             "Update Microsoft Edge WebView2 Runtime to open a private sign-in page.",
@@ -168,6 +198,10 @@ pub(super) async fn open_sign_in_window(
         if !session_is_current(generation) || !navigation.is_pending() {
             return Err(window_open_error());
         }
+        #[cfg(windows)]
+        let account_id = super::completion::completion_account_id(start);
+        #[cfg(windows)]
+        let saved_profile = start.target_account_id.is_some();
         match presentation {
             Presentation::Detached => {
                 let window = build_sign_in_window(
@@ -175,8 +209,13 @@ pub(super) async fn open_sign_in_window(
                     authorization_url,
                     navigation,
                     webview_proxy,
-                    automatic_login.is_some(),
-                )?;
+                    generation,
+                    #[cfg(windows)]
+                    &account_id,
+                    #[cfg(windows)]
+                    saved_profile,
+                )
+                .await?;
                 window.on_window_event(move |event| {
                     if matches!(
                         event,
@@ -194,6 +233,8 @@ pub(super) async fn open_sign_in_window(
                 authorization_url,
                 navigation,
                 webview_proxy,
+                account_id,
+                saved_profile,
             )
             .await
             .map(SignInSurface::Embedded),
@@ -219,6 +260,7 @@ pub(super) async fn open_sign_in_window(
             }
         }
     }
+    page_issue::watch(app, &surface, generation, start, proxy_url.is_some());
     if let (Some(notes), Some(active)) = (automatic_login, automation) {
         tauri::async_runtime::spawn(automatic_login::run(
             app.clone(),
@@ -259,6 +301,10 @@ async fn destroy_previous_sign_in_window(app: &AppHandle) -> Result<(), LocalPoo
 
 pub(super) fn close_sign_in_window(login_id: &str) {
     close_sign_in_attempt(|_, attempt| attempt.login_id == login_id);
+}
+
+pub(super) fn has_sign_in_window() -> bool {
+    sign_in_session().attempt.is_some()
 }
 
 #[cfg(windows)]
@@ -369,55 +415,117 @@ pub(super) async fn place_embedded_sign_in(
     view.place(revision, bounds).await
 }
 
-fn build_sign_in_window(
+fn record_denied_permission(kind: impl std::fmt::Debug) {
+    if crate::diagnostics::is_debug_enabled() {
+        // Only the browser's permission enum, never page or account data.
+        crate::diagnostics::record_operation(
+            "sign-in",
+            "permission_denied",
+            &[("kind", format!("{kind:?}"))],
+        );
+    }
+}
+
+fn sign_in_builder<'a>(
+    app: &'a AppHandle,
+    config: &WindowConfig,
+) -> Result<WebviewWindowBuilder<'a, tauri::Wry, AppHandle>, LocalPoolError> {
+    Ok(WebviewWindowBuilder::from_config(app, config)
+        .map_err(|_| window_prepare_error())?
+        .initialization_script_for_all_frames(SIGN_IN_NETWORK_POLICY)
+        .focused(false)
+        .visible(false)
+        .devtools(false)
+        .general_autofill_enabled(false)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_download(|_, _| false)
+        .on_permission_request(|_, kind| {
+            record_denied_permission(kind);
+            tauri::webview::PermissionResponse::Deny
+        }))
+}
+
+#[cfg(windows)]
+async fn prepare_sign_in_window(window: &WebviewWindow) -> Result<(), LocalPoolError> {
+    // with_webview queues work on the UI thread. Stay on about:blank until
+    // the runtime has applied the policy to this connection's profile.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |view| {
+            let result = zenith_relay_webview2::configure_sign_in_controller(&view.controller());
+            let _ = send.send(result.is_ok());
+        })
+        .map_err(|_| window_prepare_error())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(5), receive).await {
+        Ok(Ok(true)) => Ok(()),
+        _ => Err(window_prepare_error()),
+    }
+}
+
+async fn build_sign_in_window(
     app: &AppHandle,
     authorization_url: Url,
     navigation: SignInNavigation,
     webview_proxy: Option<Url>,
-    automatic_login: bool,
+    generation: u64,
+    #[cfg(windows)] account_id: &str,
+    #[cfg(windows)] saved_account: bool,
 ) -> Result<WebviewWindow, LocalPoolError> {
-    let mut builder =
-        WebviewWindowBuilder::from_config(app, &sign_in_window_config(authorization_url))
-            .map_err(|_| window_prepare_error())?
-            .title(crate::platform::localization::text(
-                |copy| &copy.sign_in,
-                "Sign in",
-            ))
-            .inner_size(520.0, 780.0)
-            .center()
-            .resizable(true)
-            .focused(!automatic_login)
-            .visible(!automatic_login)
-            .enable_clipboard_access()
-            .devtools(false)
-            .on_new_window(|_url, _features| NewWindowResponse::Deny)
-            .on_navigation(move |url| !navigation.intercept_callback(url));
+    let mut builder = sign_in_builder(app, &sign_in_window_config(&authorization_url))?
+        .title(crate::platform::localization::text(
+            |copy| &copy.sign_in,
+            "Sign in",
+        ))
+        .inner_size(520.0, 780.0)
+        .center()
+        .resizable(true)
+        .on_navigation(move |url| session_is_current(generation) && navigation.allows(url));
     if let Some(proxy) = webview_proxy {
         builder = builder.proxy_url(proxy);
     }
     #[cfg(target_os = "windows")]
     let profile = {
-        let profile = create_private_profile(app)?;
-        // WebView2 shares an InPrivate profile when its data directory matches.
-        // A unique directory also isolates us from any open Hosted preview.
+        let profile = create_private_profile(app, Some((account_id, saved_account)))?;
+        // WebView2 shares a profile when its data directory matches.
+        // A unique per-account directory isolates accounts and Hosted previews.
         builder = builder.data_directory(profile.path().to_path_buf());
         profile
     };
     let window = builder.build().map_err(|_| window_open_error())?;
     #[cfg(target_os = "windows")]
-    profile.attach(&window);
+    {
+        profile.attach(&window);
+        if let Err(error) = prepare_sign_in_window(&window).await {
+            let _ = window.destroy();
+            return Err(error);
+        }
+        if !session_is_current(generation) || window.navigate(authorization_url).is_err() {
+            let _ = window.destroy();
+            return Err(window_open_error());
+        }
+    }
     Ok(window)
 }
 
 #[cfg(windows)]
 fn create_private_profile(
     app: &AppHandle,
+    account: Option<(&str, bool)>,
 ) -> Result<private_profile::PrivateProfile, LocalPoolError> {
-    let cache = app
-        .path()
-        .app_cache_dir()
-        .map_err(|_| window_prepare_error())?;
-    private_profile::PrivateProfile::create(&cache).map_err(|_| window_prepare_error())
+    let root = crate::platform::relay_dir(app).map_err(|_| window_prepare_error())?;
+    let paths = crate::storage_paths::StoragePaths::from_root(root);
+    if let Some((account_id, saved_account)) = account {
+        return private_profile::PrivateProfile::for_account(
+            &paths.data_root(),
+            account_id,
+            saved_account,
+        )
+        .map_err(|_| window_prepare_error());
+    }
+    // Hosted-device pairing has no local account ID; retain its existing
+    // isolated, disposable browser instead of assigning a local-account cookie.
+    private_profile::PrivateProfile::create(&paths.transient_root())
+        .map_err(|_| window_prepare_error())
 }
 
 struct SignInNavigation {
@@ -454,6 +562,18 @@ impl SignInNavigation {
             })
     }
 
+    fn allows(&self, url: &Url) -> bool {
+        if self.intercept_callback(url) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            embedded::allowed_page(self.client_kind, &self.redirect, url)
+        }
+        #[cfg(not(windows))]
+        true
+    }
+
     fn intercept_callback(&self, url: &Url) -> bool {
         if self.client_kind == OAuthClientKind::Codex
             && url.origin() == self.redirect.origin()
@@ -482,15 +602,23 @@ impl SignInNavigation {
     }
 }
 
-fn sign_in_window_config(authorization_url: Url) -> WindowConfig {
-    // Only browser state is ephemeral. OAuth state/PKCE and saved credentials
-    // remain owned by the existing flow and credential authorities.
+fn sign_in_window_config(authorization_url: &Url) -> WindowConfig {
+    // Keep the account-scoped directory for isolation, never persist a login session.
     WindowConfig {
         label: SIGN_IN_WINDOW.into(),
-        url: WebviewUrl::External(authorization_url),
+        url: WebviewUrl::External(if cfg!(windows) {
+            Url::parse("about:blank").expect("static blank page URL")
+        } else {
+            authorization_url.clone()
+        }),
         incognito: true,
         ..Default::default()
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn private_sign_in_supported() -> bool {
+    tauri::webview_version().is_ok_and(|version| supports_private_sign_in(&version))
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -528,6 +656,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_opening_sign_in_keeps_the_renderer_until_the_attempt_closes() {
+        let login_id = "synthetic-tray-login";
+        begin_sign_in_session(SignInAttempt {
+            login_id: login_id.into(),
+            _bridge: None,
+            surface: None,
+            automation: None,
+            #[cfg(windows)]
+            presentation: Presentation::Embedded,
+        });
+        let opening = has_sign_in_window();
+        close_sign_in_window(login_id);
+        assert!(opening);
+        assert!(!has_sign_in_window());
+    }
+
+    #[test]
     fn dropping_the_attempt_revokes_automation() {
         let active = Arc::new(AtomicBool::new(true));
         let attempt = SignInAttempt {
@@ -543,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn every_sign_in_requests_private_mode_without_a_saved_data_store() {
+    fn sign_in_waits_for_windows_policy_or_uses_an_ephemeral_store() {
         for path in [
             "/authorize?client=codex",
             "/authorize?client=bps",
@@ -551,12 +696,17 @@ mod tests {
         ] {
             let url = Url::parse(&format!("https://auth.openai.com{path}")).unwrap();
             for _ in 0..2 {
-                let config = sign_in_window_config(url.clone());
+                let config = sign_in_window_config(&url);
                 assert!(config.incognito);
                 assert!(config.data_directory.is_none());
                 assert!(config.data_store_identifier.is_none());
                 assert_eq!(config.label, SIGN_IN_WINDOW);
-                assert_eq!(config.url, WebviewUrl::External(url.clone()));
+                let expected = if cfg!(windows) {
+                    Url::parse("about:blank").unwrap()
+                } else {
+                    url.clone()
+                };
+                assert_eq!(config.url, WebviewUrl::External(expected));
             }
         }
     }

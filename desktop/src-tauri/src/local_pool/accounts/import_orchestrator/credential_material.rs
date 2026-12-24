@@ -236,7 +236,7 @@ fn imported_bearer(access_token: &str) -> ItemResult<HeaderValue> {
 }
 
 pub(in crate::local_pool::accounts) async fn build_import_credential_material(
-    import_item: ParsedImportItem,
+    import_item: &ParsedImportItem,
     issued_at_ms: u64,
     plan_hint: Option<&str>,
     subscription_active_until_hint: Option<u64>,
@@ -263,7 +263,7 @@ pub(in crate::local_pool::accounts) async fn build_import_credential_material(
     let organization_id = import_item.organization_id.clone();
     let item_account_is_fedramp = import_item.account_is_fedramp;
     let access_expires_at_hint = import_item.expires_at_ms;
-    let secrets = import_item.into_secrets();
+    let secrets = import_item.secrets();
     let basis_points_headers = secrets.basis_points_headers().cloned();
     let oauth_client_kind = secrets
         .oauth_client_kind()
@@ -279,7 +279,7 @@ pub(in crate::local_pool::accounts) async fn build_import_credential_material(
             access_token: secrets.access_token().unwrap_or_default().to_owned(),
             refresh_token: original_refresh,
             id_token: secrets.id_token().map(str::to_string),
-            expires_at_ms: None,
+            expires_at_ms: secrets.access_token().and(access_expires_at_hint),
             email,
             phone,
             password,
@@ -296,7 +296,7 @@ pub(in crate::local_pool::accounts) async fn build_import_credential_material(
     }
     let imported_identity = imported_identity(secrets.id_token(), secrets.access_token());
     let account_id_hints = account_id_hints(item_account_id, &imported_identity)?;
-    let agent_identity = imported_agent_identity(&secrets)?;
+    let agent_identity = imported_agent_identity(secrets)?;
     let access_token = secrets.access_token().map(str::to_string);
     let id_token = secrets.id_token().map(str::to_string);
     let expires_at_ms = imported_identity

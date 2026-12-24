@@ -168,6 +168,85 @@ fn independent_subscription_success_preserves_quota_failure() {
 }
 
 #[tokio::test]
+async fn subscription_requests_use_the_account_device_identity_instead_of_the_placeholder() {
+    use axum::{Router, http::HeaderMap, routing::get};
+    use std::sync::{Arc, Mutex};
+
+    let observed = Arc::new(Mutex::new(None::<HeaderMap>));
+    let sink = observed.clone();
+    let app = Router::new()
+        .route(
+            "/check",
+            get(move |headers: HeaderMap| {
+                let sink = sink.clone();
+                async move {
+                    *sink.lock().unwrap() = Some(headers);
+                    axum::Json(serde_json::json!({
+                        "accounts": [{"account": {"id": "synthetic-account", "plan_type": "plus"}}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/subscriptions",
+            get(|| async { (axum::http::StatusCode::NOT_FOUND, "{}") }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let placeholder = zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(
+        "unbound-subscription-refresh",
+    );
+    let mut device_identity = zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(
+        "synthetic-device-profile",
+    );
+    let mut suffix = 0;
+    while device_identity.browser_user_agent() == placeholder.browser_user_agent() {
+        suffix += 1;
+        device_identity = zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new(
+            &format!("synthetic-device-profile-{suffix}"),
+        );
+    }
+    let expected_user_agent = device_identity.browser_user_agent().to_owned();
+    let expected_platform = if expected_user_agent.contains("Windows NT") {
+        "\"Windows\"".to_owned()
+    } else if expected_user_agent.contains("Macintosh") {
+        "\"macOS\"".to_owned()
+    } else {
+        "\"Linux\"".to_owned()
+    };
+    let prepared = PreparedAccountAuthorization {
+        oauth_client_kind: Default::default(),
+        authorization: HeaderValue::from_static("Bearer synthetic-agent-identity"),
+        subscription_authorization: Some(HeaderValue::from_static(
+            "Bearer synthetic-subscription-test",
+        )),
+        tokens: None,
+        token_revision: None,
+        agent_task_id: None,
+        provider_account_id: "synthetic-account".into(),
+        proxy: None,
+    };
+    let client = CodexSubscriptionClient::with_endpoints(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        format!("{base}/check").parse().unwrap(),
+        format!("{base}/subscriptions").parse().unwrap(),
+    )
+    .unwrap()
+    .with_account_device_identity(device_identity);
+    let authorization = prepared.subscription_authorization.clone().unwrap();
+    let result = client
+        .read_authorized(authorization, &prepared.provider_account_id, 10_000)
+        .await;
+    server.abort();
+    assert_eq!(result.unwrap().metadata.plan_type.as_deref(), Some("plus"));
+    let headers = observed.lock().unwrap().take().unwrap();
+    assert_eq!(headers["user-agent"], expected_user_agent.as_str());
+    assert_ne!(headers["user-agent"], placeholder.browser_user_agent());
+    assert_eq!(headers["sec-ch-ua-platform"], expected_platform.as_str());
+}
+
+#[tokio::test]
 async fn missing_oauth_skips_subscription_without_using_agent_authorization() {
     let prepared = PreparedAccountAuthorization {
         oauth_client_kind: Default::default(),
@@ -181,6 +260,7 @@ async fn missing_oauth_skips_subscription_without_using_agent_authorization() {
     };
     let metadata = request_subscription_metadata(
         &prepared,
+        zenith_relay_core::providers::chatgpt::AccountDeviceIdentity::new("synthetic-account"),
         Duration::from_millis(1),
         10_000,
         &ManagementHttpScope::default(),

@@ -1,4 +1,4 @@
-use super::import_orchestrator::{ImportItemError, ImportItemStatus, credential_local_error};
+use super::import_orchestrator::{ImportItemError, ImportItemStatus};
 #[cfg(test)]
 use super::refresh_observations::model_refresh_error_kind;
 use super::refresh_observations::{
@@ -7,14 +7,13 @@ use super::refresh_observations::{
 };
 use crate::local_pool::accounts::NativeSecretBackend;
 use crate::local_pool::accounts::authority::{
-    ProcessAccountLocks, ProcessLockConfig, ProcessLockError, credential_persistence,
-    default_refresh_adapter,
+    ProcessAccountLocks, ProcessLockConfig, ProcessLockError, account_refresh_adapter,
+    credential_persistence,
 };
 use crate::local_pool::accounts::credentials::{
-    CredentialStore, StoredCodexCredentials, bearer_authorization,
+    CredentialStore, StoredCodexCredentials, bearer_authorization, credential_local_error,
 };
-use crate::local_pool::accounts::oauth::CodexOAuthClient;
-use crate::local_pool::accounts::proxy::effective_proxy_config;
+use crate::local_pool::accounts::proxy::{effective_proxy_config, refresh_client};
 use crate::local_pool::error::{CommandError, ErrorCode, LocalPoolError, Result as LocalResult};
 use crate::local_pool::models::{LocalAccountRecord, ProviderSourceRecord};
 use crate::local_pool::profiles::codex;
@@ -42,11 +41,13 @@ use zenith_relay_core::providers::chatgpt::{
     AccountModelsClient, AgentIdentityCredential, CodexQuotaClient, CodexSubscriptionClient,
     CodexSubscriptionRead, ModelDiscoveryFailure, ModelDiscoveryFailureCode, QuotaRefreshOutcome,
 };
+use zenith_relay_core::providers::connectors::AccountAction;
 use zenith_relay_core::quota::{QuotaRefreshFailure, Subscription};
 use zenith_relay_core::scheduler::refresh::{RefreshKind, http::ManagementHttpScope};
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
+mod access;
 mod credentials;
 mod profile;
 mod quota;
@@ -54,15 +55,15 @@ mod reads;
 mod types;
 pub(in crate::local_pool::accounts) use quota::verify_reset_account_quota;
 
+use access::AccountUse;
+pub(in crate::local_pool) use access::NativeProfile;
 pub(in crate::local_pool::accounts) use credentials::reconcile_registered_account_record;
 pub(crate) use credentials::sync_account_profile_bindings;
 pub(crate) use profile::sync_managed_account_profile;
-pub(crate) use quota::prepare_account_credentials;
 #[cfg(test)]
-pub(in crate::local_pool) use quota::quota_refresh_source;
-pub(in crate::local_pool::accounts) use quota::{
-    refresh_account_quotas, refresh_manual_account_quota,
-};
+pub(in crate::local_pool) use quota::inventory_quota_source;
+pub(crate) use quota::prepare_account_credentials;
+use quota::refresh_manual_account_quota;
 #[cfg(test)]
 pub(in crate::local_pool::accounts) use reads::{
     apply_subscription_metadata, model_discovery_was_unauthorized, quota_refresh_was_unauthorized,
@@ -164,33 +165,67 @@ async fn project_registered_account(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn refresh_local_account_quota(
-    account_id: String,
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-) -> CommandResult<AccountQuotaRefreshResponse> {
-    let quota = refresh_manual_account_quota(&state, &account_id).await;
-    crate::local_pool::background::refresh_account_models_in_background(app, vec![account_id]);
-    quota.map_err(Into::into)
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCardRefreshResponse {
+    #[serde(flatten)]
+    observation: AccountQuotaRefreshResponse,
+    models_updated: bool,
 }
 
 #[tauri::command]
-pub async fn refresh_all_local_account_quotas(
+pub async fn refresh_local_account_quota(
+    account_id: String,
+    state: State<'_, DesktopState>,
+) -> CommandResult<AccountCardRefreshResponse> {
+    let fence = {
+        let store = state.store()?;
+        if !store.gateway().account_route_is_selected(&account_id) {
+            return Err(LocalPoolError::new(ErrorCode::Conflict, "account route changed").into());
+        }
+        store.account_refresh_scope(&account_id)?.1
+    };
+    // Discovery prepares the selected grant through the existing Auth job.
+    // The quota job may use a different, linked grant; neither replaces the other.
+    let (observation, models) = tokio::join!(
+        Box::pin(refresh_manual_account_quota(&state, &account_id)),
+        Box::pin(refresh::request(&state, &account_id, RefreshKind::Models)),
+    );
+    let store = state.store()?;
+    store.ensure_account_refresh_current(&fence)?;
+    if !store.gateway().account_route_is_selected(&account_id) {
+        return Err(LocalPoolError::new(ErrorCode::Conflict, "account route changed").into());
+    }
+    Ok(AccountCardRefreshResponse {
+        observation: observation?,
+        models_updated: matches!(models?, RefreshRead::Models { succeeded: true }),
+    })
+}
+
+#[tauri::command]
+pub async fn refresh_local_account_quotas(
+    pool_account_ids: Option<Vec<String>>,
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> CommandResult<Vec<AccountQuotaRefreshItemResult>> {
-    let account_ids = state
-        .store()?
-        .accounts()
-        .iter()
-        .filter(|account| account.recovery.is_none())
-        .map(|account| account.account.id.clone())
-        .collect::<Vec<_>>();
-    let targets = quota::quota_refresh_targets(&state, &account_ids)?;
-    let results = refresh_account_quotas(&state, targets).await;
-    crate::local_pool::background::refresh_account_models_in_background(app, account_ids);
+    let (account_ids, results) =
+        quota::refresh_quota_batch(&state, pool_account_ids.as_deref()).await?;
+    let missing = missing_model_targets(&state, account_ids)?;
+    crate::local_pool::background::refresh_account_models_in_background(app, missing);
     Ok(results)
+}
+
+fn missing_model_targets(state: &DesktopState, mut ids: Vec<String>) -> LocalResult<Vec<String>> {
+    let store = state.store()?;
+    ids.retain(|id| {
+        store.account(id).is_some_and(|account| {
+            account.can_monitor_quota()
+                && account.discovered_models.is_none()
+                && account.account.quota.error.is_none()
+                && store.gateway().account_route_is_selected(id)
+        })
+    });
+    Ok(ids)
 }
 
 fn load_stored_account<'a>(

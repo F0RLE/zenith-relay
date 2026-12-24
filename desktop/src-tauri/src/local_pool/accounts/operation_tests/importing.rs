@@ -1,9 +1,12 @@
 use super::*;
+use zenith_relay_core::providers::chatgpt::connector::import::{
+    IMPORT_QUOTA_BATCH_SIZE, should_probe_quota,
+};
 
 #[tokio::test]
 async fn hybrid_agent_import_preserves_oauth_for_subscription_metadata() {
     const PRIVATE_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         &serde_json::json!({
             "email": "hybrid@example.test",
             "account_id": "account-hybrid",
@@ -21,7 +24,7 @@ async fn hybrid_agent_import_preserves_oauth_for_subscription_metadata() {
     let (account_check_endpoint, account_check_server) =
         spawn_import_account_check_server("account-hybrid").await;
     let material = build_import_credential_material(
-        parsed.items.remove(0),
+        &parsed.items[0],
         1,
         None,
         None,
@@ -57,15 +60,59 @@ async fn hybrid_agent_import_preserves_oauth_for_subscription_metadata() {
 }
 #[test]
 fn large_import_preview_defers_quota_network_calls() {
-    assert!(should_probe_import_quota(true, QUOTA_REFRESH_BATCH_SIZE));
-    assert!(!should_probe_import_quota(
-        true,
-        QUOTA_REFRESH_BATCH_SIZE + 1
-    ));
-    assert!(!should_probe_import_quota(false, 1));
+    assert!(should_probe_quota(true, IMPORT_QUOTA_BATCH_SIZE));
+    assert!(!should_probe_quota(true, IMPORT_QUOTA_BATCH_SIZE + 1));
+    assert!(!should_probe_quota(false, 1));
 }
+
+#[tokio::test]
+async fn confirmation_rejects_invalid_selection_or_models_before_opening_a_session() {
+    use crate::local_pool::refresh::tests::{cleanup, state};
+
+    let state = state();
+    let valid_selection = || vec!["import_0123456789abcdef".into()];
+    for (selected_item_ids, models, message) in [
+        (
+            vec!["../secret".into()],
+            vec![],
+            "selected import item id is invalid",
+        ),
+        (
+            valid_selection(),
+            vec!["bad\nid".into()],
+            "model name is invalid",
+        ),
+        (
+            valid_selection(),
+            vec![String::new(); zenith_relay_core::MAX_MODEL_LIST_LEN + 1],
+            "model list exceeds the supported limit",
+        ),
+    ] {
+        let error = confirm_local_account_import_inner(
+            ConfirmAccountImportInput {
+                session_id: "unused".into(),
+                selected_item_ids,
+                use_bundle_proxies: None,
+                link_bundle_methods: false,
+                link_saved_item_ids: Default::default(),
+                add_to_pool: false,
+                discover_models: false,
+                probe_quota: false,
+                models,
+            },
+            &state,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(error.message, message);
+    }
+    cleanup(state).await;
+}
+
 #[test]
-fn selected_import_files_are_read_and_combined_only_in_rust() {
+fn selected_import_files_are_read_and_parsed_only_in_rust() {
     let root = crate::files::test_temp_root("zenith-relay-import-files");
     let paths = (1..=3)
         .map(|index| {
@@ -84,8 +131,7 @@ fn selected_import_files_are_read_and_combined_only_in_rust() {
         .collect::<Vec<_>>();
 
     let documents = read_import_documents(paths).unwrap();
-    let combined = combine_import_documents(&documents).unwrap();
-    let parsed = parse_import(&combined, None, &[]).unwrap();
+    let parsed = parse_import_documents(&documents).unwrap();
 
     assert_eq!(parsed.items.len(), 3);
     std::fs::remove_dir_all(root).unwrap();
@@ -142,14 +188,8 @@ async fn batch_confirm_persists_every_selected_account_and_credential() {
             .to_string()
         })
         .collect::<Vec<_>>();
-    let (content, _) = normalize_import_input(StartAccountImportInput {
-        content: None,
-        documents,
-        source_file: None,
-    })
-    .unwrap();
     let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
-    let session = sessions.start(&content, None, &[]).unwrap();
+    let session = sessions.start_documents(&documents).unwrap();
     let selected_item_ids = session
         .preview
         .rows
@@ -161,6 +201,8 @@ async fn batch_confirm_persists_every_selected_account_and_credential() {
         ConfirmAccountImportInput {
             session_id: session.session_id,
             use_bundle_proxies: None,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
             selected_item_ids,
             add_to_pool: true,
             discover_models: false,
@@ -218,6 +260,64 @@ async fn batch_confirm_persists_every_selected_account_and_credential() {
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn batch_confirm_reuses_an_account_resolved_by_an_earlier_row() {
+    let root = crate::files::test_temp_root("zenith-relay-import-batch-reuse");
+    let mut state = DesktopState::open(root.clone()).unwrap();
+    let (endpoint, server) = spawn_import_account_check_server("synthetic-shared").await;
+    state.set_account_check_url_for_test(endpoint);
+    let session = ImportSessionStore::new(state.transient_root(), NativeSecretBackend)
+        .start(
+            r#"[
+                {"account_id":"synthetic-shared","access_token":"synthetic-original",
+                 "refresh_token":"synthetic-refresh"},
+                {"access_token":"synthetic-replacement"}
+            ]"#,
+            None,
+        )
+        .unwrap();
+    assert_eq!(session.preview.rows.len(), 2);
+    let mutation = state.setup_guard().await;
+    let response = confirm_local_account_import_inner(
+        ConfirmAccountImportInput {
+            session_id: session.session_id,
+            use_bundle_proxies: None,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
+            selected_item_ids: session
+                .preview
+                .rows
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect(),
+            add_to_pool: false,
+            discover_models: false,
+            probe_quota: false,
+            models: Vec::new(),
+        },
+        &state,
+        None,
+    )
+    .await
+    .unwrap();
+    drop(mutation);
+    assert_eq!(response.results[0].created, Some(true));
+    assert_eq!(response.results[1].created, Some(false));
+    let first = response.results[0].account.as_ref().unwrap();
+    let second = response.results[1].account.as_ref().unwrap();
+    assert_eq!(first.account.id, second.account.id);
+    assert_eq!(state.store().unwrap().accounts().len(), 1);
+    let credentials = CredentialStore::from_backend(NativeSecretBackend);
+    let saved = credentials.require(&second.account.id).unwrap();
+    assert_eq!(saved.access_token(), "synthetic-replacement");
+    assert_eq!(saved.refresh_token(), Some("synthetic-refresh"));
+    credentials.delete(&second.account.id).unwrap();
+    server.abort();
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn access_only_reimport_preserves_existing_refresh_token() {
     let root = crate::files::test_temp_root("zenith-relay-refresh-preserve");
@@ -228,9 +328,8 @@ async fn access_only_reimport_preserves_existing_refresh_token() {
     let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
     let first = sessions
             .start(
-                r#"{"auth_mode":"chatgpt","account_id":"provider-preserve","access_token":"access-original","refresh_token":"refresh-original"}"#,
+                r#"{"auth_mode":"chatgpt","account_id":"provider-preserve","access_token":"access-original","refresh_token":"refresh-original","id_token":"identity-original"}"#,
                 None,
-                &[],
             )
             .unwrap();
     let first_item_id = first.preview.rows[0].item_id.clone();
@@ -238,6 +337,8 @@ async fn access_only_reimport_preserves_existing_refresh_token() {
         ConfirmAccountImportInput {
             session_id: first.session_id,
             use_bundle_proxies: None,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
             selected_item_ids: vec![first_item_id],
             add_to_pool: false,
             discover_models: false,
@@ -264,35 +365,37 @@ async fn access_only_reimport_preserves_existing_refresh_token() {
         .unwrap();
     credential_store.save(&direct_credentials).unwrap();
 
-    let second = sessions
-        .start(
-            r#"{"account_id":"provider-preserve","access_token":"access-replacement"}"#,
+    for (access, expected_id) in [
+        ("access-original", Some("identity-original")),
+        ("access-replacement", None),
+    ] {
+        let input = format!(r#"{{"account_id":"provider-preserve","access_token":"{access}"}}"#);
+        let second = sessions.start(&input, None).unwrap();
+        let response = confirm_local_account_import_inner(
+            ConfirmAccountImportInput {
+                session_id: second.session_id,
+                use_bundle_proxies: None,
+                link_bundle_methods: false,
+                link_saved_item_ids: Default::default(),
+                selected_item_ids: vec![second.preview.rows[0].item_id.clone()],
+                add_to_pool: false,
+                discover_models: false,
+                probe_quota: false,
+                models: vec!["gpt-test".into()],
+            },
+            &state,
             None,
-            &[],
         )
+        .await
         .unwrap();
-    let second_item_id = second.preview.rows[0].item_id.clone();
-    let response = confirm_local_account_import_inner(
-        ConfirmAccountImportInput {
-            session_id: second.session_id,
-            use_bundle_proxies: None,
-            selected_item_ids: vec![second_item_id],
-            add_to_pool: false,
-            discover_models: false,
-            probe_quota: false,
-            models: vec!["gpt-test".into()],
-        },
-        &state,
-        None,
-    )
-    .await
-    .unwrap();
 
-    assert_eq!(response.results[0].status, ImportItemStatus::Succeeded);
-    let credentials = credential_store.require(&account_id).unwrap();
-    assert_eq!(credentials.access_token(), "access-replacement");
-    assert_eq!(credentials.refresh_token(), Some("refresh-original"));
-    assert!(credentials.bypass_common_proxy());
+        assert_eq!(response.results[0].status, ImportItemStatus::Succeeded);
+        let credentials = credential_store.require(&account_id).unwrap();
+        assert_eq!(credentials.access_token(), access);
+        assert_eq!(credentials.refresh_token(), Some("refresh-original"));
+        assert_eq!(credentials.id_token(), expected_id);
+        assert!(credentials.bypass_common_proxy());
+    }
     assert_eq!(
         state
             .store()
@@ -320,7 +423,6 @@ async fn import_outside_pool_is_scheduled_for_quota_monitoring() {
         .start(
             r#"{"account_id":"provider-retry","access_token":"access-retry"}"#,
             None,
-            &[],
         )
         .unwrap();
     let item_id = session.preview.rows[0].item_id.clone();
@@ -330,6 +432,8 @@ async fn import_outside_pool_is_scheduled_for_quota_monitoring() {
         ConfirmAccountImportInput {
             session_id: session_id.clone(),
             use_bundle_proxies: None,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
             selected_item_ids: vec![item_id],
             add_to_pool: false,
             discover_models: false,
@@ -353,7 +457,7 @@ async fn import_outside_pool_is_scheduled_for_quota_monitoring() {
             .iter()
             .any(|record| record.account.is_automatic_quota_monitoring_eligible())
     );
-    assert!(sessions.resume(&session_id, &[]).is_err());
+    assert!(sessions.resume(&session_id).is_err());
     account_check_server.abort();
     CredentialStore::from_backend(NativeSecretBackend)
         .delete(&account.account.id)
@@ -370,7 +474,7 @@ async fn cockpit_api_keys_do_not_require_oauth_quota_preview() {
             {"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key-two","api_base_url":"https://two.example.test/v1","api_provider_name":"Two API"}
         ]"#;
     let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
-    let session = sessions.start(content, None, &[]).unwrap();
+    let session = sessions.start(content, None).unwrap();
     let selected_item_ids = session
         .preview
         .rows
@@ -383,6 +487,8 @@ async fn cockpit_api_keys_do_not_require_oauth_quota_preview() {
             session_id: session.session_id,
             selected_item_ids,
             use_bundle_proxies: None,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
             add_to_pool: true,
             discover_models: false,
             probe_quota: true,
@@ -418,8 +524,10 @@ async fn cockpit_api_keys_do_not_require_oauth_quota_preview() {
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
-#[test]
-fn api_key_auth_json_builds_a_safe_default_responses_source() {
+#[tokio::test]
+async fn api_key_auth_json_builds_a_safe_default_responses_source() {
+    use crate::local_pool::refresh::tests::{cleanup, state};
+    let state = state();
     let mut parsed = parse_import(
         r#"{"auth_mode":"api_key","OPENAI_API_KEY":"sk-private"}"#,
         None,
@@ -427,42 +535,33 @@ fn api_key_auth_json_builds_a_safe_default_responses_source() {
     )
     .unwrap();
     let item = parsed.items.remove(0);
-    let base_url = imported_source_base_url(&item).unwrap();
-    let wire_api = imported_source_wire_api(&item, None).unwrap();
-    let runtime = ProviderSource {
-        id: "source_test".into(),
-        name: item.label.clone(),
-        base_url,
-        api_key: item.secrets().api_key().unwrap().to_string(),
-        wire_api,
-        models: vec!["gpt-test".into()],
-        proxy_url: None,
-    };
-    runtime.validate().unwrap();
-    let source = imported_source_record(ImportedSourceRecordInput {
-        import_item: &item,
-        runtime_source: runtime,
-        secret_ref: "source:source_test".into(),
-        existing: None,
-        protocol_config: Default::default(),
-        protocol_bindings: Default::default(),
-        detected_model_prices: Default::default(),
-        tested_at: None,
-    });
-    let serialized = serde_json::to_string(&ImportItemResult::source_success(
-        item.item_id,
-        source.clone(),
-    ))
+    let item_id = item.item_id.clone();
+    let mutation = state.setup_guard().await;
+    let source = import_source_item(
+        &mut SourceImportBatch::new(&state),
+        item,
+        false,
+        false,
+        &["gpt-test".into()],
+    )
+    .await
     .unwrap();
+    drop(mutation);
+    let serialized =
+        serde_json::to_string(&ImportItemResult::source_success(item_id, source.clone())).unwrap();
 
     assert_eq!(source.base_url, DEFAULT_OPENAI_SOURCE_URL);
     assert_eq!(source.wire_api, WireApi::Responses);
     assert_eq!(source.models, ["gpt-test"]);
     assert!(!serialized.contains("sk-private"));
     assert!(serialized.contains("source"));
+    secret_store::delete(&source.secret_ref).unwrap();
+    cleanup(state).await;
 }
-#[test]
-fn source_duplicate_identity_updates_the_existing_local_record() {
+#[tokio::test]
+async fn source_duplicate_identity_updates_the_existing_local_record() {
+    use crate::local_pool::refresh::tests::{cleanup, state};
+    let state = state();
     let mut parsed = parse_import(
         r#"{"api_key":"sk-private","base_url":"https://api.example.test/v1/"}"#,
         None,
@@ -470,77 +569,46 @@ fn source_duplicate_identity_updates_the_existing_local_record() {
     )
     .unwrap();
     let item = parsed.items.remove(0);
-    let existing = ProviderSourceRecord {
-        id: "source_existing".into(),
-        name: "Custom name".into(),
-        enabled: false,
-        in_pool: true,
-        draining: true,
-        base_url: "https://api.example.test/v1".into(),
-        secret_ref: "source:source_existing".into(),
-        pricing_provider: None,
-        proxy_id: None,
-        official_provider_family: None,
-        wire_api: WireApi::ChatCompletions,
-        protocol_config: Default::default(),
-        protocol_bindings: Vec::new(),
-        models: vec!["old-model".into()],
-        allowed_models: vec!["gpt-*".into()],
-        excluded_models: vec!["gpt-old".into()],
-        priority: 7,
-        weight: 3,
-        recovery_delay_seconds: 60,
-        model_price_overrides: Default::default(),
-        detected_model_prices: Default::default(),
-        last_used_at: Some("2026-07-10T00:00:00Z".into()),
-        last_test_at: None,
-        last_test_status: None,
-        last_error: None,
-    };
-    assert_eq!(
-        source_identity_key(&existing.base_url, "sk-private").unwrap(),
-        source_identity_key(item.base_url.as_deref().unwrap(), "sk-private").unwrap()
+    let mut existing = ProviderSourceRecord::new(
+        format!("source_{}", Uuid::new_v4().simple()),
+        "Custom name".into(),
+        "https://api.example.test/v1".into(),
+        WireApi::ChatCompletions,
     );
-    let wire_api = imported_source_wire_api(&item, Some(&existing)).unwrap();
-    let runtime = ProviderSource {
-        id: existing.id.clone(),
-        name: existing.name.clone(),
-        base_url: imported_source_base_url(&item).unwrap(),
-        api_key: "sk-private".into(),
-        wire_api,
-        models: vec!["new-model".into()],
-        proxy_url: None,
-    };
-    let discovered_bindings = vec![SourceProtocolBinding {
-        wire_api: WireApi::ChatCompletions,
-        adapter: SourceAdapter::Native,
-        reasoning_mode: MessagesReasoningMode::Disabled,
-        cache_write_ttl: Default::default(),
-        model_ids: vec!["new-model".into()],
-    }];
-    let updated = imported_source_record(ImportedSourceRecordInput {
-        import_item: &item,
-        runtime_source: runtime,
-        secret_ref: existing.secret_ref.clone(),
-        existing: Some(&existing),
-        protocol_config: existing.protocol_config.clone(),
-        protocol_bindings: discovered_bindings.clone(),
-        detected_model_prices: existing.detected_model_prices.clone(),
-        tested_at: None,
-    });
+    existing.enabled = false;
+    existing.in_pool = true;
+    existing.draining = true;
+    existing.models = vec!["old-model".into()];
+    existing.allowed_models = vec!["gpt-*".into()];
+    existing.excluded_models = vec!["gpt-old".into()];
+    existing.priority = 7;
+    existing.weight = 3;
+    existing.recovery_delay_seconds = 60;
+    existing.last_used_at = Some("2026-07-10T00:00:00Z".into());
+    existing.use_manual_catalog().unwrap();
+    secret_store::save(&existing.secret_ref, "sk-private").unwrap();
+    let _mutation = state.setup_guard().await;
+    state
+        .store()
+        .unwrap()
+        .upsert_source(existing.clone())
+        .unwrap();
+    let updated = import_source_item(
+        &mut SourceImportBatch::new(&state),
+        item,
+        false,
+        false,
+        &["new-model".into()],
+    )
+    .await
+    .unwrap();
+    drop(_mutation);
 
-    assert_eq!(updated.id, existing.id);
-    assert_eq!(updated.name, existing.name);
-    assert_eq!(updated.wire_api, WireApi::ChatCompletions);
-    assert_eq!(updated.protocol_bindings, discovered_bindings);
-    assert_eq!(updated.models, ["new-model"]);
-    assert_eq!(updated.allowed_models, existing.allowed_models);
-    assert_eq!(updated.excluded_models, existing.excluded_models);
-    assert_eq!(updated.priority, 7);
-    assert_eq!(updated.weight, 3);
-    assert_eq!(updated.recovery_delay_seconds, 60);
-    assert!(!updated.enabled);
-    assert!(updated.draining);
+    existing.models = vec!["new-model".into()];
+    assert_eq!(updated, existing);
+    assert_eq!(state.store().unwrap().sources(), &[existing]);
+    secret_store::delete(&updated.secret_ref).unwrap();
+    cleanup(state).await;
 }
 #[tokio::test]
 async fn source_import_rebuilds_legacy_protocol_routes_automatically() {
@@ -551,6 +619,8 @@ async fn source_import_rebuilds_legacy_protocol_routes_automatically() {
     secret_store::save(&secret_ref, "sk-import-test").unwrap();
     let source = ProviderSourceRecord {
         id: "source_existing_invalid".into(),
+        key_access: None,
+        purchase_cost_micro_usd: None,
         name: "Existing invalid source".into(),
         enabled: true,
         in_pool: false,
@@ -581,6 +651,7 @@ async fn source_import_rebuilds_legacy_protocol_routes_automatically() {
         last_test_at: None,
         last_test_status: None,
         last_error: None,
+        catalog_issue: None,
     };
     state
         .store()
@@ -595,8 +666,17 @@ async fn source_import_rebuilds_legacy_protocol_routes_automatically() {
     )
     .unwrap();
     let item = parsed.items.remove(0);
-    let result = import_source_item(&state, item, false, false, &["gpt-test".to_string()]).await;
-    let updated = result.unwrap();
+    let mutation = state.setup_guard().await;
+    let updated = import_source_item(
+        &mut SourceImportBatch::new(&state),
+        item,
+        false,
+        false,
+        &["gpt-test".into()],
+    )
+    .await
+    .unwrap();
+    drop(mutation);
     assert_eq!(updated.id, source.id);
     let routes = updated.effective_protocol_bindings().unwrap();
     assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());

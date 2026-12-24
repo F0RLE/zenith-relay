@@ -1,101 +1,67 @@
 use super::*;
 
 #[tauri::command]
+pub fn local_key_connectors() -> Vec<zenith_relay_core::providers::keys::KeyEndpoint> {
+    use zenith_relay_core::providers::keys::{KEY_ENDPOINTS, KeyAuthorization, VERTEX_ENDPOINT};
+    let mut endpoints = KEY_ENDPOINTS.to_vec();
+    endpoints.push(VERTEX_ENDPOINT);
+    endpoints.retain_mut(|entry| {
+        if require_sign_in(entry.connector).is_ok() {
+            return true;
+        }
+        if !entry.authorization.contains(&KeyAuthorization::Key) {
+            return false;
+        }
+        entry.authorization = &[KeyAuthorization::Key];
+        true
+    });
+    endpoints
+}
+
+fn ensure_manual_key(
+    access: Option<zenith_relay_core::providers::keys::KeyAccess>,
+) -> LocalResult<()> {
+    if access.is_some_and(|a| a.grant_expires_at_ms.is_some()) {
+        return Err(LocalPoolError::invalid_state(
+            "use the provider's sign-in method",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_proxy(id: &Option<String>, expected: &Option<String>) -> LocalResult<()> {
+    if &source_connection::proxy_url(id.as_deref())? != expected {
+        return Err(LocalPoolError::new(
+            ErrorCode::Conflict,
+            "Proxy changed during sign-in",
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn create_local_source(
     input: CreateSourceInput,
     state: State<'_, DesktopState>,
 ) -> CommandResult<ProviderSourceRecord> {
-    let _mutation = state.setup_guard().await;
-    let source_id = format!("source_{}", Uuid::new_v4().simple());
-    let secret_ref = format!("source:{source_id}");
+    create_source(input, &state).await
+}
+
+pub(super) async fn create_source(
+    input: CreateSourceInput,
+    state: &DesktopState,
+) -> CommandResult<ProviderSourceRecord> {
+    ensure_manual_key(input.key_access)?;
     let proxy_id = source_connection::normalize_proxy_id(input.proxy_id)?;
     let proxy_url = source_connection::proxy_url(proxy_id.as_deref())?;
-    let mut runtime_source = ProviderSource {
-        id: source_id.clone(),
-        name: input.name.trim().to_string(),
-        base_url: input.base_url.trim().to_string(),
-        api_key: input.api_key.trim().to_string(),
-        wire_api: input.wire_api,
-        models: input.models,
-        proxy_url,
-    };
-    runtime_source.validate().map_err(core_error)?;
-    source_connection::ensure_not_gateway_self_source(&state, &runtime_source.base_url)?;
-    let manual_models = normalize_model_ids(&runtime_source.models);
-    let mut protocol_config = SourceProtocolConfig::automatic(&runtime_source.base_url);
-    let (discovery, last_test_status, last_error) = if manual_models.is_empty() {
-        match discover_source_with_protocol_config(
-            &runtime_source,
-            &input.protocol_bindings,
-            &protocol_config,
-        )
-        .await
-        {
-            // An authenticated, valid empty catalog is a successful source
-            // state. It remains editable and simply contributes zero routes
-            // until a later refresh exposes models.
-            Ok(discovery) => {
-                let failure = discovery.failure_summary();
-                let status = if failure.is_some() { "error" } else { "ok" };
-                (discovery, status, failure)
-            }
-            Err(error) => {
-                let error = core_error(error);
-                (
-                    empty_source_discovery(&runtime_source, &input.protocol_bindings)?,
-                    "error",
-                    Some(error.message),
-                )
-            }
-        }
-    } else {
-        // A manual catalog is an explicit operator assertion for providers
-        // that do not expose GET /models. Protocol bindings still go through
-        // the same validation as an automatically discovered catalog.
-        let protocol_bindings = protocol_config
-            .resolve(
-                &runtime_source.base_url,
-                &manual_models,
-                &input.protocol_bindings,
-                runtime_source.wire_api,
-            )
-            .map_err(LocalPoolError::invalid_state)?;
-        (
-            SourceDiscovery {
-                models: manual_models,
-                protocol_bindings,
-                resolved_base_url: None,
-                detected_model_prices: BTreeMap::new(),
-                capabilities: Vec::new(),
-                ..Default::default()
-            },
-            "manual",
-            None,
-        )
-    };
-    let mut protocol_bindings = Vec::new();
-    let mut detected_model_prices = BTreeMap::new();
-    discovery.apply_catalog(
-        &mut runtime_source.base_url,
-        &mut runtime_source.models,
-        &mut protocol_bindings,
-        &mut protocol_config,
-        &mut detected_model_prices,
-    );
-    let mut created_source = ProviderSourceRecord {
-        id: source_id,
-        name: runtime_source.name,
-        enabled: true,
-        in_pool: false,
+    let created_source = ProviderSourceRecord {
+        key_access: input.key_access,
+        purchase_cost_micro_usd: input.purchase_cost_micro_usd,
         draining: input.draining,
-        base_url: runtime_source.base_url,
-        secret_ref,
         pricing_provider: normalize_pricing_identity(input.pricing_provider)?,
         official_provider_family: normalize_pricing_identity(input.official_provider_family)?,
-        wire_api: runtime_source.wire_api,
-        protocol_bindings,
-        protocol_config,
-        models: runtime_source.models,
+        models: input.models,
+        protocol_bindings: input.protocol_bindings,
         proxy_id,
         allowed_models: input.allowed_models,
         excluded_models: input.excluded_models,
@@ -103,20 +69,71 @@ pub async fn create_local_source(
         weight: input.weight,
         recovery_delay_seconds: input.recovery_delay_seconds,
         model_price_overrides: input.model_price_overrides,
-        detected_model_prices,
-        last_used_at: None,
-        last_test_at: Some(Utc::now().to_rfc3339()),
-        last_test_status: Some(last_test_status.into()),
-        last_error,
+        ..ProviderSourceRecord::new(
+            format!("source_{}", Uuid::new_v4().simple()),
+            input.name.trim().to_string(),
+            input.base_url.trim().to_string(),
+            input.wire_api,
+        )
     };
+    let secret = zeroize::Zeroizing::new(input.api_key);
+    let key = secret.trim();
+    // Catalog discovery is network I/O. Do not block unrelated sign-ins,
+    // removals, or quota publication while the provider is responding.
+    let source = prepare_new(state, created_source, key, proxy_url.clone()).await?;
+    let _mutation = state.setup_guard().await;
+    check_proxy(&source.proxy_id, &proxy_url)?;
+    save_new(state, source, key).await
+}
+
+pub(super) async fn prepare_new(
+    state: &DesktopState,
+    mut created_source: ProviderSourceRecord,
+    key: &str,
+    proxy_url: Option<String>,
+) -> CommandResult<ProviderSourceRecord> {
     created_source.normalize();
     created_source
-        .validate_protocol_bindings()
-        .map_err(|error| LocalPoolError::new(ErrorCode::InvalidState, error))?;
+        .validate_price_overrides()
+        .map_err(LocalPoolError::invalid_state)?;
+    let runtime_source = created_source.to_provider_source(key.to_string(), proxy_url);
+    source_connection::validate_key_access(&created_source, &runtime_source.api_key)?;
+    source_connection::validate_subscription_slot(state.store()?.sources(), &created_source)?;
+    source_connection::validate_connection(state, &runtime_source)?;
+    if created_source.models.is_empty() {
+        match discover_source_with_protocol_config(
+            &runtime_source,
+            &created_source.protocol_bindings,
+            &created_source.protocol_config,
+        )
+        .await
+        {
+            Ok(discovery) => {
+                created_source
+                    .apply_discovered_catalog(&discovery)
+                    .map_err(LocalPoolError::invalid_state)?;
+            }
+            Err(error) => {
+                initialize_failed_source_catalog(&mut created_source, &error)?;
+            }
+        }
+    } else {
+        created_source
+            .use_manual_catalog()
+            .map_err(LocalPoolError::invalid_state)?;
+    }
+    Ok(created_source)
+}
+
+pub(super) async fn save_new(
+    state: &DesktopState,
+    created_source: ProviderSourceRecord,
+    key: &str,
+) -> CommandResult<ProviderSourceRecord> {
     source_connection::save_source_key(
-        &state,
+        state,
         &created_source,
-        &runtime_source.api_key,
+        key,
         source_connection::SourceKeyChange::Create,
     )
     .await
@@ -136,6 +153,88 @@ pub async fn update_local_source(
         source_connection::validate_record(&state, updated)
     })
     .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn bind_local_source_connector(
+    source_id: String,
+    key_access: zenith_relay_core::providers::keys::KeyAccess,
+    state: State<'_, DesktopState>,
+) -> CommandResult<()> {
+    bind_saved_key(&state, &source_id, key_access).await?;
+    Ok(())
+}
+
+pub(in crate::local_pool) async fn bind_saved_key(
+    state: &DesktopState,
+    source_id: &str,
+    access: zenith_relay_core::providers::keys::KeyAccess,
+) -> LocalResult<()> {
+    ensure_manual_key(Some(access))?;
+    edit_source(state, source_id, &BTreeMap::new(), |updated| {
+        if updated.key_access.is_some() {
+            return Err(LocalPoolError::new(
+                ErrorCode::Conflict,
+                "source already has a credential binding",
+            ));
+        }
+        updated.key_access = Some(access);
+        updated.normalize();
+        source_connection::validate_subscription_slot(state.store()?.sources(), updated)?;
+        source_connection::validate_record(state, updated)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_local_subscription_reserve(
+    source_id: String,
+    reserve_basis_points: u16,
+    state: State<'_, DesktopState>,
+) -> CommandResult<()> {
+    edit_source(&state, &source_id, &BTreeMap::new(), |updated| {
+        let Some(access) = updated
+            .key_access
+            .as_mut()
+            .filter(|a| a.connector.subscription())
+        else {
+            return Err(LocalPoolError::invalid_state(
+                "expected a subscription connection",
+            ));
+        };
+        access.reserve_basis_points = reserve_basis_points;
+        access.endpoint(&updated.base_url).map_err(core_error)?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SubscriptionCost {
+    Set {
+        #[serde(rename = "microUsd")]
+        micro_usd: u64,
+    },
+    Clear {},
+}
+
+#[tauri::command]
+pub async fn set_local_subscription_cost(
+    source_id: String,
+    change: SubscriptionCost,
+    state: State<'_, DesktopState>,
+) -> CommandResult<()> {
+    let cost = match change {
+        SubscriptionCost::Set { micro_usd } => Some(micro_usd),
+        SubscriptionCost::Clear {} => None,
+    };
+    let _mutation = state.setup_guard().await;
+    state
+        .store()?
+        .set_source_subscription_cost(&source_id, cost)?;
     Ok(())
 }
 
@@ -161,6 +260,11 @@ pub(super) fn apply_source_details(
     input: UpdateSourceInput,
 ) -> LocalResult<()> {
     let base_url_changed = input.base_url.trim() != source.base_url;
+    if base_url_changed && source.key_access.is_some() {
+        return Err(LocalPoolError::invalid_state(
+            "create a new connection to change the credential endpoint",
+        ));
+    }
     if base_url_changed || input.wire_api != source.wire_api {
         source.detected_model_prices.clear();
     }
@@ -183,6 +287,21 @@ pub(super) fn apply_source_details(
     source.wire_api = input.wire_api;
     if let Some(bindings) = input.protocol_bindings {
         source.protocol_bindings = bindings;
+    }
+    if let Some(groups) = input.group_protocol_overrides {
+        if groups.len() > 256
+            || groups.keys().any(|key| {
+                key.trim().is_empty()
+                    || key.len() > 128
+                    || key != &key.trim().to_lowercase()
+                    || key.chars().any(char::is_control)
+            })
+        {
+            return Err(LocalPoolError::invalid_state(
+                "invalid source protocol group",
+            ));
+        }
+        source.protocol_config.group_overrides = groups;
     }
     source.models = input.models;
     source.allowed_models = input.allowed_models;
@@ -219,22 +338,32 @@ pub async fn rotate_local_source_key(
         .source(&source_id)
         .cloned()
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
-    let api_key = api_key.trim().to_string();
+    rotate_source_key(&state, source_record, api_key.trim()).await?;
+    Ok(())
+}
+
+pub(super) async fn rotate_source_key(
+    state: &DesktopState,
+    source_record: ProviderSourceRecord,
+    api_key: &str,
+) -> CommandResult<ProviderSourceRecord> {
+    ensure_manual_key(source_record.key_access)?;
+    source_connection::validate_key_access(&source_record, api_key)?;
     let proxy_url = source_connection::proxy_url(source_record.proxy_id.as_deref())?;
-    let source = source_record.to_provider_source(api_key, proxy_url);
-    source.validate().map_err(core_error)?;
-    source_connection::ensure_not_gateway_self_source(&state, &source.base_url)?;
+    let source = source_record.to_provider_source(api_key.to_owned(), proxy_url);
+    source_connection::validate_connection(state, &source)?;
     let mut updated = source_record;
     updated.protocol_config.invalidate(&updated.base_url);
+    updated.normalize();
     source_connection::save_source_key(
-        &state,
+        state,
         &updated,
         &source.api_key,
         source_connection::SourceKeyChange::Rotate,
     )
     .await
     .map_err(LocalPoolError::from)?;
-    Ok(())
+    Ok(updated)
 }
 
 pub(super) async fn edit_source(

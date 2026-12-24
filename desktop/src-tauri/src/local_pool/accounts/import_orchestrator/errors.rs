@@ -7,8 +7,6 @@ use zenith_relay_core::providers::chatgpt::ModelDiscoveryFailure;
 
 pub(in crate::local_pool::accounts) type ItemResult<T> = std::result::Result<T, ImportItemError>;
 
-pub(in crate::local_pool::accounts) use crate::local_pool::accounts::credentials::credential_local_error;
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportItemError {

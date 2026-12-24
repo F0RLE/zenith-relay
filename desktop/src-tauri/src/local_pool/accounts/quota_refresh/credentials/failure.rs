@@ -25,6 +25,12 @@ pub(in crate::local_pool::accounts) async fn persist_authorization_failure(
     else {
         return Ok(());
     };
+    crate::local_pool::accounts::authority::diagnostics::record_auth_change(
+        account_id,
+        account.oauth_client_kind,
+        account.account.token_generation,
+        auth_state,
+    );
     if !sync_account_state_if_running(state, &account.account.id).await {
         return Err(crate::local_pool::runtime::fail_closed(
             state,

@@ -1,7 +1,7 @@
 use super::ProxyPool;
 use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
 use crate::local_pool::accounts::import_session::{SecretBackend, SecretBackendError};
-use crate::local_pool::models::LocalAccountRecord;
+use crate::local_pool::models::{GatewaySettings, LocalAccountRecord};
 use crate::local_pool::store::secret_store;
 use crate::storage_paths::StoragePaths;
 use rusqlite::{Connection, OpenFlags};
@@ -23,6 +23,7 @@ struct Selection {
     credentials: StoredCodexCredentials,
     proxy_id: String,
     proxy_url: String,
+    timezone: Option<zenith_relay_core::request_timezone::ProxyTimezone>,
 }
 
 pub(super) async fn compare(root: &Path) -> Result<Value, &'static str> {
@@ -41,8 +42,16 @@ pub(super) async fn compare(root: &Path) -> Result<Value, &'static str> {
     let proxy = zenith_relay_core::ProxyConfig::parse(&selected.proxy_url)
         .map_err(|_| "proxy_configuration_invalid")?;
     let checked_root = root.to_owned();
+    let timezone = selected.timezone.clone();
     let scope = ManagementHttpScope::checked(move || still_current(&checked_root, &selected));
-    match probe_subscription_authorization(&proxy, scope, authorization, &provider_account_id).await
+    match probe_subscription_authorization(
+        &proxy,
+        timezone,
+        scope,
+        authorization,
+        &provider_account_id,
+    )
+    .await
     {
         Ok(observations) => Ok(json!({
             "status":if observations.len() == 2 {"complete"} else {"deferred"},
@@ -97,6 +106,7 @@ fn select(root: &Path) -> Result<Selection, &'static str> {
             record,
             credentials,
             proxy_id,
+            timezone: pool.timezone_for_canonical_url(&proxy_url),
             proxy_url,
         });
     }
@@ -169,7 +179,7 @@ impl SecretBackend for DiagnosticSecrets<'_> {
     }
 }
 
-fn load_records(root: &Path) -> Result<Vec<LocalAccountRecord>, &'static str> {
+fn open_read_only(root: &Path) -> Result<Connection, &'static str> {
     let paths = StoragePaths::from_root(root);
     for directory in [root.to_owned(), paths.data_root(), paths.database_root()] {
         let metadata = std::fs::symlink_metadata(directory).map_err(|_| "data_root_unavailable")?;
@@ -182,12 +192,28 @@ fn load_records(root: &Path) -> Result<Vec<LocalAccountRecord>, &'static str> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err("database_unsafe");
     }
-    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| "database_unavailable")?;
-    account_rows(&connection)?
+    Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "database_unavailable")
+}
+
+fn load_records(root: &Path) -> Result<Vec<LocalAccountRecord>, &'static str> {
+    account_rows(&open_read_only(root)?)?
         .into_iter()
         .map(|row| serde_json::from_str(&row).map_err(|_| "account_state_invalid"))
         .collect()
+}
+
+pub(super) fn load_device_profile(root: &Path, account_id: &str) -> Result<String, &'static str> {
+    let encoded = open_read_only(root)?
+        .query_row(
+            "SELECT value_json FROM app_state WHERE key='gateway'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|_| "account_route_unavailable")?;
+    let settings: GatewaySettings =
+        serde_json::from_str(&encoded).map_err(|_| "account_route_invalid")?;
+    Ok(settings.account_device_profile_id(account_id).to_owned())
 }
 
 fn account_rows(connection: &Connection) -> Result<Vec<String>, &'static str> {

@@ -13,6 +13,22 @@ static CHECK_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4
 mod lookup;
 mod secondary;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckOutcome {
+    Success,
+    Timeout,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyNetwork {
+    pub asn: Option<u32>,
+    pub org: Option<String>,
+    pub isp: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyCheckResult {
@@ -39,10 +55,37 @@ pub struct ProxyCheckResult {
     pub location_source: Option<String>,
     #[serde(default)]
     pub location_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ProxyNetwork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_checks: Vec<CheckOutcome>,
     pub error_code: Option<String>,
 }
 
 impl ProxyCheckResult {
+    fn outcome(&self) -> CheckOutcome {
+        if self.has_exit_observation() {
+            CheckOutcome::Success
+        } else if self.error_code.as_deref() == Some(error_codes::PROXY_CHECK_TIMEOUT) {
+            CheckOutcome::Timeout
+        } else {
+            CheckOutcome::Failed
+        }
+    }
+
+    pub(super) fn record_outcome(&mut self, previous: Option<&Self>) {
+        self.recent_checks.clear();
+        if let Some(last) = previous {
+            let start = last.recent_checks.len().saturating_sub(23);
+            self.recent_checks
+                .extend_from_slice(&last.recent_checks[start..]);
+            if self.recent_checks.is_empty() {
+                self.recent_checks.push(last.outcome());
+            }
+        }
+        self.recent_checks.push(self.outcome());
+    }
+
     pub(crate) fn has_exit_observation(&self) -> bool {
         self.error_code.is_none() && self.ip.is_some()
     }
@@ -144,6 +187,7 @@ async fn check_at(
                     result.region = location.region;
                     result.city = location.city;
                     result.timezone = location.timezone;
+                    result.network = location.network;
                     result.location_source = Some("ipwhois".into());
                 }
                 Err(code) => result.location_error_code = Some(code.into()),
@@ -353,6 +397,10 @@ mod tests {
         assert!(result.error_code.is_none());
         assert_eq!(result.country_code.as_deref(), Some("NL"));
         assert_eq!(result.city.as_deref(), Some("Amsterdam"));
+        let network = result.network.unwrap();
+        assert_eq!(network.asn, Some(64500));
+        assert_eq!(network.org.as_deref(), Some("Example Network"));
+        assert_eq!(network.isp, None);
         assert_eq!(result.timezone.as_deref(), Some("Europe/Amsterdam"));
         assert_eq!(result.location_source.as_deref(), Some("ipwhois"));
         assert!(started.elapsed().as_millis() >= u128::from(result.elapsed_ms) + 40);
@@ -388,6 +436,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     axum::Json(serde_json::json!({
                         "success": true, "ip": "203.0.113.9", "country_code": "NL",
+                        "connection": {"asn": 64500, "org": "Example Network", "isp": "bad\nname"},
                         "city": "Amsterdam", "timezone": {"id": "Europe/Amsterdam"},
                     }))
                 }),

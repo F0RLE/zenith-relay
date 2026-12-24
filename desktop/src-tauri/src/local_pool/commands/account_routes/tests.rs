@@ -4,7 +4,6 @@ use base64::Engine;
 use std::cell::RefCell;
 use zenith_relay_core::{
     PoolMemberKind, PoolRoutingMember,
-    accounts::AccountAuthMode,
     automations::{AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTrigger},
     providers::chatgpt::SiwcRegistration,
     quota::QuotaWindowKind,
@@ -198,27 +197,125 @@ fn saved_route_candidates_filter_by_method_and_reject_ambiguous_matches() {
     );
 }
 
-#[test]
-fn route_switch_waits_for_active_requests_and_pending_dispatches_only_in_its_group() {
-    for (active, pending, blocked) in [(1, 0, true), (0, 1, true), (0, 0, false)] {
-        let candidate: CandidateRuntimeSnapshot = serde_json::from_value(serde_json::json!({
-            "candidateId": "account_codex", "kind": zenith_relay_core::CandidateKind::OAuthAccount, "available": true,
-            "inFlight": pending, "activeRequestCount": active, "lastUsedAtMs": null,
-            "nextRetryAtMs": null, "halfOpen": false, "dispatches": 0,
-        }))
-        .unwrap();
-        assert_eq!(
-            routes_have_active_requests(
-                &["account_codex".into()],
-                std::slice::from_ref(&candidate)
-            ),
-            blocked
-        );
-        assert!(!routes_have_active_requests(
-            &["unrelated".into()],
-            &[candidate]
-        ));
+#[tokio::test]
+async fn pairwise_siwc_card_links_excel_for_quota_then_switches_to_fresh_codex() {
+    use crate::local_pool::refresh::tests::{cleanup, state};
+    let state = state();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner_id = format!("account_siwc_{suffix}");
+    let reader_id = format!("account_excel_{suffix}");
+    let codex_id = format!("account_codex_{suffix}");
+    let email = "owner@example.test";
+    let (mut owner, siwc) = connection_with_claims(
+        &owner_id,
+        OAuthClientKind::Siwc,
+        "registration",
+        "pairwise",
+        email,
+        serde_json::json!({}),
+    );
+    let (reader, excel) = connection(
+        &reader_id,
+        OAuthClientKind::ExcelBps,
+        "workspace",
+        "user",
+        email,
+    );
+    owner.account.in_pool = true;
+    owner.weight = 7;
+    let (standalone, codex) = connection(
+        &codex_id,
+        OAuthClientKind::Codex,
+        "workspace",
+        "user",
+        email,
+    );
+    let credentials = CredentialStore::from_backend(NativeSecretBackend);
+    credentials.save(&siwc).unwrap();
+    credentials.save(&excel).unwrap();
+    credentials.save(&codex).unwrap();
+    {
+        let mut store = state.store().unwrap();
+        let gateway = store.gateway().clone();
+        let tasks = store.automations().clone();
+        store
+            .replace_account_routes(vec![owner, reader, standalone], gateway, tasks)
+            .unwrap();
     }
+    let link = || select_account_route(&state, owner_id.clone(), reader_id.clone(), true, true);
+    // A saved grant with the same email is not enough. A targeted OAuth
+    // completion reusing that grant must bind it to the original card.
+    assert_eq!(link().await.unwrap_err().code, ErrorCode::Conflict);
+    let completed =
+        super::super::oauth::commit_synthetic_card_login(&state, &owner_id, &excel, true).await;
+    assert_eq!(completed.account.id, reader_id);
+    assert!(completed.account.token_generation > excel.generation());
+    let (unrelated, _) = connection(
+        "unrelated",
+        OAuthClientKind::Codex,
+        "elsewhere",
+        "another-user",
+        "other@example.test",
+    );
+    remember_card_sign_in(&state, None, &unrelated);
+    assert!(CompletedCardSignIn::take_for(&state, "other", &reader_id).is_none());
+    assert!(CompletedCardSignIn::take_for(&state, &owner_id, "other").is_none());
+    link().await.unwrap();
+    assert!(CompletedCardSignIn::take_for(&state, &owner_id, &reader_id).is_none());
+    {
+        let store = state.store().unwrap();
+        let group = store.gateway().account_route_group(&owner_id).unwrap();
+        assert_eq!(group.account_ids, [owner_id.clone(), reader_id.clone()]);
+        assert_eq!(group.selected_account_id, owner_id);
+        assert!(store.account(&owner_id).unwrap().account.in_pool);
+        assert!(!store.account(&reader_id).unwrap().account.in_pool);
+        assert_eq!(store.account(&owner_id).unwrap().weight, 7);
+    }
+    // Both entries now use the existing switch command, with no new OAuth.
+    for (from, to) in [(&owner_id, &reader_id), (&reader_id, &owner_id)] {
+        select_account_route(&state, from.clone(), to.clone(), false, false)
+            .await
+            .unwrap();
+        let store = state.store().unwrap();
+        assert!(store.gateway().account_route_is_selected(to));
+        assert!(store.account(to).unwrap().account.in_pool);
+        assert!(!store.account(from).unwrap().account.in_pool);
+    }
+    let attach = || select_account_route(&state, owner_id.clone(), codex_id.clone(), true, false);
+    assert_eq!(attach().await.unwrap_err().code, ErrorCode::Conflict);
+    let completed =
+        super::super::oauth::commit_synthetic_card_login(&state, &owner_id, &codex, false).await;
+    assert_eq!(completed.account.id, codex_id);
+    attach().await.unwrap();
+    assert!(CompletedCardSignIn::take_for(&state, &owner_id, &codex_id).is_none());
+    {
+        let store = state.store().unwrap();
+        let group = store.gateway().account_route_group(&owner_id).unwrap();
+        assert_eq!(
+            group.account_ids,
+            [owner_id.clone(), reader_id.clone(), codex_id.clone()]
+        );
+        assert_eq!(group.selected_account_id, codex_id);
+        // Selecting Codex links the method without enabling pooled routing.
+        assert!(store.accounts().iter().all(|row| !row.account.in_pool));
+    }
+    credentials.delete(&codex_id).unwrap();
+    credentials.delete(&owner_id).unwrap();
+    credentials.delete(&reader_id).unwrap();
+    cleanup(state).await;
+}
+
+#[test]
+fn route_switch_and_move_wait_only_for_physical_accounts_in_their_group() {
+    let ids = ["other".into(), "account_codex".into()];
+    let mut occupied = std::collections::BTreeSet::from([
+        "source:account_codex".to_string(),
+        "account:unrelated".into(),
+    ]);
+    assert!(!routes_have_active_requests(&ids, &occupied));
+    occupied.insert("account:account_codex".into());
+    assert!(routes_have_active_requests(&ids, &occupied));
+    assert!(!routes_have_active_requests(&ids, &Default::default()));
 }
 
 fn connection(
@@ -228,8 +325,40 @@ fn connection(
     user: &str,
     email: &str,
 ) -> (LocalAccountRecord, StoredCodexCredentials) {
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(serde_json::json!({"email": email}).to_string());
+    // A SIWC registration and its pairwise subject are not the shared
+    // workspace and user used by the other methods in these fixtures.
+    let (shared_workspace, shared_user) = if kind == OAuthClientKind::Siwc {
+        ("workspace", "user")
+    } else {
+        (workspace, user)
+    };
+    connection_with_claims(
+        id,
+        kind,
+        workspace,
+        user,
+        email,
+        serde_json::json!({
+            "chatgpt_account_id": shared_workspace, "chatgpt_user_id": shared_user,
+        }),
+    )
+}
+
+fn connection_with_claims(
+    id: &str,
+    kind: OAuthClientKind,
+    workspace: &str,
+    user: &str,
+    email: &str,
+    auth: serde_json::Value,
+) -> (LocalAccountRecord, StoredCodexCredentials) {
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "email": email, "email_verified": true, "iss": "https://auth.openai.com",
+            "https://api.openai.com/auth": auth,
+        })
+        .to_string(),
+    );
     let registration = (kind == OAuthClientKind::Siwc).then(|| SiwcRegistration {
         client_id: "oaiapp_synthetic_route".into(),
         host_id: "urn:uuid:synthetic-route".into(),
@@ -335,6 +464,94 @@ impl RouteGrantReads {
 }
 
 #[test]
+fn fresh_card_link_rejects_wrong_targets_changed_grants_imports_and_partial_conflicts() {
+    let email = "owner@example.test";
+    for case in [
+        "valid",
+        "different-purpose",
+        "other-card",
+        "other-grant",
+        "expired",
+        "import",
+        "import-reader",
+        "workspace",
+        "user",
+        "email",
+        "linked",
+    ] {
+        let hints = match case {
+            "workspace" => serde_json::json!({"chatgpt_account_id": "different"}),
+            "user" => serde_json::json!({"chatgpt_user_id": "different"}),
+            _ => serde_json::json!({}),
+        };
+        let mut connections = vec![
+            connection_with_claims("siwc", OAuthClientKind::Siwc, "client", "sub", email, hints),
+            connection(
+                "native",
+                OAuthClientKind::Codex,
+                "workspace",
+                "user",
+                if case == "email" {
+                    "other@example.test"
+                } else {
+                    email
+                },
+            ),
+        ];
+        if case == "linked" {
+            connections.push(connection(
+                "third",
+                OAuthClientKind::ExcelBps,
+                "workspace",
+                "user",
+                email,
+            ));
+        }
+        let (mut accounts, grants) = RouteGrantReads::fixture(connections);
+        let mut login = CompletedCardSignIn {
+            source: ("siwc".into(), accounts[0].account.token_version()),
+            peer: None,
+            destination: ("native".into(), accounts[1].account.token_version()),
+            purpose: AuthPurpose::ReadQuota,
+            completed: Instant::now(),
+        };
+        let mut gateway = GatewaySettings::default();
+        match case {
+            "different-purpose" => login.purpose = AuthPurpose::Attach,
+            "other-card" => login.source.0 = "other".into(),
+            "other-grant" => accounts[1].account.token_generation += 1,
+            "expired" => login.completed -= std::time::Duration::from_secs(61),
+            "import" => accounts[0].account.auth_mode = AccountAuthMode::ImportedToken,
+            "import-reader" => accounts[1].account.auth_mode = AccountAuthMode::ImportedToken,
+            "linked" => gateway.account_routes.push(AccountRouteGroup {
+                account_ids: vec!["native".into(), "third".into()],
+                selected_account_id: "native".into(),
+                notes_account_id: None,
+            }),
+            _ => {}
+        }
+        assert!(
+            saved_route_candidates(&accounts, &gateway, "siwc", None, |id| grants.require(id))
+                .unwrap()
+                .is_empty()
+        );
+        let result = prepare_account_route(
+            &accounts,
+            gateway,
+            "siwc",
+            "native",
+            RouteChange {
+                attach: true,
+                quota_only: true,
+                completed: Some(login),
+            },
+            |id| grants.require(id),
+        );
+        assert_eq!(result.is_ok(), case == "valid", "{case}");
+    }
+}
+
+#[test]
 fn attaching_routes_reuses_grants_for_identity_and_pool_validation() {
     let (accounts, grants) = RouteGrantReads::fixture(
         [
@@ -357,8 +574,11 @@ fn attaching_routes_reuses_grants_for_identity_and_pool_validation() {
         gateway,
         "source",
         "destination",
-        true,
-        false,
+        RouteChange {
+            attach: true,
+            quota_only: false,
+            completed: None,
+        },
         |id| grants.require(id),
     )
     .unwrap()
@@ -441,6 +661,216 @@ fn route_selection_leaves_all_settings_unchanged_if_a_group_member_is_missing() 
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(accounts, original_accounts);
     assert_eq!(gateway, original_gateway);
+}
+
+#[test]
+fn siwc_network_inheritance_requires_the_same_workspace_and_user_as_linking() {
+    let email = "owner@example.test";
+    let (original, grant) = connection(
+        "account_siwc",
+        OAuthClientKind::Siwc,
+        "registration",
+        "pairwise",
+        email,
+    );
+    for (workspace, user, allowed) in [
+        ("workspace", "user", true),
+        ("different", "user", false),
+        ("workspace", "different", false),
+    ] {
+        let (candidate, credentials) = connection(
+            "account_excel",
+            OAuthClientKind::ExcelBps,
+            workspace,
+            user,
+            email,
+        );
+        let result = verify_route_source(
+            &GatewaySettings::default(),
+            std::slice::from_ref(&original),
+            "account_siwc",
+            &candidate,
+            &credentials,
+            |_| Ok(grant.clone()),
+        );
+        assert_eq!(result.is_ok(), allowed);
+    }
+}
+
+#[test]
+fn scoped_siwc_login_requires_matching_native_evidence_on_a_linked_card() {
+    let email = "owner@example.test";
+    // A scoped SIWC registration exposes no shared workspace or user IDs.
+    let (original, grant) = connection_with_claims(
+        "account_siwc",
+        OAuthClientKind::Siwc,
+        "registration",
+        "pairwise",
+        email,
+        serde_json::json!({}),
+    );
+    let (candidate, credentials) = connection(
+        "account_excel",
+        OAuthClientKind::ExcelBps,
+        "workspace",
+        "user",
+        email,
+    );
+    verify_route_source(
+        &GatewaySettings::default(),
+        std::slice::from_ref(&original),
+        "account_siwc",
+        &candidate,
+        &credentials,
+        |_| Ok(grant.clone()),
+    )
+    .unwrap();
+
+    let (other, other_credentials) = connection(
+        "account_excel_other",
+        OAuthClientKind::ExcelBps,
+        "workspace",
+        "user",
+        "other@example.test",
+    );
+    let error = verify_route_source(
+        &GatewaySettings::default(),
+        std::slice::from_ref(&original),
+        "account_siwc",
+        &other,
+        &other_credentials,
+        |_| Ok(grant.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        error.diagnostic.as_ref().and_then(|d| d.reason.as_deref()),
+        Some("card_identity_unconfirmed")
+    );
+
+    // Both native methods agree, even though SIWC lacks cross-client IDs.
+    let group_gateway = GatewaySettings {
+        account_routes: vec![AccountRouteGroup {
+            account_ids: vec!["account_siwc".into(), "account_codex".into()],
+            selected_account_id: "account_siwc".into(),
+            notes_account_id: None,
+        }],
+        ..Default::default()
+    };
+    let (codex, codex_grant) = connection(
+        "account_codex",
+        OAuthClientKind::Codex,
+        "workspace",
+        "user",
+        email,
+    );
+    verify_route_source(
+        &group_gateway,
+        &[original.clone(), codex],
+        "account_siwc",
+        &candidate,
+        &credentials,
+        |id| {
+            Ok(if id == "account_siwc" {
+                grant.clone()
+            } else {
+                codex_grant.clone()
+            })
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn fresh_codex_extends_siwc_excel_only_with_current_matching_grants() {
+    let email = "owner@example.test";
+    for case in [
+        "ok",
+        "workspace",
+        "user",
+        "email",
+        "missing",
+        "rotated",
+        "saved",
+    ] {
+        let (mut accounts, grants) = RouteGrantReads::fixture([
+            connection_with_claims(
+                "siwc",
+                OAuthClientKind::Siwc,
+                "client",
+                "sub",
+                email,
+                serde_json::json!({}),
+            ),
+            connection(
+                "excel",
+                OAuthClientKind::ExcelBps,
+                if case == "workspace" {
+                    "other"
+                } else {
+                    "workspace"
+                },
+                if case == "user" { "other" } else { "user" },
+                if case == "email" {
+                    "other@example.test"
+                } else {
+                    email
+                },
+            ),
+            connection("codex", OAuthClientKind::Codex, "workspace", "user", email),
+        ]);
+        let gateway = GatewaySettings {
+            account_routes: vec![AccountRouteGroup {
+                account_ids: vec!["excel".into(), "siwc".into()],
+                selected_account_id: "siwc".into(),
+                notes_account_id: Some("excel".into()),
+            }],
+            ..Default::default()
+        };
+        let login = CompletedCardSignIn {
+            source: ("siwc".into(), accounts[0].account.token_version()),
+            peer: Some(("excel".into(), accounts[1].account.token_version())),
+            destination: ("codex".into(), accounts[2].account.token_version()),
+            purpose: AuthPurpose::Attach,
+            completed: Instant::now(),
+        };
+        if case == "rotated" {
+            accounts[1].account.token_generation += 1;
+        }
+        let read = |id: &str| {
+            if case == "missing" && id == "excel" {
+                return Err(conflict("missing peer"));
+            }
+            grants.require(id)
+        };
+        let network = verify_route_source(
+            &gateway,
+            &accounts,
+            "siwc",
+            &accounts[2],
+            &grants.require("codex").unwrap(),
+            read,
+        );
+        assert_eq!(network.is_ok(), matches!(case, "ok" | "saved"), "{case}");
+        let result = prepare_account_route(
+            &accounts,
+            gateway,
+            "siwc",
+            "codex",
+            RouteChange {
+                attach: true,
+                quota_only: false,
+                completed: (case != "saved").then_some(login),
+            },
+            read,
+        );
+        assert_eq!(result.is_ok(), case == "ok", "{case}");
+        if let Ok(Some(prepared)) = result {
+            assert_eq!(prepared.group.account_ids, ["excel", "siwc", "codex"]);
+            assert_eq!(prepared.group.selected_account_id, "codex");
+            assert_eq!(prepared.group.notes_account_id.as_deref(), Some("excel"));
+        }
+    }
 }
 
 #[test]
@@ -594,12 +1024,10 @@ fn siwc_cannot_bridge_codex_and_bps_from_different_workspaces_or_users() {
             user,
             "owner@example.test",
         );
-        assert!(same_route_owner(
-            connections[0].0,
-            &connections[0].1,
-            &record,
-            &credentials
-        ));
+        assert_eq!(
+            same_route_owner(connections[0].0, &connections[0].1, &record, &credentials),
+            allowed
+        );
         assert_eq!(
             validate_route_connection(&connections, &record, &credentials).is_ok(),
             allowed
@@ -729,6 +1157,7 @@ fn selecting_a_route_preserves_quota_identity_and_one_pool_members_weight() {
     accounts[0].account.in_pool = true;
     accounts[0].image_pool_enabled = true;
     accounts[0].weight = 7;
+    accounts[0].purchase_cost_micro_usd = Some(12_500_000);
     accounts[1].account.in_pool = true;
     accounts[1].account.quota.limit_reached = true;
     let identity = accounts[1].account.identity.clone();
@@ -743,6 +1172,7 @@ fn selecting_a_route_preserves_quota_identity_and_one_pool_members_weight() {
             id: "account_codex".into(),
             weight: 7,
             max_concurrency: 2,
+            requests_per_minute: 17,
         });
     select_records(
         &mut accounts,
@@ -759,13 +1189,17 @@ fn selecting_a_route_preserves_quota_identity_and_one_pool_members_weight() {
     assert!(!settings.account_route_is_selected("account_codex"));
     assert!(settings.account_route_is_selected("account_excel"));
     assert_eq!(accounts[1].weight, 7);
+    assert_eq!(accounts[1].purchase_cost_micro_usd, Some(12_500_000));
     assert_eq!(accounts[1].account.identity, identity);
     assert!(accounts[1].account.quota.limit_reached);
     let policy = settings.pool_routing_for(&[], &accounts);
     assert_eq!(policy.members.len(), 1);
     assert_eq!(policy.members[0].id, "account_excel");
     assert_eq!(policy.members[0].max_concurrency, 2);
+    assert_eq!(policy.members[0].requests_per_minute, 17);
     settings.account_routes[0].notes_account_id = Some("account_codex".into());
+    // Clearing the cost on the selected route must survive switching back.
+    accounts[1].purchase_cost_micro_usd = None;
     assert!(
         select_records(
             &mut accounts,
@@ -788,6 +1222,7 @@ fn selecting_a_route_preserves_quota_identity_and_one_pool_members_weight() {
     .unwrap();
     assert!(!accounts[0].account.in_pool);
     assert!(!accounts[1].account.in_pool);
+    assert_eq!(accounts[0].purchase_cost_micro_usd, None);
     assert!(accounts.iter().all(|account| !account.image_pool_enabled));
     assert!(settings.pool_routing.as_ref().unwrap().members.is_empty());
     assert_eq!(
@@ -814,7 +1249,23 @@ fn excel_siwc_round_trip_reuses_saved_connections_after_restart_and_stale_attach
     )
     .0;
     let mut accounts = vec![excel, siwc];
+    store
+        .replace_account_routes(
+            accounts.clone(),
+            store.gateway().clone(),
+            store.automations().clone(),
+        )
+        .unwrap();
     let mut gateway = store.gateway().clone();
+    let card = gateway
+        .account_cards
+        .id("account_excel")
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        gateway.account_cards.id("account_siwc"),
+        Some(card.as_str())
+    );
     select_records(
         &mut accounts,
         &mut gateway,
@@ -833,6 +1284,10 @@ fn excel_siwc_round_trip_reuses_saved_connections_after_restart_and_stale_attach
     let mut accounts = store.accounts().to_vec();
     let mut gateway = store.gateway().clone();
     assert!(route_is_linked(&gateway, "account_siwc", "account_excel"));
+    for id in ["account_excel", "account_siwc"] {
+        assert_eq!(gateway.account_cards.id(id), Some(card.as_str()));
+        assert_eq!(gateway.account_device_profile_id(id), "account_excel");
+    }
     let before = accounts.clone();
     assert!(
         select_records(
@@ -925,12 +1380,14 @@ fn matching_siwc_registration_duplicates_join_the_existing_excel_group_without_l
             id: "account_excel".into(),
             weight: 2,
             max_concurrency: 1,
+            requests_per_minute: 0,
         },
         PoolRoutingMember {
             kind: PoolMemberKind::Account,
             id: "siwc_expired".into(),
             weight: 7,
             max_concurrency: 3,
+            requests_per_minute: 0,
         },
     ];
     let identities = RouteIdentityReads::new(&accounts, |record| {

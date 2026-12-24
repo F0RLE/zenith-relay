@@ -14,6 +14,46 @@ fn checked(proxy_id: &str, time: u64, ip: &str, timezone: Option<&str>) -> Proxy
 }
 
 #[test]
+fn only_accepted_checks_enter_the_bounded_outcome_history() {
+    use super::super::check::CheckOutcome;
+    let mut pool = ProxyPool::default();
+    let url = "http://proxy.example:8080/";
+    pool.import(&[url.into()], 1).unwrap();
+    let id = pool.id_for_url(url).unwrap();
+    for time in 1..=26 {
+        let mut check = checked(&id, time, "203.0.113.9", None);
+        if time == 25 {
+            check.error_code = Some("proxy_check_timeout".into());
+        }
+        assert!(pool.record_check(url, check.clone()));
+        assert!(!pool.record_check(url, check));
+    }
+    let restored = ProxyPool::from_json(&serde_json::to_string(&pool).unwrap()).unwrap();
+    let history = &restored.entries[0]
+        .last_check
+        .as_ref()
+        .unwrap()
+        .recent_checks;
+    assert_eq!(history.len(), 24);
+    assert_eq!(
+        history[22..],
+        [CheckOutcome::Timeout, CheckOutcome::Success]
+    );
+}
+
+#[test]
+fn proxy_summary_redacts_ipv6_route_without_changing_the_saved_url() {
+    let mut pool = ProxyPool::default();
+    let url = "http://login-country-us:secret@[2001:db8::1]:8080/";
+    pool.import(&[url.into()], 1).unwrap();
+    let summary = pool.summary();
+    let entry = &summary.entries[0];
+    assert_eq!(entry.endpoint, "http://[2001:db8::1]:8080");
+    assert_eq!(entry.country_code.as_deref(), Some("US"));
+    assert_eq!(pool.stored_url(&entry.id).unwrap(), url);
+}
+
+#[test]
 fn proxy_hint_uses_the_checked_country_of_the_exact_route() {
     let mut pool = ProxyPool::default();
     let url = "http://login-country-us:secret@proxy.example.test:8123/";
@@ -149,9 +189,11 @@ fn failed_geolocation_does_not_extend_timezone_evidence_and_legacy_preferences_a
         (expires, None),
     ] {
         assert_eq!(evidence.current(now), expected);
+        let summary = pool.summary_at(now);
+        assert_eq!(summary.entries[0].timezone.as_deref(), expected);
         assert_eq!(
-            pool.summary_at(now).entries[0].timezone.as_deref(),
-            expected
+            summary.entries[0].timezone_expires_at_ms,
+            expected.map(|_| expires)
         );
     }
     let mut serialized = serde_json::to_value(&pool).unwrap();

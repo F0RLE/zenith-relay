@@ -1,21 +1,8 @@
-use super::CommandResult;
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result as LocalResult};
-use serde::Deserialize;
 use std::path::PathBuf;
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
-use zenith_relay_core::accounts::{MAX_IMPORT_BYTES, MAX_IMPORT_ITEMS, combine_import_documents};
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StartAccountImportInput {
-    #[serde(default)]
-    pub(in crate::local_pool::accounts) content: Option<String>,
-    #[serde(default)]
-    pub(in crate::local_pool::accounts) documents: Vec<String>,
-    #[serde(default)]
-    pub(in crate::local_pool::accounts) source_file: Option<String>,
-}
+use zenith_relay_core::accounts::{MAX_IMPORT_BYTES, MAX_IMPORT_ITEMS};
 
 pub(super) fn pick_account_import_paths(app: &AppHandle) -> LocalResult<Option<Vec<PathBuf>>> {
     let Some(files) = app
@@ -61,9 +48,9 @@ pub(super) fn read_with_password(
         let bytes = crate::files::read_regular_file_bounded(path, MAX_FILE_BYTES as u64)
             .map_err(|_| LocalPoolError::io("could not read protected export"))?;
         let plaintext = decrypt(&bytes, age::secrecy::SecretString::from(password.as_str()))?;
-        let text = String::from_utf8(plaintext)
+        let text = std::str::from_utf8(&plaintext)
             .map_err(|_| LocalPoolError::invalid_state("invalid protected account document"))?;
-        return Ok(vec![text]);
+        return Ok(vec![text.to_owned()]);
     }
     if password.is_some() {
         return Err(LocalPoolError::invalid_state(
@@ -109,29 +96,4 @@ pub(crate) fn read_import_documents(paths: Vec<PathBuf>) -> LocalResult<Vec<Stri
         })?);
     }
     Ok(documents)
-}
-
-pub(in crate::local_pool::accounts) fn normalize_import_input(
-    input: StartAccountImportInput,
-) -> CommandResult<(String, Option<String>)> {
-    let content = zenith_relay_core::omit_blank(input.content);
-    if !input.documents.is_empty() {
-        if content.is_some() || input.source_file.is_some() {
-            return Err(LocalPoolError::new(
-                ErrorCode::InvalidState,
-                "paste content and file documents cannot be imported together",
-            )
-            .into());
-        }
-        if input.documents.len() == 1 {
-            let document = input.documents.into_iter().next().ok_or_else(|| {
-                LocalPoolError::new(ErrorCode::InvalidState, "import document is missing")
-            })?;
-            return Ok((document.trim().to_string(), None));
-        }
-        let content = combine_import_documents(&input.documents)
-            .map_err(|error| LocalPoolError::new(ErrorCode::InvalidState, error.message))?;
-        return Ok((content, None));
-    }
-    Ok((content.unwrap_or_default(), input.source_file))
 }

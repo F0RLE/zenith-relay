@@ -49,6 +49,12 @@ impl ResolvedProxy {
     }
 }
 
+/// Look up evidence for the transport actually used, never the assignment index.
+pub(crate) fn proxy_timezone(proxy: Option<&ProxyConfig>) -> Option<ProxyTimezone> {
+    let url = proxy?.transport_url();
+    ProxyPool::load().ok()?.timezone_for_canonical_url(url)
+}
+
 pub fn effective_proxy_url(
     settings: &GatewaySettings,
     credentials: &StoredCodexCredentials,

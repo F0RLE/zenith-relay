@@ -15,7 +15,11 @@ pub(crate) fn sync_account_profile_bindings(
     let stored = CredentialStore::from_backend(NativeSecretBackend)
         .require(account_id)
         .map_err(credential_local_error)?;
-    if stored.oauth_client_kind() != zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex {
+    if !state.store()?.account(account_id).is_some_and(|account| {
+        account
+            .authorize_grant(&stored, AccountAction::NativeProfile)
+            .is_ok()
+    }) {
         return Ok(());
     }
     sync_codex_profile_bindings(state, account_id, tokens, provider_account_id)

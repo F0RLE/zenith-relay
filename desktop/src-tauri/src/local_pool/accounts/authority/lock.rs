@@ -9,7 +9,9 @@ use tokio::time::{Duration, Instant, sleep};
 use uuid::Uuid;
 use zenith_relay_core::accounts::TokenRefreshFailure;
 pub use zenith_relay_core::providers::chatgpt::connector::authority::CredentialLockError as ProcessLockError;
-use zenith_relay_core::providers::chatgpt::connector::authority::CredentialLocks;
+use zenith_relay_core::providers::chatgpt::connector::authority::{
+    CredentialLocks, RenewalAttempt,
+};
 use zenith_relay_core::unix_time_ms as now_ms;
 
 const MAX_LOCK_BYTES: u64 = 4 * 1024;
@@ -247,7 +249,12 @@ impl CredentialLocks for ProcessAccountLocks {
         })
     }
 
-    fn renewal_failed(&self, account_id: &str, failure: &TokenRefreshFailure) {
-        super::diagnostics::record_renewal_failure(account_id, failure);
+    fn renewal_failed(
+        &self,
+        account_id: &str,
+        attempt: RenewalAttempt,
+        failure: &TokenRefreshFailure,
+    ) {
+        super::diagnostics::record_renewal_failure(account_id, attempt, failure);
     }
 }

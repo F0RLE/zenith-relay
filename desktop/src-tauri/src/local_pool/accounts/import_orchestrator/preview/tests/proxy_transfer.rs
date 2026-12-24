@@ -2,7 +2,10 @@ use super::super::super::{
     ConfirmAccountImportInput, ImportItemStatus, confirmation::confirm_local_account_import_inner,
 };
 use super::*;
-use crate::local_pool::accounts::{export_ops::build_local_account_export_document, proxy};
+use crate::local_pool::accounts::{
+    export_ops::{AccountExportOptions, build_local_account_export_document},
+    proxy,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -61,7 +64,7 @@ async fn preview(
             .to_string(),
         ]
     };
-    preview_account_import_documents(documents, state)
+    preview_account_import(state, ImportPreviewSource::Documents(documents), false)
         .await
         .unwrap()
 }
@@ -79,6 +82,8 @@ fn input(
             .collect(),
         add_to_pool: false,
         use_bundle_proxies: choice,
+        link_bundle_methods: false,
+        link_saved_item_ids: Default::default(),
         discover_models: false,
         probe_quota: false,
         models: Vec::new(),
@@ -168,7 +173,10 @@ async fn check_file_proxy_transfer(format: AccountExportFormat) {
             if cpa { &ids[..1] } else { &ids },
             format,
             None,
-            include,
+            AccountExportOptions {
+                include_proxies: include,
+                ..Default::default()
+            },
             &state,
         )
         .unwrap();

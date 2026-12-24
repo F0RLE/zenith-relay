@@ -212,12 +212,12 @@ async fn import_retains_token_expiry_and_authenticated_subscription_metadata() {
         }]
     }))
     .await;
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         r#"{"account_id":"expiry-account","access_token":"synthetic-opaque-token","expires_at":"2026-10-19T14:17:45Z"}"#,
         None, &[],
     ).unwrap();
     let material =
-        build_import_credential_material(parsed.items.remove(0), 1, None, None, None, 2, &endpoint)
+        build_import_credential_material(&parsed.items[0], 1, None, None, None, 2, &endpoint)
             .await
             .unwrap();
     assert_eq!(material.expires_at_ms, Some(1_792_419_465_000));
@@ -274,7 +274,7 @@ async fn import_rejects_conflicting_document_and_jwt_account_ids() {
         .to_string(),
     );
     let access_token = format!("header.{payload}.signature");
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         &serde_json::json!({
             "account_id": "document-account",
             "access_token": access_token
@@ -286,7 +286,7 @@ async fn import_rejects_conflicting_document_and_jwt_account_ids() {
     .unwrap();
 
     let result = build_import_credential_material(
-        parsed.items.remove(0),
+        &parsed.items[0],
         1,
         None,
         None,
@@ -312,7 +312,7 @@ async fn import_rejects_an_authenticated_account_identity_mismatch() {
         "accounts": [{"account": {"id": "authenticated-account"}}]
     }))
     .await;
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         r#"{"account_id":"claimed-account","access_token":"synthetic-access-token"}"#,
         None,
         &[],
@@ -320,8 +320,7 @@ async fn import_rejects_an_authenticated_account_identity_mismatch() {
     .unwrap();
 
     let result =
-        build_import_credential_material(parsed.items.remove(0), 1, None, None, None, 2, &endpoint)
-            .await;
+        build_import_credential_material(&parsed.items[0], 1, None, None, None, 2, &endpoint).await;
     assert!(
         result.is_err(),
         "an authenticated account identity mismatch was accepted"
@@ -345,7 +344,7 @@ async fn import_uses_the_authenticated_account_id_when_the_document_has_none() {
         }
     }))
     .await;
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         r#"{"access_token":"synthetic-access-only-token"}"#,
         None,
         &[],
@@ -353,7 +352,7 @@ async fn import_uses_the_authenticated_account_id_when_the_document_has_none() {
     .unwrap();
 
     let material =
-        build_import_credential_material(parsed.items.remove(0), 1, None, None, None, 2, &endpoint)
+        build_import_credential_material(&parsed.items[0], 1, None, None, None, 2, &endpoint)
             .await
             .unwrap();
 
@@ -367,7 +366,7 @@ async fn import_uses_the_authenticated_account_id_when_the_document_has_none() {
 async fn import_rejects_an_authenticated_response_without_an_account_id() {
     let (endpoint, server) =
         spawn_import_account_check_payload(serde_json::json!({"accounts": []})).await;
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         r#"{"access_token":"synthetic-access-only-token"}"#,
         None,
         &[],
@@ -375,8 +374,7 @@ async fn import_rejects_an_authenticated_response_without_an_account_id() {
     .unwrap();
 
     let result =
-        build_import_credential_material(parsed.items.remove(0), 1, None, None, None, 2, &endpoint)
-            .await;
+        build_import_credential_material(&parsed.items[0], 1, None, None, None, 2, &endpoint).await;
     assert!(
         result.is_err(),
         "an account-check response without an id was accepted"
@@ -392,7 +390,7 @@ async fn import_rejects_an_authenticated_response_without_an_account_id() {
 #[tokio::test]
 async fn import_keeps_a_claimed_account_when_the_access_token_is_rejected() {
     let (endpoint, server) = spawn_rejected_import_account_check().await;
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         r#"{"account_id":"claimed-account","email":"member@example.test","access_token":"synthetic-expired-access-token","refresh_token":"synthetic-refresh-token"}"#,
         None,
         &[],
@@ -400,7 +398,7 @@ async fn import_keeps_a_claimed_account_when_the_access_token_is_rejected() {
     .unwrap();
 
     let material =
-        build_import_credential_material(parsed.items.remove(0), 1, None, None, None, 2, &endpoint)
+        build_import_credential_material(&parsed.items[0], 1, None, None, None, 2, &endpoint)
             .await
             .unwrap();
 
@@ -418,7 +416,7 @@ async fn import_keeps_a_claimed_account_when_the_access_token_is_rejected() {
 #[tokio::test]
 async fn import_still_rejects_a_rejected_token_without_an_account_id() {
     let (endpoint, server) = spawn_rejected_import_account_check().await;
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         r#"{"access_token":"synthetic-expired-access-token"}"#,
         None,
         &[],
@@ -426,8 +424,7 @@ async fn import_still_rejects_a_rejected_token_without_an_account_id() {
     .unwrap();
 
     let result =
-        build_import_credential_material(parsed.items.remove(0), 1, None, None, None, 2, &endpoint)
-            .await;
+        build_import_credential_material(&parsed.items[0], 1, None, None, None, 2, &endpoint).await;
     assert!(
         result.is_err(),
         "a rejected token without an account id was imported"
@@ -452,7 +449,7 @@ async fn imported_explicit_email_wins_over_shared_token_email() {
         .to_string(),
     );
     let token = format!("header.{payload}.signature");
-    let mut parsed = parse_import(
+    let parsed = parse_import(
         &serde_json::json!({
             "email": "member@example.test",
             "access_token": token
@@ -465,7 +462,7 @@ async fn imported_explicit_email_wins_over_shared_token_email() {
     let (account_check_endpoint, account_check_server) =
         spawn_import_account_check_server("shared-team").await;
     let material = build_import_credential_material(
-        parsed.items.remove(0),
+        &parsed.items[0],
         1,
         None,
         None,

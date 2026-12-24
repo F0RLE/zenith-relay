@@ -1,9 +1,10 @@
 use super::super::authority::{
     ProcessAccountGuard, ProcessAccountLocks, ProcessLockConfig, ProcessLockError,
 };
-use super::super::import_orchestrator::credential_local_error;
 use crate::local_pool::accounts::NativeSecretBackend;
-use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
+use crate::local_pool::accounts::credentials::{
+    CredentialStore, StoredCodexCredentials, credential_local_error,
+};
 use crate::local_pool::accounts::exports::normalize_account_ids;
 use crate::local_pool::accounts::proxy::ProxyPool;
 use crate::local_pool::error::{CommandError, ErrorCode, LocalPoolError, Result as LocalResult};
@@ -15,6 +16,8 @@ use crate::local_pool::runtime::{
 use crate::local_pool::state::DesktopState;
 use tauri::{AppHandle, State};
 use zenith_relay_core::GatewayRuntime;
+use zenith_relay_core::automations::prune_automation_accounts;
+use zenith_relay_core::providers::chatgpt::connector::credentials::TokenRotationBackup;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
@@ -30,8 +33,7 @@ use prepare::{
 };
 
 pub(in crate::local_pool::accounts) use cleanup::{
-    prune_account_task_selectors, restore_bound_account_profiles,
-    rollback_deleted_account_side_effects,
+    restore_bound_account_profiles, rollback_deleted_account_side_effects,
 };
 
 #[tauri::command]
@@ -57,11 +59,18 @@ async fn delete_accounts(
     app: AppHandle,
     state: &DesktopState,
 ) -> CommandResult<()> {
-    let account_ids = normalize_account_ids(account_ids)?;
-    let mutation = state.setup_guard().await;
-    remove_local_account_batch(state, &account_ids, RemovalMode::Delete).await?;
-    drop(mutation);
+    delete_records(state, account_ids).await?;
     refresh_active_codex_catalog_in_background(app);
+    Ok(())
+}
+
+pub(in crate::local_pool::accounts) async fn delete_records(
+    state: &DesktopState,
+    account_ids: Vec<String>,
+) -> CommandResult<()> {
+    let account_ids = normalize_account_ids(account_ids)?;
+    let _mutation = state.setup_guard().await;
+    remove_local_account_batch(state, &account_ids, RemovalMode::Delete).await?;
     Ok(())
 }
 
@@ -86,9 +95,12 @@ async fn remove_local_account_batch(
     let initial_automations = state.store()?.automations().clone();
     let initial_proxy_pool = ProxyPool::load()?;
     let mut automations = initial_automations.clone();
-    for account_id in account_ids {
-        automations = prune_account_task_selectors(automations, account_id);
-    }
+    let now_ms = crate::local_pool::runtime::current_time_ms();
+    prune_automation_accounts(
+        &mut automations.tasks,
+        &account_id_refs.into_iter().collect(),
+        |_| now_ms,
+    );
     zenith_relay_core::accounts::removal::remove_accounts(
         &DesktopRemoval {
             state,
@@ -100,6 +112,8 @@ async fn remove_local_account_batch(
             initial_proxy_pool,
             mode,
             automations,
+            #[cfg(windows)]
+            sign_in_profiles: std::sync::Mutex::new(std::collections::HashMap::new()),
         },
         account_ids,
     )
@@ -116,6 +130,13 @@ struct DesktopRemoval<'a> {
     initial_proxy_pool: ProxyPool,
     mode: RemovalMode,
     automations: AutomationRecords,
+    #[cfg(windows)]
+    sign_in_profiles: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            crate::local_pool::commands::oauth::window::private_profile::ArchivedSignInProfile,
+        >,
+    >,
 }
 
 impl zenith_relay_core::accounts::removal::RemovalHost for DesktopRemoval<'_> {
@@ -125,10 +146,24 @@ impl zenith_relay_core::accounts::removal::RemovalHost for DesktopRemoval<'_> {
     async fn prepare(&self, id: &str) -> LocalResult<Self::Prepared> {
         match self.mode {
             RemovalMode::Delete => {
-                prepare_delete_local_account(id, self.state, self.credentials).await
+                prepare_delete_local_account(
+                    id,
+                    self.state,
+                    self.credentials,
+                    #[cfg(windows)]
+                    &self.sign_in_profiles,
+                )
+                .await
             }
             RemovalMode::Trash => {
-                prepare::prepare_trash_local_account(id, self.state, self.credentials).await
+                prepare::prepare_trash_local_account(
+                    id,
+                    self.state,
+                    self.credentials,
+                    #[cfg(windows)]
+                    &self.sign_in_profiles,
+                )
+                .await
             }
         }
     }
@@ -182,6 +217,23 @@ impl zenith_relay_core::accounts::removal::RemovalHost for DesktopRemoval<'_> {
                 self.state.remove_account_refresh(id);
             }
             let _ = self.state.remove_quota_account_lock(id);
+            #[cfg(windows)]
+            let sign_in_profile = if matches!(self.mode, RemovalMode::Delete) {
+                zenith_relay_core::poison::mutex(&self.sign_in_profiles).remove(id)
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            if let Some(profile) = sign_in_profile
+                && profile.commit().await.is_err()
+            {
+                crate::diagnostics::record_error(
+                    "account-sign-in-storage",
+                    Some("cleanup_incomplete"),
+                    "account sign-in storage cleanup is incomplete",
+                    &[],
+                );
+            }
         }
     }
 }

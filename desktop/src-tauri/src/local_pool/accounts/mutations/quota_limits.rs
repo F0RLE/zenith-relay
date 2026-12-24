@@ -11,8 +11,8 @@ use tauri::State;
 use zenith_relay_core::{
     QUOTA_STALE_AFTER_MS,
     quota::{
-        AccountQuotaEvidence, AccountQuotaLimits, AccountQuotaWindow, FULL_QUOTA_BASIS_POINTS,
-        LinkedAccountQuotaEvidence,
+        AccountQuotaEvidence, AccountQuotaLimitUpdateError, AccountQuotaLimits, AccountQuotaWindow,
+        QuotaEditPolicy,
     },
 };
 
@@ -58,23 +58,27 @@ fn write_quota_limit(
             "account sign-in method changed",
         ));
     }
-    let current = account.quota_limits.basis_points(input.window);
-    if current != input.expected_basis_points {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "account quota limit changed",
-        ));
-    }
-    let mut limits = account.quota_limits;
-    limits
-        .set_basis_points(input.window, input.basis_points)
-        .map_err(LocalPoolError::invalid_state)?;
-    if limits == account.quota_limits {
-        return Ok(limits);
-    }
-    if input.basis_points < FULL_QUOTA_BASIS_POINTS
-        && (current == FULL_QUOTA_BASIS_POINTS || input.expected_quota_source_account_id.is_some())
-    {
+    let Some(limits) = account
+        .quota_limits
+        .checked_update(
+            input.window,
+            input.expected_basis_points,
+            input.basis_points,
+        )
+        .map_err(|error| match error {
+            AccountQuotaLimitUpdateError::Changed => {
+                LocalPoolError::new(ErrorCode::Conflict, "account quota limit changed")
+            }
+            AccountQuotaLimitUpdateError::Invalid(reason) => LocalPoolError::invalid_state(reason),
+        })?
+    else {
+        return Ok(account.quota_limits);
+    };
+    if QuotaEditPolicy::AllowExistingAdjustment.needs_confirmation(
+        input.expected_basis_points,
+        input.basis_points,
+        input.expected_quota_source_account_id.is_some(),
+    ) {
         let credentials = read_facts(store)?;
         let gateway = store.gateway();
         let readers =
@@ -89,7 +93,8 @@ fn write_quota_limit(
                         now_ms,
                     )
                 });
-        let linked = LinkedAccountQuotaEvidence::preferred(&readers, now_ms, QUOTA_STALE_AFTER_MS);
+        let (evidence, linked) = AccountQuotaEvidence::from_snapshot(&account.account.quota)
+            .resolve_for_limits(&readers, now_ms, QUOTA_STALE_AFTER_MS);
         if linked.map(|linked| linked.source_account_id.as_str())
             != input.expected_quota_source_account_id.as_deref()
         {
@@ -98,10 +103,6 @@ fn write_quota_limit(
                 "account quota source changed",
             ));
         }
-        let evidence = linked.map_or_else(
-            || AccountQuotaEvidence::from_snapshot(&account.account.quota),
-            |linked| linked.windows,
-        );
         let plan_use_enabled = credentials
             .get(&input.account_id)
             .and_then(Option::as_ref)

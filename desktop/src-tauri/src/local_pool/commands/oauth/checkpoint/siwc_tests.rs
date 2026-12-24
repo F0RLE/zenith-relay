@@ -14,6 +14,7 @@ fn siwc_identity_only_completion_roundtrips_without_an_access_token() {
     };
     let checkpoint = OAuthCompletionCheckpoint {
         version: COMPLETION_CHECKPOINT_VERSION,
+        device_binding: None,
         login_id: uuid::Uuid::new_v4().to_string(),
         client_kind: OAuthClientKind::Siwc,
         access_token: String::new(),

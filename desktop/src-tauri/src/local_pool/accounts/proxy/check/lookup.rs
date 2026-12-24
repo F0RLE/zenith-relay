@@ -1,4 +1,4 @@
-use super::{Duration, IpAddr, ProxyConfig, proxy_check_body};
+use super::{Duration, IpAddr, ProxyConfig, ProxyNetwork, proxy_check_body};
 
 pub(super) const BASE_URL: &str = "https://ipwho.is/";
 
@@ -7,6 +7,7 @@ pub(super) struct ProxyLocation {
     pub region: Option<String>,
     pub city: Option<String>,
     pub timezone: Option<String>,
+    pub network: Option<ProxyNetwork>,
 }
 
 /// Enrich the already observed exit, never the hostname or a second rotating exit.
@@ -17,7 +18,9 @@ pub(super) async fn lookup(
     base_url: &str,
     timeout: Duration,
 ) -> Result<ProxyLocation, &'static str> {
-    let url = format!("{base_url}{ip}?fields=success,ip,country_code,region,city,timezone.id");
+    let url = format!(
+        "{base_url}{ip}?fields=success,ip,country_code,region,city,timezone.id,connection.asn,connection.org,connection.isp"
+    );
     let body = proxy_check_body(proxy, &url, timeout, None)
         .await
         .map_err(|_| "proxy_location_unavailable")?;
@@ -64,6 +67,14 @@ fn parse_location(
         region: place(&value["region"]),
         city: place(&value["city"]),
         timezone,
+        network: value["connection"].as_object().map(|_| ProxyNetwork {
+            asn: value["connection"]["asn"]
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|number| *number > 0),
+            org: place(&value["connection"]["org"]),
+            isp: place(&value["connection"]["isp"]),
+        }),
     })
 }
 

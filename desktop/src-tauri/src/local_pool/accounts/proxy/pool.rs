@@ -7,7 +7,8 @@ use url::Url;
 use zenith_relay_core::{
     ProxyConfig,
     accounts::normalize_country_code,
-    request_timezone::{ProxyTimezone, proxy_timezone_is_current},
+    proxy::proxy_endpoint,
+    request_timezone::{PROXY_TIMEZONE_MAX_AGE_MS, ProxyTimezone, proxy_timezone_is_current},
 };
 
 mod assign;
@@ -100,6 +101,7 @@ pub struct ProxyPoolEntrySummary {
     pub region: Option<String>,
     pub created_at_ms: u64,
     pub timezone: Option<String>,
+    pub timezone_expires_at_ms: Option<u64>,
     pub last_check: Option<ProxyCheckResult>,
 }
 
@@ -163,6 +165,7 @@ impl ProxyPool {
             return false;
         }
         let mut result = result;
+        result.record_outcome(stored_proxy.last_check.as_ref());
         if result.has_exit_observation() {
             result.timezone = zenith_relay_core::normalize_timezone(result.timezone.take())
                 .ok()
@@ -330,22 +333,25 @@ impl ProxyPool {
                 let url = Url::parse(&stored_proxy.url).ok();
                 let (country_code, region) =
                     url.as_ref().map_or((None, None), declared_proxy_location);
+                let observed = stored_proxy
+                    .timezone
+                    .as_ref()
+                    .zip(stored_proxy.timezone_observed_at_ms)
+                    .filter(|(_, at)| proxy_timezone_is_current(*at, now_ms));
                 ProxyPoolEntrySummary {
                     id: stored_proxy.id.clone(),
                     label: stored_proxy.label.clone(),
                     endpoint: url
                         .as_ref()
-                        .map_or_else(|| "invalid".to_owned(), proxy_endpoint),
+                        .and_then(proxy_endpoint)
+                        .unwrap_or_else(|| "invalid".to_owned()),
                     assigned_account_ids: stored_proxy.assigned_account_ids.clone(),
                     country_code,
                     region,
                     created_at_ms: stored_proxy.created_at_ms,
-                    timezone: stored_proxy
-                        .timezone
-                        .as_ref()
-                        .zip(stored_proxy.timezone_observed_at_ms)
-                        .filter(|(_, at)| proxy_timezone_is_current(*at, now_ms))
-                        .map(|(timezone, _)| timezone.clone()),
+                    timezone: observed.map(|(timezone, _)| timezone.clone()),
+                    timezone_expires_at_ms: observed
+                        .map(|(_, at)| at.saturating_add(PROXY_TIMEZONE_MAX_AGE_MS)),
                     last_check: stored_proxy.last_check.clone(),
                 }
             })
@@ -365,21 +371,6 @@ impl ProxyPool {
 
 #[cfg(test)]
 mod checks;
-
-fn proxy_endpoint(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("invalid");
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    format!(
-        "{}://{}:{}",
-        url.scheme(),
-        host,
-        url.port_or_known_default().unwrap_or_default()
-    )
-}
 
 fn declared_proxy_location(url: &Url) -> (Option<String>, Option<String>) {
     let username = url::form_urlencoded::parse(url.username().as_bytes())

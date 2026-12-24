@@ -4,6 +4,7 @@ use axum::{Json, Router, routing::get};
 use std::fs;
 use tokio::net::TcpListener;
 use url::Url;
+use zenith_relay_core::accounts::AccountProxyHint;
 use zenith_relay_core::providers::chatgpt::parse_subscription_timestamp_text;
 
 mod bundle_transfer;
@@ -14,38 +15,46 @@ async fn siwc_import_round_trip_is_inactive_preserves_registration_and_never_pro
     let root = crate::files::test_temp_root("relay-siwc-import");
     let mut state = DesktopState::open(root.clone()).unwrap();
     state.set_account_check_url_for_test(Url::parse("http://127.0.0.1:9/accounts/check").unwrap());
+    let auth = serde_json::json!({
+        "type": "oauth",
+        "accessToken": "synthetic-siwc-access",
+        "refreshToken": "synthetic-siwc-refresh",
+        "idToken": "synthetic-siwc-id",
+        "issuedAt": "2024-01-01T00:00:00.123Z",
+        "expiresAt": "2024-01-01T01:00:00.456Z"
+    });
     let input = serde_json::json!({
-        "oauth_client_kind": "siwc",
-        "client_id": "oaiapp_synthetic_import",
-        "access_token": "synthetic-siwc-access",
-        "refresh_token": "synthetic-siwc-refresh",
-        "siwc": {
-            "clientId": "oaiapp_synthetic_import", "hostId": "urn:uuid:source-host",
-            "issuer": "https://auth.openai.com", "subject": "synthetic-siwc-subject",
-            "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
-            "requiresReauthentication": false
-        }
+        "format": "zenith", "version": 1,
+        "accounts": [{
+            "oauth_client_kind": "siwc",
+            "client_id": "oaiapp_synthetic_import",
+            "auth": auth,
+            "siwc": {
+                "clientId": "oaiapp_synthetic_import", "hostId": "urn:uuid:source-host",
+                "issuer": "https://auth.openai.com", "subject": "synthetic-siwc-subject",
+                "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                "earliestRefreshAtMs": 1_704_069_900_000_u64,
+                "requiresReauthentication": false
+            }
+        }]
     })
     .to_string();
-    let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
-    let session = sessions.start(&input, None, &[]).unwrap();
-    let session_id = session.session_id.clone();
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let (content, preview) = prepare_import_preview(&state, &credentials, session, true)
+    let review = preview_account_import(&state, ImportPreviewSource::Text(input), true)
         .await
         .unwrap();
-    assert_eq!(preview.rows.len(), 1);
-    assert!(preview.rows[0].selectable);
-    assert_eq!(preview.rows[0].quota_status, ImportQuotaStatus::Skipped);
-    let prepared = sessions
-        .prepare(&session_id, content.as_deref(), preview, &[])
-        .unwrap();
-    let selected = vec![prepared.items[0].item_id.clone()];
+    assert!(review.prepared);
+    assert_eq!(review.preview.rows.len(), 1);
+    let row = &review.preview.rows[0];
+    assert!(row.selectable);
+    assert_eq!(row.quota_status, ImportQuotaStatus::Skipped);
     let result = super::super::confirmation::confirm_local_account_import_inner(
         super::super::ConfirmAccountImportInput {
-            session_id,
+            session_id: review.session_id,
             use_bundle_proxies: None,
-            selected_item_ids: selected,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
+            selected_item_ids: vec![row.item_id.clone()],
             add_to_pool: true,
             discover_models: true,
             probe_quota: true,
@@ -76,26 +85,32 @@ async fn siwc_import_round_trip_is_inactive_preserves_registration_and_never_pro
         std::slice::from_ref(&account.account.id),
         zenith_relay_core::accounts::AccountExportFormat::Zenith,
         None,
-        false,
+        Default::default(),
         &state,
     )
     .unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&document.content).unwrap();
     let parsed = zenith_relay_core::accounts::parse_import(&document.content, None, &[]).unwrap();
     assert_eq!(
         parsed.items[0].secrets().siwc_registration(),
         Some(registration)
     );
-    let (normalized, _) = normalize_import_input(StartAccountImportInput {
-        content: None,
-        documents: vec![document.content],
-        source_file: None,
+    // Filtered batches are staged as flat rows before confirmation.
+    let prepared = serde_json::to_string(&PreparedImportItem {
+        original: &parsed.items[0],
+        auth_mode: row.auth_mode,
+        resolved: None,
     })
     .unwrap();
-    let duplicate = sessions.start(&normalized, None, &[]).unwrap();
+    let reparsed = zenith_relay_core::accounts::parse_import(&prepared, None, &[]).unwrap();
+    let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
+    let duplicate = sessions.start_documents(&[document.content]).unwrap();
     let result = super::super::confirmation::confirm_local_account_import_inner(
         super::super::ConfirmAccountImportInput {
             session_id: duplicate.session_id,
             use_bundle_proxies: None,
+            link_bundle_methods: false,
+            link_saved_item_ids: Default::default(),
             selected_item_ids: vec![duplicate.items[0].item_id.clone()],
             add_to_pool: true,
             discover_models: true,
@@ -120,6 +135,21 @@ async fn siwc_import_round_trip_is_inactive_preserves_registration_and_never_pro
     credentials.delete(&account.account.id).unwrap();
     drop(state);
     fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        row.expires_at
+            .as_deref()
+            .and_then(parse_subscription_timestamp_text),
+        Some(1_704_070_800_456)
+    );
+    assert_eq!(stored.expires_at_ms(), Some(1_704_070_800_456));
+    assert_eq!(stored.issued_at_ms(), 1_704_067_200_123);
+    assert_eq!(registration.earliest_refresh_at_ms, Some(1_704_069_900_000));
+    assert_eq!(exported["accounts"][0]["auth"], auth);
+    assert_eq!(reparsed.items[0].expires_at_ms, stored.expires_at_ms());
+    assert_eq!(
+        reparsed.items[0].secrets().siwc_issued_at_ms(),
+        Some(stored.issued_at_ms())
+    );
 }
 
 #[tokio::test]
@@ -156,26 +186,21 @@ async fn authenticated_free_plan_keeps_bps_and_native_import_previews_selectable
                 {"oauth_client_kind":"codex","account_id":"synthetic-free","access_token":"synthetic-native","plan_type":"plus"}
             ]"#,
             None,
-            &[],
         )
         .unwrap();
-    let session_id = session.session_id.clone();
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let (content, preview) = prepare_import_preview(&state, &credentials, session, false)
+    let prepared = prepare_import_session(&state, &credentials, &sessions, session, false)
         .await
         .unwrap();
-    assert_eq!(preview.rows.len(), 3);
-    for row in &preview.rows {
+    assert_eq!(prepared.preview.rows.len(), 3);
+    for row in &prepared.preview.rows {
         assert!(row.selectable);
         assert!(row.error.is_none());
         assert_eq!(row.plan.as_deref(), Some("free"));
     }
-    let prepared = sessions
-        .prepare(&session_id, content.as_deref(), preview, &[])
-        .unwrap();
     assert_eq!(prepared.items.len(), 3);
     assert!(state.store().unwrap().accounts().is_empty());
-    sessions.cancel(&session_id).unwrap();
+    sessions.cancel(&prepared.session_id).unwrap();
     server.abort();
     drop(state);
     fs::remove_dir_all(root).unwrap();
@@ -183,6 +208,7 @@ async fn authenticated_free_plan_keeps_bps_and_native_import_previews_selectable
 
 #[tokio::test]
 async fn preparation_persists_only_credentials_for_selectable_rows() {
+    const BOUND_PROXY: &str = "http://fixture:synthetic-proxy-secret@127.0.0.1:8123/";
     let root = crate::files::test_temp_root("zenith-relay-import-preview");
     let mut state = DesktopState::open(root.clone()).unwrap();
     let (endpoint, server) = spawn_account_check_server().await;
@@ -191,35 +217,50 @@ async fn preparation_persists_only_credentials_for_selectable_rows() {
     let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
     let session = sessions
         .start(
-            r#"[
+            &serde_json::json!([
                 {"auth_mode":"oauth","account_id":"synthetic-provider-ok","access_token":"synthetic-access-ok","refresh_token":"synthetic-refresh-ok"},
-                {"auth_mode":"oauth","access_token":"synthetic-access-rejected","refresh_token":"synthetic-refresh-rejected"}
-            ]"#,
+                {"auth_mode":"oauth","access_token":"synthetic-access-rejected","refresh_token":"synthetic-refresh-rejected"},
+                {
+                    "format": "zenith",
+                    "version": 2,
+                    "proxies": [BOUND_PROXY],
+                    "accounts": [{
+                        "account_id": "synthetic-bound",
+                        "access_token": "synthetic-access-bound",
+                        "proxyIndex": 0,
+                        "proxyHint": {"kind": "last_sign_in", "countryCode": "DE"}
+                    }]
+                }
+            ])
+            .to_string(),
             None,
-            &[],
         )
         .unwrap();
     let session_id = session.session_id.clone();
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
 
-    let (prepared_content, preview) = prepare_import_preview(&state, &credentials, session, false)
+    let prepared = prepare_import_session(&state, &credentials, &sessions, session, false)
         .await
         .unwrap();
-    let prepared_content = prepared_content.expect("filtered credentials must be persisted");
-    let prepared_values =
-        zenith_relay_core::accounts::parse_import(&prepared_content, None, &[]).unwrap();
-
-    assert_eq!(prepared_values.items.len(), 1);
-    assert_eq!(preview.rows.len(), 2);
-    assert_eq!(preview.rows.iter().filter(|row| row.selectable).count(), 1);
-    assert!(preview.rows[0].selectable);
-    assert!(!preview.rows[1].selectable);
-
-    let prepared = sessions
-        .prepare(&session_id, Some(&prepared_content), preview.clone(), &[])
-        .unwrap();
-    assert_eq!(prepared.items.len(), 1);
-    assert_eq!(prepared.preview, preview);
+    let resumed = sessions.resume(&session_id).unwrap();
+    assert_eq!(resumed.preview, prepared.preview);
+    assert_eq!(resumed.items.len(), 2);
+    assert_eq!(
+        resumed.items[0].secrets().access_token(),
+        Some("synthetic-access-ok")
+    );
+    assert_eq!(resumed.items[1].bundle_proxy_url(), Some(BOUND_PROXY));
+    assert_eq!(
+        resumed.items[1].bundle_proxy_hint,
+        Some(AccountProxyHint::LastSignIn {
+            country_code: Some("DE".into()),
+        })
+    );
+    assert_eq!(resumed.items[1].item_id, resumed.preview.rows[2].item_id);
+    assert_eq!(resumed.preview.rows.len(), 3);
+    assert!(resumed.preview.rows[0].selectable);
+    assert!(!resumed.preview.rows[1].selectable);
+    assert!(resumed.preview.rows[2].selectable);
 
     sessions.cancel(&session_id).unwrap();
     server.abort();
@@ -235,25 +276,25 @@ async fn preparation_keeps_a_rejected_token_when_the_account_id_is_known() {
     state.set_account_check_url_for_test(endpoint);
 
     let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
-    let session = sessions
+    let mut session = sessions
         .start(
             r#"{"auth_mode":"oauth","account_id":"synthetic-provider-rejected","access_token":"synthetic-access-rejected","refresh_token":"synthetic-refresh-rejected"}"#,
             None,
-            &[],
         )
         .unwrap();
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
 
-    let (prepared_content, preview) = prepare_import_preview(&state, &credentials, session, false)
+    let prepared_content = prepare_import_preview(&state, &credentials, &mut session, false)
         .await
         .unwrap();
 
     assert!(prepared_content.is_none());
-    assert_eq!(preview.rows.len(), 1);
-    assert!(preview.rows[0].selectable);
-    assert!(preview.rows[0].error.is_none());
-    assert_eq!(preview.rows[0].identity, "Account ****cted");
+    assert_eq!(session.preview.rows.len(), 1);
+    assert!(session.preview.rows[0].selectable);
+    assert!(session.preview.rows[0].error.is_none());
+    assert_eq!(session.preview.rows[0].identity, "Account ****cted");
 
+    sessions.cancel(&session.session_id).unwrap();
     server.abort();
     drop(state);
     fs::remove_dir_all(root).unwrap();
@@ -274,31 +315,26 @@ async fn preparation_filters_duplicates_found_by_authenticated_identity() {
                 {"auth_mode":"oauth","access_token":"synthetic-access-two"}
             ]"#,
             None,
-            &[],
         )
         .unwrap();
     let session_id = session.session_id.clone();
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
 
-    let (prepared_content, preview) = prepare_import_preview(&state, &credentials, session, false)
+    let prepared = prepare_import_session(&state, &credentials, &sessions, session, false)
         .await
         .unwrap();
-    let prepared_content = prepared_content.expect("duplicate credentials must be filtered");
-    let prepared_values =
-        zenith_relay_core::accounts::parse_import(&prepared_content, None, &[]).unwrap();
+    let resumed = sessions.resume(&session_id).unwrap();
+    assert_eq!(resumed.preview, prepared.preview);
+    assert_eq!(resumed.items.len(), 1);
 
-    assert_eq!(prepared_values.items.len(), 1);
-    assert_eq!(preview.rows.len(), 2);
-    assert_eq!(preview.rows.iter().filter(|row| row.selectable).count(), 1);
+    let rows = &resumed.preview.rows;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].selectable);
+    assert!(!rows[1].selectable);
     assert_eq!(
-        preview.rows[1].error.as_ref().map(|error| error.code),
+        rows[1].error.as_ref().map(|error| error.code),
         Some(ImportIssueCode::DuplicateItem)
     );
-
-    let prepared = sessions
-        .prepare(&session_id, Some(&prepared_content), preview, &[])
-        .unwrap();
-    assert_eq!(prepared.items.len(), 1);
 
     sessions.cancel(&session_id).unwrap();
     server.abort();
@@ -307,20 +343,22 @@ async fn preparation_filters_duplicates_found_by_authenticated_identity() {
 }
 
 #[tokio::test]
-async fn prepared_import_keeps_both_expiries_in_the_reparsed_credential() {
+async fn prepared_import_keeps_resolved_values_fallbacks_and_expiries() {
     let (endpoint, server) = spawn_account_check_server().await;
-    let mut parsed = zenith_relay_core::accounts::parse_import(
-        r#"{"access_token":"synthetic-access-ok","expires_at":"2026-10-19T14:17:45Z"}"#,
+    let parsed = zenith_relay_core::accounts::parse_import(
+        r#"{
+            "access_token": "synthetic-access-ok",
+            "refresh_token": "synthetic-refresh",
+            "email": "fixture@example.test",
+            "user_id": "synthetic-user-original",
+            "expires_at": "2026-10-19T14:17:45Z"
+        }"#,
         None,
         &[],
     )
     .unwrap();
-    let original = parsed_item_json(
-        &parsed.items[0],
-        zenith_relay_core::accounts::ImportAuthMode::ImportedToken,
-    );
     let mut material = build_import_credential_material(
-        parsed.items.remove(0),
+        &parsed.items[0],
         1,
         Some("plus"),
         Some(1_792_419_465_000),
@@ -330,18 +368,38 @@ async fn prepared_import_keeps_both_expiries_in_the_reparsed_credential() {
     )
     .await
     .unwrap();
+    material.access_token = "synthetic-access-exchanged".into();
+    material.provider_user_id = Some("synthetic-user-resolved".into());
+    material.refresh_token = None;
+    material.email = Some("  ".into());
+    let subscription_expiry = material.subscription_active_until_ms;
+    let mut prepared = PreparedImportItem {
+        original: &parsed.items[0],
+        auth_mode: parsed.preview.rows[0].auth_mode,
+        resolved: Some(Box::new(material)),
+    };
     for expiry in [Some(1_792_419_465_000), None] {
-        material.expires_at_ms = expiry;
-        let prepared = parsed_item_json_with_material(original.clone(), &material);
-        let reparsed =
-            zenith_relay_core::accounts::parse_import(&prepared.to_string(), None, &[]).unwrap();
-        assert_eq!(reparsed.items[0].expires_at_ms, expiry);
+        prepared.resolved.as_mut().unwrap().expires_at_ms = expiry;
+        let document = serde_json::to_string(&prepared).unwrap();
+        let reparsed = zenith_relay_core::accounts::parse_import(&document, None, &[]).unwrap();
+        let item = &reparsed.items[0];
+        assert_eq!(
+            item.secrets().access_token(),
+            Some("synthetic-access-exchanged")
+        );
+        assert_eq!(item.secrets().refresh_token(), Some("synthetic-refresh"));
+        assert_eq!(
+            item.chatgpt_user_id.as_deref(),
+            Some("synthetic-user-resolved")
+        );
+        assert_eq!(item.email(), Some("fixture@example.test"));
+        assert_eq!(item.expires_at_ms, expiry);
         assert_eq!(
             reparsed.preview.rows[0]
                 .subscription_expires_at
                 .as_deref()
                 .and_then(parse_subscription_timestamp_text),
-            material.subscription_active_until_ms,
+            subscription_expiry,
         );
     }
     server.abort();

@@ -1,6 +1,228 @@
 use super::*;
 use crate::local_pool::accounts::oauth::OAuthClientKind;
-use zenith_relay_core::accounts::{ReauthReason, TokenSet};
+use zenith_relay_core::accounts::{ReauthReason, TokenRefreshStage, TokenSet};
+
+struct BpsExchangeFailure {
+    calls: AtomicUsize,
+    failure: TokenRefreshFailure,
+}
+
+impl CodexRefreshClient for BpsExchangeFailure {
+    fn refresh<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: u64,
+        kind: OAuthClientKind,
+    ) -> Pin<Box<dyn Future<Output = Result<CredentialRefresh, TokenRefreshFailure>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            assert_eq!(kind, OAuthClientKind::ExcelBps);
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+            Err(self.failure.clone())
+        })
+    }
+}
+
+#[tokio::test]
+async fn bps_lost_reply_blocks_refresh_replay_across_restart_without_extending_access() {
+    let root = temp_root("bps-lost-reply");
+    let store = CredentialStore::from_backend(MemorySecrets::default());
+    let mut before = expired_credentials().with_oauth_client_kind(OAuthClientKind::ExcelBps);
+    before.expire_access_at(60_000);
+    store.save(&before).unwrap();
+    let id = before.local_account_id();
+    let client = Arc::new(BpsExchangeFailure {
+        calls: AtomicUsize::new(0),
+        failure: TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "transport")
+            .with_stage(TokenRefreshStage::Transport),
+    });
+    let metadata = Arc::new(CaptureMetadata::default());
+    let persistence = credential_persistence(store.clone(), metadata.clone(), root.clone());
+    for at in [1_000, 30_000, 60_000] {
+        // Even a stale Active snapshot must rediscover the durable fence.
+        let authority = TokenAuthority::new(1).unwrap();
+        let current = store.require(id).unwrap();
+        assert!(current.matches_snapshot(&before));
+        authority
+            .register(
+                id,
+                current.to_token_set().unwrap(),
+                AccountAuthState::Active,
+            )
+            .await
+            .unwrap();
+        let adapter =
+            default_refresh_adapter(root.clone(), store.clone(), client.clone(), 90_000).unwrap();
+        let result = authority
+            .prepare_and_persist(id, at, 90_000, &adapter, &persistence)
+            .await;
+        if at < 60_000 {
+            assert_eq!(result.unwrap().tokens.expires_at_ms(), Some(60_000));
+            assert_eq!(
+                metadata.auth_states.lock().unwrap().last().unwrap().1,
+                AccountAuthState::DegradedAccessOnly
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                TokenAuthorityError::RequiresReauth(ReauthReason::TokenRotationRecoveryRequired)
+            );
+        }
+    }
+    assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bps_bearer_rejection_cannot_reactivate_an_unresolved_grant() {
+    let root = temp_root("bps-lost-reply-unauthorized");
+    let store = CredentialStore::from_backend(MemorySecrets::default());
+    let mut before = expired_credentials().with_oauth_client_kind(OAuthClientKind::ExcelBps);
+    before.expire_access_at(60_000);
+    let id = before.local_account_id();
+    store.save(&before).unwrap();
+    store.checkpoint_token_rotation(&before, None).unwrap();
+    let persistence = credential_persistence(
+        store.clone(),
+        Arc::new(CaptureMetadata::default()),
+        root.clone(),
+    );
+    let authority = TokenAuthority::new(1).unwrap();
+    authority
+        .register(
+            id,
+            before.to_token_set().unwrap(),
+            AccountAuthState::DegradedAccessOnly,
+        )
+        .await
+        .unwrap();
+    authority
+        .invalidate_access_and_persist(id, 2_000, &persistence)
+        .await
+        .unwrap();
+    drop(authority);
+    let rejected = store.require(id).unwrap();
+    assert_eq!(rejected.expires_at_ms(), Some(2_000));
+    assert_eq!(rejected.generation(), before.generation() + 1);
+    let client = Arc::new(RetryRefresh {
+        calls: AtomicUsize::new(0),
+        failure_kind: TokenRefreshFailureKind::InvalidatedRefreshToken,
+    });
+    let adapter = default_refresh_adapter(root.clone(), store.clone(), client.clone(), 0).unwrap();
+    let failure = adapter.refresh(id, "ignored", 3_000).await.unwrap_err();
+    assert_eq!(
+        failure.kind,
+        TokenRefreshFailureKind::RotationOutcomeUnknown
+    );
+    assert_eq!(failure.stage, Some(TokenRefreshStage::Recovery));
+    assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+
+    let login = TokenSet::new(
+        "fresh-access",
+        Some("fresh-refresh".into()),
+        None,
+        Some(90_000),
+        4_000,
+        rejected.generation() + 1,
+    )
+    .unwrap();
+    store
+        .save(&rejected.with_token_set(&login).unwrap())
+        .unwrap();
+    adapter.refresh(id, "ignored", 5_000).await.unwrap();
+    assert!(!store.has_token_rotation(id).unwrap());
+    assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn late_bps_rejection_preserves_the_winning_rotation_even_before_primary_write() {
+    for primary_written in [false, true] {
+        let root = temp_root("bps-late-rejection");
+        let store = CredentialStore::from_backend(MemorySecrets::default());
+        let before = expired_credentials().with_oauth_client_kind(OAuthClientKind::ExcelBps);
+        let id = before.local_account_id();
+        let replacement = TokenSet::new(
+            "rotated-access",
+            Some("rotated-refresh".into()),
+            None,
+            Some(60_000),
+            1_000,
+            before.generation() + 1,
+        )
+        .unwrap();
+        let after = before.with_token_set(&replacement).unwrap();
+        store
+            .save(if primary_written { &after } else { &before })
+            .unwrap();
+        if !primary_written {
+            store
+                .checkpoint_token_rotation(&before, Some(&after))
+                .unwrap();
+        }
+        let persistence = credential_persistence(
+            store.clone(),
+            Arc::new(CaptureMetadata::default()),
+            root.clone(),
+        );
+        let stale = TokenAuthority::new(1).unwrap();
+        stale
+            .register(id, before.to_token_set().unwrap(), AccountAuthState::Active)
+            .await
+            .unwrap();
+        stale
+            .invalidate_access_and_persist(id, 2_000, &persistence)
+            .await
+            .unwrap();
+        assert!(store.require(id).unwrap().matches_snapshot(&after));
+        assert!(!store.has_token_rotation(id).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bps_preflight_and_confirmed_denial_are_not_lost_replies() {
+    let mut denial = TokenRefreshFailure::new(
+        TokenRefreshFailureKind::InvalidatedRefreshToken,
+        "refresh_token_invalidated",
+    )
+    .with_stage(TokenRefreshStage::ResponseStatus);
+    denial.http_status = Some(401);
+    for failure in [TokenRefreshFailure::before_send("transport"), denial] {
+        let root = temp_root("bps-renewal-evidence");
+        let store = CredentialStore::from_backend(MemorySecrets::default());
+        let before = expired_credentials()
+            .with_oauth_client_kind(OAuthClientKind::ExcelBps)
+            .with_refresh_failure(1_000);
+        store.save(&before).unwrap();
+        let locks = Arc::new(ObservedLocks {
+            locks: ProcessAccountLocks::with_config(root.clone(), fast_lock_config()).unwrap(),
+            failures: Mutex::default(),
+        });
+        let client = Arc::new(BpsExchangeFailure {
+            calls: AtomicUsize::new(0),
+            failure: failure.clone(),
+        });
+        let adapter =
+            StoredRefreshAdapter::new(store.clone(), client, locks.clone(), 0, |_, _| true);
+        let id = before.local_account_id();
+        let observed = adapter.refresh(id, "ignored", 10_000).await.unwrap_err();
+        assert_eq!(observed, failure);
+        locks.assert_reported_once(&before, &failure);
+        let attempt = locks.failures.lock().unwrap()[0].0;
+        assert_eq!(attempt.loaded_access_remaining_ms, Some(0));
+        assert_eq!(attempt.prior_refresh_failures, 1);
+        let saved = store.require(id).unwrap();
+        assert!(store.recover_token_rotation(&saved).unwrap().is_none());
+        assert_eq!(
+            saved.refresh_is_paused(10_001),
+            failure.stage == Some(TokenRefreshStage::Preflight)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Outage {

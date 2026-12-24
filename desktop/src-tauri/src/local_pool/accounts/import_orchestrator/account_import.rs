@@ -1,18 +1,15 @@
+use super::account_lookup::{AccountImportBatch, account_store_unavailable};
 use super::{
     ImportItemError, ImportRowContext, ItemResult, build_import_credential_material,
     credential_item_error, model_item_error, persist_imported_account, proxy_item_error,
 };
 use crate::local_pool::{
     accounts::{
-        NativeSecretBackend,
-        credentials::{CredentialStore, StoredCodexCredentials},
-        proxy::ensure_account_proxy,
-        quota_refresh::AccountQuotaOutcome,
-        records,
+        credentials::StoredCodexCredentials, proxy::ensure_account_proxy,
+        quota_refresh::AccountQuotaOutcome, records,
     },
     models::{GatewaySettings, LocalAccountRecord, SignInNetwork},
     runtime::current_time_ms,
-    state::DesktopState,
 };
 use zenith_relay_core::{
     accounts::{
@@ -33,21 +30,15 @@ use reconcile::reconcile_imported_credentials;
 pub(super) use shared::AccountImportOptions;
 
 pub(super) async fn import_account_item(
-    state: &DesktopState,
-    credential_store: &CredentialStore<NativeSecretBackend>,
+    batch: &AccountImportBatch<'_>,
     import_item: ParsedImportItem,
     context: &ImportRowContext,
     options: AccountImportOptions<'_>,
-    account_check_endpoint: &url::Url,
 ) -> ItemResult<shared::ImportedAccount<LocalAccountRecord>> {
-    let settings = state
+    let settings = batch
+        .state
         .store()
-        .map_err(|_| {
-            ImportItemError::new(
-                error_codes::ACCOUNT_STORE_FAILED,
-                "account store is unavailable",
-            )
-        })?
+        .map_err(|_| account_store_unavailable())?
         .gateway()
         .clone();
     let item_hash = crate::diagnostics::hash_identifier(&import_item.item_id);
@@ -59,11 +50,9 @@ pub(super) async fn import_account_item(
     );
     let result = shared::import_account(
         &DesktopImport {
-            state,
-            credential_store,
+            batch,
             context,
             settings,
-            account_check_endpoint,
             proxy_hint,
         },
         import_item,
@@ -80,11 +69,9 @@ pub(super) async fn import_account_item(
 }
 
 struct DesktopImport<'a> {
-    state: &'a DesktopState,
-    credential_store: &'a CredentialStore<NativeSecretBackend>,
+    batch: &'a AccountImportBatch<'a>,
     context: &'a ImportRowContext,
     settings: GatewaySettings,
-    account_check_endpoint: &'a url::Url,
     proxy_hint: Option<AccountProxyHint>,
 }
 
@@ -122,24 +109,30 @@ impl ImportHost for DesktopImport<'_> {
         item: ParsedImportItem,
         issued_at_ms: u64,
     ) -> ItemResult<ResolvedImport<Self::Account>> {
-        let proxy = import_proxy(self.state, self.credential_store, &self.settings, &item)?;
+        let proxy = import_proxy(self.batch.credentials, &self.settings, &item, |identity| {
+            self.batch.find_account(identity)
+        })?;
         ensure_account_proxy(&self.settings, proxy.as_ref()).map_err(proxy_item_error)?;
         let bundle_proxy_url = item.bundle_proxy_url().map(str::to_owned);
         let material = build_import_credential_material(
-            item,
+            &item,
             issued_at_ms,
             self.context.plan.as_deref(),
             self.context.subscription_active_until_ms,
             proxy.as_ref(),
             self.settings.quota_request_timeout_seconds,
-            self.account_check_endpoint,
+            self.batch.state.account_check_url(),
         )
         .await?;
+        let credential_issued_at_ms = item
+            .secrets()
+            .siwc_issued_at_ms()
+            .filter(|&time| time <= issued_at_ms)
+            .unwrap_or(issued_at_ms);
         reconcile_imported_credentials(
-            self.state,
-            self.credential_store,
+            self.batch,
             &self.settings,
-            issued_at_ms,
+            credential_issued_at_ms,
             material,
             bundle_proxy_url,
             self.context.zenith_account,
@@ -154,6 +147,10 @@ impl ImportHost for DesktopImport<'_> {
         let credentials = &resolved.credentials;
         let client = AccountModelsClient::new_with_proxy(resolved.proxy.as_ref())
             .map_err(model_item_error)?
+            .with_account_device_identity(
+                self.settings
+                    .account_device_identity(credentials.local_account_id()),
+            )
             .with_oauth_client_kind(credentials.oauth_client_kind());
         let client_version =
             zenith_relay_core::providers::chatgpt::configured_codex_client_version();
@@ -222,6 +219,7 @@ impl ImportHost for DesktopImport<'_> {
         resolved: &ResolvedImport<Self::Account>,
     ) -> AccountQuotaOutcome {
         probe_import_quota(
+            &self.settings,
             account,
             &resolved.credentials,
             resolved.proxy.as_ref(),
@@ -235,13 +233,16 @@ impl ImportHost for DesktopImport<'_> {
         account: &Self::Account,
         resolved: &ResolvedImport<Self::Account>,
     ) -> ItemResult<()> {
-        persist_imported_account(
-            self.state,
-            self.credential_store,
+        let result = persist_imported_account(
+            self.batch.state,
+            self.batch.credentials,
             &resolved.credentials,
             resolved.old_credential.as_ref(),
             account.clone(),
         )
-        .await
+        .await;
+        self.batch
+            .update_after_write(resolved.credentials.local_account_id(), result.is_ok());
+        result
     }
 }

@@ -1,7 +1,9 @@
 use super::super::*;
+use crate::local_pool::accounts::proxy::proxy_timezone;
 
 pub(in crate::local_pool::accounts) async fn request_subscription_metadata(
     prepared: &PreparedAccountAuthorization,
+    device_identity: zenith_relay_core::providers::chatgpt::AccountDeviceIdentity,
     request_timeout: Duration,
     now_ms: u64,
     http_scope: &ManagementHttpScope,
@@ -9,16 +11,9 @@ pub(in crate::local_pool::accounts) async fn request_subscription_metadata(
     let Some(authorization) = prepared.subscription_authorization.clone() else {
         return Ok(None);
     };
-    let builder = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(request_timeout);
-    let client = match prepared.proxy.as_ref() {
-        Some(proxy) => proxy.apply(builder),
-        None => builder,
-    }
-    .build()
-    .map_err(|_| QuotaRefreshFailure::new(error_codes::SUBSCRIPTION_CONFIGURATION, false))?;
-    CodexSubscriptionClient::new(client)?
+    CodexSubscriptionClient::new_with_proxy_and_timeout(prepared.proxy.as_ref(), request_timeout)?
+        .with_account_device_identity(device_identity)
+        .with_proxy_timezone(proxy_timezone(prepared.proxy.as_ref()))
         .with_http_scope(http_scope.clone())
         .read_authorized(authorization, &prepared.provider_account_id, now_ms)
         .await
@@ -112,12 +107,15 @@ pub(in crate::local_pool::accounts) use zenith_relay_core::providers::chatgpt::c
 };
 
 pub(super) async fn request_account_quota_metadata(
+    state: &DesktopState,
+    account_id: &str,
     prepared: &PreparedAccountAuthorization,
     request_timeout: Duration,
     now_ms: u64,
     subscription: &Subscription,
     http_scope: &ManagementHttpScope,
 ) -> LocalResult<std::result::Result<QuotaRefreshOutcome, tokio::time::error::Elapsed>> {
+    let device_identity = state.store()?.gateway().account_device_identity(account_id);
     let quota =
         CodexQuotaClient::new_with_proxy_and_timeout(prepared.proxy.as_ref(), request_timeout)
             .map_err(|failure| {
@@ -126,6 +124,7 @@ pub(super) async fn request_account_quota_metadata(
                     format!("failed to initialize quota client: {}", failure.code),
                 )
             })?
+            .with_account_device_identity(device_identity)
             .with_http_scope(http_scope.clone());
     Ok(tokio::time::timeout(
         request_timeout.saturating_add(QUOTA_COMMAND_TIMEOUT_OVERHEAD),

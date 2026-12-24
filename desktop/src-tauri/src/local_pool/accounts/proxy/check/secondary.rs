@@ -114,6 +114,7 @@ mod tests {
         };
         let other = lookup::ProxyLocation {
             country_code: "US".into(),
+            network: None,
             region: None,
             city: None,
             timezone: Some("America/New_York".into()),

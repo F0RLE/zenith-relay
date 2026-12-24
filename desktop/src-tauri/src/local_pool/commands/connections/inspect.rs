@@ -1,4 +1,15 @@
 use super::*;
+use zenith_relay_core::providers::access::GrantInfo;
+
+#[tauri::command]
+pub async fn local_source_authorization(
+    source_id: String,
+    state: State<'_, DesktopState>,
+) -> CommandResult<Option<GrantInfo>> {
+    let _mutation = state.setup_guard().await;
+    let store = state.store()?;
+    Ok(source_connection::grant::authorization(&store, &source_id)?)
+}
 
 #[tauri::command]
 pub async fn check_local_source_connection(

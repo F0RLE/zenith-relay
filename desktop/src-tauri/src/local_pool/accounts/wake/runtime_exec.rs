@@ -5,7 +5,9 @@ use std::time::Instant;
 use zenith_relay_core::GatewayRuntime;
 use zenith_relay_core::automations::WakeExecutionRequest;
 use zenith_relay_core::error_codes;
-use zenith_relay_core::gateway::{AccountWakeRequest, execute_account_wake};
+use zenith_relay_core::gateway::{
+    AccountWakeRequest, account_wake_retry_delay_ms, execute_account_wake,
+};
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -35,15 +37,15 @@ pub(super) async fn metrics_from_response(
     started: Instant,
 ) -> Result<WakeExecutionMetrics, WakeExecutionFailure> {
     let status = wake_response.status();
-    let category = wake_response
-        .headers()
-        .get("x-zenith-relay-error-category")
-        .and_then(|header_value| header_value.to_str().ok())
-        .map(str::to_string);
     if !status.is_success() {
+        let category = wake_response
+            .headers()
+            .get("x-zenith-relay-error-category")
+            .and_then(|header_value| header_value.to_str().ok());
         return Err(runtime_status_failure(
             status,
-            category.as_deref(),
+            category,
+            account_wake_retry_delay_ms(&wake_response),
             elapsed_ms(started),
         ));
     }
@@ -52,7 +54,7 @@ pub(super) async fn metrics_from_response(
         .map_err(|_| {
             WakeExecutionFailure::runtime(
                 WakeExecutionErrorCode::ResponseTooLarge,
-                false,
+                None,
                 Some(status.as_u16()),
                 elapsed_ms(started),
             )
@@ -61,7 +63,7 @@ pub(super) async fn metrics_from_response(
         serde_json::from_slice(&response_body).map_err(|_| {
             WakeExecutionFailure::runtime(
                 WakeExecutionErrorCode::InvalidResponse,
-                false,
+                None,
                 Some(status.as_u16()),
                 elapsed_ms(started),
             )
@@ -81,42 +83,43 @@ pub(super) async fn metrics_from_response(
 fn runtime_status_failure(
     status: reqwest::StatusCode,
     category: Option<&str>,
+    retry_after_ms: Option<u64>,
     latency_ms: u64,
 ) -> WakeExecutionFailure {
-    let (code, retryable) = match category {
+    let code = match category {
         Some(
             error_codes::ALL_SOURCES_COOLING_DOWN
             | error_codes::ALL_SOURCES_TEMPORARILY_UNAVAILABLE
             | error_codes::NO_ELIGIBLE_SOURCE,
-        ) => (WakeExecutionErrorCode::Upstream, true),
+        ) => WakeExecutionErrorCode::Upstream,
         Some(
             error_codes::MODEL_NOT_FOUND
             | error_codes::UPSTREAM_MODEL_NOT_FOUND
             | error_codes::UPSTREAM_MODEL_UNSUPPORTED,
-        ) => (WakeExecutionErrorCode::ModelUnavailable, false),
-        Some(error_codes::INVALID_REQUEST) => (WakeExecutionErrorCode::InvalidRequest, false),
+        ) => WakeExecutionErrorCode::ModelUnavailable,
+        Some(error_codes::INVALID_REQUEST) => WakeExecutionErrorCode::InvalidRequest,
         Some(
             error_codes::REQUEST_TIMEOUT
             | error_codes::UPSTREAM_REQUEST_TIMEOUT
             | error_codes::UPSTREAM_GATEWAY_TIMEOUT
             | error_codes::UPSTREAM_TRANSPORT_TIMEOUT,
-        ) => (WakeExecutionErrorCode::Timeout, true),
+        ) => WakeExecutionErrorCode::Timeout,
         Some(
             error_codes::UPSTREAM_TRANSPORT
             | error_codes::UPSTREAM_TRANSPORT_CONNECT
             | error_codes::UPSTREAM_TRANSPORT_REQUEST
             | error_codes::UPSTREAM_TRANSPORT_BODY,
-        ) => (WakeExecutionErrorCode::Transport, true),
+        ) => WakeExecutionErrorCode::Transport,
         _ => match status {
-            reqwest::StatusCode::UNAUTHORIZED => (WakeExecutionErrorCode::Unauthorized, false),
-            reqwest::StatusCode::FORBIDDEN => (WakeExecutionErrorCode::Forbidden, false),
-            reqwest::StatusCode::TOO_MANY_REQUESTS => (WakeExecutionErrorCode::RateLimited, true),
-            status if status.is_server_error() => (WakeExecutionErrorCode::Upstream, true),
-            reqwest::StatusCode::BAD_REQUEST => (WakeExecutionErrorCode::InvalidRequest, false),
-            _ => (WakeExecutionErrorCode::HttpStatus, false),
+            reqwest::StatusCode::UNAUTHORIZED => WakeExecutionErrorCode::Unauthorized,
+            reqwest::StatusCode::FORBIDDEN => WakeExecutionErrorCode::Forbidden,
+            reqwest::StatusCode::TOO_MANY_REQUESTS => WakeExecutionErrorCode::RateLimited,
+            status if status.is_server_error() => WakeExecutionErrorCode::Upstream,
+            reqwest::StatusCode::BAD_REQUEST => WakeExecutionErrorCode::InvalidRequest,
+            _ => WakeExecutionErrorCode::HttpStatus,
         },
     };
-    WakeExecutionFailure::runtime(code, retryable, Some(status.as_u16()), latency_ms)
+    WakeExecutionFailure::runtime(code, retry_after_ms, Some(status.as_u16()), latency_ms)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

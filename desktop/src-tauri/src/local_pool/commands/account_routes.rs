@@ -4,22 +4,24 @@ use crate::local_pool::{
         credentials::{CredentialStore, StoredCodexCredentials, credential_local_error},
         records::validate_pool_account,
     },
-    error::{CommandError, ErrorCode, LocalPoolError, Result},
+    error::{CommandError, ErrorCode, ErrorDiagnostics, LocalPoolError, Result},
     models::{GatewaySettings, LocalAccountRecord},
-    runtime::sync_account_scheduling_resources,
+    runtime::{routes_have_active_requests, sync_account_scheduling_resources},
     state::DesktopState,
 };
-use std::{cell::OnceCell, collections::BTreeMap};
+use std::{cell::OnceCell, collections::BTreeMap, time::Instant};
 use tauri::State;
 use zenith_relay_core::{
-    CandidateRuntimeSnapshot, ModelRules,
     accounts::{
-        AccountRouteGroup, AccountRouteIdentity, associate_account_route_groups,
-        select_account_route_group,
+        AccountAuthMode, AccountAuthState, AccountRouteGroup, FreshCardLogin, TokenVersion,
+        associate_account_route_groups, select_account_route_group,
     },
     automations::{AccountSelector, WakeTask},
-    providers::chatgpt::{OAuthClientKind, SiwcRegistration},
+    providers::chatgpt::OAuthClientKind,
+    providers::connectors::{AccountAction, AuthPurpose},
 };
+
+type AccountRouteIdentity = zenith_relay_core::accounts::AccountRouteIdentity<OAuthClientKind>;
 
 fn conflict(message: &'static str) -> LocalPoolError {
     LocalPoolError::new(ErrorCode::Conflict, message)
@@ -28,7 +30,7 @@ fn conflict(message: &'static str) -> LocalPoolError {
 fn route_is_linked(gateway: &GatewaySettings, current: &str, next: &str) -> bool {
     gateway
         .account_route_group(current)
-        .is_some_and(|group| group.account_ids.iter().any(|id| id == next))
+        .is_some_and(|group| group.contains(next))
 }
 
 fn restore_route_records(
@@ -46,7 +48,10 @@ fn original_login_email(
     let claims = zenith_relay_core::accounts::decode_unverified_jwt_payload::<serde_json::Value>(
         credentials.id_token()?,
     )?;
-    let email = claims.get("email")?.as_str()?;
+    let email = claims
+        .get("email")
+        .or_else(|| claims.get("https://api.openai.com/profile")?.get("email"))?
+        .as_str()?;
     // Pin the original sign-in email to its saved identity, not editable login notes.
     let identity = crate::local_pool::accounts::records::credential_identity_hash(
         credentials.oauth_client_kind(),
@@ -62,19 +67,7 @@ pub(in crate::local_pool) fn route_identity(
     record: &LocalAccountRecord,
     credentials: &StoredCodexCredentials,
 ) -> AccountRouteIdentity {
-    let client_kind = credentials.oauth_client_kind();
-    AccountRouteIdentity {
-        client_kind,
-        provider_account_id: if client_kind == OAuthClientKind::Siwc {
-            credentials
-                .siwc_registration()
-                .map(SiwcRegistration::identity_key)
-        } else {
-            credentials.provider_account_id().map(str::to_owned)
-        },
-        provider_user_id: credentials.provider_user_id().map(str::to_owned),
-        original_login_email: original_login_email(record, credentials),
-    }
+    credentials.route_identity(original_login_email(record, credentials))
 }
 
 struct RouteIdentityEntry<'a> {
@@ -132,6 +125,83 @@ impl<'a, F: Fn(&LocalAccountRecord) -> Result<AccountRouteIdentity>> RouteIdenti
             conflict,
         )
     }
+}
+
+// Only a fresh login may extend a scoped SIWC pair. Both native methods
+// must independently identify the same workspace and user.
+fn scoped_pair_matches(
+    source: &AccountRouteIdentity,
+    peer: &AccountRouteIdentity,
+    candidate: &AccountRouteIdentity,
+) -> bool {
+    source.matches_scoped_card_login(peer)
+        && source.matches_scoped_card_login(candidate)
+        && peer.same_owner(candidate)
+}
+
+pub(super) fn card_peer<'a>(gateway: &'a GatewaySettings, source: &str) -> Option<&'a str> {
+    let group = gateway.account_route_group(source)?;
+    if group.selected_account_id != source || group.account_ids.len() != 2 {
+        return None;
+    }
+    group
+        .account_ids
+        .iter()
+        .find(|id| *id != source)
+        .map(String::as_str)
+}
+
+fn current_route_identity(
+    record: &LocalAccountRecord,
+    grant: StoredCodexCredentials,
+) -> Result<AccountRouteIdentity> {
+    if grant.local_account_id() != record.account.id
+        || grant.token_version() != record.account.token_version()
+        || record
+            .oauth_client_kind
+            .is_some_and(|kind| kind != grant.oauth_client_kind())
+    {
+        return Err(conflict("The linked sign-in changed"));
+    }
+    Ok(route_identity(record, &grant))
+}
+
+pub(super) fn verify_route_source(
+    gateway: &GatewaySettings,
+    records: &[LocalAccountRecord],
+    source: &str,
+    candidate: &LocalAccountRecord,
+    credentials: &StoredCodexCredentials,
+    load: impl Fn(&str) -> Result<StoredCodexCredentials>,
+) -> Result<()> {
+    let reads = RouteIdentityReads::new(records, |record| {
+        current_route_identity(record, load(&record.account.id)?)
+    });
+    let source_identity = reads.require(source)?;
+    let mut owners = gateway
+        .account_route_scope(source)
+        .connection_ids()
+        .map(|id| reads.require(id))
+        .collect::<Result<Vec<_>>>()?;
+    let candidate = route_identity(candidate, credentials);
+    owners.push(&candidate);
+    if let Err(message) = zenith_relay_core::accounts::validate_account_route_principals(&owners) {
+        let allowed = match gateway.account_route_group(source) {
+            None => source_identity.matches_scoped_card_login(&candidate),
+            Some(_) => match card_peer(gateway, source) {
+                Some(id) => scoped_pair_matches(source_identity, reads.require(id)?, &candidate),
+                None => false,
+            },
+        };
+        if allowed {
+            return Ok(());
+        }
+        return Err(conflict(message).with_diagnostic(ErrorDiagnostics {
+            reason: Some("card_identity_unconfirmed".into()),
+            ..Default::default()
+        }));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -213,13 +283,15 @@ fn saved_route_candidates(
             return None;
         }
         let kind = identities.require(id).ok()?.client_kind;
-        if client_kind.is_some_and(|requested| requested != kind) {
+        if !zenith_relay_core::providers::access::AuthSwitches::desktop_account(kind)
+            || client_kind.is_some_and(|requested| requested != kind)
+        {
             return None;
         }
         let group_id = gateway
-            .account_route_group(id)
-            .and_then(|group| group.account_ids.first())
-            .map_or(id, String::as_str);
+            .account_cards
+            .id(id)
+            .unwrap_or_else(|| gateway.account_route_scope(id).selected_id());
         // Every candidate from this group shares the same set of checked grants.
         let compatible = compatible_groups
             .entry(group_id)
@@ -282,6 +354,7 @@ fn select_group_records(
     next_kind: OAuthClientKind,
     group: AccountRouteGroup,
 ) -> Result<()> {
+    let selected = group.selected_account_id.clone();
     zenith_relay_core::accounts::management::select_route_records(
         accounts,
         &mut gateway.account_routes,
@@ -290,7 +363,9 @@ fn select_group_records(
         next_kind,
         group,
     )
-    .map_err(conflict)
+    .map_err(conflict)?;
+    gateway.account_cards.keep_source(current, &selected);
+    Ok(())
 }
 
 fn select_automation_route(
@@ -303,8 +378,7 @@ fn select_automation_route(
         tasks,
         route_ids,
         &destination.account.id,
-        destination.effective_models(),
-        &ModelRules::from_allow_deny(&destination.allowed_models, &destination.excluded_models),
+        &destination.wake_model_inventory(),
         next_kind,
         super::current_time_ms(),
     )
@@ -333,6 +407,182 @@ struct PreparedAccountRoute {
     expected_groups: Vec<AccountRouteGroup>,
     group: AccountRouteGroup,
     selected_kind: OAuthClientKind,
+    scoped_login: Option<CompletedCardSignIn>,
+}
+
+/// One native sign-in launched from a SIWC card. Never persisted, supplied
+/// by the renderer, or reused for another grant or another card.
+pub(in crate::local_pool) struct CompletedCardSignIn {
+    source: (String, TokenVersion),
+    peer: Option<(String, TokenVersion)>,
+    destination: (String, TokenVersion),
+    purpose: AuthPurpose,
+    completed: Instant,
+}
+
+pub(super) struct CardAnchor<'a> {
+    pub source: &'a str,
+    pub version: TokenVersion,
+    pub peer: Option<(String, TokenVersion)>,
+    pub purpose: AuthPurpose,
+    pub completed: Instant,
+}
+
+pub(super) fn remember_card_sign_in(
+    state: &DesktopState,
+    anchor: Option<CardAnchor<'_>>,
+    destination: &LocalAccountRecord,
+) {
+    let source_id = anchor.as_ref().map(|a| a.source);
+    let completed = anchor.and_then(|anchor| {
+        let CardAnchor {
+            source: id,
+            version,
+            peer,
+            purpose,
+            completed,
+        } = anchor;
+        let store = state.store().ok()?;
+        let source = store.account(id)?;
+        let same_card = match &peer {
+            Some((other, revision)) => {
+                card_peer(store.gateway(), id) == Some(other.as_str())
+                    && store.account(other)?.account.token_version() == *revision
+            }
+            None => store.gateway().account_route_group(id).is_none(),
+        };
+        if source.oauth_client_kind != Some(OAuthClientKind::Siwc)
+            || source.account.token_version() != version
+            || !same_card
+            || completed.elapsed() >= FreshCardLogin::<TokenVersion>::LIFETIME
+            || !matches!(
+                destination.oauth_client_kind,
+                Some(OAuthClientKind::ExcelBps | OAuthClientKind::Codex)
+            )
+            || store
+                .gateway()
+                .account_route_group(&destination.account.id)
+                .is_some()
+        {
+            return None;
+        }
+        Some(CompletedCardSignIn {
+            source: (id.to_owned(), version),
+            peer,
+            destination: (
+                destination.account.id.clone(),
+                destination.account.token_version(),
+            ),
+            purpose,
+            completed,
+        })
+    });
+    let mut pending = zenith_relay_core::poison::mutex(&state.completed_card_sign_ins);
+    pending.retain(|login| {
+        login.fresh()
+            && Some(login.source.0.as_str()) != source_id
+            && login.destination.0 != destination.account.id
+            && login.source.0 != destination.account.id
+    });
+    pending.extend(completed);
+}
+
+impl CompletedCardSignIn {
+    fn link(
+        &self,
+        gateway: &GatewaySettings,
+        identities: &RouteIdentityReads<
+            '_,
+            impl Fn(&LocalAccountRecord) -> Result<AccountRouteIdentity>,
+        >,
+    ) -> Result<Option<AccountRouteGroup>> {
+        let (source, destination) = (self.source.0.as_str(), self.destination.0.as_str());
+        let owner = identities.require(source)?;
+        let incoming = identities.require(destination)?;
+        if let Some((peer, _)) = &self.peer {
+            if card_peer(gateway, source) != Some(peer.as_str())
+                || gateway.account_route_group(destination).is_some()
+                || !scoped_pair_matches(owner, identities.require(peer)?, incoming)
+            {
+                return Ok(None);
+            }
+            return select_account_route_group(&gateway.account_routes, source, destination, true)
+                .map(Some)
+                .map_err(conflict);
+        }
+        Ok(FreshCardLogin {
+            source: (source, self.source.1),
+            destination: (destination, self.destination.1),
+            completed: self.completed,
+        }
+        .link(
+            &gateway.account_routes,
+            (source, self.source.1, owner),
+            (destination, self.destination.1, incoming),
+        ))
+    }
+
+    fn take_for(state: &DesktopState, source: &str, destination: &str) -> Option<Self> {
+        let mut pending = zenith_relay_core::poison::mutex(&state.completed_card_sign_ins);
+        let index = pending
+            .iter()
+            .position(|login| login.source.0 == source && login.destination.0 == destination)?;
+        Some(pending.swap_remove(index))
+    }
+
+    fn fresh(&self) -> bool {
+        self.completed.elapsed() < FreshCardLogin::<TokenVersion>::LIFETIME
+    }
+
+    fn is_current(&self, accounts: &[LocalAccountRecord]) -> bool {
+        self.fresh()
+            && [&self.source, &self.destination]
+                .into_iter()
+                .chain(self.peer.as_ref())
+                .all(|(id, version)| {
+                    accounts.iter().any(|record| {
+                        id == &record.account.id
+                            && *version == record.account.token_version()
+                            && record.account.auth_mode == AccountAuthMode::OAuth
+                            && record.account.auth_state == AccountAuthState::Active
+                            && record.recovery.is_none()
+                    })
+                })
+    }
+
+    fn matches(
+        &self,
+        source: &LocalAccountRecord,
+        original: &StoredCodexCredentials,
+        destination: &LocalAccountRecord,
+        incoming: &StoredCodexCredentials,
+    ) -> bool {
+        let matches_grant = |(id, version): &(String, TokenVersion),
+                             record: &LocalAccountRecord,
+                             grant: &StoredCodexCredentials| {
+            id == &record.account.id
+                && id == grant.local_account_id()
+                && *version == grant.token_version()
+                && record.oauth_client_kind == Some(grant.oauth_client_kind())
+        };
+        matches_grant(&self.source, source, original)
+            && matches_grant(&self.destination, destination, incoming)
+            && original.oauth_client_kind() == OAuthClientKind::Siwc
+            && original
+                .siwc_registration()
+                .is_some_and(|r| !r.requires_reauthentication)
+            && matches!(
+                incoming.oauth_client_kind(),
+                OAuthClientKind::ExcelBps | OAuthClientKind::Codex
+            )
+            && incoming.has_oauth()
+    }
+}
+
+struct RouteChange {
+    attach: bool,
+    quota_only: bool,
+    completed: Option<CompletedCardSignIn>,
 }
 
 fn prepare_account_route(
@@ -340,10 +590,24 @@ fn prepare_account_route(
     old_gateway: GatewaySettings,
     account_id: &str,
     connection_id: &str,
-    attach: bool,
-    quota_only: bool,
+    change: RouteChange,
     require_grant: impl Fn(&str) -> Result<StoredCodexCredentials>,
 ) -> Result<Option<PreparedAccountRoute>> {
+    let RouteChange {
+        attach,
+        quota_only,
+        completed,
+    } = change;
+    if let Some(login) = &completed {
+        let purpose = if quota_only {
+            AuthPurpose::ReadQuota
+        } else {
+            AuthPurpose::Attach
+        };
+        if !attach || login.purpose != purpose {
+            return Err(conflict("The original sign-in has a different purpose"));
+        }
+    }
     // The renderer may still have the snapshot from before association.
     // Existing membership is authoritative; another group's connection remains an attach.
     let attach = attach && !route_is_linked(&old_gateway, account_id, connection_id);
@@ -366,6 +630,15 @@ fn prepare_account_route(
         .iter()
         .find(|a| a.account.id == connection_id)
         .ok_or_else(|| conflict("Account route was not found"))?;
+    destination.authorize_grant(
+        &next_credentials,
+        if quota_only {
+            AccountAction::ReadQuota
+        } else {
+            AccountAction::Pool
+        },
+    )?;
+    let mut scoped_login = None;
     let mut group = if let Some(owner) = owner.as_ref() {
         if !quota_only && owner.oauth_client_kind() != OAuthClientKind::Codex {
             validate_pool_account(owner, owner_record.image_pool_enabled)?;
@@ -374,9 +647,19 @@ fn prepare_account_route(
             RouteIdentityReads::new(old_accounts, |record| match record.account.id.as_str() {
                 id if id == account_id => Ok(route_identity(record, owner)),
                 id if id == connection_id => Ok(route_identity(record, &next_credentials)),
-                id => require_grant(id).map(|grant| route_identity(record, &grant)),
+                id => current_route_identity(record, require_grant(id)?),
             });
-        identities.associate(&old_gateway, account_id, connection_id)?
+        // Never bridge groups or use a saved candidate as fresh evidence.
+        if let Some(login) = completed
+            && login.is_current(old_accounts)
+            && login.matches(owner_record, owner, destination, &next_credentials)
+            && let Some(group) = login.link(&old_gateway, &identities)?
+        {
+            scoped_login = Some(login);
+            group
+        } else {
+            identities.associate(&old_gateway, account_id, connection_id)?
+        }
     } else {
         select_account_route_group(
             &old_gateway.account_routes,
@@ -405,6 +688,7 @@ fn prepare_account_route(
     if let Some(owner) = owner.as_ref() {
         let has_notes = |credentials: &StoredCodexCredentials| {
             credentials.password().is_some()
+                || credentials.login_notes().email_link.is_some()
                 || credentials.totp_secret().is_some()
                 || credentials.phone().is_some()
         };
@@ -420,6 +704,7 @@ fn prepare_account_route(
         expected_groups: old_gateway.account_routes,
         group,
         selected_kind,
+        scoped_login,
     }))
 }
 
@@ -448,8 +733,11 @@ async fn select_account_route(
             gateway,
             &account_id,
             &connection_id,
-            attach,
-            quota_only,
+            RouteChange {
+                attach,
+                quota_only,
+                completed: CompletedCardSignIn::take_for(state, &account_id, &connection_id),
+            },
             |id| credentials.require(id).map_err(credential_local_error),
         )?
     };
@@ -457,6 +745,7 @@ async fn select_account_route(
         expected_groups,
         group,
         selected_kind,
+        scoped_login,
     }) = prepared
     else {
         return Ok(());
@@ -466,16 +755,21 @@ async fn select_account_route(
     let runtime = state.gateway.runtime().await;
     let _fences = super::fence_runtime_candidates(runtime.as_deref(), &ids, &[]);
     if runtime.as_ref().is_some_and(|runtime| {
-        routes_have_active_requests(&ids, &runtime.candidate_runtime_order())
+        routes_have_active_requests(
+            &ids,
+            &runtime.active_member_keys(super::current_time_ms(), 0),
+        )
     }) {
         return Err(conflict(
             "Wait for active requests to finish before changing the account route",
         )
         .into());
     }
-    let (previous_accounts, previous_policy, previous_tasks) = {
+    let (previous_accounts, previous_policy, previous_tasks, previous_cards) = {
         let mut store = state.store()?;
-        if store.gateway().account_routes != expected_groups {
+        if store.gateway().account_routes != expected_groups
+            || scoped_login.is_some_and(|login| !login.is_current(store.accounts()))
+        {
             return Err(conflict("Account connections changed; refresh and try again").into());
         }
         let previous = store.accounts();
@@ -520,8 +814,14 @@ async fn select_account_route(
             .cloned()
             .collect::<Vec<_>>();
         let previous_policy = store.gateway().pool_routing.clone();
+        let previous_cards = store.gateway().account_cards.clone();
         store.replace_account_routes(current, current_gateway, automations)?;
-        (previous_accounts, previous_policy, previous_tasks)
+        (
+            previous_accounts,
+            previous_policy,
+            previous_tasks,
+            previous_cards,
+        )
     };
     super::restart_or_rollback(state, || {
         let mut store = state.store()?;
@@ -529,6 +829,7 @@ async fn select_account_route(
         restore_route_records(&mut current, &previous_accounts)?;
         let mut gateway = store.gateway().clone();
         gateway.account_routes = expected_groups;
+        gateway.account_cards = previous_cards;
         gateway.pool_routing = previous_policy;
         let mut automations = store.automations().clone();
         // Roll back task targets, not newer wake history or consumed reset credits.
@@ -576,13 +877,6 @@ pub(in crate::local_pool) async fn detach_account_route(
         sync_account_scheduling_resources(state, runtime, &store)?;
     }
     Ok(())
-}
-
-fn routes_have_active_requests(ids: &[String], candidates: &[CandidateRuntimeSnapshot]) -> bool {
-    candidates.iter().any(|candidate| {
-        ids.contains(&candidate.candidate_id)
-            && (candidate.active_request_count > 0 || candidate.in_flight > 0)
-    })
 }
 
 #[cfg(test)]

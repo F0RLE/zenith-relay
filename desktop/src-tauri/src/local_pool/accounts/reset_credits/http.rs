@@ -1,7 +1,6 @@
 use super::super::{
     NativeSecretBackend,
-    credentials::CredentialStore,
-    import_orchestrator::credential_local_error,
+    credentials::{CredentialStore, credential_local_error},
     quota_refresh::{
         PreparedAccountAuthorization, ensure_local_agent_identity_task,
         prepare_account_request_authorization, recover_account_authorization,
@@ -17,11 +16,15 @@ use crate::local_pool::{
 use reqwest::StatusCode;
 use zenith_relay_core::providers::chatgpt::connector::reset_credits as shared;
 
-fn authorization(prepared: &PreparedAccountAuthorization) -> shared::ResetAuthorization<'_> {
+fn authorization<'a>(
+    device_identity: zenith_relay_core::providers::chatgpt::AccountDeviceIdentity,
+    prepared: &'a PreparedAccountAuthorization,
+) -> shared::ResetAuthorization<'a> {
     shared::ResetAuthorization {
         client_kind: prepared.oauth_client_kind,
         authorization: &prepared.authorization,
         provider_account_id: &prepared.provider_account_id,
+        device_identity,
         proxy: prepared.proxy.as_ref(),
     }
 }
@@ -45,9 +48,12 @@ pub(super) fn local_error(error: shared::ResetCreditsError) -> LocalPoolError {
 }
 
 pub(super) async fn get_reset_credits(
+    state: &DesktopState,
+    account_id: &str,
     prepared: &PreparedAccountAuthorization,
 ) -> LocalResult<ResetHttpResponse> {
-    shared::get_reset_credits(&authorization(prepared))
+    let device_identity = state.store()?.gateway().account_device_identity(account_id);
+    shared::get_reset_credits(&authorization(device_identity, prepared))
         .await
         .map_err(local_error)
 }
@@ -76,10 +82,13 @@ pub(super) async fn retry_authorization(
 }
 
 pub(super) async fn post_reset_credit(
+    state: &DesktopState,
+    account_id: &str,
     prepared: &PreparedAccountAuthorization,
     request_id: &str,
 ) -> LocalResult<ResetHttpResponse> {
-    shared::post_reset_credit(&authorization(prepared), request_id)
+    let device_identity = state.store()?.gateway().account_device_identity(account_id);
+    shared::post_reset_credit(&authorization(device_identity, prepared), request_id)
         .await
         .map_err(local_error)
 }

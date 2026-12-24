@@ -2,11 +2,8 @@ use super::UpdateAccountInput;
 use crate::local_pool::{
     accounts::{
         NativeSecretBackend,
-        credentials::CredentialStore,
-        import_orchestrator::{
-            account_model_state_is_valid, credential_local_error, normalize_models, validate_label,
-        },
-        records::validate_pool_account,
+        credentials::{CredentialStore, credential_local_error},
+        records::{normalize_models, validate_models, validate_pool_account},
     },
     error::{ErrorCode, LocalPoolError, Result},
     models::LocalAccountRecord,
@@ -17,6 +14,8 @@ use zenith_relay_core::{
         MAX_PURCHASE_COST_MICRO_USD,
         management::{AccountRouteSettings, ManagedAccount},
     },
+    pricing::AccountSalePricing,
+    providers::chatgpt::connector::import::{account_model_state_is_valid, valid_label},
 };
 
 /// The settings owned by account edits, separate from membership and observations.
@@ -28,6 +27,7 @@ pub(super) struct AccountPolicy {
     routing: AccountRouteSettings,
     allowed_models: Vec<String>,
     excluded_models: Vec<String>,
+    sale_pricing: AccountSalePricing,
 }
 
 impl AccountPolicy {
@@ -39,6 +39,7 @@ impl AccountPolicy {
             routing: account.route_settings(),
             allowed_models: account.allowed_models.clone(),
             excluded_models: account.excluded_models.clone(),
+            sale_pricing: account.sale_pricing.clone(),
         }
     }
 
@@ -75,6 +76,14 @@ impl AccountPolicy {
             }
             self.routing.purchase_cost_micro_usd = (cost > 0).then_some(cost);
         }
+        if let Some(pricing) = input.sale_pricing {
+            if !pricing.is_valid() {
+                return Err(LocalPoolError::invalid_state(
+                    "invalid account selling prices",
+                ));
+            }
+            self.sale_pricing = pricing;
+        }
         Ok(())
     }
 
@@ -95,7 +104,15 @@ impl AccountPolicy {
         account.set_route_settings(self.routing);
         account.allowed_models.clone_from(&self.allowed_models);
         account.excluded_models.clone_from(&self.excluded_models);
+        account.sale_pricing.clone_from(&self.sale_pricing);
     }
+}
+
+fn validate_label(label: &str) -> Result<()> {
+    if !valid_label(label) {
+        return Err(LocalPoolError::invalid_state("account label is invalid"));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_account_record(account: &LocalAccountRecord) -> Result<()> {
@@ -111,9 +128,13 @@ pub(super) fn validate_account_record(account: &LocalAccountRecord) -> Result<()
             "account must have a configured or discovered model catalog",
         ));
     }
-    normalize_models(account.models.clone())?;
-    normalize_models(account.allowed_models.clone())?;
-    normalize_models(account.excluded_models.clone())?;
+    for models in [
+        &account.models,
+        &account.allowed_models,
+        &account.excluded_models,
+    ] {
+        validate_models(models)?;
+    }
     let credentials = CredentialStore::from_backend(NativeSecretBackend)
         .require(&account.account.id)
         .map_err(credential_local_error)?;

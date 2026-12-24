@@ -41,6 +41,11 @@ pub(crate) async fn save_pool(
     proxy_id: &str,
 ) -> Result<()> {
     let timezone = pool.timezone_observation(proxy_id)?;
+    let proxy_usable = pool
+        .refresh_scopes()
+        .find(|proxy| proxy.id == proxy_id)
+        .and_then(|proxy| proxy.last_check)
+        .is_some_and(|check| check.has_exit_observation());
     let runtime = state.gateway.runtime().await;
     let mut affected_accounts = Vec::new();
     if runtime.is_some() {
@@ -64,6 +69,7 @@ pub(crate) async fn save_pool(
             runtime
                 .set_account_proxy_timezone(&account_id, timezone.clone())
                 .map_err(LocalPoolError::invalid_state)?;
+            runtime.set_account_proxy_availability(&account_id, proxy_usable);
         }
     }
     state.oauth_events.emit_proxy_pool_changed();

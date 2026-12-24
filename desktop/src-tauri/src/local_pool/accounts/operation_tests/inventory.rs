@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_pool::accounts::export_ops::AccountExportOptions;
 use zenith_relay_core::accounts::{AccountAuthorizationSnapshot, AccountLoginNotes};
 
 #[test]
@@ -19,10 +20,7 @@ fn revealable_identity_prefers_email_and_falls_back_to_provider_account() {
         false,
     )
     .unwrap();
-    assert_eq!(
-        revealable_account_identity(&with_email),
-        Some("private@example.test")
-    );
+    assert_eq!(with_email.reveal_identity(), Some("private@example.test"));
 
     let without_email = StoredCodexCredentials::new(
         "account_provider",
@@ -40,10 +38,7 @@ fn revealable_identity_prefers_email_and_falls_back_to_provider_account() {
         false,
     )
     .unwrap();
-    assert_eq!(
-        revealable_account_identity(&without_email),
-        Some("provider-account")
-    );
+    assert_eq!(without_email.reveal_identity(), Some("provider-account"));
 }
 #[test]
 fn export_restores_generated_identity_but_preserves_custom_labels() {
@@ -110,6 +105,7 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
     )
     .replace_login_notes(AccountLoginNotes {
         email: Some("notes@example.test"),
+        email_link: Some("https://mail.example.test/private-mailbox-bookmark"),
         phone: Some("+15550000123"),
         password: Some(password.as_str()),
         totp_secret: Some("GEZDGNBVGY3TQOJQ"),
@@ -148,18 +144,22 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
             .unwrap();
     }
 
-    let round_trip = |format| {
+    let round_trip = |format, include_notes| {
         let export = build_local_account_export_document(
             std::slice::from_ref(&route_id),
             format,
             None,
-            false,
+            AccountExportOptions {
+                include_notes,
+                ..Default::default()
+            },
             &state,
         )
         .unwrap();
         assert_eq!(export.account_count, 1);
         assert!(!export.content.contains("owner-access"));
         assert!(!export.content.contains("owner-refresh"));
+        assert!(!export.content.contains("private-mailbox-bookmark"));
         let mut parsed = parse_import(&export.content, None, &[]).unwrap();
         assert_eq!(parsed.items.len(), 1);
         let item = parsed.items.pop().unwrap();
@@ -176,7 +176,9 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
         AccountExportFormat::Cpa,
         AccountExportFormat::Sub2api,
     ] {
-        let item = round_trip(format);
+        let item = round_trip(format, false);
+        assert_eq!(item.file_login_notes(), AccountLoginNotes::default());
+        let item = round_trip(format, true);
         assert_eq!(item.email(), Some("notes@example.test"));
         assert_eq!(item.phone(), Some("+15550000123"));
         assert_eq!(item.password(), Some(password.as_str()));
@@ -184,7 +186,7 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
     }
 
     credential_store.delete(&owner_id).unwrap();
-    let item = round_trip(AccountExportFormat::Zenith);
+    let item = round_trip(AccountExportFormat::Zenith, true);
     assert_eq!(item.email(), Some("route@example.test"));
     assert!(item.phone().is_none());
     assert!(item.password().is_none());
@@ -193,42 +195,6 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
     cleanup(state).await;
 }
 
-#[test]
-fn selected_ids_are_validated_and_deduplicated_in_order() {
-    let selected = normalize_selected_item_ids(vec![
-        "import_0123456789abcdef".into(),
-        " import_0123456789abcdef ".into(),
-        "import_fedcba9876543210".into(),
-    ])
-    .unwrap();
-    assert_eq!(
-        selected,
-        [
-            "import_0123456789abcdef".to_string(),
-            "import_fedcba9876543210".to_string()
-        ]
-    );
-    assert!(normalize_selected_item_ids(vec!["../secret".into()]).is_err());
-}
-#[test]
-fn deleting_account_prunes_explicit_selectors_without_rewriting_wake_state() {
-    let mut automations = AutomationRecords::default();
-    let original_state = automations.state.clone();
-    automations.tasks = vec![
-        wake_task("only-deleted", &["account_1"]),
-        wake_task("shared", &["account_1", "account_2"]),
-    ];
-
-    let pruned = prune_account_task_selectors(automations, "account_1");
-
-    assert_eq!(pruned.tasks.len(), 1);
-    assert_eq!(pruned.tasks[0].id, "shared");
-    assert_eq!(
-        pruned.tasks[0].account_selector,
-        AccountSelector::AccountIds(BTreeSet::from(["account_2".to_string()]))
-    );
-    assert_eq!(pruned.state, original_state);
-}
 #[test]
 fn bulk_delete_preflights_every_account_before_mutation() {
     let accounts = vec![account_record("account_1"), account_record("account_2")];
@@ -301,7 +267,10 @@ fn failed_delete_restores_credentials_quota_and_profile_binding() {
         &credentials,
         &crate::local_pool::accounts::mutations::delete::PreparedAccountDelete {
             provider_revoked: false,
+            #[cfg(windows)]
+            sign_in_profile: None,
             old_credential: Some(stored.clone()),
+            old_rotation: None,
             previous_wake,
             old_automations,
             restored_bindings: restored,

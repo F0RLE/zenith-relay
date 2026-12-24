@@ -1,7 +1,7 @@
 use super::NativeSecretBackend;
 use super::credentials::{
-    CredentialError, CredentialStore, StoredCodexCredentials,
-    credential_invalid_state_error as credential_error, credential_secret_ref,
+    CredentialStore, StoredCodexCredentials, credential_invalid_state_error as credential_error,
+    credential_secret_ref,
 };
 use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result},
@@ -10,16 +10,103 @@ use crate::local_pool::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zenith_relay_core::{
-    CandidateHealth, CandidateQuota, WireApi, account_candidate_health,
+    MAX_MODEL_LIST_LEN, ModelIdListError, WireApi,
     accounts::{
         AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity, AccountRecord,
     },
-    providers::chatgpt::connector::credentials as credential_policy,
+    normalize_bounded_model_ids,
+    providers::{
+        access::AuthSwitches,
+        chatgpt::connector::credentials as credential_policy,
+        connectors::{AccountAction, AccountHost},
+    },
     quota::{QuotaSnapshot, Subscription, SubscriptionInput},
+    validate_bounded_model_ids,
 };
 
 pub const CODEX_SOURCE_ID: &str = "openai_codex";
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+
+impl LocalAccountRecord {
+    pub(in crate::local_pool) fn can_match_codex_login(
+        &self,
+        grant: &StoredCodexCredentials,
+    ) -> bool {
+        self.account.enabled
+            && !self.account.draining
+            && matches!(
+                self.account.auth_state,
+                AccountAuthState::Active | AccountAuthState::DegradedAccessOnly
+            )
+            && self.account.candidate_health().is_eligible()
+            && self
+                .authorize_grant(grant, AccountAction::NativeProfile)
+                .is_ok()
+    }
+
+    pub(in crate::local_pool) fn authorize_grant(
+        &self,
+        grant: &StoredCodexCredentials,
+        action: AccountAction,
+    ) -> Result<()> {
+        if self.recovery.is_some() {
+            return Err(LocalPoolError::new(
+                ErrorCode::Conflict,
+                "account requires local recovery before use",
+            ));
+        }
+        // Old inventory may omit the issuer. Never guess it from the card or
+        // treat an explicit disagreement with the protected grant as legacy.
+        let issuer = self
+            .oauth_client_kind
+            .unwrap_or_else(|| grant.oauth_client_kind());
+        AuthSwitches::desktop()
+            .and_then(|policy| {
+                policy.authorize_account(
+                    AccountHost::Desktop,
+                    issuer,
+                    &self.account.id,
+                    grant,
+                    action,
+                )
+            })
+            .map_err(LocalPoolError::invalid_state)?;
+        let gateway = matches!(
+            action,
+            AccountAction::PrepareGatewayBinding | AccountAction::GatewayBinding
+        );
+        if (gateway || action == AccountAction::NativeProfile)
+            && (self.account.auth_state.requires_fresh_login()
+                || self.account.auth_mode == AccountAuthMode::ApiKey
+                || (gateway
+                    && (!self.account.enabled
+                        || self.account.draining
+                        || self.account.auth_state != AccountAuthState::Active
+                        || !self.account.candidate_health().is_eligible())))
+        {
+            return Err(LocalPoolError::new(
+                ErrorCode::Conflict,
+                "selected account is not available to the ChatGPT application",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn normalize_models(models: Vec<String>) -> Result<Vec<String>> {
+    normalize_bounded_model_ids(models, MAX_MODEL_LIST_LEN).map_err(model_list_error)
+}
+
+pub(super) fn validate_models(models: &[String]) -> Result<()> {
+    validate_bounded_model_ids(models, MAX_MODEL_LIST_LEN).map_err(model_list_error)
+}
+
+fn model_list_error(error: ModelIdListError) -> LocalPoolError {
+    LocalPoolError::invalid_state(match error {
+        ModelIdListError::TooLarge => "model list exceeds the supported limit",
+        ModelIdListError::InvalidId => "model name is invalid",
+    })
+}
 
 pub(in crate::local_pool) fn stored_pool_credentials_allow_use(
     account: &LocalAccountRecord,
@@ -29,7 +116,13 @@ pub(in crate::local_pool) fn stored_pool_credentials_allow_use(
         .ok()
         .flatten()
         .is_some_and(|credentials| {
-            credential_policy::validate_pool_account(&credentials, account.image_pool_enabled)
+            account
+                .authorize_grant(&credentials, AccountAction::Pool)
+                .is_ok()
+                && credential_policy::validate_pool_account(
+                    &credentials,
+                    account.image_pool_enabled,
+                )
                 .is_ok()
         })
 }
@@ -50,11 +143,15 @@ pub(in crate::local_pool) struct AccountPoolMembership {
 
 impl AccountPoolMembership {
     /// Only an explicit membership action grants the native Images opt-in.
-    pub(in crate::local_pool) fn requested(account_id: &str, in_pool: bool) -> Result<Self> {
+    pub(in crate::local_pool) fn requested(
+        account: &LocalAccountRecord,
+        in_pool: bool,
+    ) -> Result<Self> {
         let image_pool_enabled = if in_pool {
             let credentials = CredentialStore::from_backend(NativeSecretBackend)
-                .require(account_id)
+                .require(&account.account.id)
                 .map_err(credential_error)?;
+            account.authorize_grant(&credentials, AccountAction::Pool)?;
             let images_only = credentials.oauth_client_kind()
                 == zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex;
             validate_pool_account(&credentials, images_only)?;
@@ -81,6 +178,7 @@ impl AccountPoolMembership {
     }
 }
 
+#[cfg(test)]
 pub(in crate::local_pool) fn require_plan_permission(
     credentials: &StoredCodexCredentials,
 ) -> Result<()> {
@@ -173,12 +271,17 @@ pub fn new_account_record(
             created_at_ms: now_ms,
             last_used_at_ms: None,
             last_error_code: None,
+            validation_url: None,
         },
         oauth_client_kind: Some(credentials.oauth_client_kind()),
+        handoff_principal: zenith_relay_core::accounts::handoff::identity(credentials),
+        hosted_note: None,
+        imported_proxy_endpoint: None,
         sign_in_network: None,
         image_pool_enabled: false,
         provider_family: Some("openai".to_string()),
         purchase_cost_micro_usd: None,
+        sale_pricing: Default::default(),
         quota_limits: Default::default(),
         recovery: None,
         wire_api: WireApi::Responses,
@@ -228,83 +331,6 @@ pub fn credential_identity_hash(
     kind.scope_identity_key(&identity_hash(provider_account_id, provider_user_id, email))
 }
 
-pub(in crate::local_pool) fn codex_credentials_match(
-    credentials: &CredentialStore<NativeSecretBackend>,
-    account: &LocalAccountRecord,
-    target: &str,
-) -> std::result::Result<bool, CredentialError> {
-    let Some(stored) = credentials.load(&account.account.id)? else {
-        return Ok(false);
-    };
-    let Some(provider_account_id) = stored.provider_account_id() else {
-        return Ok(false);
-    };
-    Ok(credential_identity_hash(
-        stored.oauth_client_kind(),
-        provider_account_id,
-        stored.provider_user_id(),
-        stored.email(),
-    ) == target)
-}
-
-/// Find the single ChatGPT account for an identity hash.
-/// A stored hash wins. Otherwise `matches` compares loaded credentials.
-/// Every candidate is still visited, so a later credential error is not hidden
-/// by an earlier duplicate.
-pub fn find_codex_account<'a, E>(
-    accounts: &'a [LocalAccountRecord],
-    identity_hash: &str,
-    mut matches: impl FnMut(&LocalAccountRecord) -> std::result::Result<bool, E>,
-    duplicate: impl Fn() -> E,
-) -> std::result::Result<Option<&'a LocalAccountRecord>, E> {
-    let direct = accounts
-        .iter()
-        .filter(|account| {
-            account.account.source_id == CODEX_SOURCE_ID
-                && account.account.identity.identity_hash == identity_hash
-        })
-        .collect::<Vec<_>>();
-    if direct.len() > 1 {
-        return Err(duplicate());
-    }
-    if let Some(account) = direct.into_iter().next() {
-        return Ok(Some(account));
-    }
-
-    let mut found = None;
-    let mut extra = false;
-    for account in accounts {
-        if account.account.source_id != CODEX_SOURCE_ID {
-            continue;
-        }
-        if matches(account)? {
-            if found.is_some() {
-                extra = true;
-            } else {
-                found = Some(account);
-            }
-        }
-    }
-    if extra { Err(duplicate()) } else { Ok(found) }
-}
-
-pub fn candidate_health(account: &AccountRecord) -> CandidateHealth {
-    account_candidate_health(
-        account.auth_state,
-        account.health,
-        account.subscription.status,
-        account.last_error_code.as_deref(),
-    )
-}
-
-pub fn candidate_quota_with_stale_after(
-    quota: &QuotaSnapshot,
-    now_ms: u64,
-    stale_after_ms: u64,
-) -> CandidateQuota {
-    CandidateQuota::from_snapshot(quota, now_ms, stale_after_ms)
-}
-
 fn hash(secret_bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(secret_bytes))
 }
@@ -312,10 +338,7 @@ fn hash(secret_bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenith_relay_core::{
-        accounts::ReauthReason,
-        quota::{QuotaWindow, QuotaWindowKind, SubscriptionStatus},
-    };
+    use zenith_relay_core::CandidateHealth;
 
     fn credentials() -> StoredCodexCredentials {
         credentials_for_plan("plus")
@@ -376,8 +399,10 @@ mod tests {
 
     #[test]
     fn pool_admission_requires_saved_credentials() {
-        let id = format!("synthetic-missing-{}", uuid::Uuid::new_v4().simple());
-        let error = AccountPoolMembership::requested(&id, true).unwrap_err();
+        let mut account =
+            new_account_record(&credentials(), AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap();
+        account.account.id = format!("synthetic-missing-{}", uuid::Uuid::new_v4().simple());
+        let error = AccountPoolMembership::requested(&account, true).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
         assert_eq!(error.message, "stored ChatGPT credentials are missing");
     }
@@ -411,7 +436,7 @@ mod tests {
 
         assert!(account_record.models.is_empty());
         assert_eq!(
-            candidate_health(&account_record.account),
+            account_record.account.candidate_health(),
             CandidateHealth::Unhealthy
         );
     }
@@ -422,88 +447,5 @@ mod tests {
         let second = identity_hash("shared-team", Some("shared-user"), Some("two@example.test"));
         assert_ne!(first, second);
         assert!(!first.contains("shared-team"));
-    }
-
-    #[test]
-    fn auth_and_subscription_states_are_hard_filters() {
-        let mut account_record = new_account_record(
-            &credentials(),
-            AccountAuthMode::OAuth,
-            vec!["gpt-test".into()],
-            0,
-            1,
-        )
-        .unwrap();
-        account_record.account.auth_state =
-            AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
-        assert_eq!(
-            candidate_health(&account_record.account),
-            CandidateHealth::ReauthRequired
-        );
-        account_record.account.auth_state = AccountAuthState::Active;
-        account_record.account.subscription.status = SubscriptionStatus::Forbidden;
-        assert_eq!(
-            candidate_health(&account_record.account),
-            CandidateHealth::Blocked
-        );
-        account_record.account.subscription.status = SubscriptionStatus::Active;
-        account_record.account.auth_state = AccountAuthState::DegradedAccessOnly;
-        account_record.account.last_error_code = Some("upstream_unauthorized".into());
-        assert_eq!(
-            candidate_health(&account_record.account),
-            CandidateHealth::Healthy
-        );
-    }
-
-    #[test]
-    fn quota_uses_most_constrained_window_and_becomes_stale() {
-        let quota = QuotaSnapshot {
-            primary: Some(QuotaWindow {
-                kind: QuotaWindowKind::Primary,
-                provider_cycle_id: None,
-                window_start_ms: None,
-                available_basis_points: Some(8_000),
-                explicitly_full: None,
-                reset_at_ms: None,
-                window_minutes: None,
-                observed_at_ms: 1,
-                full_transition_fingerprint: None,
-                exhaustion_transition_fingerprint: None,
-            }),
-            secondary: Some(QuotaWindow {
-                kind: QuotaWindowKind::Secondary,
-                provider_cycle_id: None,
-                window_start_ms: None,
-                available_basis_points: Some(2_000),
-                explicitly_full: None,
-                reset_at_ms: None,
-                window_minutes: None,
-                observed_at_ms: 1,
-                full_transition_fingerprint: None,
-                exhaustion_transition_fingerprint: None,
-            }),
-            supplemental: Vec::new(),
-            limit_reached: false,
-            reset_credits_available: None,
-            available_credits_micro_units: None,
-            provider_credits_available: false,
-            provider_credits_unlimited: false,
-            provider_credits_observed_at_ms: None,
-            direct_balance_micro_usd: None,
-            updated_at_ms: Some(1),
-            error: None,
-        };
-        assert_eq!(
-            candidate_quota_with_stale_after(&quota, 2, zenith_relay_core::QUOTA_STALE_AFTER_MS),
-            CandidateQuota::Available(2_000)
-        );
-        assert_eq!(
-            candidate_quota_with_stale_after(
-                &quota,
-                zenith_relay_core::QUOTA_STALE_AFTER_MS + 2,
-                zenith_relay_core::QUOTA_STALE_AFTER_MS,
-            ),
-            CandidateQuota::Stale
-        );
     }
 }

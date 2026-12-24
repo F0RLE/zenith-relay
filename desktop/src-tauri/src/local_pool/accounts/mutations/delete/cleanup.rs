@@ -1,51 +1,39 @@
-use super::prepare::PreparedAccountDelete;
+use super::{TokenRotationBackup, prepare::PreparedAccountDelete};
 use crate::local_pool::accounts::NativeSecretBackend;
 use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result as LocalResult};
-use crate::local_pool::models::AutomationRecords;
 use crate::local_pool::profiles::codex;
-use crate::local_pool::runtime::current_time_ms;
 use crate::local_pool::state::DesktopState;
 use std::path::Path;
-use zenith_relay_core::automations::AccountSelector;
-
-pub(in crate::local_pool::accounts) fn prune_account_task_selectors(
-    mut automations: AutomationRecords,
-    account_id: &str,
-) -> AutomationRecords {
-    let now_ms = current_time_ms();
-    automations.tasks.retain_mut(|task| {
-        let AccountSelector::AccountIds(account_ids) = &mut task.account_selector else {
-            return true;
-        };
-        if !account_ids.remove(account_id) {
-            return true;
-        }
-        task.updated_at_ms = now_ms;
-        !account_ids.is_empty()
-    });
-    automations
-}
 
 pub(super) fn restore_credential_local(
     credential_store: &CredentialStore<NativeSecretBackend>,
     old_credential: Option<&StoredCodexCredentials>,
+    old_rotation: Option<&TokenRotationBackup>,
     cause: &LocalPoolError,
 ) -> LocalResult<()> {
-    let restored = match old_credential {
-        Some(credentials) => credential_store.save(credentials),
-        None => Ok(()),
-    };
-    restored.map_err(|_| {
-        LocalPoolError::new(
-            ErrorCode::RecoveryRequired,
-            format!(
-                "{}; failed to restore previous account credentials",
-                cause.message
-            ),
-        )
-    })?;
+    // Restore the recovery barrier before exposing the old refresh grant.
+    if let Some(rotation) = old_rotation {
+        credential_store
+            .restore_token_rotation(rotation)
+            .map_err(|_| credentials_restore_error(cause, "token rotation checkpoint"))?;
+    }
+    if let Some(credentials) = old_credential {
+        credential_store
+            .save(credentials)
+            .map_err(|_| credentials_restore_error(cause, "credentials"))?;
+    }
     Ok(())
+}
+
+fn credentials_restore_error(cause: &LocalPoolError, part: &str) -> LocalPoolError {
+    LocalPoolError::new(
+        ErrorCode::RecoveryRequired,
+        format!(
+            "{}; failed to restore previous account {part}",
+            cause.message
+        ),
+    )
 }
 
 pub(in crate::local_pool::accounts) fn rollback_deleted_account_side_effects(
@@ -55,25 +43,64 @@ pub(in crate::local_pool::accounts) fn rollback_deleted_account_side_effects(
     cause: &LocalPoolError,
 ) -> LocalResult<()> {
     let previous_credentials = prepared.old_credential.as_ref();
-    restore_credential_local(credential_store, previous_credentials, cause)?;
-    state.store()?.notify_refresh_changed();
-    state
-        .restore_wake(
-            prepared.previous_wake.clone(),
-            prepared.old_automations.clone(),
-        )
-        .map_err(|error| recovery_after_delete(cause, "wake state", error))?;
-    reattach_account_profiles(
-        state,
-        &prepared.restored_bindings,
+    let restored = restore_credential_local(
+        credential_store,
         previous_credentials,
+        prepared.old_rotation.as_ref(),
         cause,
-    )?;
-    if let Some(pool) = prepared.previous_proxy_pool.as_ref() {
-        pool.save()
-            .map_err(|error| recovery_after_delete(cause, "proxy assignment", error))?;
-    }
+    )
+    .and_then(|()| {
+        state.store()?.notify_refresh_changed();
+        state
+            .restore_wake(
+                prepared.previous_wake.clone(),
+                prepared.old_automations.clone(),
+            )
+            .map_err(|error| recovery_after_delete(cause, "wake state", error))
+    })
+    .and_then(|()| {
+        reattach_account_profiles(
+            state,
+            &prepared.restored_bindings,
+            previous_credentials,
+            cause,
+        )
+    })
+    .and_then(|()| {
+        if let Some(pool) = prepared.previous_proxy_pool.as_ref() {
+            pool.save()
+                .map_err(|error| recovery_after_delete(cause, "proxy assignment", error))?;
+        }
+        Ok(())
+    });
+    #[cfg(windows)]
+    let restored = restored.and(restore_sign_in_profile(
+        prepared.sign_in_profile.as_ref(),
+        cause,
+    ));
+    restored?;
     super::prepare::ensure_provider_rollback_possible(prepared.provider_revoked)
+}
+
+#[cfg(windows)]
+pub(super) fn restore_sign_in_profile(
+    profile: Option<
+        &crate::local_pool::commands::oauth::window::private_profile::ArchivedSignInProfile,
+    >,
+    cause: &LocalPoolError,
+) -> LocalResult<()> {
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    profile.restore().map_err(|_| {
+        LocalPoolError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "{}; failed to restore account sign-in storage",
+                cause.message
+            ),
+        )
+    })
 }
 
 pub(in crate::local_pool::accounts) fn restore_bound_account_profiles(

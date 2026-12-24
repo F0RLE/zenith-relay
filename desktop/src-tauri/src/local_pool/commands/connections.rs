@@ -8,29 +8,52 @@ use crate::local_pool::{
     source_connection,
     state::DesktopState,
 };
-use chrono::Utc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tauri::State;
 use uuid::Uuid;
+use zenith_relay_core::providers::connectors::{AuthorizationMethod, desktop_authorizations};
 use zenith_relay_core::{
-    ApiModelPriceOverride, ProviderSource, SourceDiscovery, SourceProtocolBinding,
-    SourceProtocolConfig, SourceProviderStats, WireApi, discover_source_with_protocol_config,
-    normalize_model_ids, normalize_source_protocol_bindings,
+    ApiModelPriceOverride, SourceProtocolBinding, SourceProviderStats, WireApi,
+    discover_source_with_protocol_config, normalize_source_protocol_bindings,
 };
 #[cfg(test)]
 use zenith_relay_core::{MessagesReasoningMode, SourceAdapter};
 
+pub(crate) mod device;
 pub(crate) mod edit;
+pub(crate) mod github;
 pub(crate) mod inspect;
+pub(crate) mod openrouter;
+pub(crate) mod partner;
 mod support;
+pub(crate) mod vertex;
 use support::SourceEditEffects;
 use support::default_weight;
-use support::empty_source_discovery;
+use support::initialize_failed_source_catalog;
 use support::normalize_pricing_identity;
 use support::responses_wire_api;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
+
+#[tauri::command]
+pub fn local_authorization_methods() -> Vec<AuthorizationMethod> {
+    desktop_authorizations()
+}
+
+fn too_many_attempts() -> LocalPoolError {
+    LocalPoolError::new(ErrorCode::Conflict, "too many pending provider sign-ins")
+}
+
+fn require_sign_in(connector: zenith_relay_core::providers::keys::KeyConnector) -> LocalResult<()> {
+    use zenith_relay_core::providers::{
+        access::AuthSwitches, connectors::source_sign_in_connector,
+    };
+    if !AuthSwitches::desktop_sign_in(connector) || source_sign_in_connector(connector).is_none() {
+        return Err(LocalPoolError::invalid_state("sign-in method disabled"));
+    }
+    Ok(())
+}
 
 /// Distinguishes an absent field from an explicit `null`.
 fn nullable_field<'de, D>(deserializer: D) -> std::result::Result<Option<Option<String>>, D::Error>
@@ -44,6 +67,10 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct CreateSourceInput {
     name: String,
+    #[serde(default)]
+    key_access: Option<zenith_relay_core::providers::keys::KeyAccess>,
+    #[serde(default)]
+    purchase_cost_micro_usd: Option<u64>,
     base_url: String,
     api_key: String,
     #[serde(default)]
@@ -90,6 +117,9 @@ pub struct UpdateSourceInput {
     wire_api: WireApi,
     #[serde(default)]
     protocol_bindings: Option<Vec<SourceProtocolBinding>>,
+    /// Absent preserves existing choices; an empty map returns all groups to Auto.
+    #[serde(default)]
+    group_protocol_overrides: Option<BTreeMap<String, WireApi>>,
     models: Vec<String>,
     #[serde(default)]
     draining: bool,

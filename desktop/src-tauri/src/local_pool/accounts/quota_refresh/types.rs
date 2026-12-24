@@ -177,10 +177,6 @@ impl PreparedAccountAuthorization {
 }
 
 impl PreparedAccountCredentials {
-    pub(crate) fn supports_native_codex(&self) -> bool {
-        self.oauth_client_kind == zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex
-    }
-
     pub(crate) fn tokens(&self) -> &TokenSet {
         &self.tokens
     }
@@ -205,7 +201,18 @@ impl fmt::Debug for PreparedAccountCredentials {
 #[serde(rename_all = "snake_case")]
 pub enum AccountQuotaRefreshStatus {
     Succeeded,
+    Skipped,
     Failed,
+}
+
+impl From<&AccountQuotaOutcome> for AccountQuotaRefreshStatus {
+    fn from(outcome: &AccountQuotaOutcome) -> Self {
+        match outcome {
+            AccountQuotaOutcome::Updated { .. } => Self::Succeeded,
+            AccountQuotaOutcome::Skipped => Self::Skipped,
+            AccountQuotaOutcome::Failed { .. } => Self::Failed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

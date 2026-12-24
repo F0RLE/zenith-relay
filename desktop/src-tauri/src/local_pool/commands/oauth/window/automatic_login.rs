@@ -1,4 +1,4 @@
-use super::{SignInSurface, session_is_current};
+use super::{SignInSurface, session_is_current, trusted_origin};
 use crate::local_pool::{
     accounts::{oauth::OAuthClientKind, oauth_flow::OAuthFlowStatus},
     commands::current_time_ms,
@@ -7,7 +7,7 @@ use crate::local_pool::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -75,14 +75,6 @@ fn validate_request(
     Ok(())
 }
 
-fn trusted_origin(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.host_str() == Some("auth.openai.com")
-        && url.port_or_known_default() == Some(443)
-        && url.username().is_empty()
-        && url.password().is_none()
-}
-
 fn login_page(url: &Url) -> bool {
     trusted_origin(url)
         && matches!(
@@ -144,23 +136,6 @@ fn script(
     ))
 }
 
-async fn evaluate(surface: &SignInSurface, script: String) -> Option<Stage> {
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let send = Mutex::new(Some(send));
-    if !surface.evaluate(script, move |result| {
-        if let Some(send) = zenith_relay_core::poison::mutex(&send).take() {
-            let _ = send.send(result);
-        }
-    }) {
-        return None;
-    }
-    let result = tokio::time::timeout(Duration::from_millis(EVALUATION_TIMEOUT_MS), receive)
-        .await
-        .ok()?
-        .ok()?;
-    serde_json::from_str(&result).ok()
-}
-
 pub(super) async fn run(
     app: AppHandle,
     surface: SignInSurface,
@@ -217,7 +192,7 @@ pub(super) async fn run(
             else {
                 break;
             };
-            let Some(stage) = evaluate(&surface, detect).await else {
+            let Some(stage) = surface.evaluate_json::<Stage>(detect).await else {
                 break;
             };
             let (index, name, value) = match stage {
@@ -257,7 +232,7 @@ pub(super) async fn run(
             ) else {
                 break;
             };
-            if evaluate(&surface, fill).await != Some(Stage::Submitted) {
+            if surface.evaluate_json(fill).await != Some(Stage::Submitted) {
                 break;
             }
             wait_until_ms = current_time_ms().saturating_add(FORM_LOAD_GRACE_MS);

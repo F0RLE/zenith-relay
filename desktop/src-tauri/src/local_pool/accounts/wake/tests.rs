@@ -40,7 +40,7 @@ async fn oversized_and_malformed_success_responses_fail_closed() {
         .await
         .unwrap_err();
     assert_eq!(failure.code, WakeExecutionErrorCode::ResponseTooLarge);
-    assert!(!failure.retryable);
+    assert_eq!(failure.retry_after_ms, None);
 
     let response = Response::new(Body::from("not-json-private-body"));
     let failure = metrics_from_response(response, Instant::now())
@@ -55,38 +55,32 @@ async fn oversized_and_malformed_success_responses_fail_closed() {
 }
 
 #[tokio::test]
-async fn http_failures_have_typed_retryability_without_body_leaks() {
-    for (status, code, retryable) in [
+async fn http_status_alone_never_authorizes_another_wake() {
+    for (status, code) in [
         (
             StatusCode::UNAUTHORIZED,
             WakeExecutionErrorCode::Unauthorized,
-            false,
         ),
-        (
-            StatusCode::FORBIDDEN,
-            WakeExecutionErrorCode::Forbidden,
-            false,
-        ),
+        (StatusCode::FORBIDDEN, WakeExecutionErrorCode::Forbidden),
         (
             StatusCode::TOO_MANY_REQUESTS,
             WakeExecutionErrorCode::RateLimited,
-            true,
         ),
         (
             StatusCode::SERVICE_UNAVAILABLE,
             WakeExecutionErrorCode::Upstream,
-            true,
         ),
     ] {
         let response = Response::builder()
             .status(status)
+            .header("Retry-After", "60")
             .body(Body::from("provider-secret-body"))
             .unwrap();
         let failure = metrics_from_response(response, Instant::now())
             .await
             .unwrap_err();
         assert_eq!(failure.code, code);
-        assert_eq!(failure.retryable, retryable);
+        assert_eq!(failure.retry_after_ms, None);
         assert_eq!(failure.http_status, Some(status.as_u16()));
         assert!(
             !serde_json::to_string(&failure)
@@ -119,7 +113,7 @@ fn completion_helper_uses_only_metrics_error_and_verification() {
 
     let failure = Err(WakeExecutionFailure::runtime(
         WakeExecutionErrorCode::RateLimited,
-        true,
+        None,
         Some(429),
         12,
     ));
@@ -129,4 +123,18 @@ fn completion_helper_uses_only_metrics_error_and_verification() {
     let serialized = format!("{failed:?}");
     assert!(!serialized.contains(ACCESS_TOKEN));
     assert!(!serialized.contains(PROVIDER_ACCOUNT_ID));
+
+    let not_dispatched = Err(WakeExecutionFailure::runtime(
+        WakeExecutionErrorCode::RateLimited,
+        Some(60_000),
+        Some(429),
+        12,
+    ));
+    assert_eq!(
+        completion_from_execution(&not_dispatched, WakeVerificationOutcome::Unconfirmed, 100)
+            .outcome,
+        WakeCompletionOutcome::RetryableBeforeDispatch {
+            retry_after_ms: 60_000
+        }
+    );
 }

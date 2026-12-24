@@ -1,9 +1,8 @@
+use super::account_lookup::ImportAccountInventory;
 use super::{
-    ImportSessionResponse, StartAccountImportInput, account_import_proxy,
-    build_import_credential_material, existing_identity_keys, find_existing_account,
-    find_existing_source, import_item_command_error, import_proxy, import_session_error,
-    masked_account_identity, normalize_import_input, parsed_item_json,
-    parsed_item_json_with_material, provider_identity_key, timestamp_from_ms,
+    ImportSessionResponse, PreparedImportItem, SourceImportBatch, account_import_proxy,
+    build_import_credential_material, import_item_command_error, import_proxy,
+    import_session_error, masked_account_identity, provider_identity_key, timestamp_from_ms,
 };
 use crate::local_pool::accounts::NativeSecretBackend;
 use crate::local_pool::accounts::credentials::CredentialStore;
@@ -14,98 +13,60 @@ use crate::local_pool::error::{CommandError, ErrorCode, LocalPoolError};
 use crate::local_pool::runtime::current_time_ms;
 use crate::local_pool::state::DesktopState;
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zenith_relay_core::accounts::{
-    ImportAuthMode, ImportIssue, ImportIssueCode, ImportPreview, ImportPreviewStatus,
-    ImportQuotaStatus,
+    ImportAuthMode, ImportIssue, ImportIssueCode, ImportPreviewStatus, ImportQuotaStatus,
 };
 use zenith_relay_core::error_codes;
-use zenith_relay_core::providers::chatgpt::CodexQuotaClient;
+use zenith_relay_core::providers::chatgpt::{
+    CodexQuotaClient, connector::import::should_probe_quota,
+};
 
 mod prepare;
 use prepare::prepare_import_preview;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
-pub(super) async fn prepare_import_session(
+async fn prepare_import_session(
     state: &DesktopState,
     credentials: &CredentialStore<NativeSecretBackend>,
     sessions: &ImportSessionStore<NativeSecretBackend>,
-    session: ImportSession,
-    existing: &[String],
+    mut session: ImportSession,
     probe_quota: bool,
 ) -> CommandResult<ImportSession> {
-    let session_id = session.session_id.clone();
-    let (content, preview) =
-        prepare_import_preview(state, credentials, session, probe_quota).await?;
+    let content = prepare_import_preview(state, credentials, &mut session, probe_quota).await?;
     sessions
-        .prepare(&session_id, content.as_deref(), preview, existing)
+        .prepare(session, content.as_deref())
         .map_err(import_session_error)
 }
 
-pub(super) async fn preview_account_import_documents(
-    documents: Vec<String>,
+pub(super) enum ImportPreviewSource {
+    Text(String),
+    Documents(Vec<String>),
+}
+
+pub(super) async fn preview_account_import(
     state: &DesktopState,
+    source: ImportPreviewSource,
+    probe_quota: bool,
 ) -> CommandResult<ImportSessionResponse> {
     let _mutation = state.setup_guard().await;
-    let started = Instant::now();
-    let document_count = documents.len();
-    crate::diagnostics::breadcrumb(
-        "account-import",
-        "document_preview_started",
-        &[("documents", document_count.to_string())],
-    );
-    let preview_result = async {
-        let (content, _) = normalize_import_input(StartAccountImportInput {
-            content: None,
-            documents,
-            source_file: None,
-        })?;
-        let credentials = CredentialStore::from_backend(NativeSecretBackend);
-        let existing = existing_identity_keys(state, &credentials)?;
-        let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
-        let session = sessions
-            .start(&content, None, &existing)
-            .map_err(import_session_error)?;
-        let session_id = session.session_id.clone();
-        let session_hash = crate::diagnostics::hash_identifier(&session_id);
-        let prepared =
-            prepare_import_session(state, &credentials, &sessions, session, &existing, false).await;
-        match prepared {
-            Ok(session) => Ok((session.into(), session_hash)),
-            Err(error) => {
-                let _ = sessions.cancel(&session_id);
-                Err(error)
-            }
-        }
+    let credentials = CredentialStore::from_backend(NativeSecretBackend);
+    let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
+    let session = match source {
+        ImportPreviewSource::Text(content) => sessions.start(&content, None),
+        ImportPreviewSource::Documents(documents) => sessions.start_documents(&documents),
     }
-    .await;
-    match preview_result {
-        Ok((session, session_hash)) => {
-            crate::diagnostics::record_operation(
-                "account-import",
-                "document_preview_completed",
-                &[
-                    ("session", session_hash),
-                    ("documents", document_count.to_string()),
-                    ("duration_ms", started.elapsed().as_millis().to_string()),
-                ],
-            );
-            Ok(session)
-        }
-        Err(error) => {
-            crate::diagnostics::record_error(
-                "account-import",
-                Some(&format!("{:?}", error.code)),
-                &error.message,
-                &[
-                    ("documents", document_count.to_string()),
-                    ("duration_ms", started.elapsed().as_millis().to_string()),
-                ],
-            );
-            Err(error)
-        }
+    .map_err(import_session_error)?;
+    let session_id = session.session_id.clone();
+    let probe_quota = should_probe_quota(probe_quota, session.preview.rows.len());
+    let prepared =
+        prepare_import_session(state, &credentials, &sessions, session, probe_quota).await;
+    if prepared.is_err() {
+        let _ = sessions.cancel(&session_id);
     }
+    prepared.map(Into::into)
 }
+
 #[cfg(test)]
 mod tests;

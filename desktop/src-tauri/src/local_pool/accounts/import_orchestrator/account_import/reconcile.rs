@@ -1,12 +1,12 @@
 use super::super::{
     ImportItemError, ImportedCredentialMaterial, ItemResult, credential_item_error,
-    find_existing_account, proxy_item_error,
+    proxy_item_error,
 };
-use crate::local_pool::accounts::NativeSecretBackend;
-use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
+use super::AccountImportBatch;
+use crate::local_pool::accounts::credentials::StoredCodexCredentials;
 use crate::local_pool::accounts::proxy::effective_proxy_config;
+use crate::local_pool::accounts::records;
 use crate::local_pool::models::{GatewaySettings, LocalAccountRecord};
-use crate::local_pool::state::DesktopState;
 use uuid::Uuid;
 use zenith_relay_core::error_codes;
 use zenith_relay_core::providers::chatgpt::connector::credentials::next_credential_generation;
@@ -17,8 +17,7 @@ type ReconciledImportCredentials =
 /// Match imported material to a local account and keep secrets the import did
 /// not replace.
 pub(super) fn reconcile_imported_credentials(
-    state: &DesktopState,
-    credential_store: &CredentialStore<NativeSecretBackend>,
+    batch: &AccountImportBatch<'_>,
     settings: &GatewaySettings,
     issued_at_ms: u64,
     mut material: ImportedCredentialMaterial,
@@ -31,14 +30,13 @@ pub(super) fn reconcile_imported_credentials(
             "ChatGPT account id is missing from imported credentials",
         )
     })?;
-    let existing_account = find_existing_account(
-        state,
-        credential_store,
+    let identity = records::credential_identity_hash(
+        material.oauth_client_kind,
         provider_account_id,
         material.provider_user_id.as_deref(),
         material.email.as_deref(),
-        material.oauth_client_kind,
-    )?;
+    );
+    let existing_account = batch.find_account(&identity)?;
     let local_account_id = existing_account
         .as_ref()
         .map(|account| account.account.id.clone())
@@ -49,7 +47,8 @@ pub(super) fn reconcile_imported_credentials(
             "connection already exists; use its account card to sign in again",
         ));
     }
-    let old_credential = credential_store
+    let old_credential = batch
+        .credentials
         .load(&local_account_id)
         .map_err(credential_item_error)?;
     if old_credential
@@ -70,6 +69,19 @@ pub(super) fn reconcile_imported_credentials(
             .as_ref()
             .and_then(StoredCodexCredentials::refresh_token)
             .map(str::to_string);
+    }
+    // A partial re-export of the same Codex grant must not downgrade a
+    // complete app login. Never borrow identity from a different session.
+    if material.id_token.is_none()
+        && material.oauth_client_kind
+            == zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex
+        && let Some(previous) = &old_credential
+        && previous.provider_account_id() == Some(provider_account_id)
+        && previous.refresh_token().is_some()
+        && previous.refresh_token() == material.refresh_token.as_deref()
+        && previous.access_token() == material.access_token
+    {
+        material.id_token = previous.id_token().map(str::to_owned);
     }
     let generation = next_credential_generation(
         existing_account.as_ref().map(|record| &record.account),

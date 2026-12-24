@@ -5,9 +5,10 @@ use super::{
 use crate::local_pool::{
     error::{CommandError, LocalPoolError, Result as LocalResult},
     refresh,
+    runtime::current_time_ms,
     state::DesktopState,
+    store::{AccountRefreshFence, LocalPoolStore},
 };
-use reqwest::StatusCode;
 use serde::Serialize;
 use tauri::State;
 
@@ -17,9 +18,10 @@ use zenith_relay_core::providers::chatgpt::connector::reset_credits::{
     ResetHttpResponse,
     workflow::{self, ResetHost},
 };
+use zenith_relay_core::{accounts::AccountRouteScope, automations::reset_resources};
 
 mod trace;
-pub(crate) use trace::{ResetAttempt, ResetOrigin};
+pub(crate) use trace::{ResetAttempt, ResetDispatch, ResetOrigin, ResetPostEvidence};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,40 +72,55 @@ fn reset_verification_result(
 
 async fn consume_reset_credit_for_scope(
     state: &DesktopState,
-    fence: &crate::local_pool::store::AccountRefreshFence,
+    fence: &AccountRefreshFence,
     attempt: &ResetAttempt<'_>,
 ) -> LocalResult<()> {
-    let fingerprint = state
-        .store()?
-        .account(&fence.account_id)
-        .and_then(|account| {
-            account
-                .account
-                .quota
-                .secondary
-                .as_ref()
-                .filter(|window| window.available_basis_points == Some(0))
-                .or(account.account.quota.primary.as_ref())
-        })
-        .filter(|window| window.available_basis_points == Some(0))
-        .and_then(|window| window.exhaustion_transition_fingerprint.clone());
-    consume_reset_credit_when(state, fence, fingerprint.as_deref(), attempt, |_| {
-        std::future::ready(Ok(true))
+    consume_reset_credit_when(state, fence, attempt, |_| async {
+        let store = state.store()?;
+        Ok(Some(ResetDispatch {
+            fingerprint: manual_reset_fingerprint(&store, &fence.account_id, current_time_ms()),
+            ..ResetDispatch::default()
+        }))
     })
     .await
     .map(|_| ())
 }
 
+fn manual_reset_fingerprint(
+    store: &LocalPoolStore,
+    account_id: &str,
+    now_ms: u64,
+) -> Option<String> {
+    let markers = &store.automations().weekly_reset_fingerprints;
+    // Manual spending must not replace a live automatic fence or claim an existing one.
+    if reset_resources::already_attempted(
+        AccountRouteScope::Standalone(account_id),
+        markers,
+        now_ms,
+    ) {
+        return None;
+    }
+    let quota = &store.account(account_id)?.account.quota;
+    let fingerprint = quota
+        .secondary
+        .as_ref()
+        .filter(|window| window.is_exhausted())
+        .or(quota.primary.as_ref())
+        .filter(|window| window.is_exhausted())?
+        .exhaustion_transition_fingerprint
+        .as_ref()?;
+    (markers.get(account_id) != Some(fingerprint)).then(|| fingerprint.clone())
+}
+
 pub(crate) async fn consume_reset_credit_when<F, Fut>(
     state: &DesktopState,
-    fence: &crate::local_pool::store::AccountRefreshFence,
-    attempt_fingerprint: Option<&str>,
+    fence: &AccountRefreshFence,
     attempt: &ResetAttempt<'_>,
-    should_consume: F,
+    plan: F,
 ) -> LocalResult<bool>
 where
     F: Fn(Option<u64>) -> Fut + Sync,
-    Fut: std::future::Future<Output = LocalResult<bool>> + Send,
+    Fut: std::future::Future<Output = LocalResult<Option<ResetDispatch>>> + Send,
 {
     let lock = state.quota_account_lock(&fence.account_id)?;
     let _guard = lock.lock().await;
@@ -111,9 +128,8 @@ where
         &DesktopResetHost {
             state,
             fence,
-            attempt_fingerprint,
             attempt,
-            should_consume,
+            plan,
         },
         &attempt.request_id,
     )
@@ -122,16 +138,15 @@ where
 
 struct DesktopResetHost<'a, F> {
     state: &'a DesktopState,
-    fence: &'a crate::local_pool::store::AccountRefreshFence,
-    attempt_fingerprint: Option<&'a str>,
+    fence: &'a AccountRefreshFence,
     attempt: &'a ResetAttempt<'a>,
-    should_consume: F,
+    plan: F,
 }
 
 impl<F, Fut> ResetHost for DesktopResetHost<'_, F>
 where
     F: Fn(Option<u64>) -> Fut + Sync,
-    Fut: std::future::Future<Output = LocalResult<bool>> + Send,
+    Fut: std::future::Future<Output = LocalResult<Option<ResetDispatch>>> + Send,
 {
     type Authorization = super::quota_refresh::PreparedAccountAuthorization;
     type Error = LocalPoolError;
@@ -157,76 +172,66 @@ where
     }
 
     async fn balance(&self, authorization: &Self::Authorization) -> LocalResult<ResetHttpResponse> {
-        http::get_reset_credits(authorization).await
-    }
-
-    async fn record_dispatch(&self, expiry_ms: Option<u64>) -> LocalResult<bool> {
-        record_reset_dispatch(self.state, self.fence, self.attempt_fingerprint, || {
-            (self.should_consume)(expiry_ms)
-        })
-        .await
+        http::get_reset_credits(self.state, &self.fence.account_id, authorization).await
     }
 
     fn clear_rejected(&self) -> LocalResult<()> {
-        clear_rejected_reset(
-            self.state,
-            self.fence,
-            self.attempt_fingerprint,
-            StatusCode::UNAUTHORIZED,
-        )
+        if let Some(fingerprint) = self.attempt.dispatch_fingerprint() {
+            self.state
+                .clear_weekly_reset_attempt(self.fence, &fingerprint)?;
+        }
+        Ok(())
     }
 
-    async fn redeem(
+    async fn dispatch(
         &self,
         authorization: &Self::Authorization,
         request_id: &str,
-    ) -> LocalResult<ResetHttpResponse> {
-        self.attempt.record_dispatch(&self.fence.account_id);
-        let result = http::post_reset_credit(authorization, request_id).await;
+        expiry_ms: Option<u64>,
+    ) -> LocalResult<Option<ResetHttpResponse>> {
+        let Some(dispatch) =
+            record_reset_dispatch(self.state, self.fence, || (self.plan)(expiry_ms)).await?
+        else {
+            return Ok(None);
+        };
+        self.validate()?;
+        self.attempt
+            .record_dispatch(&self.fence.account_id, dispatch);
+        let result = http::post_reset_credit(
+            self.state,
+            &self.fence.account_id,
+            authorization,
+            request_id,
+        )
+        .await;
         self.attempt.record_post_result(
             &self.fence.account_id,
             result.as_ref().ok().map(|response| response.status),
         );
-        result
+        result.map(Some)
     }
 }
 
 async fn record_reset_dispatch<F, Fut>(
     state: &DesktopState,
-    fence: &crate::local_pool::store::AccountRefreshFence,
-    fingerprint: Option<&str>,
-    should_consume: F,
-) -> LocalResult<bool>
+    fence: &AccountRefreshFence,
+    plan: F,
+) -> LocalResult<Option<ResetDispatch>>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = LocalResult<bool>>,
+    Fut: std::future::Future<Output = LocalResult<Option<ResetDispatch>>>,
 {
     let _mutation = state.setup_guard().await;
     state.store()?.ensure_account_refresh_current(fence)?;
     // Recheck the member, rule and quota after waiting for settings mutations,
     // in the same critical section as the durable redemption marker.
-    if !should_consume().await? {
-        return Ok(false);
-    }
-    if let Some(fingerprint) = fingerprint {
+    let Some(dispatch) = plan().await? else {
+        return Ok(None);
+    };
+    if let Some(fingerprint) = &dispatch.fingerprint {
         state.mark_weekly_reset_applied(&fence.account_id, fingerprint)?;
     }
-    Ok(true)
-}
-
-fn clear_rejected_reset(
-    state: &DesktopState,
-    fence: &crate::local_pool::store::AccountRefreshFence,
-    fingerprint: Option<&str>,
-    status: StatusCode,
-) -> LocalResult<()> {
-    state.store()?.ensure_account_refresh_current(fence)?;
-    if workflow::definitely_rejected(status)
-        && let Some(fingerprint) = fingerprint
-    {
-        state.clear_weekly_reset_attempt(fence, fingerprint)?;
-    }
-    Ok(())
+    Ok(Some(dispatch))
 }
 
 #[cfg(test)]
@@ -248,6 +253,7 @@ use snapshot::{is_codex_credit, parse_snapshot};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::StatusCode;
 
     #[test]
     fn manual_reset_does_not_report_failed_or_skipped_verification_as_refreshed() {
@@ -277,13 +283,11 @@ mod tests {
         assert!(updated.refresh_error.is_none());
     }
 
-    async fn record_reset_dispatch(
-        state: &DesktopState,
-        fence: &crate::local_pool::store::AccountRefreshFence,
-        fingerprint: Option<&str>,
-    ) -> LocalResult<bool> {
-        super::record_reset_dispatch(state, fence, fingerprint, || std::future::ready(Ok(true)))
-            .await
+    fn marked_dispatch(fingerprint: &str) -> ResetDispatch {
+        ResetDispatch {
+            fingerprint: Some(fingerprint.into()),
+            ..ResetDispatch::default()
+        }
     }
 
     #[tokio::test]
@@ -298,15 +302,16 @@ mod tests {
         let allowed = AtomicBool::new(true);
         {
             let mutation = state.setup_guard().await;
-            let attempt =
-                super::record_reset_dispatch(&state, &fence, Some("synthetic-cycle"), || {
-                    std::future::ready(Ok(allowed.load(Ordering::SeqCst)))
-                });
+            let attempt = record_reset_dispatch(&state, &fence, || {
+                std::future::ready(Ok(allowed
+                    .load(Ordering::SeqCst)
+                    .then(|| marked_dispatch("synthetic-cycle"))))
+            });
             tokio::pin!(attempt);
             assert!(futures_util::poll!(attempt.as_mut()).is_pending());
             allowed.store(false, Ordering::SeqCst);
             drop(mutation);
-            assert!(!attempt.await.unwrap());
+            assert!(attempt.await.unwrap().is_none());
         }
         assert!(
             !state
@@ -317,51 +322,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_redemption_outcomes_keep_the_cycle_fence() {
+    async fn rejection_only_clears_the_marker_written_by_that_dispatch() {
         use crate::local_pool::refresh::tests::{account, cleanup, state};
         let state = state();
         let account = account();
         let id = account.account.id.clone();
-        state.store().unwrap().upsert_account(account).unwrap();
-        let (_, fence) = state.store().unwrap().account_refresh_scope(&id).unwrap();
-        for status in [
-            StatusCode::OK,
-            StatusCode::REQUEST_TIMEOUT,
-            StatusCode::CONFLICT,
-            StatusCode::TOO_EARLY,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::BAD_GATEWAY,
-        ] {
-            record_reset_dispatch(&state, &fence, Some("synthetic-cycle"))
-                .await
-                .unwrap();
-            clear_rejected_reset(&state, &fence, Some("synthetic-cycle"), status).unwrap();
-            assert!(
-                state
-                    .weekly_reset_was_applied(&id, "synthetic-cycle")
-                    .unwrap()
-            );
-        }
-        for status in [
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::NOT_FOUND,
-            StatusCode::BAD_REQUEST,
-            StatusCode::TOO_MANY_REQUESTS,
-        ] {
-            state
-                .mark_weekly_reset_applied(&id, "synthetic-cycle")
-                .unwrap();
-            clear_rejected_reset(&state, &fence, Some("synthetic-cycle"), status).unwrap();
-            assert!(
-                !state
-                    .weekly_reset_was_applied(&id, "synthetic-cycle")
-                    .unwrap()
-            );
-        }
+        state
+            .store()
+            .unwrap()
+            .upsert_account(account.clone())
+            .unwrap();
+        let fence = state.store().unwrap().account_refresh_fence(&id).unwrap();
+        let attempt = ResetAttempt::new(ResetOrigin::WeeklyReserve(&account.account.quota));
+        let host = DesktopResetHost {
+            state: &state,
+            fence: &fence,
+            attempt: &attempt,
+            plan: |_| std::future::ready(Ok(None)),
+        };
+        let dispatch = record_reset_dispatch(&state, &fence, || async {
+            Ok(Some(marked_dispatch("synthetic-cycle")))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        attempt.record_dispatch(&id, dispatch);
+        host.clear_rejected().unwrap();
+        assert!(
+            !state
+                .weekly_reset_was_applied(&id, "synthetic-cycle")
+                .unwrap()
+        );
+
         state.mark_weekly_reset_applied(&id, "newer-cycle").unwrap();
-        clear_rejected_reset(&state, &fence, Some("older-cycle"), StatusCode::FORBIDDEN).unwrap();
+        host.clear_rejected().unwrap();
         assert!(state.weekly_reset_was_applied(&id, "newer-cycle").unwrap());
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn a_manual_reset_leaves_an_automatic_fence_intact() {
+        use crate::local_pool::refresh::tests::{account, cleanup, state};
+        use zenith_relay_core::quota::{QuotaWindow, QuotaWindowKind};
+
+        let state = state();
+        let now = current_time_ms();
+        let deadline = now + 60_000;
+        let mut account = account();
+        let id = account.account.id.clone();
+        account.account.quota.secondary = Some(QuotaWindow {
+            kind: QuotaWindowKind::Secondary,
+            provider_cycle_id: None,
+            window_start_ms: None,
+            available_basis_points: Some(0),
+            explicitly_full: None,
+            reset_at_ms: Some(deadline),
+            window_minutes: Some(10_080),
+            observed_at_ms: now,
+            full_transition_fingerprint: None,
+            exhaustion_transition_fingerprint: Some("synthetic-cycle".into()),
+        });
+        state
+            .store()
+            .unwrap()
+            .upsert_account(account.clone())
+            .unwrap();
+        let fence = state.store().unwrap().account_refresh_fence(&id).unwrap();
+        assert_eq!(
+            manual_reset_fingerprint(&state.store().unwrap(), &id, now).as_deref(),
+            Some("synthetic-cycle")
+        );
+        let pending = reset_resources::threshold_pending_marker(deadline);
+        let confirmed = format!("weekly-threshold:{deadline}");
+        for marker in [pending, confirmed, "synthetic-cycle".into()] {
+            state.mark_weekly_reset_applied(&id, &marker).unwrap();
+            let attempt = ResetAttempt::new(ResetOrigin::Manual(&account.account.quota));
+            let plan = |_| async {
+                let store = state.store()?;
+                Ok(Some(ResetDispatch {
+                    fingerprint: manual_reset_fingerprint(&store, &id, now),
+                    ..ResetDispatch::default()
+                }))
+            };
+            let dispatch = record_reset_dispatch(&state, &fence, || plan(None))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(dispatch.fingerprint.is_none());
+            attempt.record_dispatch(&id, dispatch);
+            let host = DesktopResetHost {
+                state: &state,
+                fence: &fence,
+                attempt: &attempt,
+                plan,
+            };
+            host.clear_rejected().unwrap();
+            assert!(state.weekly_reset_was_applied(&id, &marker).unwrap());
+        }
         cleanup(state).await;
     }
 

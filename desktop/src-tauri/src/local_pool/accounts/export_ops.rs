@@ -1,7 +1,8 @@
-use super::import_orchestrator::credential_local_error;
 use super::login::login_notes_owner_id;
 use crate::local_pool::accounts::NativeSecretBackend;
-use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
+use crate::local_pool::accounts::credentials::{
+    CredentialStore, StoredCodexCredentials, credential_local_error,
+};
 use crate::local_pool::accounts::exports::{
     AccountExportDestination, AccountExportInput, AccountExportResult, finish_account_export,
     normalize_account_ids, normalize_one_account_id,
@@ -35,20 +36,14 @@ pub fn reveal_local_account_identity(
     let credentials = CredentialStore::from_backend(NativeSecretBackend)
         .require(&account_id)
         .map_err(credential_local_error)?;
-    let identity = revealable_account_identity(&credentials)
+    let identity = credentials
+        .reveal_identity()
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "account identity is unavailable"))?
         .to_string();
     Ok(RevealedAccountIdentity {
         account_id,
         identity,
     })
-}
-
-pub(super) fn revealable_account_identity(credentials: &StoredCodexCredentials) -> Option<&str> {
-    credentials
-        .email()
-        .or_else(|| credentials.provider_account_id())
-        .or_else(|| credentials.provider_user_id())
 }
 
 pub(super) fn export_account_label(label: &str, credentials: &StoredCodexCredentials) -> String {
@@ -81,11 +76,17 @@ pub async fn export_local_accounts(
     let account_ids = normalize_account_ids(input.account_ids)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if password.is_none() {
+            super::protected_transfer::require_plaintext_permission()?;
+        }
         let document = build_local_account_export_document(
             &account_ids,
             input.format,
             input.description.as_deref(),
-            input.include_proxies,
+            AccountExportOptions {
+                include_proxies: input.include_proxies,
+                include_notes: input.include_notes,
+            },
             &state,
         )?;
         finish_account_export(document, input.destination, password, &app)
@@ -94,11 +95,20 @@ pub async fn export_local_accounts(
     .map_err(|_| LocalPoolError::invalid_state("account export was interrupted"))?
 }
 
-pub(crate) fn build_local_account_export_document(
+#[derive(Default)]
+pub(super) struct AccountExportOptions {
+    pub include_proxies: bool,
+    pub include_notes: bool,
+}
+
+pub(super) fn build_local_account_export_document(
     account_ids: &[String],
     format: AccountExportFormat,
     description: Option<&str>,
-    include_proxies: bool,
+    AccountExportOptions {
+        include_proxies,
+        include_notes,
+    }: AccountExportOptions,
     state: &DesktopState,
 ) -> LocalResult<AccountExportDocument> {
     if include_proxies && !format.supports_proxy_transfer() {
@@ -131,16 +141,20 @@ pub(crate) fn build_local_account_export_document(
             let credentials = credential_store
                 .require(account_id)
                 .map_err(credential_local_error)?;
-            let notes_owner_id = login_notes_owner_id(&settings, account_id);
             let shared_notes;
-            let notes = if notes_owner_id == account_id {
-                Some(&credentials)
+            let notes = if include_notes {
+                let notes_owner_id = login_notes_owner_id(&settings, account_id);
+                if notes_owner_id == account_id {
+                    Some(&credentials)
+                } else {
+                    // An unavailable owner must not revive an older copy of shared notes.
+                    shared_notes = credential_store
+                        .load(notes_owner_id)
+                        .map_err(credential_local_error)?;
+                    shared_notes.as_ref()
+                }
             } else {
-                // An unavailable owner must not revive an older copy of shared notes.
-                shared_notes = credential_store
-                    .load(notes_owner_id)
-                    .map_err(credential_local_error)?;
-                shared_notes.as_ref()
+                None
             };
             let transfer_proxy_url = if include_proxies {
                 super::proxy::saved_account_proxy_url(&settings, &credentials)?
@@ -168,8 +182,15 @@ pub(crate) fn build_local_account_export_document(
                 oauth_client_kind: credentials.oauth_client_kind(),
                 siwc_registration: credentials.siwc_registration().cloned(),
                 basis_points_headers: credentials.basis_points_headers().cloned(),
-                label: export_account_label(&account_record.account.label, &credentials),
-                email: notes.unwrap_or(&credentials).email().map(str::to_owned),
+                label: if include_notes {
+                    export_account_label(&account_record.account.label, &credentials)
+                } else {
+                    account_record.account.label.clone()
+                },
+                email: include_notes
+                    .then(|| notes.unwrap_or(&credentials).email())
+                    .flatten()
+                    .map(str::to_owned),
                 phone: notes
                     .and_then(StoredCodexCredentials::phone)
                     .map(str::to_owned),

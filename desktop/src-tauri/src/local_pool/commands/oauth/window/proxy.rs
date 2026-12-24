@@ -1,17 +1,23 @@
 use crate::local_pool::error::{ErrorCode, LocalPoolError};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{fmt, io, net::SocketAddr, time::Duration};
+use rustls_platform_verifier::BuilderVerifierExt;
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::oneshot,
 };
-use url::Url;
-use zenith_relay_core::normalize_proxy_url;
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{self, pki_types::ServerName},
+};
+use url::{Host, Url};
+use zenith_relay_core::proxy::parse_proxy_url;
+use zeroize::Zeroizing;
 
 const HEADER_LIMIT: usize = 16 * 1024;
-const HTTPS_PROXY_MESSAGE: &str =
-    "The sign-in window cannot use an HTTPS proxy. Use an HTTP proxy for this account.";
+
+pub(crate) mod application;
 
 enum SignInProxyPlan {
     Direct,
@@ -19,8 +25,8 @@ enum SignInProxyPlan {
     Bridge {
         host: String,
         port: u16,
-        username: String,
-        password: String,
+        tls: bool,
+        authorization: Option<Zeroizing<String>>,
     },
 }
 
@@ -63,19 +69,83 @@ pub(super) async fn webview_proxy(
 ) -> Result<(Option<Url>, Option<ProxyBridge>), LocalPoolError> {
     match sign_in_proxy_plan(proxy_url)? {
         SignInProxyPlan::Direct => Ok((None, None)),
-        SignInProxyPlan::Http(url) => Ok((Some(url), None)),
+        SignInProxyPlan::Http(url) => {
+            let host = url.host().ok_or_else(invalid_proxy)?.to_string();
+            let port = url.port_or_known_default().ok_or_else(invalid_proxy)?;
+            Upstream::new(host.trim_matches(['[', ']']), port, false)?
+                .probe()
+                .await?;
+            Ok((Some(url), None))
+        }
         SignInProxyPlan::Bridge {
             host,
             port,
-            username,
-            password,
+            tls,
+            authorization,
         } => {
-            let bridge = ProxyBridge::start(&host, port, &username, &password).await?;
-            let url = http_endpoint_url(
-                &bridge.local_address.ip().to_string(),
-                bridge.local_address.port(),
-            )?;
+            let upstream = Upstream::new(&host, port, tls)?;
+            upstream.probe().await?;
+            let bridge = ProxyBridge::start(upstream, authorization).await?;
+            let url = Url::parse(&format!("http://{}/", bridge.local_address))
+                .map_err(|_| invalid_proxy())?;
             Ok((Some(url), Some(bridge)))
+        }
+    }
+}
+
+trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Tunnel for T {}
+
+struct Upstream {
+    host: String,
+    port: u16,
+    tls: Option<TlsConnector>,
+}
+
+fn platform_tls() -> Result<TlsConnector, LocalPoolError> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| invalid_proxy())?
+    .with_platform_verifier()
+    .map_err(|_| invalid_proxy())?
+    .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+impl Upstream {
+    fn new(host: &str, port: u16, tls: bool) -> Result<Self, LocalPoolError> {
+        let tls = tls.then(platform_tls).transpose()?;
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+            tls,
+        })
+    }
+
+    async fn connect(&self) -> io::Result<Box<dyn Tunnel>> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        self.wrap(tcp).await
+    }
+
+    async fn wrap(&self, tcp: TcpStream) -> io::Result<Box<dyn Tunnel>> {
+        if let Some(tls) = &self.tls {
+            let name = ServerName::try_from(self.host.clone())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            return Ok(Box::new(tls.connect(name, tcp).await?));
+        }
+        Ok(Box::new(tcp))
+    }
+
+    // Validate the endpoint before opening a view and again on every connection.
+    // Never send proxy credentials in the probe or fall back to plaintext.
+    async fn probe(&self) -> Result<(), LocalPoolError> {
+        match tokio::time::timeout(Duration::from_secs(5), self.connect()).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(LocalPoolError::invalid_state(
+                "The sign-in proxy is unavailable. Check the connection and certificate.",
+            )),
         }
     }
 }
@@ -87,49 +157,44 @@ fn sign_in_proxy_plan(proxy_url: Option<&str>) -> Result<SignInProxyPlan, LocalP
     else {
         return Ok(SignInProxyPlan::Direct);
     };
-    let normalized = normalize_proxy_url(proxy_url).map_err(|_| invalid_proxy())?;
-    let url = Url::parse(&normalized).map_err(|_| invalid_proxy())?;
-    if url.scheme() == "https" {
-        return Err(LocalPoolError::new(
-            ErrorCode::InvalidState,
-            HTTPS_PROXY_MESSAGE,
-        ));
-    }
-    if url.scheme() != "http" {
-        return Err(invalid_proxy());
-    }
-    let host = url
-        .host_str()
-        .filter(|host_text| !host_text.is_empty())
-        .ok_or_else(invalid_proxy)?
-        .to_string();
-    let port = url.port().ok_or_else(invalid_proxy)?;
-    let username = url.username().to_string();
-    let password = url.password().map(str::to_string);
-    if username.is_empty() && password.is_none() {
-        return Ok(SignInProxyPlan::Http(http_endpoint_url(&host, port)?));
-    }
-    let Some(password) = password.filter(|password_text| !password_text.is_empty()) else {
-        return Err(invalid_proxy());
+    let url = parse_proxy_url(proxy_url).map_err(|_| invalid_proxy())?;
+    let tls = url.scheme() == "https";
+    let username = url.username();
+    let password = url.password();
+    let authorization = if username.is_empty() && password.is_none() {
+        if !tls {
+            return Ok(SignInProxyPlan::Http(url));
+        }
+        None
+    } else {
+        let decode = |s: &str| -> Result<Zeroizing<String>, LocalPoolError> {
+            let value = percent_encoding::percent_decode_str(s)
+                .decode_utf8()
+                .map_err(|_| invalid_proxy())?;
+            if value.is_empty() || value.chars().any(char::is_control) {
+                return Err(invalid_proxy());
+            }
+            Ok(Zeroizing::new(value.into_owned()))
+        };
+        let username = decode(username)?;
+        let password = decode(password.ok_or_else(invalid_proxy)?)?;
+        if username.contains(':') {
+            return Err(invalid_proxy());
+        }
+        let pair = Zeroizing::new(format!("{}:{}", username.as_str(), password.as_str()));
+        Some(Zeroizing::new(STANDARD.encode(pair.as_bytes())))
     };
-    if username.is_empty() || username.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
-        return Err(invalid_proxy());
-    }
+    let host = match url.host().ok_or_else(invalid_proxy)? {
+        Host::Domain(domain) => domain.to_owned(),
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
+    };
     Ok(SignInProxyPlan::Bridge {
         host,
-        port,
-        username,
-        password,
+        port: url.port().ok_or_else(invalid_proxy)?,
+        tls,
+        authorization,
     })
-}
-
-fn http_endpoint_url(host: &str, port: u16) -> Result<Url, LocalPoolError> {
-    let endpoint = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    Url::parse(&format!("http://{endpoint}/")).map_err(|_| invalid_proxy())
 }
 
 fn invalid_proxy() -> LocalPoolError {
@@ -138,10 +203,8 @@ fn invalid_proxy() -> LocalPoolError {
 
 impl ProxyBridge {
     async fn start(
-        host: &str,
-        port: u16,
-        username: &str,
-        password: &str,
+        upstream: Upstream,
+        authorization: Option<Zeroizing<String>>,
     ) -> Result<Self, LocalPoolError> {
         let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -150,10 +213,8 @@ impl ProxyBridge {
             .local_addr()
             .map_err(|_| super::window_prepare_error())?;
         let (shutdown, receiver) = oneshot::channel();
-        let upstream_host = host.to_string();
-        let authorization = STANDARD.encode(format!("{username}:{password}"));
         tokio::spawn(async move {
-            run_proxy_bridge(listener, receiver, upstream_host, port, authorization).await;
+            run_proxy_bridge(listener, receiver, Arc::new(upstream), authorization).await;
         });
         Ok(Self {
             shutdown: Some(shutdown),
@@ -165,19 +226,20 @@ impl ProxyBridge {
 async fn run_proxy_bridge(
     listener: tokio::net::TcpListener,
     mut shutdown: oneshot::Receiver<()>,
-    host: String,
-    port: u16,
-    authorization: String,
+    upstream: Arc<Upstream>,
+    authorization: Option<Zeroizing<String>>,
 ) {
+    let mut clients = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            _ = clients.join_next(), if !clients.is_empty() => (),
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { break };
-                let host = host.clone();
+                let upstream = upstream.clone();
                 let authorization = authorization.clone();
-                tokio::spawn(async move {
-                    let _ = handle_proxy_client(stream, &host, port, &authorization).await;
+                clients.spawn(async move {
+                    let _ = handle_proxy_client(stream, &upstream, authorization.as_deref().map(String::as_str)).await;
                 });
             }
         }
@@ -186,22 +248,20 @@ async fn run_proxy_bridge(
 
 async fn handle_proxy_client(
     mut client: TcpStream,
-    host: &str,
-    port: u16,
-    authorization: &str,
+    endpoint: &Upstream,
+    authorization: Option<&str>,
 ) -> io::Result<()> {
     let (head, rest) = read_http_head(&mut client, HEADER_LIMIT).await?;
-    let request = rewrite_proxy_request(&head, authorization)?;
+    let request = Zeroizing::new(rewrite_proxy_request(&head, authorization)?);
     let connect = is_connect_request(&head);
-    let mut upstream =
-        match tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host, port))).await
-        {
-            Ok(Ok(stream)) => stream,
-            _ => {
-                write_gateway_error(&mut client).await?;
-                return Ok(());
-            }
-        };
+    let mut upstream = match tokio::time::timeout(Duration::from_secs(20), endpoint.connect()).await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            write_gateway_error(&mut client).await?;
+            return Ok(());
+        }
+    };
     upstream.write_all(&request).await?;
     if !rest.is_empty() {
         upstream.write_all(&rest).await?;
@@ -223,7 +283,7 @@ async fn handle_proxy_client(
     Ok(())
 }
 
-fn rewrite_proxy_request(head: &[u8], authorization: &str) -> io::Result<Vec<u8>> {
+fn rewrite_proxy_request(head: &[u8], authorization: Option<&str>) -> io::Result<Vec<u8>> {
     let text = std::str::from_utf8(head)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "proxy header is invalid"))?;
     let mut lines = text.split("\r\n");
@@ -231,10 +291,13 @@ fn rewrite_proxy_request(head: &[u8], authorization: &str) -> io::Result<Vec<u8>
         .next()
         .filter(|line| !line.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "proxy request is empty"))?;
-    let mut rewritten_request = Vec::with_capacity(head.len() + authorization.len() + 32);
+    let mut rewritten_request =
+        Vec::with_capacity(head.len() + authorization.map_or(0, str::len) + 32);
     rewritten_request.extend_from_slice(request.as_bytes());
-    rewritten_request.extend_from_slice(b"\r\nProxy-Authorization: Basic ");
-    rewritten_request.extend_from_slice(authorization.as_bytes());
+    if let Some(authorization) = authorization {
+        rewritten_request.extend_from_slice(b"\r\nProxy-Authorization: Basic ");
+        rewritten_request.extend_from_slice(authorization.as_bytes());
+    }
     rewritten_request.extend_from_slice(b"\r\n");
     for line in lines {
         if line.is_empty() {
@@ -268,7 +331,10 @@ async fn write_gateway_error(stream: &mut TcpStream) -> io::Result<()> {
         .await
 }
 
-async fn read_http_head(stream: &mut TcpStream, limit: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {
+async fn read_http_head(
+    stream: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
     loop {
@@ -325,28 +391,136 @@ mod tests {
         let rendered = format!("{bridged:?}");
         assert!(!rendered.contains("login-name"));
         assert!(!rendered.contains("secret-value"));
-        assert!(matches!(bridged, SignInProxyPlan::Bridge { .. }));
-        let SignInProxyPlan::Bridge {
-            host,
-            port,
-            username,
-            password,
-        } = bridged
-        else {
-            return;
-        };
-        assert_eq!(host, "proxy.example");
-        assert_eq!(port, 8080);
-        assert_eq!(username, "login-name");
-        assert_eq!(password, "secret-value");
+        assert!(matches!(
+            bridged,
+            SignInProxyPlan::Bridge {
+                host,
+                port: 8080,
+                tls: false,
+                authorization: Some(header),
+            } if host == "proxy.example" && *header == STANDARD.encode("login-name:secret-value")
+        ));
 
-        let error = sign_in_proxy_plan(Some("https://login-name:secret-value@proxy.example:8443"))
-            .unwrap_err();
-        let rendered = format!("{error} {error:?}");
-        assert!(rendered.contains("HTTPS"));
+        let secured = sign_in_proxy_plan(Some(
+            "https://login-name:secret-value%23@proxy.example:8443",
+        ))
+        .unwrap();
+        let rendered = format!("{secured:?}");
         assert!(!rendered.contains("login-name"));
         assert!(!rendered.contains("secret-value"));
+        assert!(
+            matches!(secured, SignInProxyPlan::Bridge { tls: true, authorization: Some(value), .. }
+            if *value == STANDARD.encode("login-name:secret-value#"))
+        );
+        assert!(matches!(
+            sign_in_proxy_plan(Some("https://proxy.example:8443")).unwrap(),
+            SignInProxyPlan::Bridge {
+                tls: true,
+                authorization: None,
+                ..
+            }
+        ));
+        let head = rewrite_proxy_request(
+            b"CONNECT example.test:443 HTTP/1.1\r\nProxy-Authorization: Basic unwanted\r\n\r\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(head, b"CONNECT example.test:443 HTTP/1.1\r\n\r\n");
         assert!(sign_in_proxy_plan(Some("http://login-name@proxy.example:8080")).is_err());
+    }
+
+    #[test]
+    fn ipv6_has_brackets_in_the_webview_url_but_not_the_bridge_host() {
+        assert!(matches!(
+            sign_in_proxy_plan(Some("http://[2001:db8::1]:8080")).unwrap(),
+            SignInProxyPlan::Http(url) if url.as_str() == "http://[2001:db8::1]:8080/"
+        ));
+        assert!(matches!(
+            sign_in_proxy_plan(Some("http://user:pass@[2001:db8::1]:8080")).unwrap(),
+            SignInProxyPlan::Bridge { host, port: 8080, .. } if host == "2001:db8::1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreachable_required_proxy_never_opens_a_direct_window_or_a_local_bridge() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        assert!(webview_proxy(Some(&url)).await.unwrap().0.is_some());
+        drop(listener);
+        for auth in ["", "fixture:synthetic@"] {
+            let url = format!("http://{auth}{address}");
+            let error = webview_proxy(Some(&url)).await.unwrap_err();
+            assert!(!error.to_string().contains("synthetic"));
+        }
+        assert!(webview_proxy(None).await.unwrap().0.is_none());
+    }
+
+    #[tokio::test]
+    async fn tls_checks_trust_and_hostname_before_authorizing_the_proxy() {
+        let leaf = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let der = leaf.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                assert!(acceptor.accept(tcp).await.is_err());
+            }
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let (head, _) = read_http_head(&mut tls, HEADER_LIMIT).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let url = format!("https://fixture:synthetic@{addr}");
+        assert!(webview_proxy(Some(&url)).await.is_err());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            connector
+                .connect(ServerName::try_from("wrong.test").unwrap(), tcp)
+                .await
+                .is_err()
+        );
+        let upstream = Upstream {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            tls: Some(connector),
+        };
+        let bridge = ProxyBridge::start(
+            upstream,
+            Some(Zeroizing::new(STANDARD.encode("fixture:synthetic"))),
+        )
+        .await
+        .unwrap();
+        let mut client = TcpStream::connect(bridge.local_address).await.unwrap();
+        client
+            .write_all(b"CONNECT example.test:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = read_http_head(&mut client, HEADER_LIMIT).await.unwrap();
+        assert_eq!(status_code(&head), Some(200));
+        assert!(served.await.unwrap().contains(&format!(
+            "Proxy-Authorization: Basic {}",
+            STANDARD.encode("fixture:synthetic")
+        )));
     }
 
     #[tokio::test]
@@ -373,9 +547,12 @@ mod tests {
             }
         });
 
-        let bridge = ProxyBridge::start(&address.ip().to_string(), address.port(), "user", "pass")
-            .await
-            .unwrap();
+        let bridge = ProxyBridge::start(
+            Upstream::new("127.0.0.1", address.port(), false).unwrap(),
+            Some(Zeroizing::new(STANDARD.encode("user:pass"))),
+        )
+        .await
+        .unwrap();
         assert!(!format!("{bridge:?}").contains("pass"));
         let mut client = TcpStream::connect(bridge.local_address).await.unwrap();
         client
@@ -410,9 +587,12 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let bridge = ProxyBridge::start(&address.ip().to_string(), address.port(), "user", "pass")
-            .await
-            .unwrap();
+        let bridge = ProxyBridge::start(
+            Upstream::new("127.0.0.1", address.port(), false).unwrap(),
+            Some(Zeroizing::new(STANDARD.encode("user:pass"))),
+        )
+        .await
+        .unwrap();
         let mut client = TcpStream::connect(bridge.local_address).await.unwrap();
         client
             .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")

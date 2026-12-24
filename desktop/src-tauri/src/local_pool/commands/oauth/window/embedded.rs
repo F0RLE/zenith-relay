@@ -43,33 +43,72 @@ impl SignInBounds {
 
 struct NativeView {
     generation: u64,
-    // Drop the controller before starting directory cleanup.
-    view: WebView,
-    _profile: PrivateProfile,
-    visible: bool,
+    pane: PrivateSignInPane,
     revision: u64,
 }
 
-impl NativeView {
-    fn show(&mut self, bounds: Option<Rect>) -> Result<(), LocalPoolError> {
+pub(crate) struct PrivateSignInPane {
+    // Drop the controller before starting directory cleanup.
+    view: WebView,
+    _profile: PrivateProfile,
+    bounds: Option<Rect>,
+}
+
+impl PrivateSignInPane {
+    pub(crate) fn open(
+        parent: &WebviewWindow,
+        url: Url,
+        proxy: Option<Url>,
+        navigate: impl Fn(String) -> bool + 'static,
+    ) -> Result<Self, LocalPoolError> {
+        Self::open_account(parent, None, url, proxy, navigate)
+    }
+
+    pub(crate) fn open_account(
+        parent: &WebviewWindow,
+        account: Option<(&str, bool)>,
+        url: Url,
+        proxy: Option<Url>,
+        navigate: impl Fn(String) -> bool + 'static,
+    ) -> Result<Self, LocalPoolError> {
+        let profile = create_private_profile(parent.app_handle(), account)?;
+        let view = build(parent, profile.path(), url, proxy, navigate)?;
+        Ok(Self {
+            view,
+            _profile: profile,
+            bounds: None,
+        })
+    }
+
+    pub(crate) fn show(&mut self, bounds: Option<Rect>) -> Result<(), LocalPoolError> {
+        if self.bounds == bounds {
+            return Ok(());
+        }
         if let Some(bounds) = bounds
             && self.view.set_bounds(bounds).is_err()
         {
             // A failed resize must not leave the provider over the Relay controls.
-            self.set_visible(false)?;
+            self.show(None)?;
             return Err(window_open_error());
         }
-        self.set_visible(bounds.is_some())
+        if self.bounds.is_some() != bounds.is_some() {
+            self.view
+                .set_visible(bounds.is_some())
+                .map_err(|_| window_open_error())?;
+        }
+        self.bounds = bounds;
+        Ok(())
     }
 
-    fn set_visible(&mut self, visible: bool) -> Result<(), LocalPoolError> {
-        if self.visible != visible {
-            self.view
-                .set_visible(visible)
-                .map_err(|_| window_open_error())?;
-            self.visible = visible;
+    pub(crate) fn focus(&self) {
+        if self.bounds.is_some() {
+            let _ = self.view.focus();
         }
-        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_view(&self) -> (&WebView, Option<Rect>) {
+        (&self.view, self.bounds)
     }
 }
 
@@ -90,8 +129,9 @@ impl SignInView {
         authorization_url: Url,
         navigation: SignInNavigation,
         proxy: Option<Url>,
+        account_id: String,
+        saved_account: bool,
     ) -> Result<Self, LocalPoolError> {
-        let profile = create_private_profile(app)?;
         let handle = Self {
             app: app.clone(),
             generation,
@@ -106,9 +146,9 @@ impl SignInView {
                     if !session_is_current(generation) {
                         return Err(window_open_error());
                     }
-                    let view = build(
+                    let pane = PrivateSignInPane::open_account(
                         &parent,
-                        profile.path(),
+                        Some((account_id.as_str(), saved_account)),
                         authorization_url,
                         proxy,
                         move |raw| {
@@ -118,8 +158,7 @@ impl SignInView {
                             let Ok(url) = Url::parse(&raw) else {
                                 return false;
                             };
-                            !navigation.intercept_callback(&url)
-                                && allowed_page(navigation.client_kind, &navigation.redirect, &url)
+                            navigation.allows(&url)
                         },
                     )?;
                     if !session_is_current(generation) {
@@ -128,9 +167,7 @@ impl SignInView {
                     let previous = SIGN_IN_VIEW.with(|slot| {
                         slot.replace(Some(NativeView {
                             generation,
-                            view,
-                            _profile: profile,
-                            visible: false,
+                            pane,
                             revision: 0,
                         }))
                     });
@@ -178,10 +215,10 @@ impl SignInView {
                     let parent = main_window(&app).ok_or_else(window_open_error)?;
                     let parent_size = parent.inner_size().map_err(|_| window_open_error())?;
                     let clipped = bounds.within(parent_size);
-                    native.show(clipped)?;
+                    native.pane.show(clipped)?;
                     return Ok(clipped.is_some());
                 }
-                native.show(None)?;
+                native.pane.show(None)?;
                 Ok(true)
             })();
             let _ = sender.send(result);
@@ -192,17 +229,20 @@ impl SignInView {
     }
 
     pub(super) fn focus(&self) {
-        self.dispatch(|native| {
-            if native.visible {
-                let _ = native.view.focus();
-            }
-        });
+        self.dispatch(|native| native.pane.focus());
     }
 
     pub(super) async fn url(&self) -> Option<Url> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.dispatch(move |native| {
-            let _ = sender.send(native.view.url().ok().and_then(|url| Url::parse(&url).ok()));
+            let _ = sender.send(
+                native
+                    .pane
+                    .view
+                    .url()
+                    .ok()
+                    .and_then(|url| Url::parse(&url).ok()),
+            );
         });
         receiver.await.ok()?
     }
@@ -213,7 +253,10 @@ impl SignInView {
         callback: impl Fn(String) + Send + 'static,
     ) -> bool {
         self.dispatch(move |native| {
-            let _ = native.view.evaluate_script_with_callback(&script, callback);
+            let _ = native
+                .pane
+                .view
+                .evaluate_script_with_callback(&script, callback);
         })
     }
 
@@ -247,8 +290,8 @@ pub(super) fn build(
 ) -> Result<WebView, LocalPoolError> {
     let mut context = WebContext::new(Some(profile.to_path_buf()));
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(url.as_str())
         .with_incognito(true)
+        .with_initialization_script_for_main_only(super::SIGN_IN_NETWORK_POLICY, false)
         .with_general_autofill_enabled(false)
         .with_visible(false)
         .with_focused(false)
@@ -257,7 +300,10 @@ pub(super) fn build(
         .with_navigation_handler(navigate)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false)
-        .with_permission_handler(|_| PermissionResponse::Deny);
+        .with_permission_handler(|kind| {
+            super::record_denied_permission(kind);
+            PermissionResponse::Deny
+        });
     if let Some(proxy) = proxy {
         let host = proxy.host_str().ok_or_else(window_open_error)?;
         let port = proxy
@@ -271,12 +317,14 @@ pub(super) fn build(
     let view = builder
         .build_as_child(parent)
         .map_err(|_| window_open_error())?;
-    zenith_relay_webview2::enable_edit_menu(&view.webview()).map_err(|_| window_open_error())?;
+    zenith_relay_webview2::configure_sign_in(&view.webview()).map_err(|_| window_open_error())?;
+    view.load_url(url.as_str())
+        .map_err(|_| window_open_error())?;
     Ok(view)
 }
 
-fn allowed_page(kind: OAuthClientKind, redirect: &Url, url: &Url) -> bool {
-    if !url.username().is_empty() || url.password().is_some() {
+pub(super) fn allowed_page(kind: OAuthClientKind, redirect: &Url, url: &Url) -> bool {
+    if zenith_relay_core::url_has_userinfo(url) {
         return false;
     }
     if kind == OAuthClientKind::Codex
@@ -285,12 +333,18 @@ fn allowed_page(kind: OAuthClientKind, redirect: &Url, url: &Url) -> bool {
     {
         return true;
     }
-    url.as_str() == "about:blank"
-        || (url.scheme() == "https"
-            && url.port_or_known_default() == Some(443)
-            && url
-                .domain()
-                .is_some_and(|domain| domain.contains('.') && !domain.ends_with(".localhost")))
+    public_sign_in_page(url)
+}
+
+pub(crate) fn public_sign_in_page(url: &Url) -> bool {
+    !zenith_relay_core::url_has_userinfo(url)
+        && (url.as_str() == "about:blank"
+            || (url.scheme() == "https"
+                && url.port_or_known_default() == Some(443)
+                && url.domain().is_some_and(|domain| {
+                    let domain = domain.trim_end_matches('.');
+                    domain.contains('.') && !domain.ends_with(".localhost")
+                })))
 }
 
 #[cfg(test)]

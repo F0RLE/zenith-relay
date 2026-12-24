@@ -7,8 +7,6 @@ fn default_true() -> bool {
     true
 }
 
-pub(in crate::local_pool::accounts) const MAX_MODELS: usize = zenith_relay_core::MAX_MODEL_LIST_LEN;
-
 pub(in crate::local_pool::accounts) const DEFAULT_OPENAI_SOURCE_URL: &str =
     "https://api.openai.com/v1";
 
@@ -19,10 +17,10 @@ pub(in crate::local_pool::accounts) const ACCOUNT_IMPORT_PROGRESS_EVENT: &str =
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PrepareAccountImportInput {
-    pub(in crate::local_pool::accounts) session_id: String,
+pub struct PreviewAccountImportInput {
+    pub(super) content: String,
     #[serde(default)]
-    pub(in crate::local_pool::accounts) probe_quota: bool,
+    pub(super) probe_quota: bool,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +30,10 @@ pub struct ConfirmAccountImportInput {
     pub(in crate::local_pool::accounts) selected_item_ids: Vec<String>,
     #[serde(default)]
     pub(in crate::local_pool::accounts) use_bundle_proxies: Option<bool>,
+    #[serde(default)]
+    pub(in crate::local_pool::accounts) link_bundle_methods: bool,
+    #[serde(default)]
+    pub(in crate::local_pool::accounts) link_saved_item_ids: std::collections::HashSet<String>,
     #[serde(default)]
     pub(in crate::local_pool::accounts) add_to_pool: bool,
     #[serde(default = "default_true")]

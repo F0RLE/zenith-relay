@@ -60,13 +60,34 @@ impl AccountRefreshScope {
     pub fn http_scope(
         &self,
         state: &DesktopState,
+        authorization: &super::quota_refresh::PreparedAccountAuthorization,
+        action: zenith_relay_core::providers::connectors::AccountAction,
     ) -> zenith_relay_core::scheduler::refresh::http::ManagementHttpScope {
+        use super::{NativeSecretBackend, credentials::CredentialStore};
         let desktop_state = state.clone();
         let fence = self.fence.clone();
+        let client = authorization.oauth_client_kind;
+        let revision = authorization.token_revision.clone();
+        let task = authorization.agent_task_id.clone();
         zenith_relay_core::scheduler::refresh::http::ManagementHttpScope::checked(move || {
-            desktop_state
-                .store()
-                .is_ok_and(|store| store.ensure_account_refresh_current(&fence).is_ok())
+            let Ok(grant) =
+                CredentialStore::from_backend(NativeSecretBackend).require(&fence.account_id)
+            else {
+                return false;
+            };
+            client == grant.oauth_client_kind()
+                && revision
+                    .as_ref()
+                    .is_none_or(|revision| revision.guard().is_some())
+                && task.as_ref().is_none_or(|id| {
+                    grant.agent_identity().and_then(|agent| agent.task_id()) == Some(id)
+                })
+                && desktop_state.store().is_ok_and(|store| {
+                    store.ensure_account_refresh_current(&fence).is_ok()
+                        && store
+                            .account(&fence.account_id)
+                            .is_some_and(|account| account.authorize_grant(&grant, action).is_ok())
+                })
         })
     }
 }

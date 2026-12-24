@@ -16,6 +16,7 @@ use crate::local_pool::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 use zenith_relay_core::ProxyConfig;
@@ -27,11 +28,61 @@ const MAX_COMPLETION_CHECKPOINT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DeviceBinding {
+    target: Option<crate::local_pool::store::AccountRefreshFence>,
+    proxy_digest: Option<[u8; 32]>,
+    started_at_ms: u64,
+}
+
+impl DeviceBinding {
+    pub(super) fn new(
+        target: Option<crate::local_pool::store::AccountRefreshFence>,
+        proxy: Option<&ProxyConfig>,
+        started_at_ms: u64,
+    ) -> Self {
+        Self {
+            target,
+            proxy_digest: Self::digest(proxy),
+            started_at_ms,
+        }
+    }
+
+    fn digest(proxy: Option<&ProxyConfig>) -> Option<[u8; 32]> {
+        proxy.map(|p| Sha256::digest(p.transport_url().as_bytes()).into())
+    }
+
+    pub(super) fn matches(&self, target: Option<&str>, proxy: Option<&ProxyConfig>) -> bool {
+        self.target.as_ref().map(|f| f.account_id.as_str()) == target
+            && self.proxy_digest == Self::digest(proxy)
+    }
+
+    pub(super) fn check_current(
+        &self,
+        state: &crate::local_pool::state::DesktopState,
+        previous: Option<&StoredCodexCredentials>,
+    ) -> LocalResult<()> {
+        if let Some(fence) = &self.target {
+            state.store()?.ensure_account_refresh_current(fence)?;
+        }
+        if previous.is_some_and(|prior| prior.issued_at_ms() >= self.started_at_ms) {
+            return Err(LocalPoolError::new(
+                ErrorCode::Conflict,
+                "Newer authorization already saved",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct OAuthCompletionCheckpoint {
     pub(super) version: u32,
     pub(super) login_id: String,
     #[serde(default)]
     pub(super) client_kind: OAuthClientKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) device_binding: Option<DeviceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) siwc: Option<crate::local_pool::accounts::oauth::siwc::SiwcRegistration>,
     pub(super) access_token: String,
@@ -49,7 +100,7 @@ pub(super) struct OAuthCompletionCheckpoint {
 }
 
 impl OAuthCompletionCheckpoint {
-    fn from_tokens(
+    pub(super) fn from_tokens(
         login_id: &str,
         client_kind: OAuthClientKind,
         tokens: OAuthTokenSet,
@@ -85,6 +136,7 @@ impl OAuthCompletionCheckpoint {
             version: COMPLETION_CHECKPOINT_VERSION,
             login_id: login_id.to_string(),
             client_kind,
+            device_binding: None,
             siwc: tokens.siwc_registration().cloned(),
             access_token: tokens.access_token().to_string(),
             refresh_token: tokens.refresh_token().map(str::to_string),
@@ -106,6 +158,11 @@ impl OAuthCompletionCheckpoint {
         if self.version != COMPLETION_CHECKPOINT_VERSION
             || self.login_id != expected_login_id
             || self.issued_at_ms == 0
+            || self.device_binding.as_ref().is_some_and(|binding| {
+                self.client_kind != OAuthClientKind::Codex
+                    || binding.started_at_ms == 0
+                    || binding.started_at_ms > self.issued_at_ms
+            })
             || self.id_token.is_none()
         {
             return Err(invalid_completion_checkpoint());
@@ -243,6 +300,7 @@ where
     E: OAuthFlowEventSink,
 {
     let start = flow.status(login_id).map_err(flow_error)?;
+    super::oauth_client_kind(start.target_account_id.as_deref(), Some(start.client_kind))?;
     if start.status != OAuthFlowStatus::CallbackReceived {
         return Err(LocalPoolError::new(
             ErrorCode::InvalidState,
@@ -258,6 +316,15 @@ where
         if checkpoint.client_kind != start.client_kind {
             return Err(invalid_completion_checkpoint());
         }
+        if checkpoint.device_binding.as_ref().is_some_and(|binding| {
+            !binding.matches(start.target_account_id.as_deref(), proxy)
+                || checkpoint.expires_at_ms.is_some_and(|end| end <= now_ms)
+        }) {
+            return Err(LocalPoolError::new(
+                ErrorCode::Conflict,
+                "Device sign-in changed or expired",
+            ));
+        }
         flow.advance_diagnostic(login_id, progress, OAuthFlowStage::IdentityValidation);
         return Ok((checkpoint, stored, start.target_account_id));
     }
@@ -268,6 +335,9 @@ where
         .map_err(flow_error)?;
     let (pending, callback) = material.into_parts();
     let client_kind = pending.client_kind();
+    if client_kind != start.client_kind {
+        return Err(invalid_completion_checkpoint());
+    }
     flow.advance_diagnostic(login_id, progress, OAuthFlowStage::TokenExchange);
     let tokens = CodexOAuthClient::new_with_proxy_for_kind(client_kind, proxy)
         .map_err(oauth_error)?

@@ -6,26 +6,7 @@ use super::{
 };
 use serde_json::Value;
 use std::path::Path;
-use zenith_relay_core::accounts::{ImportPreview, MAX_IMPORT_ITEMS, ParsedImport, parse_import};
-
-pub(in crate::local_pool::accounts::import_session) fn parse_stable(
-    content: &str,
-    source_file: Option<&str>,
-) -> Result<(ParsedImport, Option<String>), ImportSessionError> {
-    let first = parse_import(content, source_file, &[]).map_err(ImportSessionError::from_import)?;
-    let stable_source_file = first
-        .preview
-        .rows
-        .iter()
-        .find_map(|row| row.source_file.clone());
-    if stable_source_file.as_deref() == source_file || source_file.is_none() {
-        Ok((first, stable_source_file))
-    } else {
-        parse_import(content, stable_source_file.as_deref(), &[])
-            .map(|parsed| (parsed, stable_source_file))
-            .map_err(ImportSessionError::from_import)
-    }
-}
+use zenith_relay_core::accounts::{ImportPreview, MAX_IMPORT_ITEMS, ParsedImport};
 
 pub(in crate::local_pool::accounts::import_session) fn session_from_parsed(
     session_id: String,
@@ -51,12 +32,6 @@ pub(in crate::local_pool::accounts::import_session) fn preview_value(
             "failed to serialize import preview",
         )
     })
-}
-
-pub(in crate::local_pool::accounts::import_session) fn selectable_row_count(
-    preview: &ImportPreview,
-) -> usize {
-    preview.rows.iter().filter(|row| row.selectable).count()
 }
 
 pub(in crate::local_pool::accounts::import_session) fn read_snapshot(

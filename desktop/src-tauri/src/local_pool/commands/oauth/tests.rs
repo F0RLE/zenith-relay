@@ -18,6 +18,25 @@ use zenith_relay_core::accounts::AccountLoginNotes;
 mod siwc_models;
 
 #[test]
+fn sign_in_request_pins_the_quota_card_and_rejects_unknown_scope_fields() {
+    use super::SignInRequest;
+    use serde_json::{from_value, json};
+
+    let mut body = json!({
+        "presentation": { "embedded": true, "openWindow": false },
+        "clientKind": "excel_bps",
+        "routeAccountId": "source",
+        "quotaOwner": "source"
+    });
+    let request = from_value::<SignInRequest>(body.clone()).unwrap();
+    assert_eq!(request.route_account_id.as_deref(), Some("source"));
+    assert_eq!(request.quota_owner.as_deref(), Some("source"));
+    assert!(request.account_id.is_none());
+    body["quota_owner"] = json!("other");
+    assert!(from_value::<SignInRequest>(body).is_err());
+}
+
+#[test]
 fn sign_in_presentation_accepts_the_renderer_contract() {
     use super::SignInPresentationRequest;
     use serde_json::{from_value, json};
@@ -57,6 +76,7 @@ fn prepared_sign_in_reports_a_closed_page_without_changing_flow_status() {
             client_kind: OAuthClientKind::Codex,
             target_account_id: None,
             notes_account_id: None,
+            device_profile_id: None,
             automatic_login: None,
         },
         embedded: true,
@@ -66,6 +86,7 @@ fn prepared_sign_in_reports_a_closed_page_without_changing_flow_status() {
     let value = serde_json::to_value(&response).unwrap();
     assert_eq!(value["embedded"], true);
     assert_eq!(value["pageState"], "closed");
+    assert!(value.get("authorizationUrl").is_none());
     assert_eq!(value["loginId"], "synthetic-login");
     assert_eq!(value["status"], "pending");
     assert!(value.get("signInNetwork").is_none());
@@ -111,12 +132,17 @@ fn automatic_login_request_preserves_legacy_bool_and_rejects_extra_route_fields(
 #[test]
 fn all_three_login_clients_can_start_without_converting_the_selected_kind() {
     use crate::local_pool::accounts::oauth::OAuthClientKind;
+    use zenith_relay_core::providers::connectors::AccountSignInFlow::DeviceAuthorization;
     for kind in [
         OAuthClientKind::Codex,
         OAuthClientKind::Siwc,
         OAuthClientKind::ExcelBps,
     ] {
         assert_eq!(super::oauth_client_kind(None, Some(kind)).unwrap(), kind);
+        assert_eq!(
+            super::authorized_client_kind(None, Some(kind), Some(DeviceAuthorization)).is_ok(),
+            kind == OAuthClientKind::Codex
+        );
     }
     assert_eq!(
         super::oauth_client_kind(None, None).unwrap(),
@@ -230,8 +256,24 @@ async fn targeted_completion_keeps_account_proxy_and_direct_overrides() {
             new_account_record(&credentials, AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap();
         state.store().unwrap().upsert_account(record).unwrap();
         let flow = state.oauth_flow();
+        let route = super::SignInRoute::resolve(&state, Some(&account_id), None).unwrap();
         let start = flow
-            .start_for_account(&CodexOAuthClient::new().unwrap(), Some(&account_id), None)
+            .start_for_account_on_route(
+                &CodexOAuthClient::new().unwrap(),
+                Some(&account_id),
+                None,
+                None,
+                route
+                    .binding(
+                        &state,
+                        OAuthClientKind::Codex,
+                        Some(&account_id),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let previous_common = NativeSecretBackend.load(COMMON_PROXY_SECRET_REF).unwrap();
@@ -275,9 +317,38 @@ fn authorization_url_validation_allows_generated_url_only() {
         client_kind: crate::local_pool::accounts::oauth::OAuthClientKind::Codex,
         target_account_id: None,
         notes_account_id: None,
+        device_profile_id: None,
         automatic_login: None,
     };
     assert!(validated_authorization_url(&valid).is_ok());
+
+    let mut linked = valid.clone();
+    linked.device_profile_id = Some("original-card".into());
+    linked.notes_account_id = Some("original-card".into());
+    let profile = super::completion::browser_profile_id(&linked);
+    assert_eq!(profile, "original-card");
+    assert_eq!(profile, super::completion::browser_profile_id(&linked));
+    let grant_id = super::completion::completion_account_id(&linked);
+    assert_eq!(
+        grant_id,
+        super::completion::local_account_id_for_attempt(&linked.login_id)
+    );
+    assert_ne!(grant_id, profile);
+    linked.target_account_id = Some(grant_id.clone());
+    linked.notes_account_id = None;
+    assert_eq!(super::completion::completion_account_id(&linked), grant_id);
+    assert_ne!(super::completion::completion_account_id(&linked), profile);
+    linked.target_account_id = Some("saved-reader".into());
+    linked.notes_account_id = None;
+    linked.device_profile_id = None;
+    assert_eq!(
+        super::completion::browser_profile_id(&linked),
+        "saved-reader"
+    );
+    assert_eq!(
+        super::completion::completion_account_id(&linked),
+        "saved-reader"
+    );
 
     let mut wrong_host = valid.clone();
     wrong_host.authorization_url = wrong_host
@@ -312,10 +383,55 @@ fn authorization_url_validation_allows_generated_url_only() {
 }
 
 #[test]
+fn device_checkpoint_is_bound_to_the_original_target_route_and_revision_after_restart() {
+    use super::checkpoint::DeviceBinding;
+    use crate::local_pool::state::DesktopState;
+    use zenith_relay_core::ProxyConfig;
+
+    let root = crate::files::test_temp_root("device-checkpoint");
+    let id = format!("account_{}", Uuid::new_v4().simple());
+    let state = DesktopState::open(root.clone()).unwrap();
+    state
+        .store()
+        .unwrap()
+        .upsert_account(account(&id, "workspace", "fixture"))
+        .unwrap();
+    let fence = state.store().unwrap().account_refresh_fence(&id).unwrap();
+    let proxy = ProxyConfig::parse("http://proxy.example.test:8888").unwrap();
+    let mut checkpoint = native_checkpoint("workspace", None, "fixture@example.test");
+    checkpoint.login_id = Uuid::new_v4().to_string();
+    checkpoint.issued_at_ms = 15;
+    checkpoint.device_binding = Some(DeviceBinding::new(Some(fence), Some(&proxy), 10));
+    let encoded = encode_completion_checkpoint(&checkpoint).unwrap();
+    assert!(!encoded.contains("proxy.example.test"));
+    drop(state);
+    let state = DesktopState::open(root.clone()).unwrap();
+    let recovered = decode_completion_checkpoint(&encoded, &checkpoint.login_id)
+        .unwrap()
+        .unwrap();
+    let binding = recovered.device_binding.as_ref().unwrap();
+    assert!(binding.matches(Some(&id), Some(&proxy)));
+    assert!(!binding.matches(Some("other"), Some(&proxy)));
+    assert!(!binding.matches(Some(&id), None));
+    assert!(binding.check_current(&state, None).is_ok());
+    let newer = checkpoint.to_credentials(&id, 2).unwrap();
+    assert!(binding.check_current(&state, Some(&newer)).is_err());
+    state
+        .store()
+        .unwrap()
+        .invalidate_account_refresh(&[&id])
+        .unwrap();
+    assert!(binding.check_current(&state, None).is_err());
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn exchanged_token_checkpoint_is_recoverable_and_fully_redacted() {
     let login_id = Uuid::new_v4().hyphenated().to_string();
     let checkpoint = OAuthCompletionCheckpoint {
         siwc: None,
+        device_binding: None,
         version: COMPLETION_CHECKPOINT_VERSION,
         login_id: login_id.clone(),
         client_kind: crate::local_pool::accounts::oauth::OAuthClientKind::Codex,
@@ -841,13 +957,14 @@ fn completion_ownership_allows_a_watchdog_observation_but_not_token_change() {
     assert!(!observed.matches_rollback_snapshot(&attempted));
 }
 
-fn native_checkpoint(
+pub(super) fn native_checkpoint(
     workspace: &str,
     user: Option<&str>,
     email: &str,
 ) -> OAuthCompletionCheckpoint {
     OAuthCompletionCheckpoint {
         version: COMPLETION_CHECKPOINT_VERSION,
+        device_binding: None,
         login_id: "synthetic-login".into(),
         client_kind: crate::local_pool::accounts::oauth::OAuthClientKind::Codex,
         siwc: None,

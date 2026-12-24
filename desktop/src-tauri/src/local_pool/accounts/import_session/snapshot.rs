@@ -9,8 +9,7 @@ pub(super) use io::{
     snapshot_temp_path, validate_session_id, write_snapshot_new,
 };
 pub(super) use read::{
-    parse_stable, preview_value, read_snapshot, selectable_row_count, session_from_parsed,
-    validate_preview,
+    preview_value, read_snapshot, session_from_parsed, validate_preview, validate_snapshot,
 };
 
 use super::{ImportSession, ImportSessionError, ImportSessionErrorCode};

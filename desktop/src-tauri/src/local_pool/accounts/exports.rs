@@ -25,6 +25,8 @@ pub struct AccountExportInput {
     #[serde(default)]
     pub include_proxies: bool,
     #[serde(default)]
+    pub include_notes: bool,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub file_password: Option<String>,

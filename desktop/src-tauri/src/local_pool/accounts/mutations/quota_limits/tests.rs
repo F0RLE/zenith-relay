@@ -3,7 +3,7 @@ use crate::local_pool::accounts::{credentials::StoredCodexCredentials, records};
 use serde_json::json;
 use zenith_relay_core::{
     accounts::{AccountAuthMode, AccountRouteGroup},
-    quota::{QuotaWindow, QuotaWindowInput, QuotaWindowKind, ResetTime},
+    quota::{FULL_QUOTA_BASIS_POINTS, QuotaWindow, QuotaWindowInput, QuotaWindowKind, ResetTime},
 };
 
 #[test]

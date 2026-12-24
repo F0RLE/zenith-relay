@@ -1,39 +1,42 @@
-use super::super::{ItemResult, credential_item_error, find_existing_account, proxy_item_error};
-use crate::local_pool::accounts::NativeSecretBackend;
+use super::super::{ItemResult, credential_item_error, proxy_item_error};
 use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
-use crate::local_pool::accounts::proxy::{common_proxy_config, effective_proxy_config};
+use crate::local_pool::accounts::proxy::{
+    common_proxy_config, effective_proxy_config, proxy_timezone,
+};
 use crate::local_pool::accounts::quota_refresh::{
     AccountQuotaOutcome, QUOTA_COMMAND_TIMEOUT_OVERHEAD,
 };
+use crate::local_pool::accounts::{NativeSecretBackend, records};
 use crate::local_pool::models::{GatewaySettings, LocalAccountRecord};
 use crate::local_pool::runtime::current_time_ms;
-use crate::local_pool::state::DesktopState;
-use std::time::Duration;
+use std::{borrow::Borrow, time::Duration};
 use zenith_relay_core::ProxyConfig;
 use zenith_relay_core::accounts::ParsedImportItem;
 use zenith_relay_core::error_codes;
 use zenith_relay_core::providers::chatgpt::{CodexQuotaClient, connector::observations};
 use zenith_relay_core::quota::QuotaRefreshFailure;
 
-pub(in crate::local_pool::accounts::import_orchestrator) fn import_proxy(
-    state: &DesktopState,
+pub(in crate::local_pool::accounts::import_orchestrator) fn import_proxy<
+    T: Borrow<LocalAccountRecord>,
+>(
     credential_store: &CredentialStore<NativeSecretBackend>,
     settings: &GatewaySettings,
     import_item: &ParsedImportItem,
+    find_existing: impl FnOnce(&str) -> ItemResult<Option<T>>,
 ) -> ItemResult<Option<ProxyConfig>> {
-    let existing = match import_item.account_id.as_deref() {
-        Some(provider_account_id) => find_existing_account(
-            state,
-            credential_store,
-            provider_account_id,
-            import_item.chatgpt_user_id.as_deref(),
-            import_item.email(),
+    let existing = if let Some(provider_account_id) = import_item.account_id.as_deref() {
+        let identity = records::credential_identity_hash(
             import_item
                 .secrets()
                 .oauth_client_kind()
                 .unwrap_or_default(),
-        )?,
-        None => None,
+            provider_account_id,
+            import_item.chatgpt_user_id.as_deref(),
+            import_item.email(),
+        );
+        find_existing(&identity)?
+    } else {
+        None
     };
     if existing.is_none()
         && let Some(url) = import_item.bundle_proxy_url()
@@ -42,7 +45,11 @@ pub(in crate::local_pool::accounts::import_orchestrator) fn import_proxy(
             super::ImportItemError::new(error_codes::PROXY_UNAVAILABLE, "import proxy is invalid")
         });
     }
-    account_import_proxy(credential_store, settings, existing.as_ref())
+    account_import_proxy(
+        credential_store,
+        settings,
+        existing.as_ref().map(Borrow::borrow),
+    )
 }
 
 pub(in crate::local_pool::accounts::import_orchestrator) fn account_import_proxy(
@@ -50,11 +57,10 @@ pub(in crate::local_pool::accounts::import_orchestrator) fn account_import_proxy
     settings: &GatewaySettings,
     existing: Option<&LocalAccountRecord>,
 ) -> ItemResult<Option<ProxyConfig>> {
-    if let Some(existing) = existing
-        && let Some(credentials) = credential_store
-            .load(&existing.account.id)
-            .map_err(credential_item_error)?
-    {
+    if let Some(existing) = existing {
+        let credentials = credential_store
+            .require(&existing.account.id)
+            .map_err(credential_item_error)?;
         // None is the saved direct route, so it must not fall back to the common proxy.
         return effective_proxy_config(settings, &credentials).map_err(proxy_item_error);
     }
@@ -62,6 +68,7 @@ pub(in crate::local_pool::accounts::import_orchestrator) fn account_import_proxy
 }
 
 pub(super) async fn probe_import_quota(
+    settings: &GatewaySettings,
     account: &mut LocalAccountRecord,
     credentials: &StoredCodexCredentials,
     proxy: Option<&ProxyConfig>,
@@ -73,7 +80,9 @@ pub(super) async fn probe_import_quota(
         let provider_account_id = credentials.provider_account_id().ok_or_else(|| {
             QuotaRefreshFailure::new(error_codes::INVALID_CHATGPT_ACCOUNT_ID, false)
         })?;
-        let client = CodexQuotaClient::new_with_proxy_and_timeout(proxy, request_timeout)?;
+        let client = CodexQuotaClient::new_with_proxy_and_timeout(proxy, request_timeout)?
+            .with_account_device_identity(settings.account_device_identity(&account.account.id))
+            .with_proxy_timezone(proxy_timezone(proxy));
         let authorization = credentials
             .authorization(now_ms)
             .map_err(|_| QuotaRefreshFailure::new(error_codes::INVALID_ACCESS_TOKEN, false))?;
