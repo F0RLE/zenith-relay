@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 const PAGE_SIZE: usize = 32;
 
 /// Returns the index of the last visible row only when another page exists.
-pub(crate) fn truncate_page(rows: &mut Vec<Value>) -> Option<usize> {
+fn truncate_page(rows: &mut Vec<Value>) -> Option<usize> {
     if rows.len() <= PAGE_SIZE {
         return None;
     }

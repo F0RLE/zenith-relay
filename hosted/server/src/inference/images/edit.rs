@@ -27,11 +27,7 @@ pub(super) async fn read_form(req: Request) -> Result<(Generation, Vec<u8>), Fai
         match (field.name(), field.file_name()) {
             (Some("model"), None) if model.is_none() => {
                 let name = field_bytes(&mut field, 128, INVALID_BODY).await?;
-                let name = String::from_utf8(name).map_err(|_| INVALID_BODY)?;
-                model = Some(
-                    serde_json::from_value(serde_json::Value::String(name))
-                        .map_err(|_| INVALID_BODY)?,
-                );
+                model = Some(String::from_utf8(name).map_err(|_| INVALID_BODY)?);
             }
             (Some("prompt"), None) if prompt.is_none() => {
                 let bytes = field_bytes(&mut field, MAX_PROMPT_BYTES, INVALID_BODY).await?;

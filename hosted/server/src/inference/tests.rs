@@ -1,13 +1,13 @@
 use super::{
     BODY_TOO_LARGE, HOSTED_TEXT_BODY_BYTES, INVALID_BODY, Key, bearer, err, json_content_type,
-    read_request_body,
+    protocol_http::client_key, read_request_body,
 };
 use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, HeaderValue, StatusCode, header},
 };
 use serde_json::json;
-use zenith_relay_core::gateway::hosted::response_usage;
+use zenith_relay_core::{WireApi, gateway::hosted::response_usage};
 
 #[tokio::test]
 async fn hosted_request_body_limit_applies_to_chunked_uploads() {
@@ -70,6 +70,43 @@ fn inference_matches_header_tokens_case_insensitively_but_requires_single_header
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     assert_eq!(bearer(&headers), None);
     assert!(!json_content_type(&headers));
+}
+
+#[test]
+fn native_http_key_preserves_header_rules_for_each_protocol() {
+    let raw = format!("rlk_{:032x}.{}", 1, "a".repeat(64));
+    let expected = Key::parse(&raw).unwrap();
+    let bearer = HeaderValue::from_str(&format!("Bearer {raw}")).unwrap();
+    let key = HeaderValue::from_str(&raw).unwrap();
+    for (wire, name, value) in [
+        (WireApi::Responses, "authorization", &bearer),
+        (WireApi::Messages, "authorization", &bearer),
+        (WireApi::Messages, "x-api-key", &key),
+        (WireApi::Gemini, "x-goog-api-key", &key),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value.clone());
+        let parsed = client_key(wire, &headers).unwrap();
+        assert_eq!(parsed.id, expected.id);
+        assert_eq!(parsed.proof.as_ref(), expected.proof.as_ref());
+        headers.append(name, value.clone());
+        assert!(client_key(wire, &headers).is_none(), "{wire:?}");
+        headers.insert(name, value.clone());
+        headers.insert("connection", HeaderValue::from_static(name));
+        assert!(client_key(wire, &headers).is_none(), "{wire:?}");
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-goog-api-key", key.clone());
+    assert!(client_key(WireApi::Messages, &headers).is_none());
+    headers.insert("x-api-key", key);
+    assert!(client_key(WireApi::Gemini, &headers).is_none());
+    headers.insert(header::AUTHORIZATION, bearer);
+    headers.remove("x-goog-api-key");
+    assert!(client_key(WireApi::Messages, &headers).is_none());
+    assert!(client_key(WireApi::Responses, &headers).is_none());
+    headers.remove("x-api-key");
+    assert!(client_key(WireApi::Gemini, &headers).is_none());
 }
 
 #[test]

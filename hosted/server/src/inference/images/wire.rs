@@ -3,13 +3,17 @@ use reqwest::{Client, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
-use zenith_relay_core::ProviderSource;
+use zenith_relay_core::{ProviderSource, source_api_key_header};
 
 pub(crate) use super::raster::Dimensions;
 
-const DEADLINE: Duration = Duration::from_secs(150);
+pub(super) const DEADLINE: Duration = Duration::from_secs(150);
 const MAX_JSON_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+// Allow both the upload and response, their encoded representations and
+// an RGBA16 decode. Admission never needs to parse a body to estimate this.
+pub(in crate::inference) const WORKING_BYTES: usize =
+    2 * (MAX_JSON_BYTES + MAX_IMAGE_BYTES) + 8 * (super::raster::MAX_SIDE as usize).pow(2);
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,7 +28,7 @@ impl Action {
         matches!(self, Self::Generate)
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Generate => "generate",
             Self::Edit => "edit",
@@ -48,7 +52,7 @@ impl Preset {
         *self == Self::Square
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Square => "square",
             Self::Landscape => "landscape",
@@ -65,7 +69,7 @@ impl Preset {
         }
     }
 
-    fn gpt_dimensions(self) -> Dimensions {
+    pub(super) fn gpt_dimensions(self) -> Dimensions {
         match self {
             Self::Square => Dimensions::new(1024, 1024),
             Self::Landscape => Dimensions::new(1536, 1024),
@@ -126,6 +130,10 @@ pub(crate) struct InputImage {
 }
 
 impl InputImage {
+    pub(super) fn data_url(&self) -> String {
+        data_url(self.mime, STANDARD.encode(&self.bytes))
+    }
+
     pub(super) const MAX_BYTES: usize = MAX_IMAGE_BYTES;
 
     pub(super) fn checked(bytes: Vec<u8>) -> Option<Self> {
@@ -195,28 +203,30 @@ impl Model {
         prompt: &str,
         reference: Option<&InputImage>,
         preset: Preset,
-    ) -> reqwest::Result<Request> {
+    ) -> Option<Request> {
+        let (key_header, credential) =
+            source_api_key_header(source.wire_api, &source.api_key).ok()?;
         let model = self.id();
         let base = &source.base_url;
-        let path = if reference.is_some() {
-            "edits"
-        } else {
-            "generations"
+        let endpoint = match self {
+            Self::NanoBanana => format!("{base}/models/{model}:generateContent"),
+            Self::GptImage | Self::GrokImagine => {
+                let path = if reference.is_some() {
+                    "edits"
+                } else {
+                    "generations"
+                };
+                format!("{base}/images/{path}")
+            }
         };
         let image = reference.map(|image| (image.mime, STANDARD.encode(&image.bytes)));
-        let request = match self {
-            Self::GptImage => {
-                let Dimensions { width, height } = preset.gpt_dimensions();
-                let mut body = json!({"model":model,"prompt":prompt,"n":1,
-                    "size":format!("{width}x{height}"),"quality":"medium","output_format":"png"});
-                if let Some((mime, data)) = image {
-                    body["images"] = json!([{"image_url": data_url(mime, data)}]);
-                }
-                client
-                    .post(format!("{base}/images/{path}"))
-                    .bearer_auth(&source.api_key)
-                    .json(&body)
-            }
+        let body = match self {
+            Self::GptImage => gpt_request(
+                model,
+                prompt,
+                preset,
+                image.map(|(mime, data)| data_url(mime, data)),
+            ),
             Self::NanoBanana => {
                 let image_size = if preset == Preset::Square2k {
                     "2K"
@@ -227,13 +237,10 @@ impl Model {
                 if let Some((mime, data)) = image {
                     parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
                 }
-                client
-                    .post(format!("{base}/models/{model}:generateContent"))
-                    .header("x-goog-api-key", &source.api_key)
-                    .json(&json!({"contents":[{"role":"user","parts":parts}],
-                        "generationConfig":{"responseModalities":["IMAGE"],
-                            "imageConfig":{"aspectRatio":preset.aspect_ratio(),"imageSize":image_size},
-                            "thinkingConfig":{"thinkingLevel":"MINIMAL"}}}))
+                json!({"contents":[{"role":"user","parts":parts}],
+                    "generationConfig":{"responseModalities":["IMAGE"],
+                        "imageConfig":{"aspectRatio":preset.aspect_ratio(),"imageSize":image_size},
+                        "thinkingConfig":{"thinkingLevel":"MINIMAL"}}})
             }
             Self::GrokImagine => {
                 let quality = if image.is_some() { "medium" } else { "low" };
@@ -247,14 +254,32 @@ impl Model {
                 if let Some((mime, data)) = image {
                     body["image"] = json!({"url":data_url(mime, data),"type":"image_url"});
                 }
-                client
-                    .post(format!("{base}/images/{path}"))
-                    .bearer_auth(&source.api_key)
-                    .json(&body)
+                body
             }
         };
-        request.timeout(DEADLINE).build()
+        client
+            .post(endpoint)
+            .header(key_header, credential)
+            .json(&body)
+            .timeout(DEADLINE)
+            .build()
+            .ok()
     }
+}
+
+pub(super) fn gpt_request(
+    model: &str,
+    prompt: &str,
+    preset: Preset,
+    image: Option<String>,
+) -> Value {
+    let Dimensions { width, height } = preset.gpt_dimensions();
+    let mut body = json!({"model":model,"prompt":prompt,"n":1,
+        "size":format!("{width}x{height}"),"quality":"medium","output_format":"png"});
+    if let Some(url) = image {
+        body["images"] = json!([{"image_url":url}]);
+    }
+    body
 }
 
 fn data_url(mime: &str, data: String) -> String {
@@ -289,7 +314,7 @@ impl Image {
 
 pub(crate) enum Reply {
     Image(Image),
-    Rejected,
+    Rejected(Option<zenith_relay_core::gateway::hosted::HostedServiceIssue>),
     Unknown,
 }
 
@@ -299,12 +324,19 @@ pub(crate) async fn execute(
     request: Request,
     size: OutputSize,
 ) -> Reply {
+    use zenith_relay_core::gateway::hosted::{HostedExecutionError, HostedServiceIssue};
     let Ok(response) = client.execute(request).await else {
         return Reply::Unknown;
     };
     match response.status().as_u16() {
         200 => {}
-        400 | 401 | 403 | 404 | 422 | 429 => return Reply::Rejected,
+        429 => {
+            let error = HostedExecutionError::read_limit(response).await;
+            return Reply::Rejected(error.service_issue());
+        }
+        status @ (400 | 401 | 403 | 404 | 422) => {
+            return Reply::Rejected(HostedServiceIssue::from_status(status));
+        }
         _ => return Reply::Unknown,
     }
     let Ok(bytes) = zenith_relay_core::collect_limited(response, MAX_JSON_BYTES).await else {
@@ -354,7 +386,7 @@ fn decode(model: Model, body: &Value, size: OutputSize) -> Reply {
             )
         ))
     {
-        return Reply::Rejected;
+        return Reply::Rejected(None);
     }
     Reply::Unknown
 }
@@ -418,7 +450,7 @@ mod tests {
         gemini["candidates"][0]["finishReason"] = "IMAGE_SAFETY".into();
         assert!(matches!(
             decode(Model::NanoBanana, &gemini),
-            Reply::Rejected
+            Reply::Rejected(None)
         ));
     }
 
@@ -457,7 +489,7 @@ mod tests {
     #[test]
     fn all_presets_use_the_native_size_fields_for_generation_and_edits() {
         let client = Client::new();
-        let source = ProviderSource {
+        let mut source = ProviderSource {
             id: "fixture".into(),
             name: "fixture".into(),
             base_url: "http://127.0.0.1:1/fake".into(),
@@ -474,6 +506,12 @@ mod tests {
             (Preset::Square2k, "2048x2048", "1:1", "2K", "2k"),
         ] {
             for model in [Model::GptImage, Model::NanoBanana, Model::GrokImagine] {
+                let gemini = matches!(model, Model::NanoBanana);
+                source.wire_api = if gemini {
+                    zenith_relay_core::WireApi::Gemini
+                } else {
+                    zenith_relay_core::WireApi::Responses
+                };
                 for reference in [None, Some(&reference)] {
                     let req = model
                         .prepare(&client, &source, "fern", reference, preset)
@@ -491,8 +529,12 @@ mod tests {
                             assert_eq!(body["resolution"], grok_tier);
                         }
                     }
-                    if matches!(model, Model::NanoBanana) {
+                    let headers = req.headers();
+                    if gemini {
                         assert!(req.url().path().ends_with(":generateContent"));
+                        assert_eq!(headers["x-goog-api-key"], "fixture-images");
+                        assert!(headers["x-goog-api-key"].is_sensitive());
+                        assert!(!headers.contains_key("authorization"));
                     } else {
                         let endpoint = if reference.is_some() {
                             "/edits"
@@ -500,6 +542,9 @@ mod tests {
                             "/generations"
                         };
                         assert!(req.url().path().ends_with(endpoint));
+                        assert_eq!(headers["authorization"], "Bearer fixture-images");
+                        assert!(headers["authorization"].is_sensitive());
+                        assert!(!headers.contains_key("x-goog-api-key"));
                     }
                 }
             }

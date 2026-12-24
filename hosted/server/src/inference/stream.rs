@@ -1,11 +1,11 @@
 use super::{
-    PREVIOUS_RESPONSE_NOT_FOUND,
+    PREVIOUS_RESPONSE_NOT_FOUND, RequestIds,
     admission::Permit,
     capture::Milestone,
-    diagnostics::{Observation, RequestIds},
+    diagnostics::Observation,
     message_thread_tag, protocol_http,
     routing::RunningStream,
-    store::{Store, TerminalBinding},
+    store::{ReconcileAction, Store, TerminalBinding},
 };
 use axum::{
     body::{Body, Bytes},
@@ -23,8 +23,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use zenith_relay_core::{
     WireApi,
     gateway::hosted::{
-        HostedExecutionError, HostedGeminiContinuation, HostedStreamFrame, HostedStreamObservation,
-        HostedTerminalKind, HostedUnknown,
+        HostedExecutionError, HostedGeminiContinuation, HostedServiceIssue, HostedStreamFrame,
+        HostedStreamObservation, HostedTerminalKind, HostedUnknown,
     },
 };
 
@@ -33,6 +33,7 @@ const SEND_BUDGET: Duration = Duration::from_secs(5);
 pub(super) struct Continuations {
     pub thread_key: Option<hmac::Key>,
     pub gemini: Option<HostedGeminiContinuation>,
+    pub sample: Option<super::sizing::Sample>,
 }
 
 pub(super) enum Reply {
@@ -48,7 +49,7 @@ pub(super) enum SocketEvent {
         value: Value,
         terminal: Option<HostedTerminalKind>,
     },
-    Error(&'static str),
+    Error(&'static str, Option<HostedServiceIssue>),
 }
 
 impl From<Response> for Reply {
@@ -96,7 +97,7 @@ pub(super) fn respond(
     };
     if matches!(downstream, Downstream::WebSocket) {
         return Reply::WebSocket {
-            request_id: ids.1,
+            request_id: ids.request,
             events: pump.start::<Socket>(),
         };
     }
@@ -108,7 +109,7 @@ pub(super) fn respond(
     response
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    protocol_http::set_request_id(wire, &mut response, ids.1);
+    protocol_http::set_request_id(wire, &mut response, ids.request);
     Reply::Http(response)
 }
 
@@ -116,7 +117,13 @@ trait Delivery {
     type Frame: Send + 'static;
 
     fn frame(frame: HostedStreamFrame) -> Option<Self::Frame>;
-    fn error(wire: WireApi, rid: uuid::Uuid, code: &'static str, sequence: u64) -> Self::Frame;
+    fn error(
+        wire: WireApi,
+        rid: uuid::Uuid,
+        code: &'static str,
+        sequence: u64,
+        issue: Option<HostedServiceIssue>,
+    ) -> Self::Frame;
 }
 
 struct Sse;
@@ -128,13 +135,19 @@ impl Delivery for Sse {
         (!frame.bytes.is_empty()).then_some(Ok(frame.bytes))
     }
 
-    fn error(wire: WireApi, rid: uuid::Uuid, code: &'static str, sequence: u64) -> Self::Frame {
-        let event = if wire == WireApi::Gemini {
+    fn error(
+        wire: WireApi,
+        rid: uuid::Uuid,
+        code: &'static str,
+        sequence: u64,
+        issue: Option<HostedServiceIssue>,
+    ) -> Self::Frame {
+        let event = if matches!(wire, WireApi::Gemini | WireApi::ChatCompletions) {
             ""
         } else {
             "event: error\n"
         };
-        let payload = error_payload(wire, rid, code, sequence);
+        let payload = error_payload(wire, rid, code, sequence, issue);
         Ok(Bytes::from(format!("{event}data: {payload}\n\n")))
     }
 }
@@ -154,8 +167,14 @@ impl Delivery for Socket {
         })
     }
 
-    fn error(_: WireApi, _: uuid::Uuid, code: &'static str, _: u64) -> Self::Frame {
-        SocketEvent::Error(code)
+    fn error(
+        _: WireApi,
+        _: uuid::Uuid,
+        code: &'static str,
+        _: u64,
+        issue: Option<HostedServiceIssue>,
+    ) -> Self::Frame {
+        SocketEvent::Error(code, issue)
     }
 }
 
@@ -191,8 +210,8 @@ async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
     let mut stream = *running;
     let websocket = stream.upstream.is_websocket();
     let deadline = stream.deadline;
-    let (offer, rid, aid) = ids;
-    let error = |code, sequence| D::error(wire, rid, code, sequence);
+    let (rid, aid) = (ids.request, ids.attempt);
+    let error = |code, sequence, issue| D::error(wire, rid, code, sequence, issue);
     let mut first = true;
     let stop = loop {
         if Instant::now() >= deadline {
@@ -212,19 +231,30 @@ async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
                     true,
                 );
             }
-            Ok(Err(error)) => break Observation::Execution(error, true),
+            Ok(Err(error)) => {
+                stream.slot.error(error);
+                break Observation::Execution(error, true);
+            }
             Err(_) => break Observation::StreamDeadline,
         };
         if std::mem::take(&mut first) {
             store.milestone(rid, aid, Milestone::FirstStreamFrame);
         }
         let observation = frame.observation;
+        if let Some(turn) = &mut stream.observation {
+            turn.text(started, stream.upstream.text_chunk_at());
+            if let HostedStreamObservation::Terminal { usage, .. } = observation {
+                turn.terminal(usage);
+            }
+        }
+        let issue = frame.failure_issue();
         let output = D::frame(frame);
         match observation {
             HostedStreamObservation::None => (),
             HostedStreamObservation::Usage(usage) => {
                 stream.upstream.mark_read_pause();
-                if store.stream_usage(offer, rid, aid, usage).await.is_err() {
+                stream.slot.read_pause();
+                if store.stream_usage(ids, usage).await.is_err() {
                     break Observation::EvidenceUnavailable;
                 }
             }
@@ -249,16 +279,28 @@ async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
                         .gemini
                         .zip(stream.upstream.gemini_continuation_token()),
                     stream.affinity,
+                    stream.upstream.take_conversion_commit(),
                 );
                 // The supplier has finished; an unread response must not retain its local slot.
+                stream.slot.terminal(kind, generation);
                 drop(stream);
-                let applied = store
-                    .apply_terminal(ids, kind.as_str(), usage, started, generation, terminal)
+                let accounting = store
+                    .apply_terminal(
+                        ids,
+                        started,
+                        generation,
+                        super::store::Terminal {
+                            kind,
+                            usage,
+                            binding: terminal,
+                            sample: continuations.sample,
+                        },
+                    )
                     .await;
-                let output = match (applied, kind) {
-                    (false, _) => Some(error("relay_outcome_pending", sequence)),
+                let output = match (accounting.permits_terminal(), kind) {
+                    (false, _) => Some(error("relay_outcome_pending", sequence, issue)),
                     (true, HostedTerminalKind::Failed) => {
-                        Some(error("relay_upstream_failed", sequence))
+                        Some(error("relay_upstream_failed", sequence, issue))
                     }
                     (true, _) => output,
                 };
@@ -276,6 +318,7 @@ async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
         // Backpressure can delay reading the next upstream chunk.
         if tx.capacity() == 0 {
             stream.upstream.mark_read_pause();
+            stream.slot.read_pause();
         }
         if let Err(stop) = send(&tx, deadline, output).await {
             break stop;
@@ -283,10 +326,16 @@ async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
     };
     // Closing downstream delivery cancels local reads, not the provider's execution.
     let sequence = stream.upstream.next_sequence_number();
+    if !websocket && stream.upstream.responses_setup_only() {
+        store.metrics.setup_interrupted();
+    }
     drop(stream);
     store.milestone(rid, aid, Milestone::RequestInterrupted);
     store.diagnostics.record(ids, stop);
-    let _ = store.reconcile(offer, rid, aid, "unknown").await;
+    if let Observation::Execution(error, _) = stop {
+        store.record_route_error(ids, error).await;
+    }
+    let _ = store.reconcile(ids, ReconcileAction::Unknown).await;
     let code = match stop {
         Observation::Execution(
             HostedExecutionError::OutcomeUnknown(HostedUnknown::SocketPreviousResponseMissing),
@@ -302,7 +351,12 @@ async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
         ) => "overloaded_error",
         _ => "relay_outcome_pending",
     };
-    let _ = send(&tx, Instant::now() + SEND_BUDGET, error(code, sequence)).await;
+    let _ = send(
+        &tx,
+        Instant::now() + SEND_BUDGET,
+        error(code, sequence, stop.service_issue()),
+    )
+    .await;
 }
 
 async fn send<T>(tx: &mpsc::Sender<T>, deadline: Instant, frame: T) -> Result<(), Observation> {
@@ -313,23 +367,77 @@ async fn send<T>(tx: &mpsc::Sender<T>, deadline: Instant, frame: T) -> Result<()
     }
 }
 
-fn error_payload(wire: WireApi, rid: uuid::Uuid, code: &'static str, sequence: u64) -> Value {
+fn error_payload(
+    wire: WireApi,
+    rid: uuid::Uuid,
+    code: &'static str,
+    sequence: u64,
+    issue: Option<HostedServiceIssue>,
+) -> Value {
     match (wire, code) {
         (WireApi::Responses, _) => serde_json::json!({
-            "type":"error","code":code,"message":code,"param":null,"sequence_number":sequence
+            "type":"error","code":code,"message":protocol_http::explanation(code, issue),"param":null,"sequence_number":sequence
         }),
         (WireApi::Messages, "overloaded_error") => serde_json::json!({
             "type":"error",
             "error":{"type":"overloaded_error","message":"Overloaded"},
             "request_id":rid
         }),
-        _ => protocol_http::error_payload(wire, 503, code, Some(rid)),
+        (WireApi::GeminiInteractions, _) => serde_json::json!({
+            "event_type":"error","error":{"code":code,"message":protocol_http::explanation(code, issue)}
+        }),
+        _ => protocol_http::error_payload(wire, 503, code, Some(rid), issue),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_deadlines_explain_the_wait_without_claiming_non_execution() {
+        for stop in [
+            Observation::ExecutionDeadline,
+            Observation::StreamDeadline,
+            Observation::Execution(
+                HostedExecutionError::OutcomeUnknown(HostedUnknown::ReadTimeout),
+                true,
+            ),
+        ] {
+            let issue = stop.service_issue();
+            assert_eq!(issue, Some(HostedServiceIssue::Timeout));
+            let text = protocol_http::explanation("relay_outcome_pending", issue);
+            assert!(text.contains("timed out") && text.contains("may have run"));
+        }
+        for stop in [
+            Observation::DeliveryClosed,
+            Observation::DeliveryBackpressure,
+            Observation::Execution(
+                HostedExecutionError::OutcomeUnknown(HostedUnknown::ReadInterrupted),
+                true,
+            ),
+        ] {
+            assert_eq!(stop.service_issue(), None);
+        }
+    }
+
+    #[test]
+    fn service_issue_preserves_stream_outcome_and_sequence() {
+        let id = uuid::Uuid::new_v4();
+        let issue = Some(HostedServiceIssue::Daily);
+        for (code, warning) in [
+            ("relay_outcome_pending", "may have run"),
+            ("relay_upstream_failed", "partial"),
+        ] {
+            let event = error_payload(WireApi::Responses, id, code, 17, issue);
+            assert_eq!(event["code"], code);
+            assert_eq!(event["sequence_number"], 17);
+            let text = event["message"].as_str().unwrap();
+            assert!(text.contains("daily quota") && text.contains(warning));
+            let event = Socket::error(WireApi::Responses, id, code, 17, issue);
+            assert!(matches!(event, SocketEvent::Error(c, i) if c == code && i == issue));
+        }
+    }
 
     #[tokio::test]
     async fn a_stalled_receiver_cannot_queue_a_second_frame() {

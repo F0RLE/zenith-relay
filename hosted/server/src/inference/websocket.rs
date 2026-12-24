@@ -3,7 +3,9 @@ mod upstream;
 
 use super::{
     Continuation, HostedTextRequest, Ingress, Key, PREVIOUS_RESPONSE_NOT_FOUND, ReadError,
-    Transport, bearer, err, protocol_http, repeated_turn,
+    Transport,
+    admission::{HistoryPermit, SocketBudget},
+    bearer, err, protocol_http, repeated_turn,
     stream::{Reply, SocketEvent},
     submit,
 };
@@ -24,7 +26,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::watch,
     time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
 use upstream::{NativeHistory, NativeTurn, ReplayMode};
@@ -37,8 +39,8 @@ use yawc::{
 use zenith_relay_core::{
     WireApi,
     gateway::hosted::{
-        HOSTED_TEXT_BODY_BYTES, HostedRequestError, HostedResponsesHistory, HostedSocketTurn,
-        HostedTerminalKind,
+        HOSTED_TEXT_BODY_BYTES, HostedRequestError, HostedResponsesHistory, HostedServiceIssue,
+        HostedSocketTurn, HostedTerminalKind,
     },
     is_ascii_token,
     protocol::{RESPONSES_WEBSOCKET_LIFETIME, responses_websocket_limit_event},
@@ -109,7 +111,7 @@ pub(super) async fn upgrade(State(ingress): State<Arc<Ingress>>, req: Request) -
         None if !headers.contains_key(HISTORY) => Mode::Bridge,
         _ => return err(400, "relay_invalid_request", None),
     };
-    let Some(key) = bearer(headers).and_then(Key::parse) else {
+    let Some(mut key) = bearer(headers).and_then(Key::parse) else {
         return err(401, "relay_invalid_key", None);
     };
     let Some(sockets) = &ingress.sockets else {
@@ -119,16 +121,16 @@ pub(super) async fn upgrade(State(ingress): State<Arc<Ingress>>, req: Request) -
         sockets.record_busy();
         protocol_http::read_busy(WireApi::Responses)
     };
-    if sockets.connections.full() {
+    let Some(checking) = sockets.begin_upgrade() else {
         return busy();
-    }
+    };
     let workspace = match sockets.auth.run(ingress.lookup_workspace(&key)).await {
         Ok(Ok(workspace)) => workspace,
         Ok(Err((status, code))) => return err(status, code, None),
         Err(ReadError::Busy) => return busy(),
         Err(ReadError::TimedOut) => return err(503, "relay_unavailable", None),
     };
-    let Some(permit) = sockets.connections.try_enter(workspace) else {
+    let Some(permit) = sockets.admit(checking, workspace) else {
         return busy();
     };
     let Some(mut draining) = ingress.drain.upgrade() else {
@@ -137,7 +139,8 @@ pub(super) async fn upgrade(State(ingress): State<Arc<Ingress>>, req: Request) -
     let Ok((response, upgraded)) = ws.upgrade(options) else {
         return err(503, "relay_unavailable", None);
     };
-    let bridge = sockets.bridge.clone();
+    key.observe_dialog(headers);
+    let bridge = sockets.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let expires_at = Instant::now() + RESPONSES_WEBSOCKET_LIFETIME;
@@ -224,7 +227,7 @@ async fn run(
     workspace: Uuid,
     socket: &mut ClientSocket,
     mode: Mode,
-    bridge: Arc<Semaphore>,
+    bridge: Arc<SocketBudget>,
     draining: &mut watch::Receiver<bool>,
 ) {
     let mut history = SocketHistory::new(bridge);
@@ -257,13 +260,12 @@ async fn run(
         let tag = EventTag::new(stream_id.as_deref());
         let op = operation.as_deref().map(|value| key.operation(value));
         let request = async {
-            let current = match ingress.workspace(key).await {
-                Ok(current) if current == workspace => current,
-                Ok(_) => return Err(err(401, "relay_invalid_key", None)),
+            let permit = match ingress
+                .admit_request(key, super::TurnKind::WebSocket(workspace))
+                .await
+            {
+                Ok(permit) => permit,
                 Err((status, code)) => return Err(err(status, code, None)),
-            };
-            let Some(permit) = ingress.capacity.try_enter(current) else {
-                return Err(err(429, "relay_capacity", None));
             };
             let uri = Uri::from_static("/v1/responses");
             if mode.native() {
@@ -344,13 +346,14 @@ async fn missing_parent(
     op: Option<hmac::Tag>,
     stable: hmac::Tag,
 ) -> Response {
-    repeated_turn(ingress, key, op, stable, WireApi::Responses, true)
+    repeated_turn(ingress, key, op, stable, true)
         .await
+        .map(|refusal| refusal.response(WireApi::Responses))
         .unwrap_or_else(|| err(400, PREVIOUS_RESPONSE_NOT_FOUND, None))
 }
 
 struct SocketHistory {
-    bridge: Arc<Semaphore>,
+    bridge: Arc<SocketBudget>,
     checkpoints: VecDeque<Checkpoint>,
     seen: HashSet<String>,
     native: NativeHistory,
@@ -361,11 +364,11 @@ struct Checkpoint {
     lane: Option<String>,
     request_id: Uuid,
     history: HostedResponsesHistory,
-    _bytes: OwnedSemaphorePermit,
+    _bytes: HistoryPermit,
 }
 
 impl SocketHistory {
-    fn new(bridge: Arc<Semaphore>) -> Self {
+    fn new(bridge: Arc<SocketBudget>) -> Self {
         Self {
             bridge,
             checkpoints: Default::default(),
@@ -417,11 +420,7 @@ impl SocketHistory {
             };
             retained -= oldest.history.input_len();
         }
-        let Ok(bytes) = self
-            .bridge
-            .clone()
-            .try_acquire_many_owned(history.input_len() as u32)
-        else {
+        let Some(bytes) = self.bridge.retain_history(history.input_len()) else {
             return;
         };
         self.checkpoints.push_back(Checkpoint {
@@ -463,6 +462,7 @@ async fn deliver(
         Reply::Http(response) => {
             // Only Relay-created HTTP error envelopes reach this path.
             let status = response.status().as_u16();
+            let issue = response.extensions().get::<HostedServiceIssue>().copied();
             tag.request = response
                 .headers()
                 .get("x-request-id")
@@ -478,7 +478,8 @@ async fn deliver(
             if code == "relay_outcome_pending" {
                 history.forget(tag.lane);
             }
-            return send(socket, tag.error(status, code, None)).await && status != 401;
+            return send(socket, tag.error_with_issue(status, code, None, issue)).await
+                && status != 401;
         }
         Reply::WebSocket { request_id, events } => {
             tag.request = Some(request_id);
@@ -497,14 +498,16 @@ async fn deliver(
         };
         let (mut event, terminal) = match next {
             SocketEvent::Output { value, terminal } => (value, terminal),
-            SocketEvent::Error(PREVIOUS_RESPONSE_NOT_FOUND) => {
+            SocketEvent::Error(PREVIOUS_RESPONSE_NOT_FOUND, _) => {
                 return send(socket, tag.error(400, PREVIOUS_RESPONSE_NOT_FOUND, None)).await;
             }
-            SocketEvent::Error(CONNECTION_LIMIT) => {
+            SocketEvent::Error(CONNECTION_LIMIT, _) => {
                 close_at_connection_limit(socket, Some(&tag)).await;
                 return false;
             }
-            SocketEvent::Error(code) => return send(socket, tag.error(503, code, None)).await,
+            SocketEvent::Error(code, issue) => {
+                return send(socket, tag.error_with_issue(503, code, None, issue)).await;
+            }
         };
         if let (Some(kind), Some(request)) = (terminal, request) {
             // The pump forwards a terminal only after its evidence commits.
@@ -556,11 +559,22 @@ impl<'a> EventTag<'a> {
     }
 
     fn error(&self, status: u16, code: &str, param: Option<&str>) -> Value {
+        self.error_with_issue(status, code, param, None)
+    }
+
+    fn error_with_issue(
+        &self,
+        status: u16,
+        code: &str,
+        param: Option<&str>,
+        issue: Option<HostedServiceIssue>,
+    ) -> Value {
+        let message = super::protocol_http::explanation(code, issue);
         let error = if code == PREVIOUS_RESPONSE_NOT_FOUND {
             json!({"type":"invalid_request_error","code":code,
-                "message":"Previous response not found.","param":"previous_response_id"})
+                "message":message,"param":"previous_response_id"})
         } else {
-            json!({"type":"relay_error","code":code,"message":code,"param":param})
+            json!({"type":"relay_error","code":code,"message":message,"param":param})
         };
         let mut event = json!({
             "type":"error", "status":status, "error":error
@@ -592,6 +606,15 @@ async fn close_at_connection_limit(socket: &mut ClientSocket, turn: Option<&Even
 mod tests {
     use super::*;
 
+    fn history_budget() -> Arc<SocketBudget> {
+        let turns = crate::inference::admission::Capacity::for_pool(
+            Default::default(),
+            Default::default(),
+            1,
+        );
+        Arc::new(SocketBudget::new(Default::default(), 1, turns))
+    }
+
     fn checkpoint(ledger: &mut SocketHistory, lane: &str, input: usize) {
         let body = serde_json::to_vec(&json!({
             "model":"fixture","input":"x".repeat(input),"max_output_tokens":16
@@ -616,7 +639,7 @@ mod tests {
 
     #[test]
     fn large_bridge_branches_share_the_same_history_budget() {
-        let mut ledger = SocketHistory::new(Arc::new(Semaphore::new(HOSTED_TEXT_BODY_BYTES)));
+        let mut ledger = SocketHistory::new(history_budget());
         for lane in ["first", "second", "third"] {
             checkpoint(&mut ledger, lane, HOSTED_TEXT_BODY_BYTES / 3);
         }
@@ -628,7 +651,8 @@ mod tests {
 
     #[test]
     fn bridge_history_budget_is_shared_and_returned_on_close_or_replacement() {
-        let bytes = Arc::new(Semaphore::new(1024));
+        let bytes = history_budget();
+        let reserve = bytes.retain_history(HOSTED_TEXT_BODY_BYTES - 1024).unwrap();
         let mut first = SocketHistory::new(bytes.clone());
         let mut second = SocketHistory::new(bytes.clone());
         checkpoint(&mut first, "first", 600);
@@ -636,10 +660,11 @@ mod tests {
         checkpoint(&mut second, "second", 600);
         assert!(second.find("resp_second", Some("second")).is_none());
         drop(first);
-        assert_eq!(bytes.available_permits(), 1024);
+        assert!(bytes.retain_history(1024).is_some());
         checkpoint(&mut second, "third", 600);
         assert!(second.find("resp_third", Some("third")).is_some());
         second.forget(Some("third"));
-        assert_eq!(bytes.available_permits(), 1024);
+        drop(reserve);
+        assert_eq!(bytes.history_usage(), Some((0, HOSTED_TEXT_BODY_BYTES)));
     }
 }

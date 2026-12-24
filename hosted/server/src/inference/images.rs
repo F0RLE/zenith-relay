@@ -1,10 +1,11 @@
+pub(crate) mod account;
 mod edit;
 mod raster;
 pub(crate) mod wire;
 
 use super::{
-    Ingress, Key, admission, bearer, err, json_content_type, read_request_body, request_header,
-    source, tag,
+    Ingress, Key, SourceRevisions, SourceRoute, admission, bearer, err, json_content_type,
+    read_request_body, request_header, tag,
 };
 use crate::access;
 use axum::{
@@ -15,12 +16,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
-use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 use wire::{Action, Dimensions, InputImage, Model, OutputSize, Preset};
 use zenith_relay_core::gateway::hosted::HostedBodyBinding;
 
-pub(super) const MAX_LOCAL_IMAGES: usize = 4;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_PROMPT_BYTES: usize = 8_000;
 const DB_DEADLINE: Duration = Duration::from_secs(5);
@@ -30,7 +29,7 @@ pub(super) use edit::MAX_EDIT_BODY_BYTES;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Generation {
-    model: Model,
+    model: String,
     prompt: String,
     #[serde(default, skip_serializing_if = "Preset::is_square")]
     preset: Preset,
@@ -43,7 +42,13 @@ impl Generation {
     }
 
     fn valid_prompt(&self) -> bool {
-        self.prompt.len() <= MAX_PROMPT_BYTES && !self.prompt.trim().is_empty()
+        self.prompt.len() <= MAX_PROMPT_BYTES
+            && !self.prompt.trim().is_empty()
+            && (account::image_id(&self.model) || self.provider().is_some())
+    }
+
+    fn provider(&self) -> Option<Model> {
+        serde_json::from_value(serde_json::Value::String(self.model.clone())).ok()
     }
 }
 
@@ -65,6 +70,8 @@ enum Decision {
         proxy_revision: Option<i64>,
         direct_ipv4: Option<Ipv4Addr>,
         dimensions: Option<Dimensions>,
+        #[serde(default)]
+        account_pool: bool,
     },
     Claimed {
         rid: Uuid,
@@ -108,16 +115,13 @@ pub(super) async fn models(State(s): State<Arc<Ingress>>, req: Request) -> Respo
     else {
         return err(400, "relay_invalid_request", None);
     };
-    s.read_catalog(async {
-        sqlx::query_scalar("SELECT relay_hosted.key_image_catalog($1,$2,$3,$4,$5)")
-            .bind(&s.store.origin)
-            .bind(kid)
-            .bind(proof.as_ref())
-            .bind(operation.name())
-            .bind(preset.name())
-            .fetch_one(&s.store.pool)
-            .await
-    })
+    s.read_for(
+        super::WireApi::Responses,
+        (kid, proof.as_ref()),
+        crate::db::current_installation_query!(closed "relay_hosted.key_image_catalog($1,$4,$5,$6,$7)"),
+        |q| q.bind(operation.name()).bind(preset.name()),
+        |payload| super::catalog_response(payload, None),
+    )
     .await
 }
 
@@ -133,12 +137,12 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
     let Some(key) = bearer(req.headers()).and_then(Key::parse) else {
         return err(401, "relay_invalid_key", None);
     };
-    let permit = match s.admit_request(&key).await {
+    let Some(image_permit) = s.capacity.try_lane(admission::Lane::Images) else {
+        return err(429, "relay_capacity", None);
+    };
+    let permit = match s.admit_request(&key, super::TurnKind::Direct).await {
         Ok(permit) => permit,
         Err((status, code)) => return err(status, code, None),
-    };
-    let Ok(image_permit) = s.images.clone().try_acquire_owned() else {
-        return err(429, "relay_capacity", None);
     };
     if req.uri().query().is_some() || (action.is_generation() && !json_content_type(req.headers()))
     {
@@ -163,7 +167,6 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
             &serde_json::to_vec(&input).expect("image request binding"),
         ),
     };
-    let model = input.model;
     let plan = sqlx::query_scalar::<_, sqlx::types::Json<Decision>>(
         "SELECT relay_hosted.plan_image_request($1,$2,$3,$4,$5,$6,$7,$8)",
     )
@@ -172,12 +175,14 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
     .bind(key.proof.as_ref())
     .bind(op.as_ref())
     .bind(body_tag.as_ref())
-    .bind(model.id())
+    .bind(&input.model)
     .bind(action.name())
     .bind(input.preset.name())
-    .fetch_one(&s.store.pool);
+    .fetch_one(&s.store.db.pool);
     let unavailable = || err(503, "relay_unavailable", None);
-    let Ok(Ok(sqlx::types::Json(plan))) = tokio::time::timeout(DB_DEADLINE, plan).await else {
+    let Ok(Ok(sqlx::types::Json(plan))) =
+        tokio::time::timeout(DB_DEADLINE, s.store.db.limited(plan)).await
+    else {
         return unavailable();
     };
     let Decision::Ready {
@@ -188,6 +193,7 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
         proxy_revision,
         direct_ipv4,
         dimensions,
+        account_pool,
     } = plan
     else {
         return plan.refusal();
@@ -197,38 +203,67 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
         None if input.preset.is_square() => OutputSize::LegacySquare,
         None => return unavailable(),
     };
-    let Ok(route) = s
-        .outbound_policy
-        .text_route(source_id, &endpoint, proxy_revision.is_some())
-    else {
-        return unavailable();
-    };
-    if route.direct_ipv4() != direct_ipv4 || !model.accepts(&endpoint, direct_ipv4.is_some()) {
-        return unavailable();
-    }
-    let Ok(Ok((provider, client))) = tokio::time::timeout(
-        DB_DEADLINE,
-        source(
-            &s.vault,
+    let (client, mut send, model, signer) = if account_pool {
+        if provider_revision != 1
+            || proxy_revision.is_some()
+            || direct_ipv4.is_some()
+            || dimensions != Some(input.preset.gpt_dimensions())
+            || !account::image_id(&input.model)
+        {
+            return unavailable();
+        }
+        let Ok(Some((client, secret))) = tokio::time::timeout(
+            DB_DEADLINE,
+            super::SourceBinding::image_pool(&s, source_id, &endpoint),
+        )
+        .await
+        else {
+            return unavailable();
+        };
+        let Some(send) = account::prepare(&client, &endpoint, &input, reference.as_ref()) else {
+            return unavailable();
+        };
+        (client, send, Model::GptImage, Some(secret))
+    } else {
+        // Paid image offers remain local qualification only.
+        if !super::local_origin(&s.store.origin) {
+            return unavailable();
+        }
+        let Some(model) = input.provider() else {
+            return unavailable();
+        };
+        let Ok(route) = SourceRoute::verify(
+            &s.outbound_policy,
             source_id,
-            provider_revision,
-            proxy_revision,
-            None,
-            &route,
-        ),
-    )
-    .await
-    else {
-        return unavailable();
-    };
-    let Ok(send) = model.prepare(
-        &client,
-        &provider,
-        &input.prompt,
-        reference.as_ref(),
-        input.preset,
-    ) else {
-        return unavailable();
+            &endpoint,
+            SourceRevisions::new(provider_revision, proxy_revision),
+            direct_ipv4,
+        ) else {
+            return unavailable();
+        };
+        let outbound = route.outbound();
+        if !model.accepts(outbound.endpoint(), outbound.direct_ipv4().is_some()) {
+            return unavailable();
+        }
+        let Ok(Ok((provider, client))) =
+            tokio::time::timeout(DB_DEADLINE, route.load(&s.vault, None)).await
+        else {
+            return unavailable();
+        };
+        if client.plan.is_some() || client.proxy.is_some() && direct_ipv4.is_some() {
+            return unavailable();
+        }
+        let client = client.client;
+        let Some(send) = model.prepare(
+            &client,
+            &provider,
+            &input.prompt,
+            reference.as_ref(),
+            input.preset,
+        ) else {
+            return unavailable();
+        };
+        (client, send, model, None)
     };
     drop(reference);
     let Some(payload) = send.body().and_then(|body| body.as_bytes()) else {
@@ -247,14 +282,25 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
     .bind(offer)
     .bind(input.prompt.len() as i32)
     .bind(action.name())
-    .fetch_one(&s.store.pool);
-    let Ok(Ok(sqlx::types::Json(claim))) = tokio::time::timeout(DB_DEADLINE, claim).await else {
+    .fetch_one(&s.store.db.pool);
+    let claim = match tokio::time::timeout(DB_DEADLINE, claim).await {
+        Ok(Ok(sqlx::types::Json(claim))) => claim,
+        Ok(Err(e)) if super::key_budget_exceeded(&e) => {
+            return err(402, "relay_key_budget_exceeded", None);
+        }
         // A lost commit reply never grants a send. Repeat only with the same operation key.
-        return err(503, "relay_outcome_pending", None);
+        _ => return err(503, "relay_outcome_pending", None),
     };
     let Decision::Claimed { rid } = claim else {
         return claim.refusal();
     };
+    if let Some(secret) = signer {
+        let token = super::account_dispatch::sign_image(&secret, source_id, rid, payload);
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("ASCII dispatch proof");
+        value.set_sensitive(true);
+        send.headers_mut().insert(header::AUTHORIZATION, value);
+    }
     // Account for a claimed operation even if the downstream client disconnects.
     tokio::spawn(async move {
         let reply = wire::execute(model, &client, send, size).await;
@@ -267,8 +313,8 @@ async fn run(s: Arc<Ingress>, req: Request, action: Action) -> Response {
 async fn read_input(
     action: Action,
     req: Request,
-    permit: OwnedSemaphorePermit,
-) -> Result<(Generation, Option<InputImage>, OwnedSemaphorePermit), (u16, &'static str)> {
+    permit: admission::LanePermit,
+) -> Result<(Generation, Option<InputImage>, admission::LanePermit), (u16, &'static str)> {
     match action {
         Action::Generate => {
             let bytes = read_request_body(req.into_body(), MAX_BODY_BYTES).await?;
@@ -292,12 +338,12 @@ async fn settle(
     rid: Uuid,
     seal: ring::hmac::Tag,
     reply: wire::Reply,
-    image_permit: OwnedSemaphorePermit,
+    image_permit: admission::LanePermit,
     permit: admission::Permit,
 ) -> Response {
     let kind = match reply {
         wire::Reply::Image(_) => "completed",
-        wire::Reply::Rejected => "rejected",
+        wire::Reply::Rejected(_) => "rejected",
         wire::Reply::Unknown => "unknown",
     };
     let applied = tokio::time::timeout(
@@ -306,7 +352,7 @@ async fn settle(
             .bind(rid)
             .bind(seal.as_ref())
             .bind(kind)
-            .fetch_one(&s.store.pool),
+            .fetch_one(&s.store.db.pool),
     )
     .await
     .is_ok_and(|r| r.unwrap_or(false));
@@ -316,12 +362,18 @@ async fn settle(
     }
     match reply {
         wire::Reply::Image(reply) => image_response(rid, reply, image_permit),
-        wire::Reply::Rejected => err(502, "relay_image_rejected", Some(rid)),
+        wire::Reply::Rejected(issue) => super::protocol_http::refusal_with_issue(
+            zenith_relay_core::WireApi::Responses,
+            502,
+            "relay_image_rejected",
+            Some(rid),
+            issue,
+        ),
         wire::Reply::Unknown => err(503, "relay_outcome_pending", Some(rid)),
     }
 }
 
-fn image_response(rid: Uuid, reply: wire::Image, permit: OwnedSemaphorePermit) -> Response {
+fn image_response(rid: Uuid, reply: wire::Image, permit: admission::LanePermit) -> Response {
     #[derive(Serialize)]
     struct ResultBody {
         created: u64,

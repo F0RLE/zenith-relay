@@ -4,8 +4,22 @@ use serde_json::Value;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Window {
-    #[serde(default)]
-    hours: Period,
+    hours: Option<Period>,
+}
+
+pub(crate) fn status_hours(raw: Option<&str>) -> http::ResponseResult<Option<i32>> {
+    match http::parse_bounded_query::<Window>(raw, 32) {
+        Ok(Window { hours: None }) => Ok(None),
+        Ok(Window {
+            hours: Some(period @ (Period::Day | Period::Week)),
+        }) => Ok(Some(period.hours())),
+        _ => Err(http::error(
+            StatusCode::BAD_REQUEST,
+            "invalid_filter",
+            "Invalid status period.",
+        )
+        .into()),
+    }
 }
 
 pub(super) async fn read(
@@ -14,22 +28,12 @@ pub(super) async fn read(
     RawQuery(raw): RawQuery,
 ) -> http::ResponseResult {
     let auth = identity::credential(&s, &h, false)?;
-    let Ok(Window {
-        hours: period @ (Period::Day | Period::Week),
-    }) = http::parse_bounded_query(raw.as_deref(), 32)
-    else {
-        return Err(http::error(
-            StatusCode::BAD_REQUEST,
-            "invalid_filter",
-            "Invalid status period.",
-        )
-        .into());
-    };
+    let hours = status_hours(raw.as_deref())?.unwrap_or(Period::Day.hours());
     let data: Value = auth
         .closed_read(
             &s.pool,
             db::current_installation_query!(closed "relay_hosted.customer_model_status($1,$4,$5,$6,$7)"),
-            |q| q.bind(period.hours()),
+            |q| q.bind(hours),
         )
         .await?;
     if data.get("items").is_none() {

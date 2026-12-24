@@ -1,4 +1,4 @@
-use super::diagnostics::DropNotice;
+use super::{admission::OptionalWrites, diagnostics::DropNotice};
 use crate::config::CaptureLimits;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
@@ -55,10 +55,16 @@ pub(super) struct Capture {
     target: Arc<RwLock<Option<Target>>>,
     queue: mpsc::Sender<Pending>,
     drops: Arc<DropNotice>,
+    writes: Arc<OptionalWrites>,
 }
 
 impl Capture {
-    pub fn start(pool: &PgPool, origin: String, limits: CaptureLimits) -> Self {
+    pub fn start(
+        pool: &PgPool,
+        origin: String,
+        limits: CaptureLimits,
+        writes: Arc<OptionalWrites>,
+    ) -> Self {
         // The optional collector cannot consume a connection from the dispatch/settlement pool.
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -66,7 +72,8 @@ impl Capture {
             .connect_lazy_with(pool.connect_options().as_ref().clone());
         let target = Arc::new(RwLock::new(None));
         let drops = Arc::new(DropNotice::new("temporary diagnostic capture incomplete"));
-        let (queue, receiver) = mpsc::channel(32);
+        const CAPACITY: usize = super::optional_queue_capacity::<Pending>(32, 4 * 1024);
+        let (queue, receiver) = mpsc::channel(CAPACITY);
         tokio::spawn(collect(
             pool,
             origin,
@@ -74,11 +81,13 @@ impl Capture {
             target.clone(),
             receiver,
             drops.clone(),
+            writes.clone(),
         ));
         Self {
             target,
             queue,
             drops,
+            writes,
         }
     }
 
@@ -107,6 +116,7 @@ impl Capture {
             })
             .is_err()
         {
+            self.writes.rejected();
             self.drops.emit();
         }
     }
@@ -119,6 +129,7 @@ async fn collect(
     active: Arc<RwLock<Option<Target>>>,
     mut queue: mpsc::Receiver<Pending>,
     drops: Arc<DropNotice>,
+    writes: Arc<OptionalWrites>,
 ) {
     let mut poll = time::interval(POLL);
     poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -126,6 +137,12 @@ async fn collect(
         tokio::select! {
             biased;
             _ = poll.tick() => {
+                if writes.paused() {
+                    if let Ok(mut target) = active.write() {
+                        *target = None;
+                    }
+                    continue;
+                }
                 let query = sqlx::query_as::<_, (Uuid, Uuid)>(
                     "SELECT * FROM relay_hosted.capture_target($1,$2,$3,$4,$5)",
                 )
@@ -148,6 +165,9 @@ async fn collect(
             }
             event = queue.recv() => {
                 let Some(event) = event else { break };
+                if writes.skip_event() {
+                    continue;
+                }
                 let write = sqlx::query_scalar::<_, bool>(
                     "SELECT relay_hosted.append_capture_milestone($1,$2,$3,$4::text::relay_hosted.capture_milestone,$5)",
                 )
@@ -158,6 +178,7 @@ async fn collect(
                 .bind(event.at)
                 .fetch_one(&pool);
                 if !matches!(time::timeout(BUDGET, write).await, Ok(Ok(true))) {
+                    writes.unconfirmed();
                     drops.emit();
                 }
             }

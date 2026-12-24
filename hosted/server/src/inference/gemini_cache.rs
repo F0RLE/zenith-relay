@@ -1,6 +1,6 @@
 use super::{
-    BODY_TOO_LARGE, INVALID_BODY, Ingress, Key, json_content_type, protocol_http,
-    read_request_body, request_header, source,
+    BODY_TOO_LARGE, INVALID_BODY, Ingress, RequestIds, SourceBinding, json_content_type,
+    protocol_http, read_request_body, request_header, store::ReconcileAction,
 };
 use axum::{
     Json, Router,
@@ -12,16 +12,17 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zenith_relay_core::{
-    WireApi, collect_limited,
+    ProviderSource, WireApi, collect_limited,
     gateway::hosted::{
         HOSTED_TEXT_BODY_BYTES, HostedBodyBinding, hosted_gemini_cache_input,
         hosted_gemini_cache_name,
     },
+    source_api_key_header,
 };
 
 const COLLECTION: &str = "/v1beta/cachedContents";
@@ -51,10 +52,6 @@ fn unavailable() -> Response {
 
 fn missing() -> Response {
     refusal(404, "relay_cache_not_found", None)
-}
-
-fn key(headers: &HeaderMap) -> Option<Key> {
-    protocol_http::credential(WireApi::Gemini, headers).and_then(Key::parse)
 }
 
 fn uuid(raw: &str) -> Option<Uuid> {
@@ -96,7 +93,7 @@ async fn show(
 }
 
 async fn read(s: &Ingress, h: &HeaderMap, id: Option<Uuid>, page: Page) -> Response {
-    let Some(key) = key(h) else {
+    let Some(key) = protocol_http::client_key(WireApi::Gemini, h) else {
         return refusal(401, "relay_invalid_key", None);
     };
     let limit = match page.page_size.unwrap_or(0) {
@@ -111,24 +108,19 @@ async fn read(s: &Ingress, h: &HeaderMap, id: Option<Uuid>, page: Page) -> Respo
         },
         None => None,
     };
-    s.read_for(WireApi::Gemini, async {
-        let reply: Result<Option<Value>, _> =
-            sqlx::query_scalar("SELECT relay_hosted.key_gemini_cached_contents($1,$2,$3,$4,$5,$6)")
-                .bind(&s.store.origin)
-                .bind(key.id)
-                .bind(key.proof.as_ref())
-                .bind(id)
-                .bind(limit)
-                .bind(after)
-                .fetch_one(&s.store.pool)
-                .await;
-        match reply {
-            Ok(Some(v)) if id.is_some() && v.get("name").is_none() => missing(),
-            Ok(Some(v)) => Json(v).into_response(),
-            Ok(None) => refusal(401, "relay_invalid_key", None),
-            Err(_) => protocol_http::read_unavailable(WireApi::Gemini),
-        }
-    })
+    s.read_for(
+        WireApi::Gemini,
+        (key.id, key.proof.as_ref()),
+        crate::db::current_installation_query!(closed
+            "relay_hosted.key_gemini_cached_contents($1,$4,$5,$6,$7,$8)"
+        ),
+        |q| q.bind(id).bind(limit).bind(after),
+        |reply| match reply {
+            Some(v) if id.is_some() && v.get("name").is_none() => missing(),
+            Some(v) => Json(v).into_response(),
+            None => refusal(401, "relay_invalid_key", None),
+        },
+    )
     .await
 }
 
@@ -158,6 +150,7 @@ enum Step {
     Conflict,
     Invalid,
     Funds,
+    Budget,
     Capacity,
     InProgress {
         rid: Uuid,
@@ -176,6 +169,7 @@ impl Step {
             Self::Conflict => refusal(409, "relay_idempotency_conflict", None),
             Self::Invalid => invalid(),
             Self::Funds => refusal(402, "relay_insufficient_balance", None),
+            Self::Budget => refusal(402, "relay_key_budget_exceeded", None),
             Self::Capacity => refusal(429, "relay_capacity", None),
             Self::InProgress { rid } => refusal(409, "relay_request_in_progress", Some(rid)),
             Self::Finished { rid } => refusal(409, "relay_request_result_unavailable", Some(rid)),
@@ -187,13 +181,9 @@ impl Step {
 #[derive(Deserialize)]
 struct CacheRoute {
     item: Uuid,
-    source: Uuid,
     model: String,
-    endpoint: String,
-    provider_revision: i64,
-    proxy_revision: i64,
-    uses_proxy: bool,
-    direct_ipv4: Option<Ipv4Addr>,
+    #[serde(flatten)]
+    supplier: SourceBinding,
     rate_revision: i64,
     upstream_name: Option<String>,
 }
@@ -292,17 +282,25 @@ impl Mutation {
     fn request(
         &self,
         client: &reqwest::Client,
-        route: &CacheRoute,
-        supplier_key: &str,
+        supplier: &ProviderSource,
+        upstream_name: Option<&str>,
     ) -> Option<reqwest::Request> {
-        let url = match &route.upstream_name {
-            Some(name) if hosted_gemini_cache_name(name) => format!("{}/{name}", route.endpoint),
-            None if self.method == Method::POST => format!("{}/cachedContents", route.endpoint),
+        let endpoint = &supplier.base_url;
+        // Vertex cache resources live outside publishers/google. A model pin
+        // does not authorize a separate project-wide cache management API.
+        if crate::outbound::vertex_endpoint(endpoint) {
+            return None;
+        }
+        let url = match upstream_name {
+            Some(name) if hosted_gemini_cache_name(name) => format!("{endpoint}/{name}"),
+            None if self.method == Method::POST => format!("{endpoint}/cachedContents"),
             _ => return None,
         };
+        let (key_header, credential) =
+            source_api_key_header(WireApi::Gemini, &supplier.api_key).ok()?;
         let mut request = client
             .request(self.method.clone(), url)
-            .header("x-goog-api-key", supplier_key);
+            .header(key_header, credential);
         if self.method == Method::PATCH {
             request = request.query(&[("updateMask", "expireTime")]);
         }
@@ -355,13 +353,13 @@ fn epoch_micros(time: OffsetDateTime) -> Option<i64> {
 }
 
 async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response {
-    let Some(key) = key(req.headers()) else {
+    let Some(key) = protocol_http::client_key(WireApi::Gemini, req.headers()) else {
         return refusal(401, "relay_invalid_key", None);
     };
     let Ok(Some(op)) = key.http_operation(req.headers()) else {
         return refusal(400, "relay_idempotency_key_required", None);
     };
-    let permit = match s.admit_request(&key).await {
+    let permit = match s.admit_request(&key, super::TurnKind::Direct).await {
         Ok(permit) => permit,
         Err((status, code)) => return refusal(status, code, None),
     };
@@ -379,7 +377,7 @@ async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response 
     mac.update(&std::mem::take(&mut mutation.stable));
     let stable = mac.sign();
     let bytes = mutation.body.len() as i32;
-    let plan = step(
+    let query =
         sqlx::query_scalar("SELECT relay_hosted.plan_gemini_cache($1,$2,$3,$4,$5,$6,$7,$8,$9)")
             .bind(&s.store.origin)
             .bind(key.id)
@@ -390,39 +388,29 @@ async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response 
             .bind(target)
             .bind(bytes)
             .bind(mutation.expires_us)
-            .fetch_one(&s.store.pool),
-    )
-    .await;
+            .fetch_one(&s.store.db.pool);
+    let plan = step(s.store.db.limited(query)).await;
     let route = match plan {
         Some(Step::Route(route)) => route,
         Some(refused) => return refused.refusal(),
         None => return unavailable(),
     };
-    let Ok(outbound) =
-        s.outbound_policy
-            .text_route(route.source, &route.endpoint, route.uses_proxy)
+    let Some((supplier, transport)) = route
+        .supplier
+        .prepare(&s, WireApi::Gemini, &route.model)
+        .await
     else {
         return unavailable();
     };
-    if outbound.wire_api() != WireApi::Gemini || outbound.direct_ipv4() != route.direct_ipv4 {
-        return unavailable();
-    }
-    let Ok((supplier, transport)) = timeout(
-        DB_DEADLINE,
-        source(
-            &s.vault,
-            route.source,
-            route.provider_revision,
-            route.uses_proxy.then_some(route.proxy_revision),
-            Some(&route.model),
-            &outbound,
-        ),
-    )
-    .await
-    .unwrap_or(Err("source lookup timed out")) else {
+    let Some(request) =
+        mutation.request(&transport.client, &supplier, route.upstream_name.as_deref())
+    else {
         return unavailable();
     };
-    let Some(request) = mutation.request(&transport, &route, &supplier.api_key) else {
+    let Ok(proxy) = transport
+        .auxiliary(&s.store.db.pool, &s.store.origin, Some(route.item), None)
+        .await
+    else {
         return unavailable();
     };
     let seal = HostedBodyBinding::from_bytes(&mutation.body).commitment(&s.store.sealing);
@@ -442,7 +430,7 @@ async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response 
         .bind(mutation.expires_us)
         .bind(route.item)
         .bind(route.rate_revision)
-        .fetch_one(&s.store.pool),
+        .fetch_one(&s.store.db.pool),
     )
     .await;
     let (rid, attempt, offer) = match claim {
@@ -459,12 +447,20 @@ async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response 
     // the client leaves. The task owns the admission permit until then.
     let closed = tokio::spawn(async move {
         let _permit = permit;
+        let _proxy = proxy;
         let reply = match observe(&transport, request, &mutation.method, &route).await {
             Ok(value) => value,
             Err(status) => {
                 let _ = timeout(
                     DB_DEADLINE,
-                    s.store.reconcile(offer, rid, attempt, "unknown"),
+                    s.store.reconcile(
+                        RequestIds {
+                            offer,
+                            request: rid,
+                            attempt,
+                        },
+                        ReconcileAction::Unknown,
+                    ),
                 )
                 .await;
                 return Err(status);
@@ -484,7 +480,7 @@ async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response 
             .bind(reply.created_us)
             .bind(reply.updated_us)
             .bind(reply.expires_us)
-            .fetch_one(&s.store.pool),
+            .fetch_one(&s.store.db.pool),
         )
         .await
         .ok()
@@ -511,8 +507,11 @@ async fn write(s: Arc<Ingress>, target: Option<Uuid>, req: Request) -> Response 
 }
 
 async fn step(query: impl Future<Output = Result<Value, sqlx::Error>>) -> Option<Step> {
-    let reply = timeout(DB_DEADLINE, query).await.ok()?.ok()?;
-    serde_json::from_value(reply).ok()
+    match timeout(DB_DEADLINE, query).await.ok()? {
+        Ok(reply) => serde_json::from_value(reply).ok(),
+        Err(e) if super::key_budget_exceeded(&e) => Some(Step::Budget),
+        Err(_) => None,
+    }
 }
 
 #[derive(Default)]
@@ -543,7 +542,7 @@ struct Usage {
 }
 
 async fn observe(
-    client: &reqwest::Client,
+    client: &crate::outbound::Transport,
     request: reqwest::Request,
     method: &Method,
     route: &CacheRoute,

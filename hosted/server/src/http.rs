@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{FromRequest, FromRequestParts, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -18,14 +18,69 @@ mod decimal;
 mod landing_activity;
 mod pagination;
 mod public_models;
+mod public_status;
 mod query;
 mod read_budget;
+pub(crate) mod usage_export;
+mod usage_updates;
 pub(crate) use decimal::parse_nonnegative_i64;
-pub(crate) use pagination::{cursor_page, truncate_page};
+pub(crate) use pagination::cursor_page;
+pub(crate) use public_models::add_customer_comparisons;
 pub(crate) use query::parse_bounded_query;
 pub(crate) use read_budget::{ReadBudget, ReadError};
+pub(crate) use usage_updates::{UsageScope, UsageUpdates};
 
 pub(crate) type ResponseResult<T = Response> = Result<T, Rejection>;
+
+/// A malformed path must not reflect the submitted identifier in a text error.
+pub(crate) struct PathId<T = Uuid>(pub T);
+
+impl<S: Send + Sync, T: serde::de::DeserializeOwned + Send> FromRequestParts<S> for PathId<T> {
+    type Rejection = Rejection;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Rejection> {
+        axum::extract::Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum::extract::Path(id)| Self(id))
+            .map_err(|rejection| {
+                error(
+                    rejection.status(),
+                    "invalid_path_id",
+                    "Invalid path identifier.",
+                )
+                .into()
+            })
+    }
+}
+
+/// Keep Axum's content type, syntax, data and size status codes without
+/// reflecting a submitted value or a decoder's internal field names.
+pub(crate) struct JsonInput<T>(pub T);
+
+impl<T, S> FromRequest<S> for JsonInput<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Rejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Rejection> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|rejection| {
+                error(
+                    rejection.status(),
+                    "invalid_request_body",
+                    "Invalid JSON request body.",
+                )
+                .into()
+            })
+    }
+}
 
 pub(crate) struct Rejection(Box<Response>);
 
@@ -79,9 +134,6 @@ async fn rejection_preserves_status_headers_and_body() {
     );
 }
 
-// The landing page can request several public resources together.
-const QUEUED_PUBLIC_READS: usize = 8;
-
 pub struct StateData {
     pub pool: PgPool,
     pub origin: String,
@@ -108,7 +160,11 @@ struct PublicConfig<'a> {
     logo_url: Option<&'a str>,
     login_methods: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    local_cabinet: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     email_login_method: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email_preview: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     referrals_enabled: Option<bool>,
     registration_open: bool,
@@ -116,7 +172,11 @@ struct PublicConfig<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     landing_activity: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    model_status: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     policy_links: Option<&'a crate::config::PolicyLinks>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    policy_documents: Vec<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -150,6 +210,17 @@ pub(crate) fn error_details(
     message: &'static str,
     details: Option<serde_json::Value>,
 ) -> Response {
+    // A 503 can also mean a write committed but its result could not be read.
+    error_response(status, code, message, details, false)
+}
+
+fn error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+    details: Option<serde_json::Value>,
+    retryable: bool,
+) -> Response {
     (
         status,
         Json(ErrorBody {
@@ -157,7 +228,7 @@ pub(crate) fn error_details(
                 code,
                 message,
                 request_id: Uuid::new_v4(),
-                retryable: status == StatusCode::SERVICE_UNAVAILABLE,
+                retryable,
                 details,
             },
         }),
@@ -187,6 +258,12 @@ async fn public_config(State(state): State<Arc<StateData>>) -> Response {
             "Service unavailable.",
         );
     }
+    let registration_open = match &state.customer {
+        Some(customer) if !customer.local_cabinet() => {
+            customer.registration_open(&state).await.unwrap_or(false)
+        }
+        _ => false,
+    };
     success(PublicConfig {
         display_name: &state.display_name,
         logo_url: state.logo.as_ref().map(|logo| logo.url.as_str()),
@@ -195,17 +272,44 @@ async fn public_config(State(state): State<Arc<StateData>>) -> Response {
             .iter()
             .flat_map(|c| c.login_methods())
             .collect(),
+        local_cabinet: state
+            .customer
+            .as_ref()
+            .is_some_and(|c| c.local_cabinet())
+            .then_some(true),
         email_login_method: state.customer.as_ref().and_then(|c| c.email_login_method()),
+        email_preview: state
+            .customer
+            .as_ref()
+            .is_some_and(crate::identity::Customer::email_preview)
+            .then_some(true),
         referrals_enabled: state
             .customer
             .as_ref()
             .is_some_and(crate::identity::Customer::referrals_enabled)
             .then_some(true),
-        registration_open: false,
+        registration_open,
         studio_enabled: false,
         landing_activity: state.landing_activity.then_some(true),
-        policy_links: (!state.policies.is_empty()).then_some(&state.policies),
+        model_status: state.public_pricing.publishes_status().then_some(true),
+        policy_links: (!state.policies.links_empty()).then_some(&state.policies),
+        policy_documents: state
+            .policies
+            .documents
+            .keys()
+            .map(String::as_str)
+            .collect(),
     })
+}
+
+async fn public_policy(
+    State(state): State<Arc<StateData>>,
+    axum::extract::Path(kind): axum::extract::Path<String>,
+) -> Response {
+    match state.policies.documents.get(&kind) {
+        Some(text) => success(serde_json::json!({ "text": text })),
+        None => not_found_response(),
+    }
 }
 
 fn logo_route<S: Clone + Send + Sync + 'static>(
@@ -265,22 +369,58 @@ pub(crate) fn retry_soon(mut response: Response) -> Response {
     response
 }
 
+fn public_read_failure(reason: ReadError) -> Response {
+    let response = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "Public data is temporarily unavailable. Try reading it again later.",
+        None,
+        true,
+    );
+    match reason {
+        ReadError::Busy => retry_soon(response),
+        ReadError::TimedOut => response,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_confirmed_safe_reads_advise_retry_on_unavailability() {
+    let unconfirmed = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "copy_result_unconfirmed",
+        "Source copy result unavailable.",
+    );
+    for (response, retryable, wait) in [
+        (unconfirmed, false, None),
+        (public_read_failure(ReadError::Busy), true, Some("1")),
+        (public_read_failure(ReadError::TimedOut), true, None),
+    ] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(|h| h.to_str().unwrap()),
+            wait
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["retryable"], retryable);
+        assert!(Uuid::parse_str(body["error"]["request_id"].as_str().unwrap()).is_ok());
+    }
+}
+
 async fn public_read(
     State(budget): State<Arc<ReadBudget>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let unavailable = || {
-        error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "Service unavailable.",
-        )
-    };
     match budget.run(next.run(request)).await {
         Ok(response) => response,
-        Err(ReadError::Busy) => retry_soon(unavailable()),
-        Err(ReadError::TimedOut) => unavailable(),
+        Err(reason) => public_read_failure(reason),
     }
 }
 
@@ -327,15 +467,22 @@ pub(crate) fn website<S: Clone + Send + Sync + 'static>(
 }
 
 pub fn router(state: StateData, web_dist: Option<&Path>) -> Result<Router, &'static str> {
+    let usage_updates = UsageUpdates::new(&state);
     let state = Arc::new(state);
     let mut public = crate::auth::public_methods()
         .route("/api/hosted/v1/public/config", get(public_config))
-        .route("/api/hosted/v1/public/models", get(public_models::read));
+        .route("/api/hosted/v1/public/policies/{kind}", get(public_policy))
+        .route("/api/hosted/v1/public/models", get(public_models::read))
+        .route("/api/hosted/v1/public/status", get(public_status::read));
     if state.landing_activity {
         public = public.merge(landing_activity::routes());
     }
+    // The landing page can request several public resources together.
     let public = public.route_layer(middleware::from_fn_with_state(
-        Arc::new(ReadBudget::new(&state.pool, QUEUED_PUBLIC_READS)),
+        Arc::new(ReadBudget::new(
+            &state.pool,
+            state.pool.options().get_max_connections() as usize * 2,
+        )),
         public_read,
     ));
     let mut app = crate::auth::routes()
@@ -349,12 +496,32 @@ pub fn router(state: StateData, web_dist: Option<&Path>) -> Result<Router, &'sta
             &state.origin,
             crate::probes::Stores::Control(state.pool.clone()),
         ));
+    if state
+        .auth
+        .as_ref()
+        .is_some_and(|admin| admin.local_accounts.is_some())
+    {
+        app = app.merge(crate::auth::local_accounts::routes(&state.origin));
+    }
+    app = app.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        crate::auth::desktop_auth::protect,
+    ));
     app = logo_route(app, state.logo.as_ref());
     if let Some(dist) = web_dist {
         app = website(
             app,
             dist,
-            &["/", "/docs", "/legal", "/app", "/app/{*page}", "/login"],
+            &[
+                "/",
+                "/docs",
+                "/legal",
+                "/status",
+                "/app",
+                "/app/{*page}",
+                "/login",
+                "/login/email",
+            ],
         )?;
         app = app.merge(crate::auth::pages(state.clone(), dist));
     }
@@ -362,6 +529,7 @@ pub fn router(state: StateData, web_dist: Option<&Path>) -> Result<Router, &'sta
         .fallback(not_found)
         .method_not_allowed_fallback(wrong_method)
         .with_state(state)
+        .layer(axum::Extension(usage_updates))
         .layer(middleware::from_fn(response_headers)))
 }
 

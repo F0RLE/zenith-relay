@@ -1,5 +1,6 @@
 mod reports;
 mod status;
+pub(crate) use status::status_hours;
 
 use crate::{db, http, identity};
 use axum::{
@@ -9,6 +10,7 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -21,13 +23,16 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/hosted/v1/wallet/entries", get(page))
 }
 async fn models(State(s): State<App>, h: HeaderMap) -> http::ResponseResult {
-    identity::read_collection(
-        &s,
-        &h,
-        db::current_installation_query!(closed "relay_hosted.customer_text_models($1,$4,$5,$6)"),
-        "items",
-    )
-    .await
+    let auth = identity::credential(&s, &h, false)?;
+    let mut rows: Vec<Value> = auth
+        .closed_read(
+            &s.pool,
+            db::current_installation_query!(closed "relay_hosted.customer_text_models($1,$4,$5,$6)"),
+            std::convert::identity,
+        )
+        .await?;
+    http::add_customer_comparisons(&s, &mut rows);
+    Ok(http::success(json!({"items": rows})))
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
