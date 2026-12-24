@@ -13,7 +13,7 @@ const completed = (text = "relay-codex-contract-ok") => child([
   { type: "turn.completed", usage: { input_tokens: 10, output_tokens: 10 } },
 ].map(value => JSON.stringify(value)).join("\n"));
 
-function fakeClient(calls, { noCycle = false, badResult = false, metadataPart = false,
+function fakeClient(calls, { noCycle = false, badResult = false, metadataPart = false, breakMode, ultraEffort = "max",
   fallbackCatalog = false, malformedFirst = false, diagnostics = false, outbound = false, liveAcknowledgement = false } = {}) {
   return async input => {
     calls.push(input);
@@ -26,6 +26,13 @@ function fakeClient(calls, { noCycle = false, badResult = false, metadataPart = 
     const headers = { authorization: `Bearer ${input.env.RELAY_CODEX_FIXTURE_KEY}`, "content-type": "application/json" };
     const body = { model, stream: true, instructions: fallbackCatalog ? "Unrelated client default" : catalog.models[0].base_instructions, reasoning: { effort },
       tools: [{ type: "function", name: FIXTURE_TOOL }], input: [{ role: "user", content: "Synthetic task" }] };
+    if (effort === "ultra" || effort === "persistent") {
+      const ultra = effort === "ultra";
+      body.reasoning.effort = ultra ? ultraEffort : "disabled";
+      body.client_metadata = { "x-codex-turn-metadata": JSON.stringify({ reasoning_effort: effort }) };
+      body.tools.push({ type: "namespace", name: ultra ? "collaboration" : "clock",
+        tools: (ultra ? ["spawn_agent", "wait_agent"] : ["curr_time", "sleep"]).map(name => ({ type: "function", name })) });
+    }
     if (noCycle) return completed();
     if (outbound) await new Promise(resolve => {
       const request = httpRequest(origin, { method: "CONNECT", path: "provider.invalid:443" });
@@ -49,6 +56,10 @@ function fakeClient(calls, { noCycle = false, badResult = false, metadataPart = 
     const output = metadataPart ? [{ type: "input_text", text: FIXTURE_RESULT }, { type: "input_text", text: "Synthetic client execution metadata" }]
       : badResult ? "wrong fixture result" : FIXTURE_RESULT;
     body.input = [call, { type: "function_call_output", call_id: call.call_id, output }];
+    if (breakMode === "marker") delete body.client_metadata;
+    if (breakMode === "tools") body.tools.pop();
+    if (breakMode === "effort") body.reasoning.effort = effort;
+    if (breakMode === "wrongFixed") body.reasoning.effort = body.reasoning.effort === "max" ? "xhigh" : "max";
     const second = await fetch(`${origin}/v1/responses`, { method: "POST", headers, body: JSON.stringify(body) });
     await second.text();
     const result = completed(liveAcknowledgement ? FIXTURE_RESULT : undefined);
@@ -131,11 +142,29 @@ describe("isolated Codex wire qualification", () => {
     await expect(qualifyCodexWire({ cliPath: process.execPath, catalog, client, effort: "high" })).rejects.toThrow("declare");
   });
 
-  test("a declared effort is retained verbatim rather than limited by a second hardcoded list", async () => {
-    const selected = { models: [{ ...catalog.models[0], supported_reasoning_levels: [{ effort: "ultra" }] }] };
-    const result = await qualifyCodexWire({ cliPath: process.execPath, catalog: selected, effort: "ultra", client: fakeClient([]) });
+  test("a declared fixed effort is retained verbatim without a second hardcoded list", async () => {
+    const selected = { models: [{ ...catalog.models[0], supported_reasoning_levels: [{ effort: "future" }] }] };
+    const result = await qualifyCodexWire({ cliPath: process.execPath, catalog: selected, effort: "future", client: fakeClient([]) });
     expect(result.ok).toBe(true);
-    expect(result.requests.every(request => request.effort === "ultra")).toBe(true);
+    expect(result.requests.every(request => request.effort === "future" && request.wireEffort === "future")).toBe(true);
+  });
+
+  test.each([["ultra", "max"], ["ultra", "xhigh"], ["persistent", "disabled"]])("checks %s (%s) on both sides of a tool call", async (effort, wireEffort) => {
+    const selected = { models: [{
+      ...catalog.models[0],
+      ...(wireEffort === "xhigh" ? { multi_agent_reasoning_effort: "xhigh" } : {}),
+      supported_reasoning_levels: [{ effort: "xhigh" }, { effort: "max" }, { effort }],
+    }] };
+    const run = breakMode => qualifyCodexWire({ cliPath: process.execPath, catalog: selected, effort,
+      client: fakeClient([], { breakMode, ultraEffort: wireEffort }) });
+    const result = await run();
+    expect(result.ok).toBe(true);
+    expect(result.requests.every(request => request.effort === effort && request.wireEffort === wireEffort)).toBe(true);
+    for (const bad of ["marker", "tools", "effort", "wrongFixed"]) {
+      const rejected = await run(bad);
+      expect(rejected.ok).toBe(false);
+      expect(rejected.invalidRequests).toBe(1);
+    }
   });
 
   test("real-provider mode requires explicit consent before starting the client", async () => {

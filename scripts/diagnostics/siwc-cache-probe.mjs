@@ -4,7 +4,7 @@ const HTTP_URL = 'https://api.openai.com/v1/responses';
 const WS_URL = 'wss://api.openai.com/v1/responses';
 const TIMEOUT_MS = 90_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const USAGE = 'usage: bun scripts/maintenance/siwc-cache-probe.mjs --allow-requests MODEL EFFORT\nSupply accessToken and optional proxyUrl as JSON on stdin. Runs six synthetic generations; never retries.';
+const USAGE = 'usage: bun scripts/diagnostics/siwc-cache-probe.mjs --allow-requests MODEL EFFORT\nSupply accessToken and optional proxyUrl as JSON on stdin. Runs six synthetic generations; never retries.';
 
 export function configuration(args) {
   if (args.length !== 3 || args[0] !== '--allow-requests'
