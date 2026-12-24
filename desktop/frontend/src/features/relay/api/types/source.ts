@@ -1,10 +1,10 @@
 import type { DefaultServiceTier, OperationalStatus } from "./common";
 import type { ApiEquivalentSummary, ApiModelPriceOverride, ResolvedModelPrice } from "./pricing";
-import type { ProtocolBindingSource, SourceWireApi } from "../../../../../../../shared/frontend/sourceProtocolBindings";
-import type { SourceObservations } from "../../../../../../../shared/frontend/sourceStats";
+import type { GroupProtocols, ProtocolBindingSource, SourceWireApi } from "@shared/sources/sourceProtocolBindings";
+import type { SourceObservations } from "@shared/sources/sourceStats";
 
-export type { CacheWriteTtl, MessagesReasoningMode, SourceAdapter, SourceProtocolBinding, SourceWireApi } from "../../../../../../../shared/frontend/sourceProtocolBindings";
-export type { RefreshStatus, SourceStats, SourceStatsAmount, SourceStatsStatus } from "../../../../../../../shared/frontend/sourceStats";
+export type { CacheWriteTtl, MessagesReasoningMode, SourceAdapter, SourceProtocolBinding, SourceWireApi } from "@shared/sources/sourceProtocolBindings";
+export type { RefreshStatus, SourceStats, SourceStatsAmount, SourceStatsStatus } from "@shared/sources/sourceStats";
 
 export type ConnectionProbeObservation = {
   status: "responded" | "timeout" | "unavailable";
@@ -22,7 +22,7 @@ export type SourceConnectionDiagnostics = {
 
 export type CapabilityStatus = "declared" | "confirmed" | "unsupported" | "unknown";
 export type CapabilityOrigin = "catalog" | "service_profile" | "endpoint_url" | "manual" | "generation_probe";
-export type ProtocolFeature = "text" | "streaming" | "images" | "function_tools" | "tool_choice" | "structured_output" | "reasoning" | "interleaved_system" | "message_threads";
+export type ProtocolFeature = "text" | "streaming" | "images" | "other_modalities" | "function_tools" | "tool_choice" | "structured_output" | "reasoning" | "interleaved_system" | "message_threads" | "tool_references";
 export type ModelEndpointCapability = {
   modelId: string;
   upstreamWireApi: SourceWireApi;
@@ -37,11 +37,25 @@ export type SourceProtocolConfig = {
   revision: number;
   capabilities: ModelEndpointCapability[];
   endpointHint?: SourceWireApi | null;
+  groupOverrides?: GroupProtocols;
+};
+
+export type UpdateSourceInput = Pick<SourceSummary, "name" | "baseUrl" | "wireApi" | "models" | "priority" | "weight">
+  & Partial<Pick<SourceSummary, "proxyId" | "pricingProvider" | "officialProviderFamily" | "protocolBindings" | "draining"
+    | "allowedModels" | "excludedModels" | "recoveryDelaySeconds" | "modelPriceOverrides">>
+  & { sourceId: string; groupProtocolOverrides?: GroupProtocols; sourcePriorities?: Record<string, number> };
+
+export type SourceCatalogIssue = {
+  code: string;
+  status: number | null;
+  protocol: SourceWireApi | null;
+  partial: boolean;
 };
 
 export type SourceCatalogRefresh = {
   sourceId: string;
   status: "complete" | "partial" | "failed" | "manual";
+  catalogIssue?: SourceCatalogIssue;
   addedModels: number;
   removedModels: number;
 };
@@ -71,6 +85,7 @@ export type SourceSummary = ProtocolBindingSource & SourceObservations & {
   apiEquivalent: ApiEquivalentSummary;
   secretAvailable: boolean;
   lastErrorCode: string | null;
+  catalogIssue?: SourceCatalogIssue;
   /** Non-secret revision of cached provider observations. */
   refreshRevision?: number | null;
 };

@@ -19,9 +19,10 @@ function validRuntime(value: unknown): value is RuntimeSnapshot {
 export const runtimePreview = createDisplaySnapshotCache("runtime", 1, validRuntime);
 
 export function runtimeDisplayPreview(snapshot: RuntimeSnapshot): RuntimeSnapshot {
-  // Activity and routing revisions belong to one native process, not this cache.
+  // Listener state and routing revisions belong to one native process.
   const gateway = { ...snapshot.gateway, routingOrder: [] };
   delete gateway.poolRotation;
+  delete gateway.lifecycle;
   return { ...snapshot, gateway };
 }
 

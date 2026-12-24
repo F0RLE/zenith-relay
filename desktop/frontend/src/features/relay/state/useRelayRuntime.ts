@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { recordPerformance } from "../../../platform/desktop";
-import { revealStartupShell, setStartupPhase } from "../../../platform/startup";
+import { recordPerformance } from "@/platform/desktop";
+import { revealStartupShell, setStartupPhase } from "@/platform/startup";
 import { relayCommands } from "../api/commands";
-import type { PageId, RelayMode, RuntimeActivitySnapshot, RuntimeActivityState, RuntimeSnapshot } from "../api/types";
-import { applyPoolRotation, applyRuntimeActivities, preferNewerPoolRotation, preferNewerRuntimeOrder, reconcileRuntimeActivityOverlay } from "../routingOrder";
+import type { PageId, RelayMode, RuntimeActivitySnapshot, RuntimeSnapshot } from "../api/types";
+import type { RuntimeRoutingView } from "../api/types/runtime";
+import {
+  applyPoolRotation,
+  preferNewerPoolRotation,
+  preferNewerRuntimeOrder,
+  RuntimeActivityOverlay,
+  sameRuntimeOrder,
+} from "../routingOrder";
 import {
   RELAY_STORAGE_KEYS,
   readRelayMode,
@@ -29,7 +36,7 @@ type RelayRuntimeDependencies = {
   reportErrorFeedback: (cause: unknown, key: string, fallbackCode: string) => void;
 };
 
-type RuntimeRoutingOrder = NonNullable<RuntimeSnapshot["gateway"]["routingOrder"]>;
+type RuntimeDisplay = { snapshot: RuntimeSnapshot | null; ready: boolean };
 
 /** Own mode navigation, runtime snapshots, event synchronization, and refresh timing. */
 export function useRelayRuntime({
@@ -40,16 +47,13 @@ export function useRelayRuntime({
 }: RelayRuntimeDependencies) {
   const [mode, setModeState] = useState<RelayMode>(() => readRelayMode());
   const [page, setPageState] = useState<PageId>("overview");
-  const [runtime, setRuntime] = useState<RuntimeSnapshot | null>(null);
-  const [runtimeReady, setRuntimeReady] = useState(false);
+  const [display, setDisplay] = useState<RuntimeDisplay>({ snapshot: null, ready: false });
+  const { snapshot: runtime, ready: runtimeReady } = display;
   const [runtimeRevision, setRuntimeRevision] = useState(0);
-  const [usageRevision, setUsageRevision] = useState(0);
-  const [runtimeActivity, setRuntimeActivity] = useState<RuntimeActivityState>({
-    revision: 0,
-    lastCandidateId: null,
-    candidates: {},
-  });
+  const [activity] = useState(() => new RuntimeActivityOverlay());
+  const [lastActivityMemberKey, setLastActivityMemberKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [stale, setStale] = useState(false);
   const [initialized, setInitialized] = useState(false);
   const modeRef = useRef(mode);
   const pageRef = useRef(page);
@@ -58,27 +62,60 @@ export function useRelayRuntime({
   const snapshotRequest = useRef(new LatestRequestGate());
   const backgroundRefreshPending = useRef<symbol | null>(null);
   const backgroundRefreshRetryTimer = useRef<number | undefined>(undefined);
-  const runtimeRefreshPage = useRef<PageId>("overview");
+  const watchesRuntime = isRuntimeRefreshPage(page);
+  const watchedRuntime = useRef(watchesRuntime);
   const modeSwitchStartedAt = useRef<{ mode: RelayMode; startedAt: number } | null>(null);
   const pageOpenStartedAt = useRef<{ page: PageId; startedAt: number } | null>(null);
-  const runtimeActivityOverlay = useRef(new Map<string, RuntimeActivitySnapshot>());
-  const runtimeActivityRuntimeId = useRef(0);
-  const runtimeSnapshotRef = useRef<RuntimeSnapshot | null>(null);
-  const visibleRuntimeRef = useRef<RuntimeSnapshot | null>(null);
-  const snapshotsByMode = useRef<Partial<Record<RelayMode, RuntimeSnapshot>>>({});
-  // Keep the scheduler order separate from the activity facts. The map also
-  // retains the latest zero-count event: a routing poll can finish while a
-  // request is in flight, and that stale snapshot must not resurrect the
-  // candidate after its release event arrives.
-  const runtimeRoutingOrderBase = useRef<RuntimeRoutingOrder>([]);
-  visibleRuntimeRef.current = runtime;
+  // IPC responses can arrive before React renders the previous update.
+  const displayRef = useRef(display);
+  const localDisplayPreviewRef = useRef<RuntimeSnapshot | null>(null);
+  const runtimeRoutingOrderBase = useRef<RuntimeRoutingView["routingOrder"]>([]);
+
+  const publishRuntime = useCallback((snapshot: RuntimeSnapshot | null, ready = displayRef.current.ready) => {
+    const current = displayRef.current;
+    if (current.snapshot === snapshot && current.ready === ready) return;
+    const next = { snapshot, ready };
+    displayRef.current = next;
+    setDisplay(next);
+  }, []);
+
+  const applyRouting = useCallback((incoming?: Partial<RuntimeRoutingView>, full?: RuntimeSnapshot) => {
+    const current = displayRef.current;
+    const snapshot = full ?? current.snapshot;
+    if (modeRef.current !== "local" || !snapshot) return;
+
+    let rotation = current.snapshot?.gateway.poolRotation;
+    if (incoming) {
+      if (!full && (!current.ready || !snapshot.gateway.running)) return;
+      const base = preferNewerRuntimeOrder(runtimeRoutingOrderBase.current, incoming.routingOrder ?? []);
+      runtimeRoutingOrderBase.current = base;
+      rotation = preferNewerPoolRotation(rotation, incoming.poolRotation, base === incoming.routingOrder);
+      activity.acknowledge(base);
+    }
+
+    // Keep the backend order intact so a release can remove an event overlay.
+    const base = runtimeRoutingOrderBase.current;
+    const gateway = snapshot.gateway;
+    const order = gateway.running ? activity.project(base, snapshot) : base;
+    setLastActivityMemberKey(activity.lastMemberKey);
+    if (full || (rotation !== gateway.poolRotation && JSON.stringify(rotation) !== JSON.stringify(gateway.poolRotation))) {
+      publishRuntime(applyPoolRotation(snapshot, rotation, order), true);
+    } else if (!sameRuntimeOrder(gateway.routingOrder ?? [], order)) {
+      publishRuntime({ ...snapshot, gateway: { ...gateway, routingOrder: order } });
+    }
+  }, [activity, publishRuntime]);
+
+  const recordRuntimeActivity = useCallback((event: RuntimeActivitySnapshot) => activity.record(event), [activity]);
 
   const setPage = useCallback((targetPage: PageId) => {
     if (pageRef.current === targetPage) return;
+    if (document.visibilityState === "visible" && isRuntimeRefreshPage(targetPage) && !isRuntimeRefreshPage(pageRef.current)) {
+      applyRouting();
+    }
     pageRef.current = targetPage;
     pageOpenStartedAt.current = { page: targetPage, startedAt: performance.now() };
     setPageState(targetPage);
-  }, []);
+  }, [applyRouting]);
 
   const invalidateRefreshes = useCallback(() => {
     snapshotRequest.current.invalidate();
@@ -91,27 +128,26 @@ export function useRelayRuntime({
 
   const setMode = useCallback((targetMode: RelayMode) => {
     if (modeRef.current === targetMode) return;
-    if (visibleRuntimeRef.current) snapshotsByMode.current[modeRef.current] = visibleRuntimeRef.current;
-    const previous = snapshotsByMode.current[targetMode];
-    const cached = previous ? runtimeDisplayPreview(previous) : null;
+    const previous = displayRef.current.snapshot;
+    if (modeRef.current === "local" && previous) localDisplayPreviewRef.current = runtimeDisplayPreview(previous);
+    const cached = targetMode === "local" ? localDisplayPreviewRef.current : null;
+    if (cached) localDisplayPreviewRef.current = null;
     invalidateRefreshes();
     modeSwitchStartedAt.current = { mode: targetMode, startedAt: performance.now() };
     modeRef.current = targetMode;
+    setStale(false);
     stateRevision.current += 1;
-    runtimeActivityOverlay.current.clear();
-    runtimeActivityRuntimeId.current = 0;
+    activity.reset();
     runtimeRoutingOrderBase.current = [];
-    runtimeSnapshotRef.current = cached;
-    setRuntimeActivity({ revision: 0, lastCandidateId: null, candidates: {} });
+    setLastActivityMemberKey(null);
     writeRelayPreference(RELAY_STORAGE_KEYS.mode, targetMode);
-    setRuntime(cached);
-    setRuntimeReady(false);
+    publishRuntime(cached, false);
     setLoading(cached === null);
     resetUsage();
     setModeState(targetMode);
     setPage("overview");
     cancelOperations();
-  }, [cancelOperations, invalidateRefreshes, resetUsage, setPage]);
+  }, [activity, cancelOperations, invalidateRefreshes, publishRuntime, resetUsage, setPage]);
 
   const loadSnapshot = useCallback(async (force: boolean) => {
     const requestedMode = mode;
@@ -126,46 +162,34 @@ export function useRelayRuntime({
         return loaded;
       },
       (loaded) => {
-        if (loaded && requestedMode === "local") rememberRuntimePreview(loaded);
-        if (requestedMode === "local") {
-          runtimeRoutingOrderBase.current = preferNewerRuntimeOrder(runtimeRoutingOrderBase.current, loaded?.gateway.routingOrder ?? []);
-          reconcileRuntimeActivityOverlay(runtimeRoutingOrderBase.current, runtimeActivityOverlay.current);
+        setStale(false);
+        if (loaded) {
+          rememberRuntimePreview(loaded);
+          applyRouting(loaded.gateway, loaded);
+        } else {
+          publishRuntime(null, true);
         }
-        const snapshot = loaded && requestedMode === "local"
-          ? applyPoolRotation(
-            loaded,
-            preferNewerPoolRotation(
-              // A restored preview can contain another process's revisions.
-              // Only live snapshots participate in native freshness ordering.
-              runtimeSnapshotRef.current ? visibleRuntimeRef.current?.gateway.poolRotation : undefined,
-              loaded.gateway.poolRotation,
-              runtimeRoutingOrderBase.current === loaded.gateway.routingOrder,
-            ),
-            applyRuntimeActivities(runtimeRoutingOrderBase.current, runtimeActivityOverlay.current.values()),
-          )
-          : loaded;
-        runtimeSnapshotRef.current = snapshot;
-        if (snapshot) snapshotsByMode.current[requestedMode] = snapshot;
-        setRuntime(snapshot);
-        setRuntimeReady(true);
         setInitialized(true);
         refreshedRevision.current = requestedRevision;
         setRuntimeRevision((previousRevision) => previousRevision + 1);
       },
     );
-  }, [mode]);
+  }, [applyRouting, mode, publishRuntime]);
 
   useEffect(() => {
     if (mode !== "local") return;
     let active = true;
     void runtimePreview.restore().then(() => {
       // Never overwrite a newer native snapshot or leak local data into Hosted.
-      if (!active || modeRef.current !== "local" || runtimeSnapshotRef.current) return;
+      if (!active || modeRef.current !== "local" || displayRef.current.snapshot) return;
       const preview = runtimePreview.peek("local");
-      if (preview) setRuntime((current) => current ?? runtimeDisplayPreview(preview));
+      if (preview) {
+        publishRuntime(runtimeDisplayPreview(preview), false);
+        applyRouting();
+      }
     });
     return () => { active = false; };
-  }, [mode]);
+  }, [applyRouting, mode, publishRuntime]);
 
   const refresh = useCallback(async (force = true) => {
     if (modeRef.current !== mode) return;
@@ -212,7 +236,8 @@ export function useRelayRuntime({
           }, RUNTIME_EVENT_REFRESH_DEBOUNCE_MS);
         }
       } catch {
-        // The next state event, focus, or periodic refresh retries the snapshot.
+        if (backgroundRefreshPending.current === refreshRequestToken && modeRef.current === refreshMode)
+          setStale(true);
       } finally {
         if (backgroundRefreshPending.current === refreshRequestToken) backgroundRefreshPending.current = null;
       }
@@ -224,7 +249,9 @@ export function useRelayRuntime({
     let startupRetryTimer: number | undefined;
     let startupRetryIndex = 0;
     const scheduleStartupRetry = () => {
-      if (!active || mode === "hosted" || modeRef.current !== mode || !startupSnapshotNeedsRetry(runtimeSnapshotRef.current)) return;
+      const { ready, snapshot } = displayRef.current;
+      if (!active || mode === "hosted" || modeRef.current !== mode || !ready
+        || !startupSnapshotNeedsRetry(snapshot, runtimeRoutingOrderBase.current.length > 0)) return;
       const delay = STARTUP_RUNTIME_RETRY_DELAYS_MS[startupRetryIndex];
       if (delay === undefined) return;
       startupRetryIndex += 1;
@@ -239,7 +266,7 @@ export function useRelayRuntime({
           });
       }, delay);
     };
-    if (runtimeSnapshotRef.current === null) setLoading(true);
+    if (displayRef.current.snapshot === null) setLoading(true);
     refresh()
       .then(scheduleStartupRetry)
       .catch((error) => {
@@ -278,15 +305,13 @@ export function useRelayRuntime({
     mode,
     page,
     gatewayRunning: runtimeReady && runtime?.gateway.running,
-    runtimeRoutingOrderBase,
-    runtimeActivityOverlay,
-    setRuntime,
+    applyRouting,
   });
 
   useEffect(() => {
-    const enteredRuntimeRefreshPage = isRuntimeRefreshPage(page) && !isRuntimeRefreshPage(runtimeRefreshPage.current);
-    runtimeRefreshPage.current = page;
-    if (mode === "hosted" || !isRuntimeRefreshPage(page)) return;
+    const enteredRuntimeRefreshPage = watchesRuntime && !watchedRuntime.current;
+    watchedRuntime.current = watchesRuntime;
+    if (mode === "hosted" || !watchesRuntime) return;
 
     const refreshVisibleRuntime = () => {
       if (document.visibilityState === "visible" && refreshedRevision.current !== stateRevision.current) {
@@ -294,32 +319,39 @@ export function useRelayRuntime({
       }
     };
     if (enteredRuntimeRefreshPage) refreshVisibleRuntime();
-    const interval = window.setInterval(() => {
-      // Refresh backend state in case runtime events were missed.
-      if (document.visibilityState === "visible") runBackgroundRefresh(true);
-    }, RUNTIME_REFRESH_INTERVAL_MS);
-    window.addEventListener("focus", refreshVisibleRuntime);
-    document.addEventListener("visibilitychange", refreshVisibleRuntime);
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener("focus", refreshVisibleRuntime);
-      document.removeEventListener("visibilitychange", refreshVisibleRuntime);
+    // Overview, Pool and Connections share one deadline. Changing between
+    // them or briefly hiding the WebView must not postpone the fallback.
+    let timer: number | undefined;
+    let due = Date.now() + RUNTIME_REFRESH_INTERVAL_MS;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now >= due) {
+        due = now + RUNTIME_REFRESH_INTERVAL_MS;
+        runBackgroundRefresh(true);
+      } else refreshVisibleRuntime();
+      timer = window.setTimeout(schedule, Math.min(RUNTIME_REFRESH_INTERVAL_MS, due - now));
     };
-  }, [mode, page, runBackgroundRefresh]);
+    if (document.visibilityState === "visible") timer = window.setTimeout(schedule, RUNTIME_REFRESH_INTERVAL_MS);
+    window.addEventListener("focus", refreshVisibleRuntime);
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refreshVisibleRuntime);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [mode, watchesRuntime, runBackgroundRefresh]);
 
   useEffect(() => invalidateRefreshes, [invalidateRefreshes]);
 
-  useRuntimeEvents({
+  const reports = useRuntimeEvents({
     requestRoutingRefresh,
     modeRef,
     pageRef,
     stateRevision,
-    runtimeActivityOverlay,
-    runtimeActivityRuntimeId,
-    runtimeRoutingOrderBase,
-    setRuntime,
-    setRuntimeActivity,
-    setUsageRevision,
+    recordRuntimeActivity,
+    publishActivityRouting: applyRouting,
     invalidateUsageCache,
     runBackgroundRefresh,
   });
@@ -352,10 +384,11 @@ export function useRelayRuntime({
     setPage,
     runtime,
     runtimeReady,
+    runtimeStale: stale && runtimeReady && isRuntimeRefreshPage(page),
     runtimeRevision,
-    usageRevision,
+    reports,
     loading,
-    runtimeActivity,
+    lastActivityMemberKey,
     refresh,
   };
 }

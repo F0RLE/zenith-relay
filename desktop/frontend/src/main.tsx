@@ -8,6 +8,7 @@ import { relayCommands } from "./features/relay/api/commands";
 import { redactFeedbackText } from "./features/relay/state/feedback";
 import { consumeInterruptedAccountImportConfirmation } from "./features/relay/state/relayPreferences";
 import { setStartupPhase } from "./platform/startup";
+import { restoreAppearance } from "./platform/appearance";
 
 // Renderer failures used to disappear with the WebView.  Keep a small,
 // redacted breadcrumb in Relay's native diagnostics directory so a startup or
@@ -58,10 +59,8 @@ void bootstrap().catch((error: unknown) => {
 async function bootstrap() {
   reportInterruptedAccountImportConfirmation();
   const systemLocale = getSystemLocale().catch(() => null);
-  await initI18n(navigator.language);
-  void systemLocale.then((locale) => {
-    if (locale) void initI18n(locale);
-  });
+  await restoreAppearance(relayCommands.appearancePreferences, relayCommands.saveAppearancePreferences);
+  await initI18n(systemLocale);
   performance.mark("zenith:i18n-ready");
   performance.measure("zenith:i18n", "zenith:html-start", "zenith:i18n-ready");
   setStartupPhase("runtime");

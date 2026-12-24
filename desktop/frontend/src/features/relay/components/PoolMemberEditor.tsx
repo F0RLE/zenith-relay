@@ -1,20 +1,21 @@
-import { useCallback, useMemo, useState } from "react";
-import { ChevronDown, CircleDollarSign, Pause, RotateCcw, Search } from "lucide-react";
+import { useCallback, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { Models, Pause, RotateCcw, Settings, Wallet } from "@shared/ui/Icons";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../api/commands";
-import { SourcePriceEditor } from "./SourcePriceEditor";
-import { parseSourcePriceDrafts, sourcePriceDrafts, type SourcePriceDrafts } from "./sourcePriceEditorModel";
+import { SourcePriceEditor } from "./sources/SourcePriceEditor";
+import { parseSourcePriceDrafts, sourcePriceDrafts, type SourcePriceDrafts } from "./sources/sourcePriceEditorModel";
 import { Button, Dialog, OptionMenu, Tabs, ToggleSwitch } from "./Ui";
-import { toggle } from "../../../../../../shared/frontend/collectionHelpers";
+import { MemberModelList } from "@shared/models/MemberModelList";
 import type { PoolMember } from "../poolHelpers";
-import { groupModels, modelIdKey } from "../../../../../../shared/frontend/modelCatalog";
-import { modelSelectionPayload } from "../../../../../../shared/frontend/modelSelection";
+import { groupModels, modelIdKey } from "@shared/models/modelCatalog";
+import { modelSelectionPayload } from "@shared/models/modelSelection";
 import { memberModelCatalog, orderModelIdsBySnapshot } from "../modelCatalogSnapshot";
 import { useRelayState } from "../state/RelayStateProvider";
 import { modelSelectionForMember } from "./poolMemberEditorModel";
+import { observeSourceSheetLayout, sourceSheetOrientation } from "@shared/sources/sourceSheetLayout";
 
-export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onClose: () => void }) {
+export function PoolMemberEditor({ member, onClose, focusCost = false }: { member: PoolMember; onClose: () => void; focusCost?: boolean }) {
   const { t } = useTranslation();
   const { mode, runtime, perform, busy } = useRelayState();
   const canSave = mode === "local";
@@ -26,39 +27,45 @@ export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onCl
       value: String(seconds),
       label: seconds === 0 ? t("sources.recoveryAutomatic") : formatRecoveryDelay(seconds, t),
     }));
-  const [tab, setTab] = useState("models");
+  const [tab, setTab] = useState(focusCost ? "settings" : "models");
+  const panelId = useId();
+  const orientation = useSyncExternalStore(observeSourceSheetLayout, sourceSheetOrientation);
   const [search, setSearch] = useState("");
   const { modelIds, enabledModels: initialEnabledModels } = modelSelectionForMember(member);
   const [enabledModels, setEnabledModels] = useState(initialEnabledModels);
-  const toggleEnabledModel = useCallback((model: string) => {
-    setEnabledModels((selectedModelIds) => toggle(selectedModelIds, model));
+  const changeModels = useCallback((models: readonly string[], allowed: boolean) => {
+    const ids = new Set(models);
+    setEnabledModels(current => allowed ? [...new Set([...current, ...ids])] : current.filter(model => !ids.has(model)));
   }, []);
+  const enabledIds = new Set(enabledModels);
   const [draining, setDraining] = useState(member.draining);
   const [sourcePriceDraftsState, setSourcePriceDrafts] = useState<SourcePriceDrafts>(() => sourcePriceDrafts(member.kind === "source" ? member.modelPriceOverrides ?? {} : {}));
   const sourcePriceOverrides = useMemo(() => parseSourcePriceDrafts(sourcePriceDraftsState), [sourcePriceDraftsState]);
   const [purchaseCost, setPurchaseCost] = useState(member.kind === "account" && member.purchaseCostMicroUsd ? String(member.purchaseCostMicroUsd / 1_000_000) : "");
   const purchaseCostUsd = purchaseCost.trim() === "" ? 0 : Number(purchaseCost);
   const purchaseCostValid = Number.isFinite(purchaseCostUsd) && purchaseCostUsd >= 0 && purchaseCostUsd <= 1_000_000;
-  const filteredModels = orderModelIdsBySnapshot(modelIds, runtime?.gateway.models ?? [], runtime?.gateway.modelCatalog)
-    .filter((model) => modelIdKey(model).includes(search.trim().toLowerCase()));
+  const orderedModels = orderModelIdsBySnapshot(modelIds, runtime?.gateway.models ?? [], runtime?.gateway.modelCatalog);
   const catalog = memberModelCatalog(runtime?.gateway);
-  const modelGroups = groupModels(filteredModels, {
+  const modelGroups = groupModels(orderedModels, {
     metadata: (model) => catalog.get(modelIdKey(model)),
     isNativeChatGpt: () => member.kind === "account",
   });
   const memberName = member.kind === "source" ? member.name : member.label;
   const tabs = [
-    { id: "models", label: t("common.models") },
-    ...(member.kind === "source" ? [{ id: "prices", label: t("sources.editorPricesTab") }] : []),
-    { id: "settings", label: t("nav.settings") },
+    { id: "models", label: t("common.models"), icon: <Models /> },
+    ...(member.kind === "source" ? [{ id: "prices", label: t("sources.editorPricesTab"), icon: <Wallet /> }] : []),
+    { id: "settings", label: t("nav.settings"), icon: <Settings /> },
   ];
+  const valid = member.kind === "source" ? !!sourcePriceOverrides : purchaseCostValid;
   const save = async () => {
-    if (busy || !canSave || !purchaseCostValid || (member.kind === "source" && !sourcePriceOverrides)) return;
+    if (busy || !canSave || !valid) return;
     const { allowedModels, excludedModels } = modelSelectionPayload(modelIds, enabledModels);
     const persist = () => {
       if (member.kind === "account") {
-        const accountUpdate = { allowedModels, excludedModels, draining, purchaseCostMicroUsd: Math.round(purchaseCostUsd * 1_000_000) };
-        return relayCommands.updateAccount({ accountId: member.id, ...accountUpdate });
+        return relayCommands.updateAccount({
+          accountId: member.id, allowedModels, excludedModels, draining,
+          purchaseCostMicroUsd: Math.round(purchaseCostUsd * 1_000_000),
+        });
       }
       const protocolBindings = member.protocolBindings ?? [];
       const sourceUpdate = { allowedModels, excludedModels, draining, priority: member.priority, weight: member.weight, recoveryDelaySeconds, modelPriceOverrides: sourcePriceOverrides ?? {}, protocolBindings };
@@ -70,7 +77,7 @@ export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onCl
   };
   return (
     <Dialog
-      className="member-policy-dialog"
+      className="relay-editor-dialog source-sheet member-policy-dialog"
       title={t("pool.editMember")}
       subtitle={(
         <div className="member-editor-identity">
@@ -85,7 +92,7 @@ export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onCl
           <Button
             variant="primary"
             busy={busy === `member-${member.id}`}
-            disabled={!canSave || !purchaseCostValid || (member.kind === "source" && !sourcePriceOverrides)}
+            disabled={!canSave || !valid}
             title={!canSave ? t("common.unsupported") : undefined}
             onClick={() => void save()}
           >
@@ -94,60 +101,20 @@ export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onCl
         </>
       )}
     >
-      <div className="relay-form member-editor">
-        <Tabs value={tab} items={tabs} onChange={setTab} label={t("pool.editMember")} />
-        <div role="tabpanel" aria-label={tabs.find((tabItem) => tabItem.id === tab)?.label}>
+      <div className="source-sheet-workspace" data-source-member={member.kind === "source" || undefined}>
+        <Tabs value={tab} items={tabs} onChange={setTab} label={t("pool.editMember")} panelId={panelId} orientation={orientation} />
+        <div key={tab} className="source-sheet-panel" id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${tab}`}>
           {tab === "models" ? (
             <section className="member-model-rules">
-              <div className="member-model-heading">
-                <strong>{t("pool.allowedModels")}</strong>
-                <span>{enabledModels.length} / {modelIds.length}</span>
-              </div>
-              {modelIds.length > 6 ? (
-                <label className="member-model-search">
-                  <Search aria-hidden />
-                  <input
-                    type="search"
-                    aria-label={t("pool.searchMemberModels")}
-                    placeholder={t("pool.searchMemberModels")}
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                  />
-                </label>
-              ) : null}
-              {modelGroups.length ? modelGroups.map((group) => (
-                <details
-                  className="source-price-group member-model-group"
-                  key={`${group.id}:${Boolean(search.trim())}`}
-                  data-model-provider={group.provider}
-                  open
-                >
-                  <summary>
-                    <strong>{group.provider === "other" ? t("modelGroups.other") : group.label}</strong>
-                    <span>{group.models.filter((model) => enabledModels.includes(model)).length} / {group.models.length}</span>
-                    <ChevronDown aria-hidden />
-                  </summary>
-                  <ul>
-                    {group.models.map((model) => {
-                      const enabled = enabledModels.includes(model);
-                      return (
-                        <li key={model} data-member-model-id={model} data-enabled={String(enabled)}>
-                          <label>
-                            <code>{model}</code>
-                            <ToggleSwitch
-                              className="member-model-switch"
-                              role="switch"
-                              label={t("pool.allowMemberModel", { model })}
-                              checked={enabled}
-                              onChange={() => toggleEnabledModel(model)}
-                            />
-                          </label>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </details>
-              )) : <p className="form-note">{t(modelIds.length ? "common.noResults" : "models.emptyDescription")}</p>}
+              <MemberModelList groups={modelGroups} search={search} onSearch={setSearch} showEmptyHeading
+                controls={{ enabled: model => enabledIds.has(model), disabled: !!busy, change: changeModels }}
+                labels={{
+                  title: t("pool.allowedModels"), search: t("pool.searchMemberModels"), other: t("modelGroups.other"),
+                  empty: t("models.emptyDescription"), noResults: t("common.noResults"),
+                  allowGroup: group => t("pool.allowMemberModelGroup", { group }), allowModel: model => t("pool.allowMemberModel", { model }),
+                }}
+                classes={{ headingClass: "member-model-heading", searchClass: "member-model-search", groupClass: "member-model-group",
+                  toggleClass: "relay-switch member-model-switch", emptyClass: "form-note" }} />
             </section>
           ) : null}
           {tab === "prices" && member.kind === "source" ? (
@@ -174,25 +141,26 @@ export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onCl
               ) : (
                 <>
                   <label className="member-editor-setting" data-member-setting="drain">
-                    <span className="member-setting-label"><Pause aria-hidden /><span>{t("accounts.drain")}</span></span>
+                    <span className="member-setting-label"><Pause aria-hidden /><span>{t("pool.assignRequests")}</span></span>
                     <ToggleSwitch
                       className="member-model-switch"
                       role="switch"
-                      label={t("accounts.drain")}
-                      checked={draining}
-                      onChange={setDraining}
+                      label={t("pool.assignRequests")}
+                      checked={!draining}
+                      onChange={allowed => setDraining(!allowed)}
                     />
                   </label>
                   <label className="member-editor-setting" data-member-setting="cost">
                     <span className="member-setting-label">
-                      <CircleDollarSign aria-hidden />
-                      <span>{t("accounts.accountValue.purchaseCost")}</span>
+                      <Wallet />
+                      <span>{t("pool.subscriptionCost")}</span>
                     </span>
                     <input
                       type="number"
                       min="0"
                       max="1000000"
                       step="0.01"
+                      data-initial-focus={focusCost || undefined}
                       aria-invalid={!purchaseCostValid || undefined}
                       value={purchaseCost}
                       onChange={(event) => setPurchaseCost(event.target.value)}

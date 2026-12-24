@@ -4,6 +4,7 @@ import { Dialog } from "./Ui";
 
 type ApplicationPickerDialogProps = {
   title?: string;
+  subtitle?: string | undefined;
   onClose: () => void;
   onChatGPT: () => void;
   onOpenCode: () => void;
@@ -13,6 +14,7 @@ type ApplicationPickerDialogProps = {
 
 export function ApplicationPickerDialog({
   title,
+  subtitle,
   onClose,
   onChatGPT,
   onOpenCode,
@@ -21,13 +23,16 @@ export function ApplicationPickerDialog({
 }: ApplicationPickerDialogProps) {
   const { t } = useTranslation();
   const unavailableDescriptionId = useId();
+  const hintId = useId();
   const dialogTitle = title ?? t("pool.connectDialogTitle");
   const choose = (action: () => void) => {
     onClose();
     action();
   };
-  return <Dialog className="application-picker" title={dialogTitle} onClose={onClose}>
-    <div className={`application-picker-options${onClaudeDesktop ? " with-claude-desktop" : ""}`}>
+  return <Dialog className="application-picker" title={dialogTitle} onClose={onClose}
+    subtitle={subtitle && <p id={hintId} className="application-picker-hint">{subtitle}</p>}>
+    <div className={`application-picker-options${onClaudeDesktop ? " with-claude-desktop" : ""}`}
+      role="group" aria-describedby={subtitle ? hintId : undefined}>
       <button
         type="button"
         className="application-picker-option"

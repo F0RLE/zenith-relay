@@ -40,10 +40,3 @@ body,
   background: var(--relay-selection-background);
   color: var(--relay-selection-text);
 }
-
-button,
-input,
-textarea {
-  font: inherit;
-  letter-spacing: 0;
-}

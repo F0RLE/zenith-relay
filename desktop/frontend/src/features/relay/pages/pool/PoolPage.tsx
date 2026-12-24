@@ -1,80 +1,97 @@
 import { useEffect, useState } from "react";
-import { Download, Loader2, Plug, Plus, RotateCcw, Upload } from "lucide-react";
+import { Loader, Plug, Plus, RotateCcw } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { relayCommands } from "../../api/commands";
-import type { AccountSummary, ConfigurationPresetPreview } from "../../api/types";
-import { isCodexOauthAccountEligible } from "../../accountStatus";
-import { ActionMenu, ActionMenuItem, Button, Dialog, EmptyState, IconButton, PageHeader, Tabs } from "../../components/Ui";
-import { ApplicationPickerDialog } from "../../components/ApplicationPickerDialog";
-import { useOAuthSignIn } from "../../hooks/useOAuthSignIn";
-import { useClaudeDesktopLaunch } from "../../hooks/useClaudeDesktopLaunch";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { OAuthDialog } from "../connections/OAuthDialogs";
-import { SourceDialog } from "../connections/SourceDialog";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { LaunchApplication } from "@/features/relay/api/types";
+import { Button, IconButton, PageHeader, Tabs, useConfirm } from "@/features/relay/components/Ui";
+import { ApplicationPickerDialog } from "@/features/relay/components/ApplicationPickerDialog";
+import { useClaudeDesktopLaunch } from "@/features/relay/hooks/useClaudeDesktopLaunch";
+import { isPoolAccountCandidate, poolConnectionPhase } from "@/features/relay/poolMembership";
+import { useCodexPoolLogin } from "@/features/relay/hooks/useAccountSignIn";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
+import { useSetupTarget, type SetupTarget } from "@/features/relay/shell/setupNavigation";
+import { SourceDialog } from "@/features/relay/components/sources/SourceDialog";
 import { AddMembersDialog } from "./AddMembersDialog";
 import { ModelRulesView } from "./ModelRules";
 import { PoolMembersView } from "./PoolMembersView";
 import { RoutingPolicyDialog } from "./RoutingPolicyDialog";
 
 type View = "members" | "models";
-export function PoolPage() {
+export function PoolPage({ setupTarget }: { setupTarget: SetupTarget | undefined }) {
   const { t } = useTranslation();
-  const { mode, runtime, activateCodexProfile, busy, perform, refresh, codexPoolOauthSelection, launchApplicationAfterConnect } = useRelayState();
+  const confirm = useConfirm();
+  const relay = useRelayState();
+  const { mode, runtime, busy, perform, launchApplicationAfterConnect } = relay;
+  const login = useCodexPoolLogin(relay);
   const [view, setView] = useState<View>("members");
+  useSetupTarget(setupTarget, () => {
+    const tab = setupTarget?.action === "models" ? "models" : "members";
+    if (view === tab) return true;
+    setView(tab);
+    return false;
+  });
   const [createSource, setCreateSource] = useState(false);
   const [addMembers, setAddMembers] = useState(false);
   const [connectDialog, setConnectDialog] = useState(false);
   const [routingPolicy, setRoutingPolicy] = useState(false);
-  const [configurationPreview, setConfigurationPreview] = useState<ConfigurationPresetPreview | null>(null);
-  const oauth = useOAuthSignIn(() => refresh(), true);
   const claudeDesktop = useClaudeDesktopLaunch();
   const localPool = mode === "local";
+  const offerNewSource = localPool && !!runtime
+    && !runtime.accounts.some(isPoolAccountCandidate) && !runtime.sources.some(source => !source.inPool);
   const supportsRoutingSettings = localPool && Boolean(runtime);
-  const reauthenticateAccount = (account: AccountSummary, automatic = false) => void oauth.start(automatic, account.id, undefined, undefined, automatic);
   useEffect(() => {
     if (view === "models" && !localPool) setView("members");
   }, [view, localPool]);
-  const selectedOauthAccountId = codexPoolOauthSelection !== "none"
-    && runtime?.accounts.some((account) => account.id === codexPoolOauthSelection && isCodexOauthAccountEligible(account))
-    ? codexPoolOauthSelection
-    : null;
-  const switchCodexToPool = () => activateCodexProfile(
-    "pool-switch",
-    () => relayCommands.attachCodexGateway(selectedOauthAccountId, selectedOauthAccountId === null),
-    launchApplicationAfterConnect,
-  );
-  const connectOpenCode = () => perform("opencode-connect", relayCommands.connectOpenCode, launchApplicationAfterConnect ? "feedback.launched" : "feedback.saved", {
-    backgroundRefresh: true,
-    ...(launchApplicationAfterConnect ? { afterWork: relayCommands.restartOpenCode } : {}),
-  });
-  const connectClaudeDesktop = () => perform("claude-desktop-connect", relayCommands.connectClaudeDesktop, launchApplicationAfterConnect ? "feedback.launched" : "feedback.saved", {
-    backgroundRefresh: true,
-    ...(launchApplicationAfterConnect ? { afterWork: claudeDesktop.launch } : {}),
-  });
   const running = Boolean(runtime?.gateway.running);
-  const exportConfiguration = () => perform("configuration-preset-export", relayCommands.exportLocalConfigurationPreset, undefined, { skipRefresh: true });
-  const previewConfiguration = () => perform("configuration-preset-preview", async () => {
-    const preview = await relayCommands.previewLocalConfigurationPreset();
-    if (preview) setConfigurationPreview(preview);
-  }, undefined, { skipRefresh: true });
+  const startApi = async () => {
+    for (;;) {
+      let failure: string | undefined;
+      const started = await perform("pool-api-start", relayCommands.startGateway, undefined, {
+        // Attachment owns the final snapshot, including a partial success if the API started.
+        skipRefresh: true,
+        reportError: false,
+        onError: (_, key) => { failure = key; },
+      });
+      // A superseded operation is not a failed start and must not attach a profile.
+      if (started || !failure) return started;
+      const message = failure === "errors.gateway_unavailable" ? t("pool.apiAddressUnavailable") : t(failure);
+      if (!await confirm(message, { title: t("pool.apiStartFailed"), confirmLabel: t("common.retry") })) return false;
+    }
+  };
+  const connect = async (application: LaunchApplication) => {
+    if (application === "chatgpt") {
+      return login.connect("pool-switch", launchApplicationAfterConnect, running ? undefined : startApi);
+    }
+    if (!running && !await startApi()) return false;
+    const claude = application === "claude-desktop";
+    return perform(claude ? "claude-desktop-connect" : "opencode-connect",
+      claude ? relayCommands.connectClaudeDesktop : relayCommands.connectOpenCode,
+      launchApplicationAfterConnect ? "feedback.launched" : "feedback.saved", {
+        backgroundRefresh: true,
+        refreshOnError: !running,
+        ...(launchApplicationAfterConnect ? { afterWork: claude ? claudeDesktop.launch : relayCommands.restartOpenCode,
+          afterWorkFailureKey: "feedback.launchFailed" } : {}),
+      });
+  };
   const action = <div className="pool-header-actions">
     {view === "members" ? (
       <Button
         data-action="pool-add"
-        aria-label={t("pool.addMember")}
+        aria-label={t(offerNewSource ? "pool.newSource" : "pool.addMember")}
+        aria-haspopup="dialog"
         icon={<Plus aria-hidden />}
-        disabled={!localPool}
+        disabled={!localPool || !runtime}
         title={!localPool ? t("common.unsupported") : undefined}
-        onClick={() => setAddMembers(true)}
+        onClick={() => { if (offerNewSource) setCreateSource(true); else setAddMembers(true); }}
       >
-        {t("pool.addMemberShort")}
+        {t(offerNewSource ? "pool.newSource" : "pool.addMemberShort")}
       </Button>
     ) : null}
     {view === "models" && localPool ? (
       <IconButton
         className="pool-header-icon"
         label={t("models.resetOrder")}
-        icon={busy === "model-order-reset" ? <Loader2 className="spin" aria-hidden /> : <RotateCcw aria-hidden />}
+        icon={busy === "model-order-reset" ? <Loader className="spin" /> : <RotateCcw aria-hidden />}
         disabled={busy === "model-order" || busy === "model-order-reset" || !runtime?.gateway.models?.length}
         onClick={() => void perform("model-order-reset", () => relayCommands.setModelDisplayOrder([]), "feedback.saved", { backgroundRefresh: true })}
       />
@@ -85,39 +102,22 @@ export function PoolPage() {
         variant="primary"
         icon={<Plug aria-hidden />}
         aria-label={t("pool.connect")}
-        busy={busy === "pool-switch" || busy === "opencode-connect" || busy === "claude-desktop-connect"}
-        disabled={!running}
-        title={!running ? t("pool.start") : undefined}
+        aria-haspopup="dialog"
+        busy={Boolean(poolConnectionPhase(busy))}
+        disabled={!runtime || !relay.runtimeReady || !!busy}
         onClick={() => setConnectDialog(true)}
       >
         {t("pool.connect")}
       </Button>
     ) : null}
-    {localPool ? <ActionMenu className="pool-preset-menu" label={t("pool.configurationPreset")}>
-      <ActionMenuItem
-        icon={busy === "configuration-preset-export" ? <Loader2 className="spin" aria-hidden /> : <Download aria-hidden />}
-        disabled={busy === "configuration-preset-export"}
-        onClick={() => void exportConfiguration()}
-      >
-        {t("pool.exportConfiguration")}
-      </ActionMenuItem>
-      <ActionMenuItem
-        icon={busy === "configuration-preset-preview" ? <Loader2 className="spin" aria-hidden /> : <Upload aria-hidden />}
-        disabled={busy === "configuration-preset-preview"}
-        onClick={() => void previewConfiguration()}
-      >
-        {t("pool.importConfiguration")}
-      </ActionMenuItem>
-    </ActionMenu> : null}
   </div>;
   const tabs = [{ id: "members", label: t("pool.members") }, ...(localPool ? [{ id: "models", label: t("pool.modelRules") }] : [])];
   return <section className="relay-page relay-workspace-page" data-view={view}>
-    <PageHeader title={t("nav.pool")} actions={action} navigation={<Tabs value={view} onChange={(viewId) => setView(viewId as View)} label={t("pool.views")} items={tabs} />} />
+    <PageHeader title={t("nav.pool")} actions={action} controls={<Tabs value={view} onChange={(viewId) => setView(viewId as View)} label={t("pool.views")} items={tabs} />} />
     {view === "members" ? (
       <PoolMembersView
-        onAdd={() => setAddMembers(true)}
+        offerNewSource={offerNewSource}
         onRoutingPolicy={() => setRoutingPolicy(true)}
-        onReauthenticate={reauthenticateAccount}
         supportsRoutingSettings={supportsRoutingSettings}
       />
     ) : null}
@@ -125,92 +125,15 @@ export function PoolPage() {
     {addMembers ? <AddMembersDialog onClose={() => setAddMembers(false)} onAddSource={() => { setAddMembers(false); setCreateSource(true); }} /> : null}
     {connectDialog ? (
       <ApplicationPickerDialog
+        subtitle={running ? undefined : t("pool.apiAutoStart")}
         onClose={() => setConnectDialog(false)}
-        onChatGPT={() => void switchCodexToPool()}
-        onOpenCode={() => void connectOpenCode()}
-        onClaudeDesktop={() => void connectClaudeDesktop()}
+        onChatGPT={() => void connect("chatgpt")}
+        onOpenCode={() => void connect("opencode")}
+        onClaudeDesktop={() => void connect("claude-desktop")}
       />
     ) : null}
     {createSource ? <SourceDialog source={null} addToPool onClose={() => setCreateSource(false)} /> : null}
     {routingPolicy ? <RoutingPolicyDialog onClose={() => setRoutingPolicy(false)} /> : null}
-    {configurationPreview ? (
-      <ConfigurationPresetDialog
-        preview={configurationPreview}
-        onClose={() => setConfigurationPreview(null)}
-      />
-    ) : null}
-    {oauth.flow ? <OAuthDialog flow={oauth.flow} loginDraft={oauth.loginDraft} starting={oauth.starting} onCancel={oauth.cancel} /> : null}
     {!runtime ? <span className="sr-only">{t("common.notConfigured")}</span> : null}
   </section>;
-}
-
-function ConfigurationPresetDialog({ preview, onClose }: { preview: ConfigurationPresetPreview; onClose: () => void }) {
-  const { t } = useTranslation();
-  const { perform, busy } = useRelayState();
-  const apply = async () => {
-    if (!preview.changes.length) return onClose();
-    const applyPreset = relayCommands.applyLocalConfigurationPreset;
-    if (await perform("configuration-preset-apply", () => applyPreset(preview), "feedback.saved", { backgroundRefresh: true })) onClose();
-  };
-  return (
-    <Dialog
-      wide
-      title={t("pool.configurationPreset")}
-      onClose={onClose}
-      footer={(
-        <>
-          <Button variant="secondary" onClick={onClose}>{t("common.cancel")}</Button>
-          <Button
-            variant="primary"
-            icon={<Upload aria-hidden />}
-            busy={busy === "configuration-preset-apply"}
-            disabled={!preview.changes.length}
-            onClick={() => void apply()}
-          >
-            {t("pool.applyConfiguration")}
-          </Button>
-        </>
-      )}
-    >
-      <div className="configuration-preset-preview">
-        <header>
-          <strong>{t("pool.configurationChanges", { count: preview.changes.length })}</strong>
-          <code data-relay-tooltip={preview.baseRevision}>{preview.baseRevision.slice(0, 16)}</code>
-        </header>
-        {preview.changes.length ? (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{t("pool.configurationSetting")}</th>
-                  <th>{t("pool.configurationCurrent")}</th>
-                  <th>{t("pool.configurationNext")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.changes.map((change) => (
-                  <tr key={change.path}>
-                    <th scope="row"><code>{formatConfigurationPath(change.path)}</code></th>
-                    <td><code>{formatConfigurationValue(change.before)}</code></td>
-                    <td><code>{formatConfigurationValue(change.after)}</code></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <EmptyState title={t("pool.configurationUnchanged")} />
-        )}
-      </div>
-    </Dialog>
-  );
-}
-
-function formatConfigurationPath(path: string) {
-  return path.split("/").filter(Boolean).join(" / ");
-}
-
-function formatConfigurationValue(configurationValue: unknown) {
-  if (typeof configurationValue === "string") return configurationValue;
-  return JSON.stringify(configurationValue) ?? String(configurationValue);
 }

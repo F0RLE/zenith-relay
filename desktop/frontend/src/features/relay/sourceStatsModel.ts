@@ -1,4 +1,4 @@
-import { sourceStatsStatus, type SourceStats, type SourceStatsStatus } from "../../../../../shared/frontend/sourceStats";
+import { sourceStatsStatus, type SourceStats, type SourceStatsStatus } from "@shared/sources/sourceStats";
 
 export type SourceStatsState = {
   stats: SourceStats | null;

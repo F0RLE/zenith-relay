@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Check, ChevronLeft, ChevronRight, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, X } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { Button, IconButton } from "../../components/Ui";
+import { Button, IconButton } from "@/features/relay/components/Ui";
 
 type UsagePaginationProps = {
   page: number;

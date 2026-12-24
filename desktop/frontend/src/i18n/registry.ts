@@ -7,7 +7,6 @@ export interface LocaleDefinition {
   direction: "ltr" | "rtl";
   fallbacks: readonly string[];
   helpLocale: string;
-  format: "ts" | "json";
   aliases?: readonly string[];
 }
 
@@ -30,19 +29,17 @@ export function resolveLanguage(value?: string | null, available: readonly Local
   if (code) {
     // Explicit fallbacks belong to the registry. Never guess a different script
     // (e.g. zh-Hant -> zh-Hans) from a shared language prefix.
-    const parts = code.split("-");
-    while (parts.length) {
-      const candidate = parts.join("-");
+    for (let candidate = code; candidate; candidate = candidate.substring(0, candidate.lastIndexOf("-"))) {
       const match = available.find(locale => locale.code === candidate || locale.aliases?.includes(candidate));
       if (match) return match.code;
-      parts.pop();
     }
   }
   return fallbackLanguage;
 }
 
 export function localeDefinition(value?: string | null): LocaleDefinition {
-  return locales.find(locale => locale.code === resolveLanguage(value))!;
+  const code = resolveLanguage(value);
+  return locales.find(locale => locale.code === code)!;
 }
 
 export function languageChain(value?: string | null, available: readonly LocaleDefinition[] = locales): string[] {

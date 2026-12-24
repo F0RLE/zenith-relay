@@ -1,12 +1,14 @@
-import type { en } from "./locales/en";
+import type english from "./locales/en.json";
+import type shared from "@shared/i18n/en.json";
 import type { TranslationResource } from "./resources";
 import { canonicalLocale, type LocaleDefinition } from "./registry";
 
+/** Include the shared sections without eagerly importing dictionaries into the app. */
+type English = typeof english & Omit<typeof shared, "moveErrors"> & { errors: typeof shared.moveErrors };
 type LeafKeys<T> = { [K in keyof T & string]: T[K] extends string | readonly unknown[] ? K : T[K] extends object ? `${K}.${LeafKeys<T[K]>}` : never }[keyof T & string];
-export type MessageKey = LeafKeys<typeof en>;
+export type MessageKey = LeafKeys<English>;
 type TranslationShape<T> = { [K in keyof T as K extends `${infer Base}_other` ? K | `${Base}_${Intl.LDMLPluralRule}` : K]?: K extends keyof T ? T[K] extends string ? string : T[K] extends readonly unknown[] ? readonly string[] : TranslationShape<T[K]> : string };
-/** `satisfies Translation` checks TS dictionaries without importing them at startup. */
-export type Translation = TranslationShape<typeof en>;
+export type Translation = TranslationShape<English>;
 
 export function flattenTranslations(resource: unknown, prefix = "", result: Record<string, string> = {}): Record<string, string> {
   if (!resource || typeof resource !== "object") throw new Error(`Invalid translation object: ${prefix || "root"}`);
@@ -46,7 +48,7 @@ export function validateRegistry(entries: readonly LocaleDefinition[]) {
   for (const locale of entries) {
     if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(locale.code) || canonicalLocale(locale.code) !== locale.code || codes.has(locale.code)) throw new Error(`Invalid or duplicate locale: ${locale.code}`);
     codes.add(locale.code);
-    if (!locale.nativeName?.trim() || !locale.englishName?.trim() || !["ltr", "rtl"].includes(locale.direction) || !["ts", "json"].includes(locale.format) || !Array.isArray(locale.fallbacks) || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(locale.helpLocale)) throw new Error(`Invalid locale metadata: ${locale.code}`);
+    if (!locale.nativeName?.trim() || !locale.englishName?.trim() || !["ltr", "rtl"].includes(locale.direction) || !Array.isArray(locale.fallbacks) || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(locale.helpLocale)) throw new Error(`Invalid locale metadata: ${locale.code}`);
   }
   if (!codes.has("en")) throw new Error("English fallback is required");
   const aliases = new Set(codes);

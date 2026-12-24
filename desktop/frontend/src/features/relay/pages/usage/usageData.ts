@@ -9,20 +9,26 @@ import type {
   UpstreamErrorDetails,
   UsageTransport,
   UsageTotals,
-} from "../../api/types";
-import type { TokenSpeedSample } from "../../usageSpeed";
+} from "@/features/relay/api/types";
 import { modelIdForDisplay } from "./usageModelIdentity";
 
-export type CodexRequestOrigin =
-  | "activity_summary"
-  | "task_title"
-  | "blocked_activity_summary"
-  | "blocked_task_title"
-  | "memory_extraction"
-  | "memory_consolidation"
-  | "blocked_memory_extraction"
-  | "blocked_memory_consolidation"
-  | null;
+const codexTaskLabels = [
+  ["activity_summary", "codex.activitySummary"],
+  ["task_title", "codex.taskTitle"],
+  ["memory_extraction", "codex.memoryExtractionTitle"],
+  ["memory_consolidation", "codex.memoryConsolidationTitle"],
+] as const;
+
+type CodexRequestOrigin = Readonly<{
+  labelKey: typeof codexTaskLabels[number][1];
+  blocked: boolean;
+}>;
+
+const codexOriginsByCategory = new Map<string, CodexRequestOrigin>();
+for (const [origin, labelKey] of codexTaskLabels) {
+  codexOriginsByCategory.set(`codex_${origin}`, { labelKey, blocked: false });
+  codexOriginsByCategory.set(`codex_background_blocked_${origin}`, { labelKey, blocked: true });
+}
 
 export type UsageRow = {
   id: string | number;
@@ -41,6 +47,7 @@ export type UsageRow = {
   appliedServiceTier: ObservedServiceTier | null;
   ttft: number | null;
   generationMs: number | null;
+  textOutputSpeed?: number | undefined;
   duration: number;
   inputTokens: number | null;
   cachedInputTokens: number | null;
@@ -53,6 +60,7 @@ export type UsageRow = {
   requestId: string | null;
   httpStatus: number | null;
   errorCategory: string | null;
+  categoryRecovery?: LocalUsage["categoryRecovery"];
   errorOrigin: ErrorOrigin | null;
   upstreamError?: UpstreamErrorDetails | null;
   imageUsage?: LocalUsage["imageUsage"];
@@ -63,7 +71,7 @@ export type UsageRow = {
   candidateKey: string;
   apiEquivalent: UsageTotals["apiEquivalent"] | null;
   apiEquivalentBreakdown?: LocalUsage["apiEquivalentBreakdown"];
-  requestOrigin: CodexRequestOrigin;
+  requestOrigin: CodexRequestOrigin | null;
 };
 
 /** Retains a safe raw tier reported by an upstream response for diagnostics. */
@@ -73,16 +81,8 @@ export function normalizeObservedServiceTier(serviceTierValue: unknown): Observe
   return /^[a-z0-9_-]{1,48}$/.test(tier) ? tier : null;
 }
 
-export function codexRequestOriginFromErrorCategory(category: string | null): CodexRequestOrigin {
-  if (category === "codex_activity_summary") return "activity_summary";
-  if (category === "codex_task_title") return "task_title";
-  if (category === "codex_background_blocked_activity_summary") return "blocked_activity_summary";
-  if (category === "codex_background_blocked_task_title") return "blocked_task_title";
-  if (category === "codex_memory_extraction") return "memory_extraction";
-  if (category === "codex_memory_consolidation") return "memory_consolidation";
-  if (category === "codex_background_blocked_memory_extraction") return "blocked_memory_extraction";
-  if (category === "codex_background_blocked_memory_consolidation") return "blocked_memory_consolidation";
-  return null;
+export function codexRequestOriginFromErrorCategory(category: string | null): CodexRequestOrigin | null {
+  return category ? codexOriginsByCategory.get(category) ?? null : null;
 }
 
 export type LocalUsageRowLabels = {
@@ -116,6 +116,7 @@ export function usageRowsFromLocal(events: readonly LocalUsage[], labels: LocalU
       appliedServiceTier: normalizeObservedServiceTier(event.appliedServiceTier),
       ttft: event.ttftMs ?? null,
       generationMs: event.generationMs ?? null,
+      textOutputSpeed: event.textOutputSpeed,
       duration: event.latencyMs,
       inputTokens: event.inputTokens,
       cachedInputTokens: event.cachedInputTokens,
@@ -127,6 +128,7 @@ export function usageRowsFromLocal(events: readonly LocalUsage[], labels: LocalU
       requestId: event.requestId,
       httpStatus: event.httpStatus,
       errorCategory: event.errorCategory,
+      categoryRecovery: event.categoryRecovery,
       errorOrigin: event.errorOrigin ?? null,
       upstreamError: event.success ? null : event.upstreamError ?? null,
       imageUsage: event.imageUsage ?? null,
@@ -160,13 +162,4 @@ export function physicalRequestRows(rows: readonly UsageRow[]): UsageRow[] {
     if (!previous || Date.parse(row.time) >= Date.parse(previous.time)) sends.set(key, row);
   }
   return [...sends.values()].sort((a, b) => Date.parse(b.time) - Date.parse(a.time) || b.attempt - a.attempt);
-}
-
-export function usageSpeedSample(row: UsageRow): TokenSpeedSample {
-  return {
-    success: row.success,
-    outputTokens: row.outputTokens,
-    reasoningTokens: row.reasoningTokens,
-    durationMs: row.imageUsage ? null : row.generationMs,
-  };
 }

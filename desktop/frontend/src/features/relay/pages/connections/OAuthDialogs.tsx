@@ -1,113 +1,139 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
-import { ArrowRight, Check, ChevronDown, CircleAlert, CircleHelp, Clock3, Copy, ExternalLink, Loader2, Lock, Network } from "lucide-react";
+import { Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
+import { ArrowRight, CircleHelp, ExternalLink, Loader, Lock, Network, ShieldAlert, Trash } from "@shared/ui/Icons";
+import { FailureDetails, FailureNotice } from "@shared/ui/FailureNotice";
 import { useTranslation } from "react-i18next";
-import type { AccountLoginDraftRef } from "../../accountLoginDraft";
-import { relayCommands } from "../../api/commands";
-import type { OAuthClientKind, OAuthFlow, ProxyPoolEntry, SignInNetwork } from "../../api/types";
-import { Button, Dialog, IconButton, copyText } from "../../components/Ui";
-import { AccountLoginNotes } from "../../components/AccountLoginNotes";
-import { secondsUntil, useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
-import { useTransientFlag } from "../../hooks/useTransientFlag";
-import { readRelayPreference, writeRelayPreference } from "../../state/relayPreferences";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { proxyCountryName } from "./proxyStorageModel";
+import { AccountSignInCountdown, AccountSignInNotes, AccountSignInWorkspace } from "@shared/accounts/sign-in/AccountSignInWorkspace";
+import { accountSignInMethods } from "@shared/accounts/sign-in/accountSignInMethods";
+import { useAccountSignInNotesPreference } from "@shared/accounts/sign-in/useAccountSignInNotesPreference";
+import type { SignInNotesDraft } from "@/features/relay/accountLoginDraft";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { OAuthClientKind, OAuthFlow, ProxyPoolEntry, SignInNetwork } from "@/features/relay/api/types";
+import { Button, Dialog, IconButton } from "@/features/relay/components/Ui";
+import { AccountLoginNotes } from "@/features/relay/components/accounts/AccountLoginNotes";
+import { HelpTopicDialog } from "@/features/relay/help/loadHelp";
+import type { SignInAttempt } from "@/features/relay/hooks/useOAuthSignIn";
+import { secondsUntil, useRelativeTimeClock } from "@shared/hooks/useRelativeTimeClock";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
+import { ProxyPoolReadNotice, ProxyPoolRetryButton } from "@/features/relay/components/ProxyPoolReadNotice";
+import { ProxyRouteChoice } from "@shared/proxies/ProxyRouteChoice";
+import { proxyCountryName } from "./proxies/proxyStorageModel";
 import { isHttpProxyEndpoint, rememberedSignInProxyId } from "./signInProxyPreference";
 import { OAuthPage } from "./OAuthPage";
 
-const HelpTopicDialog = lazy(async () => ({ default: (await import("../../help/HelpCenter")).HelpTopicDialog }));
-const NOTES_EXPANDED = "relay.signInNotesExpanded";
-
-export function OAuthDialog({ flow, notesAccountId, loginDraft, onCancel, onUseProxy, onUseClient, starting = false }: {
-  flow: OAuthFlow;
+export function OAuthDialog({ flow, methods, draftMethod, targetAccountId, notesAccountId, loginDraft, onCancel, onStart, onUseProxy, onUseClient, starting = false }: {
+  flow: SignInAttempt | null;
+  methods: readonly OAuthClientKind[];
+  draftMethod?: OAuthClientKind | undefined;
+  targetAccountId: string | undefined;
   notesAccountId?: string | undefined;
-  loginDraft: AccountLoginDraftRef;
-  onCancel: () => Promise<void>;
+  loginDraft: SignInNotesDraft;
+  onCancel: (moveToTrash?: OAuthFlow) => void;
+  onStart?: (() => Promise<OAuthFlow | undefined>) | undefined;
   onUseProxy?: ((proxyId: string) => void) | undefined;
   onUseClient?: ((clientKind: OAuthClientKind) => void) | undefined;
   starting?: boolean;
 }) {
   const { t } = useTranslation();
-  const { busy, perform } = useRelayState();
+  const { busy, perform, runtime, runtimeReady, runtimeStale } = useRelayState();
   const [reopenAt, setReopenAt] = useState(0);
-  const [notesOpen, setNotesOpen] = useState(() => readRelayPreference(NOTES_EXPANDED, "0") === "1");
+  const [startFailed, setStartFailed] = useState(false);
+  const notesPreference = useAccountSignInNotesPreference();
   const [proxyDialog, setProxyDialog] = useState<{ entries: ProxyPoolEntry[]; failed: boolean } | null>(null);
   const [checkingProxies, setCheckingProxies] = useState(false);
   const proxyRequest = useRef<object | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [readyPageId, setReadyPageId] = useState<string | null>(null);
-  const [pageResume, setPageResume] = useState<{ loginId: string; attempt: number; state: "opened" | "failed" }>();
-  const resumedPage = pageResume?.loginId === flow.loginId ? pageResume : undefined;
-  const pageReady = readyPageId === flow.loginId;
-  const pageAttempt = resumedPage?.attempt ?? 0;
-  const pageState = resumedPage?.state ?? flow.pageState ?? "closed";
-  const clientChoiceId = useId();
+  const [page, setPage] = useState<{ loginId: string; state: "opened" | "ready" | "failed" }>();
+  const pageState = page && page.loginId === flow?.loginId ? page.state : flow?.pageState ?? "closed";
+  const pageReady = pageState === "ready";
   const actionPending = useRef(false);
-  const [linkCopied, showLinkCopied, clearLinkCopied] = useTransientFlag(1_500);
-  const now = useRelativeTimeClock([flow.expiresAtMs, reopenAt || null]);
-  const secondsRemaining = secondsUntil(flow.expiresAtMs, now);
+  const now = useRelativeTimeClock([flow?.expiresAtMs, reopenAt || null]);
+  const secondsRemaining = flow ? secondsUntil(flow.expiresAtMs, Math.max(now, Date.now())) : undefined;
   const reopenIn = secondsUntil(reopenAt, now);
-  const callbackReceived = flow.status === "callback_received" || busy === "oauth-complete";
-  const completionLabel = flow.diagnostic ? t(`accounts.oauthStage.${flow.diagnostic.stage}`) : t("accounts.completingSignIn");
-  const failureStatus = starting ? null : flow.status === "callback_rejected" || flow.status === "expired" || flow.status === "failed"
+  const callbackReceived = flow?.status === "callback_received" || busy === "oauth-complete";
+  const completionLabel = flow?.diagnostic ? t(`accounts.oauthStage.${flow.diagnostic.stage}`) : t("accounts.completingSignIn");
+  const failureStatus = starting ? null : flow?.status === "callback_rejected" || flow?.status === "expired" || flow?.status === "failed"
     ? flow.status
     : secondsRemaining === 0 && !callbackReceived ? "expired" : null;
-  const flowUnavailable = secondsRemaining === 0 || flow.status !== "pending";
-  const closeLocked = starting || busy === "oauth-complete" || busy === "oauth-cancel"
-    || busy === "oauth-start" || busy === "oauth-reopen";
-  const reauthentication = Boolean(flow.targetAccountId);
-  // A route sign-in reads card notes without reauthenticating its issuing client.
-  const loginNotesAccountId = flow.targetAccountId ?? notesAccountId;
-  const clientKind = flow.clientKind ?? "codex";
+  const failure = failureStatus && flow?.diagnostic?.reason ? flow.diagnostic : undefined;
+  const flowUnavailable = Boolean(flow && (secondsRemaining === 0 || flow.status !== "pending"));
+  const pageIssue = !starting && !flowUnavailable && flow?.signInPage?.issue;
+  const openFailed = !starting && !pageIssue && !flowUnavailable && (flow ? pageState === "failed" : startFailed);
+  const embedded = flow?.embedded ?? (runtime?.platform === "windows");
+  const pageOpened = pageReady || pageState === "opened";
+  const showPage = flow?.embedded && pageOpened && !flowUnavailable;
+  const closeLocked = starting || busy?.startsWith("oauth-");
+  const reauthentication = Boolean(targetAccountId);
+  // A saved reader uses its own route. Only a new method starts on the source card.
+  const connectionId = targetAccountId ?? notesAccountId;
+  const connection = connectionId && runtimeReady && !runtimeStale
+    ? runtime?.accounts.find(account => account.id === connectionId) : undefined;
+  const viaProxy = connection?.secretAvailable && connection.proxyAvailable && (connection.proxyMode === "account"
+    || (connection.proxyMode === "common" && runtime?.gateway.commonProxyConfigured && runtime.gateway.commonProxyAvailable));
+  const proxyBlocked = closeLocked || flowUnavailable || viaProxy || pageIssue || openFailed;
+  const previousProxyId = () => connectionId ? null : rememberedSignInProxyId();
+  const clientKind = flow?.clientKind ?? draftMethod ?? "codex";
+  const closeProxyDialog = useCallback(() => {
+    proxyRequest.current = null;
+    setCheckingProxies(false);
+    setProxyDialog(null);
+  }, []);
   const requestClose = () => {
     if (closeLocked || actionPending.current) return;
-    proxyRequest.current = null;
-    void onCancel();
+    closeProxyDialog();
+    onCancel();
   };
-  const reopen = async () => {
-    if (flowUnavailable || closeLocked || checkingProxies || reopenIn > 0 || actionPending.current) return;
+  const handleSignInLink = async () => {
+    if (flowUnavailable || closeLocked || actionPending.current || checkingProxies || reopenIn > 0) return;
     actionPending.current = true;
     try {
-      const opened = await perform("oauth-reopen", () => relayCommands.resumeOAuth(flow.loginId, flow.embedded), undefined, { backgroundRefresh: true });
-      if (flow.embedded && !pageReady && (opened || pageState === "closed")) {
-        setPageResume({ loginId: flow.loginId, attempt: pageAttempt + 1, state: opened ? "opened" : "failed" });
-      } else if (opened && !flow.embedded) {
+      if (!flow) setStartFailed(false);
+      const active = flow ?? await onStart?.();
+      if (!active) return setStartFailed(true);
+      // A denial or callback can arrive before the start command returns.
+      if (active.status !== "pending" || active.signInPage?.issue) return;
+      const opened = await perform("oauth-reopen", () => relayCommands.resumeOAuth(active.loginId, active.embedded), undefined, { backgroundRefresh: true });
+      if (active.embedded && !pageReady && (opened || pageState === "closed")) {
+        setPage({ loginId: active.loginId, state: opened ? "opened" : "failed" });
+      } else if (opened && !active.embedded) {
         setReopenAt(Date.now() + 3_000);
       }
     } finally {
       actionPending.current = false;
     }
   };
-  const copyLink = async () => {
-    if (flowUnavailable || closeLocked || actionPending.current) return;
-    await copyText(flow.authorizationUrl);
-    showLinkCopied();
-  };
   useEffect(() => {
-    setReopenAt(0);
-    setCheckingProxies(false);
-    clearLinkCopied();
-    return () => { proxyRequest.current = null; };
-  }, [flow.loginId, clearLinkCopied]);
-  useEffect(() => {
-    if (closeLocked || flowUnavailable) {
+    const loginId = flow?.loginId;
+    return () => {
       proxyRequest.current = null;
-      setCheckingProxies(false);
-      setProxyDialog(null);
-    }
-  }, [closeLocked, flowUnavailable]);
-  const selectProxy = async (repeat: boolean) => {
-    if (!onUseProxy || flowUnavailable || closeLocked || actionPending.current || proxyRequest.current) return;
+      if (loginId) {
+        setReopenAt(0);
+        closeProxyDialog();
+      }
+    };
+  }, [flow?.loginId, closeProxyDialog]);
+  useEffect(() => {
+    if (proxyBlocked) closeProxyDialog();
+    if (flowUnavailable || pageIssue || openFailed) setHelpOpen(false);
+  }, [proxyBlocked, flowUnavailable, pageIssue, openFailed, closeProxyDialog]);
+  const selectProxy = async (intent: "open" | "repeat" | "retry") => {
+    if (!onUseProxy || proxyBlocked || actionPending.current || proxyRequest.current) return;
     const request = {};
     proxyRequest.current = request;
-    setCheckingProxies(true);
+    if (intent !== "retry") setCheckingProxies(true);
     try {
       const { entries } = await relayCommands.getProxyPool();
-      if (proxyRequest.current !== request || Date.now() >= flow.expiresAtMs) return;
-      const compatible = entries.filter((entry) => isHttpProxyEndpoint(entry.endpoint));
-      const remembered = repeat ? compatible.find((entry) => entry.id === rememberedSignInProxyId()) : undefined;
-      const selected = remembered ?? (compatible.length === 1 ? compatible[0] : undefined);
-      if (selected) onUseProxy(selected.id);
-      else setProxyDialog({ entries, failed: false });
+      if (proxyRequest.current !== request || (flow && Date.now() >= flow.expiresAtMs)) return;
+      if (intent !== "retry") {
+        const compatible = entries.filter((entry) => isHttpProxyEndpoint(entry.endpoint));
+        const previous = intent === "repeat" ? previousProxyId() : null;
+        const remembered = compatible.find((entry) => entry.id === previous);
+        const selected = remembered ?? (compatible.length === 1 ? compatible[0] : undefined);
+        if (selected) {
+          onUseProxy(selected.id);
+          return;
+        }
+      }
+      setProxyDialog({ entries, failed: false });
     } catch {
       if (proxyRequest.current === request) setProxyDialog({ entries: [], failed: true });
     } finally {
@@ -118,161 +144,153 @@ export function OAuthDialog({ flow, notesAccountId, loginDraft, onCancel, onUseP
     }
   };
   if (callbackReceived) return <Dialog
-    className="sign-in-dialog oauth-sign-in-dialog oauth-completing"
+    className="sign-in-dialog oauth-completing"
     title={t("accounts.completingSignIn")}
     onClose={() => undefined}
   >
     <div className="oauth-completing-status" role="status">
-      <Loader2 className="spin" aria-hidden />
+      <Loader className="spin" />
       <span>{completionLabel}</span>
     </div>
   </Dialog>;
-  const openLabel = flow.embedded
-    ? t(flow.automaticLogin ? "accounts.signInManually" : pageState === "opened" && pageReady && !starting ? "accounts.focusSignInPage" : "accounts.openSignInPage")
+  const showMethodChoice = Boolean(onUseClient && !reauthentication);
+  const firstOpen = !flow?.automaticLogin && !pageOpened && !reopenAt;
+  const openLabel = !showMethodChoice && firstOpen
+    ? t(viaProxy ? "accounts.openSignInWithMethodAndProxy" : "accounts.openSignInWithMethod", { method: accountSignInMethods[clientKind] })
+    : embedded
+    ? t(flow?.automaticLogin ? "accounts.signInManually" : pageReady && !starting ? "accounts.focusSignInPage" : "accounts.openSignInPage")
     : reopenIn > 0 ? t("accounts.reopenSignInCooldown", { count: reopenIn }) : t(reopenAt ? "accounts.reopenSignIn" : "accounts.openSignIn");
   const openButton = (
     <Button
       variant="primary"
-      icon={flow.embedded ? <ArrowRight aria-hidden /> : <ExternalLink aria-hidden />}
+      icon={embedded ? <ArrowRight aria-hidden /> : <ExternalLink aria-hidden />}
       busy={busy === "oauth-reopen"}
-      disabled={flowUnavailable || closeLocked || checkingProxies || reopenIn > 0}
-      onClick={() => void reopen()}
+      disabled={flowUnavailable || closeLocked || checkingProxies || reopenIn > 0 || !methods.includes(clientKind)}
+      onClick={() => void handleSignInLink()}
     >{openLabel}</Button>
   );
-  const controls = (
-    <div className="relay-form oauth-waiting" aria-busy={starting}>
-      <fieldset className="oauth-client-choice" disabled={reauthentication || !onUseClient || flowUnavailable || closeLocked || checkingProxies}>
-        <legend className="sr-only">{t("accounts.oauthClient")}</legend>
-        <div className="oauth-client-options">
-          {([
-            { kind: "codex", label: t("accounts.oauthCodex") },
-            { kind: "siwc", label: t("accounts.oauthChatGpt") },
-            { kind: "excel_bps", label: t("accounts.oauthExcel") },
-          ] as const).map((client) => <label key={client.kind} className="oauth-client-option">
-            <input
-              className="sr-only"
-              type="radio"
-              name={clientChoiceId}
-              value={client.kind}
-              checked={clientKind === client.kind}
-              onChange={() => {
-                if (reauthentication || flowUnavailable || closeLocked || actionPending.current || clientKind === client.kind) return;
-                onUseClient?.(client.kind);
-              }}
-            />
-            <span>{client.label}</span>
-          </label>)}
-        </div>
-      </fieldset>
-      <section className="oauth-progress">
-        {failureStatus ? <div className="oauth-waiting-status is-error" role="alert">
-          <CircleAlert aria-hidden />
-          <strong>{t(`accounts.oauthStatus.${failureStatus}`)}</strong>
-        </div> : null}
-        {failureStatus && flow.diagnostic?.reason ? <small role="status">
-          {t("accounts.oauthDiagnostic", { stage: t(`accounts.oauthStage.${flow.diagnostic.stage}`), reason: flow.diagnostic.reason, elapsed: flow.diagnostic.elapsedMs })}
-        </small> : null}
-        <div className="oauth-expiry" role={starting || callbackReceived ? "status" : "timer"}>
-          <Clock3 aria-hidden />
-          <span>{t(starting ? "accounts.preparingSignIn" : callbackReceived ? "accounts.completingSignIn" : "accounts.oauthRemaining")}</span>
-          <strong>{starting || callbackReceived ? "—" : formatCountdown(secondsRemaining)}</strong>
-        </div>
-      </section>
-      <div className="oauth-link-actions">
-        {onUseProxy && !reauthentication ? (
-          <div className={flowUnavailable || closeLocked ? "oauth-open-with-lock is-disabled" : "oauth-open-with-lock"}>
-            {openButton}
-            <IconButton
-              className="oauth-open-lock"
-              label={t("accounts.signInWithProxy")}
-              icon={<Lock aria-hidden />}
-              busy={checkingProxies}
-              disabled={flowUnavailable || closeLocked}
-              onClick={() => void selectProxy(false)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                void selectProxy(true);
-              }}
-            />
-          </div>
-        ) : openButton}
-        <IconButton
-          className="oauth-copy-link"
-          label={t(linkCopied ? "accounts.signInLinkCopied" : "accounts.copySignInLink")}
-          icon={linkCopied ? <Check aria-hidden /> : <Copy aria-hidden />}
-          disabled={flowUnavailable || closeLocked}
-          onClick={() => void copyLink()}
-        />
-      </div>
-      <section className="oauth-notes-card">
-        <button type="button" className="oauth-notes-toggle" aria-expanded={notesOpen} onClick={() => {
-          setNotesOpen(!notesOpen);
-          writeRelayPreference(NOTES_EXPANDED, notesOpen ? "0" : "1");
-        }}>
-          <span>{t("accounts.loginDetails")}</span>
-          <ChevronDown aria-hidden />
-        </button>
-        {notesOpen ? <AccountLoginNotes key={loginNotesAccountId} {...(loginNotesAccountId ? { accountId: loginNotesAccountId } : {})} draftRef={loginDraft} /> : null}
-      </section>
-      {flow.signInNetwork ? <SignInNetworkHint network={flow.signInNetwork} /> : null}
-    </div>
-  );
-  return <>
-    <Dialog
-      className={`sign-in-dialog oauth-sign-in-dialog${flow.embedded ? " oauth-with-page" : ""}`}
-      title={t("accounts.signIn")}
-      headerActions={<IconButton label={t("accounts.signInHelp")} icon={<CircleHelp aria-hidden />} onClick={() => setHelpOpen(true)} />}
+  const proxyChooser = proxyDialog && onUseProxy && !proxyBlocked ? (
+    <SignInProxyDialog
+      proxyEntries={proxyDialog.entries}
+      failed={proxyDialog.failed}
+      initialProxyId={previousProxyId()}
+      onClose={closeProxyDialog}
+      onRetry={() => selectProxy("retry")}
+      onConfirm={(proxyId) => {
+        closeProxyDialog();
+        if (!actionPending.current) onUseProxy(proxyId);
+      }}
+    />
+  ) : null;
+  if (failureStatus || pageIssue || openFailed) {
+    const target = pageIssue && runtimeReady && !runtimeStale && flow?.targetAccountId && runtime?.accounts.find(account =>
+      account.id === flow.targetAccountId && (account.oauthClientKind ?? "codex") === flow.clientKind);
+    const detail = flow?.completionError;
+    const issue = pageIssue || (detail?.reason === "card_identity_unconfirmed" ? detail.reason
+      : detail?.code === "invalid_state" && detail.status ? "token_endpoint_rejected"
+      : failure?.reason ?? detail?.code);
+    const title = t(pageIssue ? `accounts.oauthHeading.${pageIssue}` : "accounts.signInFailed");
+    const message = issue && (pageIssue || failureStatus === "failed")
+      ? t(`accounts.oauthIssue.${issue}`, { defaultValue: t("accounts.oauthStatus.failed") })
+      : failureStatus ? t(`accounts.oauthStatus.${failureStatus}`) : t("accounts.signInPageUnavailable");
+    const failureDialog = <Dialog
+      className="relay-editor-dialog oauth-failure"
+      title={title}
       onClose={requestClose}
       closeOnBackdrop={false}
-      nativeEditMenu={flow.embedded === true}
+      footer={<>
+        {target && <Button variant="danger" icon={<Trash />} disabled={Boolean(busy)}
+          onClick={() => onCancel(flow)}>{t("trash.move")}</Button>}
+        <Button variant={openFailed ? "secondary" : "primary"} disabled={closeLocked} onClick={requestClose}>{t("common.close")}</Button>
+        {openFailed && openButton}
+      </>}
     >
-      {flow.embedded ? (
-        <div className="oauth-workspace">
-          {controls}
-          <OAuthPage
-            key={`${flow.loginId}:${pageAttempt}`}
-            loginId={flow.loginId}
-            pageState={pageState}
-            suspended={starting || Boolean(proxyDialog) || helpOpen}
-            automatic={flow.automaticLogin === true}
-            unavailable={flowUnavailable}
-            onReady={setReadyPageId}
-          />
-        </div>
-      ) : controls}
-    </Dialog>
-    {proxyDialog && onUseProxy ? (
-      <SignInProxyDialog
-        proxyEntries={proxyDialog.entries}
-        failed={proxyDialog.failed}
-        initialProxyId={rememberedSignInProxyId()}
-        onClose={() => setProxyDialog(null)}
-        onConfirm={(proxyId) => {
-          setProxyDialog(null);
-          if (!flowUnavailable && !closeLocked && !actionPending.current) onUseProxy(proxyId);
-        }}
+      <FailureNotice title={title} icon={<ShieldAlert aria-hidden />} message={<>
+        {target && <span><bdi>{target.label}</bdi> · {accountSignInMethods[clientKind]}</span>}
+        <p>{message}</p>
+      </>}
+        details={issue && <FailureDetails label={t("feedback.technical")} fields={[
+          [t("feedback.fields.code"), issue],
+          ["HTTP", detail?.status],
+          [t("feedback.fields.reason"), detail?.reason !== issue ? detail?.reason : undefined],
+          [t("accounts.oauthStep"), pageIssue ? t("accounts.signInPage") : completionLabel],
+          [t("accounts.oauthElapsed"), failure && t("usage.durationMilliseconds", { value: failure.elapsedMs })],
+        ]} />}
       />
-    ) : null}
-    {helpOpen ? <Suspense fallback={null}><HelpTopicDialog topic="sign-in" onClose={() => setHelpOpen(false)} /></Suspense> : null}
+    </Dialog>;
+    return <>{failureDialog}{proxyChooser}</>;
+  }
+  const canChooseClient = onUseClient && !reauthentication && !flowUnavailable && !closeLocked && !checkingProxies;
+  return <>
+    <Dialog
+      className={`relay-editor-dialog sign-in-dialog${showPage ? " oauth-with-page" : ""}`}
+      title={t("accounts.signIn")}
+      headerActions={!reauthentication && <IconButton label={t("accounts.signInHelp")} icon={<CircleHelp aria-hidden />}
+        aria-haspopup="dialog" onClick={() => setHelpOpen(true)} />}
+      onClose={requestClose}
+      closeOnBackdrop={false}
+      nativeEditMenu={embedded}
+    >
+      <AccountSignInWorkspace busy={starting}
+        {...(showMethodChoice && { method: { value: clientKind, label: t("accounts.oauthClient"), options: methods,
+          onChange: canChooseClient ? (kind) => {
+            if (!actionPending.current && clientKind !== kind) {
+              setStartFailed(false);
+              onUseClient(kind);
+            }
+          } : undefined } })}
+        progress={(flow || starting) && <AccountSignInCountdown
+          label={t(starting ? "accounts.preparingSignIn" : "accounts.oauthRemaining")}
+          seconds={starting ? undefined : secondsRemaining} />}
+        actions={<>
+          {onUseProxy && !reauthentication && !viaProxy ? (
+            <div className="oauth-open-with-lock">
+              {openButton}
+              <IconButton
+                className="oauth-open-lock"
+                label={t("accounts.signInWithProxy")}
+                icon={checkingProxies ? <Loader className="spin" /> : <Lock />}
+                aria-busy={checkingProxies || undefined}
+                aria-disabled={checkingProxies || undefined}
+                disabled={flowUnavailable || closeLocked}
+                onClick={() => void selectProxy("open")}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  void selectProxy("repeat");
+                }}
+              />
+            </div>
+          ) : openButton}
+        </>}
+        notes={<AccountSignInNotes expanded={notesPreference.expanded} label={t("accounts.signInDetails")}
+          onToggle={notesPreference.toggle}>
+          <AccountLoginNotes {...(connectionId ? { accountId: connectionId } : { draft: loginDraft })} />
+        </AccountSignInNotes>}
+        footer={flow?.signInNetwork && <SignInNetworkHint network={flow.signInNetwork} />}
+        page={showPage && <OAuthPage
+          key={flow.loginId}
+          loginId={flow.loginId}
+          suspended={starting || Boolean(proxyDialog) || helpOpen}
+          automatic={flow.automaticLogin === true}
+          ready={pageReady}
+          onPlacement={setPage}
+        />}
+      />
+    </Dialog>
+    {proxyChooser}
+    {helpOpen && !reauthentication ? <Suspense fallback={null}><HelpTopicDialog topic="sign-in" onClose={() => setHelpOpen(false)} /></Suspense> : null}
   </>;
 }
 
 function SignInNetworkHint({ network }: { network: SignInNetwork }) {
   const { t, i18n } = useTranslation();
   const { fromFile, hint } = network;
-  const previousSignIn = hint.kind === "last_sign_in";
+  const label = hint.kind === "last_sign_in"
+    ? t(fromFile ? "accounts.signInNetwork.fileSignIn" : "accounts.signInNetwork.lastSignIn")
+    : t("accounts.signInNetwork.fileProxy");
   return <div className="oauth-network-hint">
     <Network aria-hidden />
-    <dl>
-      {previousSignIn ? <>
-        <dt>{t(fromFile ? "accounts.signInNetwork.fileSignIn" : "accounts.signInNetwork.lastSignIn")}</dt>
-        <dd>{t("accounts.signInNetwork.viaProxy")}</dd>
-      </> : null}
-      {hint.countryCode ? <>
-        <dt>{t(previousSignIn ? "accounts.signInNetwork.proxyCountry" : "accounts.signInNetwork.fileProxy")}</dt>
-        <dd>{proxyCountryName(hint.countryCode, i18n.resolvedLanguage ?? i18n.language)}</dd>
-      </> : null}
-    </dl>
+    <span>{label}{hint.countryCode && <> · <bdi>{proxyCountryName(hint.countryCode, i18n.resolvedLanguage ?? i18n.language)}</bdi></>}</span>
   </div>;
 }
 
@@ -281,65 +299,54 @@ function SignInProxyDialog({
   failed,
   initialProxyId,
   onClose,
+  onRetry,
   onConfirm,
 }: {
   proxyEntries: ProxyPoolEntry[];
   failed: boolean;
   initialProxyId: string | null;
   onClose: () => void;
+  onRetry: () => Promise<void>;
   onConfirm: (proxyId: string) => void;
 }) {
   const { t } = useTranslation();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  useEffect(() => {
-    const initial = proxyEntries.find((candidateProxy) => candidateProxy.id === initialProxyId && isHttpProxyEndpoint(candidateProxy.endpoint));
-    setSelectedId(initial?.id ?? null);
-  }, [proxyEntries, initialProxyId]);
+  const routeName = useId();
+  const [selectedId, setSelectedId] = useState(initialProxyId);
   const selected = proxyEntries.find((candidateProxy) => candidateProxy.id === selectedId && isHttpProxyEndpoint(candidateProxy.endpoint));
   return (
     <Dialog
       layer="top"
-      className="sign-in-dialog sign-in-proxy-dialog"
+      className="relay-editor-dialog sign-in-proxy-dialog"
       title={t("accounts.signInWithProxy")}
       onClose={onClose}
-      footer={
-        <Button variant="secondary" disabled={!selected} onClick={() => { if (selected) onConfirm(selected.id); }}>{t("accounts.signIn")}</Button>
-      }
+      footer={<>
+        <Button onClick={onClose}>{t("common.cancel")}</Button>
+        {failed ? <ProxyPoolRetryButton load={onRetry} />
+          : <Button variant="primary" disabled={!selected} onClick={() => { if (selected) onConfirm(selected.id); }}>{t("accounts.signIn")}</Button>}
+      </>}
     >
-      <div className="relay-form proxy-route-form">
-        {failed ? <p role="alert" className="form-note error-text">{t("accounts.signInProxyUnavailable")}</p> : null}
-        {!failed && proxyEntries.length === 0 ? <p className="form-note">{t("accounts.signInProxyEmpty")}</p> : null}
-        {!failed && proxyEntries.length > 0 ? (
-          <div className="proxy-route-options sign-in-proxy-options" role="radiogroup" aria-label={t("accounts.signInWithProxy")}>
-            {proxyEntries.map((proxyEntry) => {
-              const isHttpProxy = isHttpProxyEndpoint(proxyEntry.endpoint);
-              const observed = proxyEntry.lastCheck?.countryCode && !proxyEntry.lastCheck.errorCode
-                ? [proxyEntry.lastCheck.countryCode, proxyEntry.lastCheck.region, proxyEntry.lastCheck.city].filter(Boolean).join(" · ") : "";
-              const declared = [proxyEntry.countryCode, proxyEntry.region].filter(Boolean).join(" · ");
-              const proxyLocation = observed || (declared ? t("proxies.declaredLocation", { location: declared }) : "");
-              const isSelected = proxyEntry.id === selected?.id;
-              return (
-                <button key={proxyEntry.id} type="button" role="radio" aria-checked={isSelected} disabled={!isHttpProxy} className={isSelected ? "selected" : ""} onClick={() => setSelectedId(proxyEntry.id)}>
-                  <Network aria-hidden />
-                  <span>
-                    <strong>{proxyEntry.endpoint}</strong>
-                    {!isHttpProxy || proxyLocation ? <small>{isHttpProxy ? proxyLocation : t("accounts.signInProxyHttps")}</small> : null}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-      </div>
+      {failed ? <ProxyPoolReadNotice failed />
+        : !proxyEntries.length ? <p className="proxy-dialog-notice">{t("accounts.signInProxyEmpty")}</p>
+        : <fieldset className="proxy-route-choices">
+          <legend className="sr-only">{t("accounts.signInWithProxy")}</legend>
+          {proxyEntries.map((proxyEntry) => {
+            const isHttpProxy = isHttpProxyEndpoint(proxyEntry.endpoint);
+            const observed = proxyEntry.lastCheck?.countryCode && !proxyEntry.lastCheck.errorCode
+              ? [proxyEntry.lastCheck.countryCode, proxyEntry.lastCheck.region, proxyEntry.lastCheck.city].filter(Boolean).join(" · ") : "";
+            const declared = [proxyEntry.countryCode, proxyEntry.region].filter(Boolean).join(" · ");
+            const proxyLocation = observed || (declared ? t("proxies.declaredLocation", { location: declared }) : "");
+            return <ProxyRouteChoice
+              key={proxyEntry.id}
+              name={routeName}
+              checked={proxyEntry.id === selected?.id}
+              disabled={!isHttpProxy}
+              icon={<Network aria-hidden />}
+              label={proxyEntry.endpoint}
+              hint={isHttpProxy ? proxyLocation : t("accounts.signInProxyHttps")}
+              onChange={() => setSelectedId(proxyEntry.id)}
+            />;
+          })}
+        </fieldset>}
     </Dialog>
   );
-}
-
-function formatCountdown(seconds: number) {
-  const hours = Math.floor(seconds / 3_600);
-  const minutes = Math.floor((seconds % 3_600) / 60);
-  const remainder = seconds % 60;
-  return hours > 0
-    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
-    : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }

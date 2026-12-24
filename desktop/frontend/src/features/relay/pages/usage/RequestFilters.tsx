@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
-import { Search } from "lucide-react";
-import { OptionMenu } from "../../components/Ui";
-import type { UsageFilterOptions } from "../../api/types";
+import { Search } from "@shared/ui/Icons";
+import { OptionMenu } from "@/features/relay/components/Ui";
+import type { UsageFilterOptions } from "@/features/relay/api/types";
 import { formatErrorCategory, formatTransport, formatWireApi } from "./usageReportFormat";
 
 function availableValues(values: string[] | undefined, selected: string): string[] {

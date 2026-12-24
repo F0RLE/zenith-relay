@@ -81,7 +81,6 @@ export type {
 export type {
   CandidateRuntimeSnapshot,
   RuntimeActivitySnapshot,
-  RuntimeActivityState,
   WakeAutomationInput,
   WakeTask,
   WakeHistory,
@@ -102,6 +101,9 @@ export type {
   ProxyPoolSummary,
   ProxyPoolImportResult,
   ProxyCheckResult,
+  ProxyReputationLookup,
+  ProxyReputationReport,
+  ProxyReputationSource,
   ProxySpeedTestResult,
   StoredProxyAssignmentResult,
 } from "./types/proxy";
@@ -109,6 +111,7 @@ export type {
 export type {
   LaunchApplication,
   UpstreamProtocolPolicy,
+  OpenCodeTransport,
   ApplicationProtocolSetting,
   LaunchPathSetting,
   ClaudeDesktopStatus,
@@ -116,12 +119,6 @@ export type {
   OpenCodeConfigStatus,
   ProfileSnapshot,
   ProfileSnapshotList,
-  ConfigurationPresetSourceRule,
-  ConfigurationPresetAccountRule,
-  ConfigurationPreset,
-  ConfigurationPresetChange,
-  ConfigurationPresetPreview,
-  ConfigurationPresetApplyResult,
   ProfileBinding,
   ProfileActivation,
 } from "./types/profile";
@@ -150,7 +147,6 @@ export type {
   CacheSessionRecord,
   LocalUsagePage,
   UsageFilterOptions,
-  UsageExportRow,
   UsageQuery,
 } from "./types/usage";
 

@@ -1,5 +1,6 @@
 import type { UsageTotals } from "./api/types";
-import { getNumberFormatter } from "../../../../../shared/frontend/numberFormatting";
+import { getNumberFormatter } from "@shared/formatting/numberFormatting";
+import { cacheHitRatio } from "@shared/usage/usageMath";
 
 const ZERO_USAGE_COUNTERS = {
   requests: 0,
@@ -52,9 +53,8 @@ export function cacheHitRate(totals: UsageTotals): number | null {
 }
 
 export function measuredCacheHitRate(input: number | null, cached: number | null): number | null {
-  if (input == null || cached == null || !Number.isFinite(input) || !Number.isFinite(cached)
-    || input <= 0 || cached < 0 || cached > input) return null;
-  return cached / input * 100;
+  const ratio = cacheHitRatio(input, cached);
+  return ratio === null ? null : ratio * 100;
 }
 
 export function formatCompactNumber(numericValue: number, locale: string) {

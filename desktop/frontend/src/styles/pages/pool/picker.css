@@ -1,0 +1,142 @@
+/* Add-to-pool browser: fixed navigation and actions, one scrolling result list. */
+.relay-dialog.pool-add-dialog {
+  width: min(820px, 100%);
+  height: min(620px, calc(100dvh - 84px));
+}
+
+.pool-add-dialog .relay-dialog-body {
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+}
+
+.relay-dialog.pool-add-dialog > footer {
+  padding-block: 12px;
+  border-block-start: 1px solid var(--relay-border);
+}
+
+.pool-add-dialog input[type="checkbox"]:not(:checked, :indeterminate) {
+  border-color: color-mix(in srgb, var(--relay-muted) 70%, var(--relay-border-strong));
+}
+
+.pool-member-picker {
+  height: 100%;
+}
+
+.pool-picker-sidebar {
+  border-inline-end: 1px solid var(--relay-border);
+}
+
+.pool-picker-sidebar .pool-picker-new {
+  margin-top: auto;
+  justify-content: flex-start;
+  padding-inline: 10px;
+  min-height: 38px;
+}
+
+.pool-picker-new > span {
+  white-space: normal;
+  text-align: left;
+}
+
+.pool-picker-content {
+  --pool-picker-inset: 20px;
+  padding-block: 20px 8px;
+}
+
+.pool-picker-toolbar,
+.pool-picker-list {
+  padding-inline: var(--pool-picker-inset);
+}
+
+.pool-picker-search > svg {
+  color: var(--relay-muted);
+}
+
+.pool-picker-search input {
+  padding-left: 36px;
+  background: var(--relay-subtle);
+}
+
+.pool-picker-search input::placeholder {
+  color: var(--relay-muted);
+  opacity: 1;
+}
+
+.pool-picker-plan .relay-button {
+  max-width: 130px;
+}
+
+.pool-picker-selection {
+  color: var(--relay-muted);
+}
+
+.pool-picker-selection .relay-button {
+  min-height: 28px;
+  padding-block: 4px;
+  font-size: 12px;
+}
+
+.pool-member-options + .pool-member-options {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--relay-border);
+}
+
+.pool-picker-action > .pool-picker-check[type="checkbox"]:checked {
+  border-color: transparent;
+  background: transparent;
+}
+
+:root .pool-picker-action > .pool-picker-check[type="checkbox"]:checked::before {
+  width: 12px;
+  height: 9px;
+  background: var(--relay-accent-hover);
+}
+
+.pool-picker-option .account-badges {
+  align-self: center;
+  flex-wrap: nowrap;
+  max-inline-size: 44%;
+  margin-inline-start: auto;
+}
+
+.pool-picker-option .account-badges > span {
+  padding-inline: 6px;
+}
+
+@media (max-width: 640px) {
+  .pool-picker-sidebar {
+    padding: 10px 12px;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--relay-border);
+  }
+
+  .pool-picker-sidebar nav button {
+    min-height: 34px;
+    font-size: 12px;
+    padding: 6px 8px;
+    gap: 8px;
+  }
+
+  .pool-picker-sidebar .pool-picker-new {
+    min-height: 30px;
+    font-size: 12px;
+    margin-top: 0;
+    padding: 4px 8px;
+  }
+
+  .pool-picker-content {
+    --pool-picker-inset: 12px;
+    padding-block: 12px 4px;
+  }
+
+  .pool-picker-option {
+    grid-template-columns: 40px minmax(0, 1fr) 40px;
+  }
+}
+
+@media (forced-colors: active) {
+  .pool-picker-action > .pool-picker-check[type="checkbox"] { appearance: auto; }
+  .pool-picker-action > .pool-picker-check::before { content: none; }
+}

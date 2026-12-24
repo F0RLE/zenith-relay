@@ -1,6 +1,6 @@
-import type { AccountExportFormat, AccountSummary, ImportSession } from "../../../api/types";
-import { accountRouteConnections } from "../../../accountRoutes";
-import { canAccountJoinPool } from "../../../poolMembership";
+import type { AccountExportFormat, AccountSummary, ImportSession } from "@/features/relay/api/types";
+import { accountRouteConnections } from "@/features/relay/accountRoutes";
+import { canAccountJoinPool } from "@/features/relay/poolMembership";
 
 // Same limit as MAX_ACCOUNT_EXPORT_ITEMS in relay-core.
 export const maxExportConnections = 256;
@@ -71,18 +71,30 @@ export function importGroups(rows: readonly ImportRow[]) {
   }));
 }
 
-export function importSelection(rows: readonly ImportRow[], ids: readonly string[], fileProxies?: boolean) {
+export function importSelection(rows: readonly ImportRow[], ids: readonly string[], fileProxies: boolean,
+  created: ReadonlySet<string> = new Set()) {
   const checked = new Set(ids);
   const selected = rows.filter((row) => isImportable(row) && checked.has(row.itemId));
   const newConnections = selected.filter((row) => !row.restoreNotes);
-  const hasFileProxy = newConnections.some((row) => Boolean(row.bundleProxyEndpoint));
+  const saved = (row: ImportRow) => row.existing || created.has(row.itemId);
+  const links = importGroups(rows.filter(row => row.bundleRoute && row.selectable && row.status !== "invalid"
+    && (saved(row) || checked.has(row.itemId)))).filter(({ methods, account }) =>
+    methods.length > 1 && account.bundleRoute?.selected && methods.some(row => !saved(row)));
+  const keepSelection = new Set(links.filter(({ methods }) => methods.some(row => row.existing))
+    .map(({ account }) => account.itemId));
+  const fileProxyIds = new Set(rows.filter(row => !row.existing && row.bundleProxyEndpoint).map(row => row.itemId));
+  const canImportProxies = newConnections.some(row => fileProxyIds.has(row.itemId));
+  const hasFileProxy = newConnections.some(row => row.bundleProxyEndpoint);
+  const useBundleProxies = hasFileProxy ? canImportProxies && fileProxies : undefined;
   return {
+    selected,
+    linkBundleMethods: links.length > 0,
+    linkSavedItemIds: links.flatMap(({ methods }) => methods.filter(saved).map(row => row.itemId)),
     ids: selected.map((row) => row.itemId),
-    pool: new Set(newConnections.filter((row) => (!row.bundleRoute || row.bundleRoute.selected) && row.oauthClientKind !== "siwc"
+    pool: new Set(newConnections.filter((row) => (!row.bundleRoute || row.bundleRoute.selected) && !keepSelection.has(row.itemId) && row.oauthClientKind !== "siwc"
       && row.oauthClientKind !== "codex" && (row.authMode === "api_key" || canAccountJoinPool(row))).map((row) => row.itemId)),
     localProxy: new Set(newConnections.filter((row) => !row.existing && row.authMode !== "api_key"
-      && !(fileProxies && row.bundleProxyEndpoint)).map((row) => row.itemId)),
-    hasFileProxy,
-    needsProxyChoice: newConnections.some((row) => !row.existing && Boolean(row.bundleProxyEndpoint)),
+      && !(useBundleProxies && row.bundleProxyEndpoint)).map((row) => row.itemId)),
+    fileProxyIds, canImportProxies, useBundleProxies,
   };
 }

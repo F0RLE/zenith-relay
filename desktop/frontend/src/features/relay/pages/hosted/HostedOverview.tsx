@@ -1,11 +1,15 @@
-import { Activity, ArrowRight, CircleAlert, Gauge, Users } from "lucide-react";
+import { Activity, CircleAlert, Gauge, Radio, Users } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import type { HostedHours, HostedOverview } from "../../api/types/hostedDevice";
-import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
-import { formatCompactNumber, formatFullNumber } from "../../usageTotals";
-import { OverviewAnalyticsPanel, OverviewChart, TokenUsageTrend } from "../overview/OverviewAnalytics";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { OverviewPlaceholder } from "@shared/usage/OverviewChart";
+import { OverviewToolbar } from "@shared/usage/OverviewToolbar";
+import type { HostedHours, HostedOverview } from "@/features/relay/api/types/hostedDevice";
+import { formatNumber } from "@shared/formatting/numberFormatting";
+import { formatCompactNumber, formatFullNumber } from "@/features/relay/usageTotals";
+import { DesktopChart, OverviewAnalyticsPanel, TokenUsageTrend } from "../overview/OverviewAnalytics";
 import { chartWindows, type Range } from "../overview/overviewAnalyticsModel";
 import { OverviewMetrics } from "../overview/OverviewMetrics";
+import { OverviewPeriodTabs } from "../overview/OverviewPeriodTabs";
 import { useHostedFormatting } from "./HostedObservations";
 
 const hoursByRange: Record<Range, HostedHours> = { today: 24, week: 168, month: 720 };
@@ -32,21 +36,22 @@ export function HostedOverviewPanel({ value, hours, busy, error, onChange }: {
   const observed = value && new Date(value.as_of_ms);
   return <>
     <OverviewMetrics items={[
-      { icon: <Activity aria-hidden />, label: t("overview.requestsToday"), value: compact(value?.requests) },
       { icon: <Users aria-hidden />, label: t("hosted.poolReady"),
         value: pool ? `${compact(pool.ready)} / ${compact(pool.members)}` : "—",
         hint: pool ? t("hosted.poolBusy", { busy: count(pool.busy) }) : undefined },
-      { icon: <ArrowRight aria-hidden />, label: t("hosted.activeRequests"), value: compact(value?.active_requests),
+      { icon: <Radio />, label: t("hosted.activeRequests"), value: compact(value?.active_requests),
         hint: value ? t("hosted.activeAttempts", { attempts: count(value.active_attempts) }) : undefined },
       { icon: <CircleAlert aria-hidden />, label: t("overview.errors"), value: compact(value?.errors) },
     ]} />
-    <OverviewAnalyticsPanel range={range} setRange={next => { if (next !== range) onChange(hoursByRange[next]); }}
-      rangeItems={[{ id: "today", label: t("usage.daily") }, { id: "week", label: t("usage.weekly") }, { id: "month", label: t("usage.monthly") }]}
-      controls={observed && <time dateTime={observed.toISOString()}>{t("hosted.observedAt", { date: date(observed.getTime()) })}</time>}
+    <OverviewAnalyticsPanel header={<header className="overview-analytics-header">
+      <OverviewToolbar periods={<OverviewPeriodTabs value={range} onChange={next => onChange(hoursByRange[next])} />} />
+      {observed && <time dateTime={observed.toISOString()}>{t("hosted.observedAt", { date: date(observed.getTime()) })}</time>}
+    </header>}
       loading={busy} hasData={value !== undefined}
-      message={error ? <p className="overview-analytics-message error-text" role="alert">{error}</p>
-        : busy ? <p className="overview-analytics-state" role="status">{t("common.loading")}</p>
+      message={error ? <FailureNotice message={error} />
+        : busy ? <p className="sr-only" role="status">{t("common.loading")}</p>
         : value && !value.buckets ? <p className="overview-analytics-state">{t("hosted.seriesUnavailable")}</p> : null}>
+      {busy && !value && ["tokens", "speed", "requests"].map(tone => <OverviewPlaceholder key={tone} tone={tone} />)}
       {value && <>
         <TokenUsageTrend totalTokens={value.total_tokens === null ? null : Number(value.total_tokens)}
           summaryHint={value.requests !== "0" && (value.token_samples !== value.requests || value.partial_tokens !== "0")
@@ -57,14 +62,14 @@ export function HostedOverviewPanel({ value, hours, busy, error, onChange }: {
             { label: t("overview.tokenTrend.input"), tone: "input", values: buckets.map(b => b.input_tokens === null ? null : Number(b.input_tokens)) },
             { label: t("overview.tokenTrend.output"), tone: "output", values: buckets.map(b => b.output_tokens === null ? null : Number(b.output_tokens)) },
           ]} />
-        <OverviewChart icon={<Activity aria-hidden />} title={t("usage.requests")} summary={compact(value.requests)}
-          seriesValues={buckets.map(b => Number(b.requests) || null)} windows={windows}
-          variant="bars" tone="requests" formatValue={full} formatAxis={rate} hideEmptyScale />
-        <OverviewChart icon={<Gauge aria-hidden />} title={t("usage.generationSpeed")}
+        <DesktopChart icon={<Gauge aria-hidden />} title={t("usage.generationSpeed")}
           summary={generation ? speed(generation.tokens_per_second) : "—"}
           summaryHint={generation ? t("hosted.speedCoverage", { samples: count(generation.samples) }) : undefined}
           seriesValues={buckets.map(b => b.generation?.tokens_per_second ?? null)} windows={windows}
-          variant="line" tone="speed" formatValue={speed} formatAxis={rate} hideEmptyScale />
+          unit="tok/s" tone="speed" formatValue={speed} formatAxis={rate} />
+        <DesktopChart icon={<Activity aria-hidden />} title={t("usage.requests")} summary={compact(value.requests)}
+          seriesValues={buckets.map(b => Number(b.requests) || null)} windows={windows}
+          bars unit="requests" tone="requests" formatValue={full} formatAxis={rate} />
       </>}
     </OverviewAnalyticsPanel>
   </>;

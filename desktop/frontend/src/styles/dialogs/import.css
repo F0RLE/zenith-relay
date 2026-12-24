@@ -1,0 +1,129 @@
+.import-file-loading {
+  min-height: 240px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  text-align: center;
+}
+
+.import-file-loading > span,
+.import-drop-visual {
+  width: 54px;
+  height: 54px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--relay-accent) 10%, var(--relay-surface));
+  color: var(--relay-accent-hover);
+}
+
+.import-file-loading svg,
+.import-drop-visual svg {
+  width: 24px;
+  height: 24px;
+}
+
+.import-file-loading strong {
+  font-size: 14px;
+}
+
+.import-progress {
+  width: min(520px, 100%);
+  min-height: 240px;
+  display: grid;
+  align-content: center;
+  gap: 12px;
+  margin: 0 auto;
+}
+
+.import-progress header {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.import-progress header > span {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+}
+
+.import-progress header svg {
+  width: 18px;
+  height: 18px;
+}
+
+.import-progress header > div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.import-progress strong,
+.import-progress small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-progress small,
+.import-progress p {
+  color: var(--relay-muted);
+  font-size: 12px;
+}
+
+.import-progress b {
+  font-family: var(--relay-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.import-progress progress {
+  width: 100%;
+  height: 8px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 4px;
+  background: var(--relay-border);
+  accent-color: var(--relay-accent);
+}
+
+.import-progress p {
+  margin: 0;
+  text-align: right;
+}
+
+.import-drop-overlay {
+  position: fixed;
+  z-index: 220;
+  inset: 36px 0 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  border: 2px dashed transparent;
+  margin: 18px;
+  background: var(--relay-overlay);
+  color: var(--relay-accent-hover);
+  backdrop-filter: blur(3px);
+  pointer-events: none;
+}
+
+.import-drop-visual {
+  animation: import-drop-pulse 1.25s ease-in-out infinite;
+}
+
+@keyframes import-drop-pulse {
+  50% {
+    transform: translateY(-3px);
+  }
+}

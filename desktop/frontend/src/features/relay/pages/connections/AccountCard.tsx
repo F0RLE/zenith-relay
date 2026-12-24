@@ -1,29 +1,27 @@
-import { useRef, useState } from "react";
-import type { HTMLAttributes, ReactNode } from "react";
+import { memo, useRef, useState } from "react";
+import { sameRowProps } from "@shared/collections/sameSnapshot";
+import { useMemberClock } from "@/features/relay/hooks/useMemberClock";
+import { connectionActions } from "@shared/connections/connectionActions";
 import {
-  ArrowUpRight,
-  Check,
   Download,
+  ExternalLink,
+  FileText,
+  History,
   ListMinus,
   ListPlus,
-  Loader2,
   LogIn,
   Network,
-  Play,
-  Power,
-  RefreshCw,
-  StickyNote,
+  Pencil,
   ShieldAlert,
-  Square,
-  Trash2,
+  TriangleAlert,
   UserRound,
-} from "lucide-react";
+} from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { relayCommands } from "../../api/commands";
-import type { AccountSummary, CandidateRuntimeSnapshot } from "../../api/types";
-import { accountDisplayStatus, accountQuotaRefreshState, accountStatusLabelKey, accountSurfaceTone, canLaunchCodexAccount, currentAccountErrorCode, transientCandidateTone } from "../../accountStatus";
-import { refreshOneAccountQuota } from "../../accountQuotaRefresh";
-import { accountCardMetadata, accountRouteConnections } from "../../accountRoutes";
+import { ConnectionCard } from "./ConnectionCard";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { AccountSummary, CandidateRuntimeSnapshot } from "@/features/relay/api/types";
+import { accountStatusPresentation, canLaunchCodexAccount, cardIndicatorTone } from "@/features/relay/accountStatus";
+import { accountCardMetadata } from "@/features/relay/accountRoutes";
 import {
   ActionMenu,
   ActionMenuItem,
@@ -32,84 +30,80 @@ import {
   StatusIcon,
   accountErrorLabel,
   useConfirm,
-} from "../../components/Ui";
-import { AccountValueStrip } from "../../components/AccountValueStrip";
-import { AccountProviderQuotaStrip } from "../../components/AccountProviderQuotaStrip";
-import { AccountQuotaPanel } from "../../components/AccountQuotaPanel";
-import { AccountSubscriptionLine } from "../../components/AccountSubscriptionLine";
-import { ResetCreditsControl } from "../../components/ResetCreditsControl";
-import { candidateRetryHint } from "../../poolFormatting";
-import { upcomingModelRetries } from "../../routingOrder";
-import { canAccountJoinPool, updatePoolMembership } from "../../poolMembership";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { usePendingFlag } from "../../state/usePendingFlag";
+} from "@/features/relay/components/Ui";
+import { AccountBody } from "@/features/relay/components/accounts/AccountBody";
+import { accountCardAccess } from "@shared/connections/connectionStatus";
+import { AccountQuotaRefreshButton } from "@/features/relay/components/accounts/AccountQuotaRefreshButton";
+import { candidateRetryHint } from "@/features/relay/poolFormatting";
+import { upcomingModelRetries } from "@/features/relay/routingOrder";
+import { useAccountSignIn } from "@/features/relay/hooks/useAccountSignIn";
+import { canAccountJoinPool, updatePoolMembership } from "@/features/relay/poolMembership";
+import { useAccountCardState } from "@/features/relay/state/relayStateContext";
+import { usePendingFlag } from "@shared/hooks/usePendingFlag";
 import { accountParticipates } from "./accountTableModel";
-import { AccountLoginNotes } from "../../components/AccountLoginNotes";
-import { AccountTokenExpiry } from "../../components/AccountTokenExpiry";
-import { AccountRouteBadges } from "../../components/AccountRouteSelector";
+import { AccountLoginNotes } from "@/features/relay/components/accounts/AccountLoginNotes";
+import { PoolMemberEditor } from "@/features/relay/components/PoolMemberEditor";
+import { AccountRouteBadges } from "@/features/relay/components/accounts/AccountRouteSelector";
 import { useConnectionAccountRemoval } from "./accountRemoval";
 
 type AccountCardProps = {
   account: AccountSummary;
-  nowMs: number;
+  routes: readonly AccountSummary[];
+  routeBusy: boolean;
   selected: boolean;
-  canRefreshQuota: boolean;
   runtimeState: CandidateRuntimeSnapshot | undefined;
   onToggleSelected: (accountId: string) => void;
   onShowError: (account: AccountSummary) => void;
   onProxy: (account: AccountSummary) => void;
-  onExport: (accountIds: string[]) => void;
-  onReauthenticate: (account: AccountSummary, automatic?: boolean) => void;
+  onExport: (accountIds: string[], anchor: HTMLElement) => void;
 };
 
-export function AccountCard({
+export const AccountCard = memo(function AccountCard({
   account,
-  nowMs,
+  routes,
+  routeBusy,
   selected,
-  canRefreshQuota,
   runtimeState,
   onToggleSelected,
   onShowError,
   onProxy,
   onExport,
-  onReauthenticate,
 }: AccountCardProps) {
   const { t } = useTranslation();
+  const signIn = useAccountSignIn();
   const [notesOpen, setNotesOpen] = useState(false);
+  const [editor, setEditor] = useState<"models" | "cost" | null>(null);
   const confirm = useConfirm();
   const membershipPending = useRef(false);
-  const { mode, runtime, perform, activateCodexProfile, refresh, busy, accountIdentitiesVisible, accountValueVisible } = useRelayState();
-  const metadata = accountCardMetadata(account, runtime?.accounts ?? [], nowMs);
+  const { mode, codexTextModelsEnabled, perform, activateCodexProfile, busy, accountIdentitiesVisible } = useAccountCardState();
+  const nowMs = useMemberClock(routes, runtimeState);
+  const metadata = accountCardMetadata(account, routes, nowMs);
   const { remove, openDeleteMenu, permanentDeleteMenu } = useConnectionAccountRemoval();
   const participation = usePendingFlag(accountParticipates(account));
   const enabledFlag = usePendingFlag(account.enabled);
-  const coverage = account.weeklyCapacityCoverage;
-  const mixedUsage = usePendingFlag(coverage?.mixedUsage ?? false);
   const participates = participation.checked;
   const accountEnabled = enabledFlag.checked;
-  const recoveryRequired = Boolean(account.recoveryRequired);
+  const status = accountStatusPresentation(account, runtimeState, metadata.quota, nowMs);
+  const { recoveryRequired, quotaStatus, status: operationalStatus, tone: surfaceTone } = status;
   const showNotes = mode === "local" && !recoveryRequired && account.secretAvailable;
-  const errorCode = recoveryRequired ? null : currentAccountErrorCode(account);
-  const operationalStatus = accountDisplayStatus(account, runtimeState);
-  const operationalLabel = recoveryRequired ? t("accounts.recoveryRequiredHint") : t(accountStatusLabelKey(account, operationalStatus, runtimeState));
+  const operationalLabel = recoveryRequired ? t("accounts.recoveryRequiredHint") : t(status.statusLabelKey);
   const modelRetries = upcomingModelRetries(runtimeState, nowMs);
-  const runtimeTone = operationalStatus === "rotation"
-    ? transientCandidateTone(runtimeState, nowMs, false) ?? (modelRetries.length ? "warning" : null)
-    : null;
-  const runtimeHint = runtimeState?.linkedQuotaWait ? undefined : candidateRetryHint(runtimeState, modelRetries, nowMs, t);
+  const runtimeHint = candidateRetryHint(runtimeState, modelRetries, nowMs, t);
   const proxyLabel = account.proxyAvailable === false && account.proxyMode === "direct" ? t("proxies.modes.blocked") : t(`proxies.modes.${account.proxyMode ?? "direct"}`);
-  const poolActionLabel = participates ? t("accounts.excludeFromPool") : t(account.oauthClientKind === "codex" && !runtime?.gateway.codexTextModelsEnabled ? "accounts.includeImagesInPool" : "accounts.includeInPool");
-  const quotaStatus = accountQuotaRefreshState(account);
-  const clientAuthWarning = account.clientAuthStatus === "login_required";
-  const displayedErrorCode = quotaStatus === "refreshing" ? null : errorCode;
-  const canLaunch = canLaunchCodexAccount(account) && !recoveryRequired;
-  const surfaceTone = accountSurfaceTone(account, recoveryRequired, runtimeState);
-  const indicatorTone = surfaceTone === "ready" ? runtimeTone ?? surfaceTone : surfaceTone;
-  const statusIndicatorLabel = quotaStatus === "updated" || quotaStatus === "not_available" ? operationalLabel : `${t(`accounts.quotaRefreshStatus.${quotaStatus}`)} · ${operationalLabel}`;
+  const poolActionLabel = participates ? t("accounts.excludeFromPool") : t(account.oauthClientKind === "codex" && !codexTextModelsEnabled ? "accounts.includeImagesInPool" : "accounts.includeInPool");
+  const { displayedErrorCode } = status;
+  const access = accountCardAccess(quotaStatus, showNotes && !!account.oauthClientKind
+    && signIn.methods.includes(account.oauthClientKind));
+  const canLaunch = canLaunchCodexAccount(account);
+  const indicatorTone = cardIndicatorTone(surfaceTone, runtimeState, nowMs, modelRetries.length > 0);
   const indicatorLabel = [
-    clientAuthWarning ? t("accounts.clientAuthWarning") : null, statusIndicatorLabel, runtimeHint,
+    status.clientAuthRequired ? t("accounts.clientAuthWarning") : null,
+    status.quotaStatusLabelKey ? t(status.quotaStatusLabelKey) : null,
+    operationalLabel,
+    runtimeHint,
   ].filter(Boolean).join(" · ");
   const errorLabel = displayedErrorCode ? accountErrorLabel(displayedErrorCode, t) : null;
+  const issue = status.issueLabelKey && t(status.issueLabelKey);
   const errorIndicatorLabel = [
     operationalStatus === "rotation" || operationalStatus === "unavailable" ? null : operationalLabel,
     errorLabel,
@@ -146,14 +140,11 @@ export function AccountCard({
     "feedback.saved",
     { backgroundRefresh: true, uiLock: false },
   ));
-  const deleteAccount = async (permanently = false) => {
-    const removed = await remove([account.id], permanently, `delete-${account.id}`, recoveryRequired);
-    if (!removed) await refresh().catch(() => undefined);
-  };
+  const deleteAccount = (permanently = false) => remove([account.id], permanently, `delete-${account.id}`, recoveryRequired);
 
   return (
     <>
-      <AccountCardLayout
+      <ConnectionCard
         label={account.label}
         identityVisible={accountIdentitiesVisible}
         selected={selected}
@@ -161,33 +152,36 @@ export function AccountCard({
         icon={displayedErrorCode
           ? (
             <IconButton
-              className="account-kind-icon account-status-button"
+              className="account-kind-icon connection-card-indicator"
               data-status={indicatorTone}
               label={errorIndicatorLabel}
-              icon={<UserRound aria-hidden />}
+              icon={<TriangleAlert aria-hidden />}
+              aria-haspopup="dialog"
               onClick={() => onShowError(account)}
             />
           )
           : (
-            <StatusIcon className="account-kind-icon" status={indicatorTone} label={indicatorLabel}>
+            <StatusIcon className="account-kind-icon connection-card-indicator" status={indicatorTone} label={indicatorLabel}>
               <UserRound aria-hidden />
             </StatusIcon>
           )}
-        details={<div className="account-identity-meta"><AccountRouteBadges account={account} plan={metadata.plan} nowMs={nowMs} /></div>}
+        details={<div className="account-identity-meta">
+          <AccountRouteBadges account={account} routes={routes} routeBusy={routeBusy} plan={metadata.plan} nowMs={nowMs} />
+        </div>}
         menu={
           <ActionMenu className="account-row-menu">
             {showNotes ? (
-              <ActionMenuItem icon={<StickyNote aria-hidden />} onClick={() => setNotesOpen(true)}>
+              <ActionMenuItem icon={<FileText />} onClick={() => setNotesOpen(true)}>
                 {t("accounts.loginDetails")}
               </ActionMenuItem>
             ) : null}
-            {showNotes && account.oauthClientKind && quotaStatus !== "requires_reauth" ? (
-              <ActionMenuItem icon={<LogIn aria-hidden />} disabled={Boolean(busy)} onClick={() => onReauthenticate(account)}>
+            {access.signIn === "menu" ? (
+              <ActionMenuItem icon={<LogIn aria-hidden />} disabled={Boolean(busy) || signIn.active} onClick={() => signIn.reauthenticate(account)}>
                 {t("accounts.signInAgain")}
               </ActionMenuItem>
             ) : null}
             {recoveryRequired ? (
-              <ActionMenuItem danger icon={<Power aria-hidden />} disabled={busy === `recover-account-${account.id}`} onClick={() => void recoverLocally()}>
+              <ActionMenuItem danger icon={<History />} disabled={busy === `recover-account-${account.id}`} onClick={() => void recoverLocally()}>
                 {t("accounts.localRecovery")}
               </ActionMenuItem>
             ) : null}
@@ -198,43 +192,24 @@ export function AccountCard({
             >
               {t("proxies.proxy")}: {proxyLabel}
             </ActionMenuItem>
-            {mode === "local" && coverage && !recoveryRequired ? (
-              <ActionMenuItem
-                icon={mixedUsage.checked ? <Check aria-hidden /> : <ArrowUpRight aria-hidden />}
-                role="menuitemcheckbox"
-                aria-checked={mixedUsage.checked}
-                title={t("accounts.accountValue.outsideRelayHint")}
-                disabled={mixedUsage.saving}
-                onClick={(event) => {
-                  event.currentTarget.closest("details")?.querySelector("summary")?.focus({ preventScroll: true });
-                  mixedUsage.select(!mixedUsage.checked, () => perform(
-                    "weekly-capacity-coverage",
-                    () => relayCommands.setWeeklyCapacityCoverage({
-                      accountId: account.id, ledgerKey: coverage.ledgerKey,
-                      mixedUsage: !mixedUsage.checked, expectedMixedUsage: coverage.mixedUsage,
-                    }),
-                    "feedback.saved",
-                    { uiLock: false, refreshOnError: true },
-                  ));
-                }}
-              >
-                {t("accounts.accountValue.outsideRelay")}
-              </ActionMenuItem>
-            ) : null}
             <ActionMenuItem
               icon={<Download aria-hidden />}
-              disabled={!account.secretAvailable && !accountRouteConnections(account, runtime?.accounts ?? []).some((connection) => connection.secretAvailable)}
-              onClick={() => onExport([account.id])}
+              disabled={!account.secretAvailable && !routes.some((connection) => connection.secretAvailable)}
+              aria-haspopup="menu"
+              onClick={event => {
+                const anchor = event.currentTarget.closest("details")?.querySelector("summary");
+                if (anchor) onExport([account.id], anchor);
+              }}
             >
               {t("accounts.exportOne", { name: account.label })}
             </ActionMenuItem>
             {!recoveryRequired ? (
-              <ActionMenuItem icon={<Power aria-hidden />} disabled={enabledFlag.saving} onClick={() => { void setEnabled(!accountEnabled); }}>
+              <ActionMenuItem icon={accountEnabled ? connectionActions.pause : connectionActions.resume} disabled={enabledFlag.saving} onClick={() => { void setEnabled(!accountEnabled); }}>
                 {accountEnabled ? t("common.disable") : t("common.enable")}
               </ActionMenuItem>
             ) : null}
             <ActionMenuItem
-              danger icon={<Trash2 aria-hidden />} disabled={Boolean(busy)}
+              danger icon={connectionActions.trash} disabled={Boolean(busy)}
               data-relay-context-action
               title={t("trash.deleteHint")}
               onClick={() => void deleteAccount()}
@@ -256,23 +231,14 @@ export function AccountCard({
               onClick={() => void updateParticipation(!participates)}
             />
           ) : null}
-          <IconButton
-            label={t("accounts.refreshQuota")}
-            icon={busy === `connection-account-quota-${account.id}`
-              ? <Loader2 className="spin" aria-hidden />
-              : <RefreshCw aria-hidden />}
-            disabled={!canRefreshQuota || !account.secretAvailable || busy === `connection-account-quota-${account.id}`}
-            onClick={() => void perform(
-              `connection-account-quota-${account.id}`,
-              () => refreshOneAccountQuota(mode, account.id),
-              "feedback.refreshed",
-              { backgroundRefresh: true },
-            )}
-          />
+          <AccountQuotaRefreshButton account={account} />
+          {mode === "local" && !recoveryRequired && <IconButton
+            label={t("pool.editMember")} icon={<Pencil aria-hidden />} aria-haspopup="dialog"
+            onClick={() => setEditor("models")} />}
           {mode === "local" && account.oauthClientKind !== "excel_bps" && account.oauthClientKind !== "siwc" ? (
             <IconButton
               label={t("accounts.launchAccount")}
-              icon={<Play aria-hidden />}
+              icon={<ExternalLink />}
               disabled={!canLaunch || busy === `launch-account-${account.id}`}
               title={recoveryRequired
                 ? t("accounts.recoveryRequiredHint")
@@ -281,7 +247,7 @@ export function AccountCard({
                   : !account.enabled
                     ? t("common.disabled")
                   : !canLaunch
-                    ? accountErrorLabel(errorCode ?? account.routingBlockReason ?? "auth_requires_reauth", t)
+                    ? accountErrorLabel(status.errorCode ?? account.routingBlockReason ?? "auth_requires_reauth", t)
                     : t("accounts.launchAccount")}
               onClick={() => void activateCodexProfile(
                 `launch-account-${account.id}`,
@@ -292,77 +258,17 @@ export function AccountCard({
           ) : null}
         </>}
       >
-        <div className="account-card-quota compact-quota-layout">
-          <AccountQuotaPanel account={account} quotaSource={metadata.quota} nowMs={nowMs} quotaWaiting={operationalStatus === "quotaWait"} onReauthenticate={onReauthenticate} />
-          {mode === "local" ? <ResetCreditsControl account={account} onCompleted={() => refresh()} /> : null}
-        </div>
-        <AccountProviderQuotaStrip account={account} />
-        <AccountTokenExpiry account={account} nowMs={nowMs} />
-        <AccountSubscriptionLine accountId={account.id} source={metadata.subscription} nowMs={nowMs} />
-        {accountValueVisible ? <AccountValueStrip account={account} /> : null}
-      </AccountCardLayout>
+        <AccountBody account={account} routes={routes} metadata={metadata} status={status} nowMs={nowMs}
+          quotaClass="account-card-quota" editCost={() => setEditor("cost")}
+          issue={issue && <button type="button" className="account-issue" data-status={indicatorTone}
+            aria-haspopup="dialog" onClick={() => onShowError(account)}>{issue}</button>} />
+      </ConnectionCard>
       {permanentDeleteMenu}
-      {showNotes && notesOpen ? (
-        <Dialog
-          className="account-login-dialog"
-          title={t("accounts.loginDetails")}
-          onClose={() => setNotesOpen(false)}
-        >
-          <AccountLoginNotes accountId={account.id} />
-        </Dialog>
-      ) : null}
+      {editor && <PoolMemberEditor member={{ ...account, kind: "account" }} focusCost={editor === "cost"} onClose={() => setEditor(null)} />}
+      {showNotes && notesOpen && <AccountLoginNotes accountId={account.id} renderDialog={(actions, fields) =>
+        <Dialog className="account-login-dialog" title={t("accounts.loginDetails")}
+          headerActions={actions} onClose={() => setNotesOpen(false)}>{fields}</Dialog>
+      } />}
     </>
   );
-}
-
-export function AccountCardLayout({
-  label,
-  selected,
-  onToggleSelected,
-  icon,
-  details,
-  menu,
-  actions,
-  children,
-  identityVisible = false,
-  selectionDisabled = false,
-  className = "",
-  ...articleProps
-}: {
-  label: string;
-  selected: boolean;
-  onToggleSelected: () => void;
-  icon: ReactNode;
-  details: ReactNode;
-  menu?: ReactNode;
-  actions: ReactNode;
-  children?: ReactNode;
-  identityVisible?: boolean;
-  selectionDisabled?: boolean;
-} & HTMLAttributes<HTMLElement>) {
-  const { t } = useTranslation();
-  return <article {...articleProps} className={`account-card${selected ? " selected" : ""} ${className}`.trim()} role="listitem">
-    <div className="account-card-main">
-      {icon}
-      <div className="account-identity">
-        <strong className={identityVisible ? "revealed" : undefined} data-relay-tooltip={label}>{label}</strong>
-        {details}
-      </div>
-      <div className="account-card-header-actions">
-        {menu}
-        <IconButton
-          className="account-select-button"
-          label={t(selected ? "accounts.deselect" : "accounts.select", { name: label })}
-          icon={selected ? <Check aria-hidden /> : <Square aria-hidden />}
-          aria-pressed={selected}
-          disabled={selectionDisabled}
-          onClick={onToggleSelected}
-        />
-      </div>
-    </div>
-    {children}
-    <footer className="account-card-footer">
-      <div className="account-card-actions">{actions}</div>
-    </footer>
-  </article>;
-}
+}, (a, b) => sameRowProps(a, b, ["account", "routes", "runtimeState"]));

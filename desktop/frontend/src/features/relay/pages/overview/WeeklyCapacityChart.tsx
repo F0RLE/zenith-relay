@@ -1,23 +1,23 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { ChartNoAxesCombined } from "lucide-react";
+import { ChartColumn } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { relayCommands } from "../../api/commands";
-import type { WeeklyCapacityReport } from "../../api/types/weeklyCapacity";
-import { OptionMenu } from "../../components/Ui";
-import { formatScaledUsd } from "../../../../../../../shared/frontend/currencyFormatting";
-import { OverviewChart } from "./OverviewAnalytics";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { WeeklyCapacityReport } from "@/features/relay/api/types/weeklyCapacity";
+import { OptionMenu } from "@/features/relay/components/Ui";
+import { formatScaledUsd } from "@shared/formatting/currencyFormatting";
+import { DesktopChart } from "./OverviewAnalytics";
 import { DAY_MS, HOUR_MS, type WindowBucket } from "./overviewAnalyticsModel";
 import { cachedCapacity, capacityCurrent, capacityModelOptions, formatCapacityEstimate, loadCapacity, nextCapacityExpiry } from "./weeklyCapacityModel";
 
-type Props = { windows: WindowBucket[]; revision: number; accountId?: string };
+type Props = { windows: WindowBucket[]; revision: number; accountId?: string; membership?: string[]; hideEmpty: boolean };
 
-function WeeklyCapacityChart({ windows, revision, accountId }: Props) {
+function WeeklyCapacityChart({ windows, revision, accountId, membership, hideEmpty }: Props) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
   const fromMs = windows[0]?.startMs ?? 0;
   const toMs = windows.at(-1)?.endMs ?? fromMs;
   const bucketMs = windows.length === 24 ? HOUR_MS : DAY_MS;
-  const key = JSON.stringify([fromMs, toMs, bucketMs, accountId ?? ""]);
+  const key = JSON.stringify([fromMs, toMs, bucketMs, accountId ?? "", ...(membership ?? [])]);
   const [loaded, setLoaded] = useState<{ key: string; revision: number; report: WeeklyCapacityReport | null }>(() => ({ key, revision, report: cachedCapacity(key, revision) }));
   const [error, setError] = useState(false);
   const [now, setNow] = useState(Date.now);
@@ -51,18 +51,19 @@ function WeeklyCapacityChart({ windows, revision, accountId }: Props) {
     return windows.map((window) => byTime.get(window.startMs) ?? null);
   }, [series, windows]);
   const current = capacityCurrent(series, Date.now());
-  const values = points.map((point) => point?.medianMicroUsd ?? null);
+  const values = points.map(point => point ? point.medianMicroUsd / 1_000_000 : null);
   const money = (microUsd: number) => formatCapacityEstimate(microUsd, locale);
   const date = useMemo(() => new Intl.DateTimeFormat(locale, {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
   }).format, [locale]);
-  return <OverviewChart
-    icon={<ChartNoAxesCombined aria-hidden />}
+  if (hideEmpty && !error && !report?.summaries.length) return null;
+  return <DesktopChart
+    icon={<ChartColumn />}
     title={t("overview.capacity.title")}
     summary={current ? money(current.point.medianMicroUsd) : "—"}
     summaryHint={current ? t(current.stale ? "overview.capacity.stale" : "overview.capacity.current", { date: date(current.point.observedAtMs) }) : t("overview.capacity.waiting")}
-    seriesValues={values} windows={windows} variant="line" tone="weekly-capacity" connectGaps
-    formatValue={money} formatAxis={(value) => formatScaledUsd(value / 1_000_000, locale)}
+    seriesValues={values} windows={windows} unit="USD" tone="weekly-capacity" connectGaps
+    formatValue={(_, index) => money(points[index]!.medianMicroUsd)} formatAxis={value => formatScaledUsd(value, locale)}
     pointLabel={(index) => {
       const point = points[index];
       return point ? date(point.observedAtMs) : undefined;

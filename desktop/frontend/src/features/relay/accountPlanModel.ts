@@ -1,7 +1,7 @@
 import type { AccountSummary } from "./api/types";
 import { accountDisplayPlan } from "./accountRoutes";
-import { accountPlanOption, compareAccountPlans } from "../../../../../shared/frontend/accountPlans";
-import type { createQueryMatcher } from "../../../../../shared/frontend/collectionHelpers";
+import { accountPlanOption, compareAccountPlans } from "@shared/accounts/accountPlans";
+import type { createQueryMatcher } from "@shared/collections/collectionHelpers";
 
 type AccountPlan = ReturnType<typeof accountPlanOption>;
 type AccountPlanOption = AccountPlan & { count: number };

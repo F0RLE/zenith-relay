@@ -1,0 +1,121 @@
+.markdown-description {
+  color: var(--relay-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.markdown-loading {
+  min-height: 36px;
+  display: grid;
+  place-items: center;
+  color: var(--relay-muted);
+}
+
+.markdown-loading svg {
+  width: 16px;
+  height: 16px;
+}
+
+.markdown-description > :first-child {
+  margin-top: 0;
+}
+
+.markdown-description > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-description h1,
+.markdown-description h2,
+.markdown-description h3,
+.markdown-description h4,
+.markdown-description h5,
+.markdown-description h6 {
+  margin: 10px 0 5px;
+  color: var(--relay-primary);
+  font-size: 13px;
+  line-height: 18px;
+  letter-spacing: 0;
+}
+
+.markdown-description h1 {
+  font-size: 16px;
+  line-height: 21px;
+}
+
+.markdown-description h2 {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.markdown-description p,
+.markdown-description blockquote,
+.markdown-description pre,
+.markdown-description table,
+.markdown-description ul,
+.markdown-description ol {
+  margin: 6px 0;
+}
+
+.markdown-description ul,
+.markdown-description ol {
+  padding-left: 20px;
+}
+
+.markdown-description blockquote {
+  padding-left: 10px;
+  border-left: 2px solid var(--relay-border-strong);
+  color: var(--relay-muted);
+}
+
+.markdown-description code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--relay-surface);
+  color: var(--relay-primary);
+  font-size: 11px;
+}
+
+.markdown-description pre {
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--relay-border);
+  border-radius: 6px;
+  background: var(--relay-surface);
+}
+
+.markdown-description pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.markdown-description table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.markdown-description th,
+.markdown-description td {
+  padding: 5px 7px;
+  border: 1px solid var(--relay-border);
+  text-align: left;
+}
+
+.markdown-description th {
+  background: var(--relay-surface);
+  color: var(--relay-primary);
+  font-weight: 650;
+}
+
+.markdown-description hr {
+  margin: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--relay-border);
+}
+
+.markdown-safe-link {
+  color: var(--relay-accent-hover);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}

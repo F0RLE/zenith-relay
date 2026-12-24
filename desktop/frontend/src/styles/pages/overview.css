@@ -1,0 +1,113 @@
+.overview-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-block: var(--space-3);
+  border: 1px solid var(--relay-border);
+  border-radius: var(--radius-panel);
+  background: var(--relay-surface);
+  font-variant-numeric: tabular-nums;
+}
+.overview-metrics > div {
+  display: flex;
+  min-width: 0;
+  min-height: 46px;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 10px;
+  color: var(--relay-secondary);
+  font-size: 12px;
+}
+.overview-metrics > div + div { border-inline-start: 1px solid var(--relay-border); }
+.overview-metrics > div:focus-visible { outline-offset: -3px; }
+.overview-metrics svg { width: 16px; height: 16px; color: var(--relay-muted); }
+.overview-metrics strong { color: var(--relay-text); font-size: 16px; line-height: 20px; font-weight: 600; }
+@container relay-page (width < 540px) {
+  .overview-metrics { grid-template-columns: repeat(3, minmax(min-content, 1fr)); }
+  .overview-metrics > div { flex-direction: column; padding: 6px 2px; gap: 2px; font-size: 11px; text-align: center; }
+  .overview-metrics svg { display: none; }
+  .overview-metrics span { max-width: 100%; overflow-wrap: break-word; }
+  .overview-metrics strong { max-width: 100%; overflow-wrap: anywhere; }
+}
+
+.overview-analytics { container: desktop-overview / inline-size; }
+.overview-analytics-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.overview-analytics-header > time, .overview-analytics-state { color: var(--relay-muted); font-size: 12px; }
+.overview-analytics-state { padding: 12px 16px; text-align: center; }
+@container desktop-overview (width < 510px) {
+  .overview-analytics-header .overview-filters { flex: 1 0 100%; }
+}
+
+.overview-capacity-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.overview-capacity-controls:empty { display: none; }
+.overview-capacity-plan { padding-inline: 6px; color: var(--relay-muted); font-size: 12px; }
+.overview-capacity-controls .relay-option-menu { flex: 0 1 auto; width: fit-content; min-width: 0; max-width: 100%; }
+.overview-capacity-controls .relay-option-trigger {
+  width: auto; min-width: 0; max-width: min(240px, 100%); min-height: 28px;
+  gap: 6px; padding-inline: 6px; border-radius: var(--radius-control); font-size: 12px;
+}
+.overview-capacity-controls .relay-option-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.overview-chart-x-axis {
+  display: grid;
+  height: 24px;
+  align-items: end;
+  color: var(--relay-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.overview-chart-x-axis span { width: max-content; justify-self: center; white-space: nowrap; }
+.overview-chart-x-axis [data-tick="-1"] { visibility: hidden; }
+@container desktop-overview (width >= 960px) {
+  /* Leave room for the last time label when no percentage axis follows it. */
+  .overview-chart-body:not(:has(.overview-chart-rate-axis)) { padding-inline-end: var(--space-4); }
+}
+@container overview-plot (width < 280px) {
+  .overview-chart-x-axis :is([data-tick="1"], [data-tick="3"]) { visibility: hidden; }
+}
+@container overview-plot (width < 105px) {
+  .overview-chart-x-axis [data-tick="2"] { visibility: hidden; }
+}
+
+.relay-tooltip.overview-interval-tooltip {
+  position: absolute;
+  z-index: 8;
+  bottom: calc(100% + 8px);
+  width: max-content;
+  max-width: min(300px, 100cqi);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  font-weight: 400;
+  opacity: 1;
+}
+@container overview-plot (width < 170px) {
+  .relay-tooltip.overview-interval-tooltip { max-width: min(192px, calc(100vw - var(--space-4))); }
+}
+.overview-interval-tooltip:has(dl) { text-align: start; }
+.overview-interval-tooltip[data-placement="bottom"] { top: calc(100% + 8px); bottom: auto; }
+
+.overview-no-requests {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  margin: 0;
+  color: var(--relay-muted);
+  font-size: 14px;
+  background: var(--relay-surface);
+  border: 1px solid var(--relay-border);
+  border-radius: var(--radius-panel);
+}
+.overview-no-requests + .overview-chart-stack:not(:empty) { margin-top: var(--space-3); }
+
+.overview-no-requests svg { width: 18px; height: 18px; }

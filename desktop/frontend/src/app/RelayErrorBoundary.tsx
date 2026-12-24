@@ -35,7 +35,7 @@ export class RelayErrorBoundary extends Component<Props, State> {
     const text = (key: string, fallback: string) => i18next.isInitialized ? String(i18next.t(`startup.${key}`, { defaultValue: fallback })) : fallback;
     return <section className="relay-render-error" role="alert">
       <h1>{text("renderError", "Relay could not render this screen")}</h1>
-      <p>{text("renderRecovery", "The error was saved in diagnostics. Reload the app and try the action again.")}</p>
+      <p>{text("renderRecovery", "Reload Relay. Check the result of your last action before repeating it.")}</p>
       <button type="button" onClick={() => window.location.reload()}>{text("reload", "Reload")}</button>
     </section>;
   }

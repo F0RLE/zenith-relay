@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { TriangleAlert } from "lucide-react";
+import { TriangleAlert } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { relayCommands } from "../../api/commands";
-import { Button, Dialog, SettingToggle } from "../../components/Ui";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { useSavedChoice } from "../../state/usePendingFlag";
+import { settingsCommands } from "@/features/relay/api/settings";
+import { Button, Dialog, SettingToggle } from "@/features/relay/components/Ui";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
+import { useSavedChoice } from "@shared/hooks/usePendingFlag";
 
 const CONFIRM_DELAY_MS = 10_000;
 
@@ -24,7 +24,7 @@ export function CodexTextModelsControl() {
     try {
       const ok = await perform(
         "codex-text-models",
-        () => relayCommands.setCodexTextModels(enabled, choice.value, enabled),
+        () => settingsCommands.setCodexTextModels(enabled, choice.value, enabled),
         "feedback.saved",
         { backgroundRefresh: true, uiLock: false },
       );

@@ -1,4 +1,4 @@
-import { modelIdKey, uniqueModelIds } from "../../../../../shared/frontend/modelCatalog";
+import { modelIdKey, orderByModelIds } from "@shared/models/modelCatalog";
 import type { ModelCatalogIdentity, ModelSummary, RuntimeSnapshot } from "./api/types";
 
 /** Catalog metadata takes precedence over operational model rows. */
@@ -19,18 +19,9 @@ export function orderModelIdsBySnapshot(
   summaries: readonly ModelSummary[],
   catalog: RuntimeSnapshot["gateway"]["modelCatalog"] = undefined,
 ) {
-  const remaining = new Map(uniqueModelIds(models).map((model) => [modelIdKey(model), model]));
   const catalogIds = Object.entries(catalog ?? {})
     .filter(([, identity]) => Number.isSafeInteger(identity.catalogOrder) && identity.catalogOrder! >= 0)
     .sort(([, left], [, right]) => left.catalogOrder! - right.catalogOrder!)
     .map(([modelId]) => modelId);
-  const ordered: string[] = [];
-  for (const modelId of [...catalogIds, ...summaries.map((model) => model.id)]) {
-    const key = modelIdKey(modelId);
-    const model = remaining.get(key);
-    if (model === undefined) continue;
-    ordered.push(model);
-    remaining.delete(key);
-  }
-  return [...ordered, ...remaining.values()];
+  return orderByModelIds(models, [...catalogIds, ...summaries.map((model) => model.id)].map(modelIdKey), modelIdKey);
 }

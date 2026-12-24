@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { checkCopy, clearCopy, confirmCopy, getCopyReview, listCopySources, prepareCopy, saveCopyReview } from "../../api/hostedDevice";
-import type { HostedCopyReview, HostedCopyState } from "../../api/types/hostedDevice";
-import { Button, CopyButton } from "../../components/Ui";
+import { hostedDesktopAccessPath } from "@shared/hosted/hostedOwnerWorkspace";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { checkCopy, clearCopy, confirmCopy, getCopyReview, listCopySources, prepareCopy, saveCopyReview } from "@/features/relay/api/hostedDevice";
+import type { HostedCopyReview, HostedCopyState } from "@/features/relay/api/types/hostedDevice";
+import { Button, CopyButton } from "@/features/relay/components/Ui";
 
 const MAX_SOURCES = 8;
 const WAITING = "awaiting_approval";
@@ -89,7 +91,7 @@ function CopyForm({ invitation, onRecoveryComplete }: CopyProps) {
   const awaiting = review?.plans.some(plan => (states[plan.operation_id] ?? WAITING) === WAITING);
   const errorText = error ? t(error.key === "unconfirmed" ? "hostedCopy.unconfirmed" : errors[error.key]) : null;
   return <div className="hosted-copy-body">
-    {error && !error.operation && <p role="alert">{errorText}</p>}
+    {error && !error.operation && <FailureNotice message={errorText} />}
     {unavailable.length > 0 && <ul className="hosted-source-list" aria-label={t("hostedCopy.sourceUnavailable")}>
       {unavailable.map(id => <li key={id}><strong>{sources?.find(s => s.id === id)?.label ?? id}</strong>
         <small>{t("hostedCopy.sourceUnavailable")}</small></li>)}
@@ -120,7 +122,7 @@ function CopyForm({ invitation, onRecoveryComplete }: CopyProps) {
       <small>{review.plans[0]?.origin} · {t(review.plans.length === 1 ? "hostedCopy.unchanged" : "hostedCopy.unchangedBatch")}</small>
       {awaiting && <>
         <label className="relay-field">
-          <span>{t("hostedCopy.paste")}</span>
+          <span>{t("hostedCopy.paste", { path: hostedDesktopAccessPath })}</span>
           <textarea readOnly dir="ltr" wrap="off" rows={2} value={review.code} onFocus={e => e.currentTarget.select()} />
         </label>
         <div className="hosted-device-actions">
@@ -142,7 +144,7 @@ function CopyForm({ invitation, onRecoveryComplete }: CopyProps) {
                 {plan.proxy?.authenticated && <small>{t("hostedCopy.proxyAuth")}</small>}</dd></div>
             </dl>
             <p role="status">{t(state === WAITING ? "hostedCopy.waiting" : `hostedCopy.${state}`)}</p>
-            {error?.operation === op && <p role="alert">{errorText}</p>}
+            {error?.operation === op && <FailureNotice message={errorText} />}
             <div className="hosted-device-actions">
               {state === "approved" && <Button variant="primary" disabled={busy} onClick={() => void run("confirm", op)}>{t("hostedCopy.confirm")}</Button>}
               {(state === WAITING || state === "approved") &&

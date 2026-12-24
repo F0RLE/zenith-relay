@@ -1,15 +1,15 @@
 import { useEffect, useState } from "react";
-import { Loader2, RotateCcw } from "lucide-react";
+import { History, Loader } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../api/commands";
 import type { AccountSummary } from "../api/types";
-import { accountResetCreditsSource } from "../accountRoutes";
-import { sanitizeFeedbackError } from "../state/feedback";
-import { useRelayState } from "../state/RelayStateProvider";
+import { accountResetCreditsSource, accountRouteNames } from "../accountRoutes";
 import { ResetQuotaDialog } from "./ResetQuotaDialog";
 
 type ResetCreditsControlProps = {
   account: AccountSummary;
+  routes: readonly AccountSummary[];
+  nowMs: number;
   onCompleted?: () => Promise<void> | void;
 };
 
@@ -18,50 +18,46 @@ function canResetQuota(account: AccountSummary) {
     && account.routingBlockReason !== "reauth_required" && !account.recoveryRequired;
 }
 
-export function ResetCreditsControl({ account, onCompleted }: ResetCreditsControlProps) {
+export function ResetCreditsControl({ account, routes, nowMs, onCompleted }: ResetCreditsControlProps) {
   const { t } = useTranslation();
-  const { runtime } = useRelayState();
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<string | null>(null);
   const [consuming, setConsuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const feedback = error ? <span className="reset-credits-inline-error" role="alert">{error}</span> : null;
 
-  const source = accountResetCreditsSource(account, runtime?.accounts ?? []);
+  const source = accountResetCreditsSource(account, routes, nowMs);
   const availableFromQuota = source?.quota.resetCreditsAvailable;
   const available = canResetQuota(account) && source && canResetQuota(source)
     && availableFromQuota != null && availableFromQuota > 0;
-  useEffect(() => { setConfirming(false); }, [Boolean(available), source?.id]);
+  useEffect(() => { setConfirming(null); }, [Boolean(available), source?.id, account.id]);
   if (!available || !source) {
     return feedback;
   }
 
   const linked = source.id !== account.id;
-  const client = source.oauthClientKind === "excel_bps" ? "Excel / BPS" : "Codex";
+  const client = accountRouteNames[source.oauthClientKind ?? "codex"];
   const title = t(linked ? "accounts.resetCreditsLinkedTitle" : "accounts.resetCreditsTitle", { client });
-
-  const errorMessage = (errorValue: unknown) => {
-    return sanitizeFeedbackError(errorValue, "reset_credits_failed", t("accounts.resetCreditsLoadFailed")).message;
-  };
 
   const consume = async () => {
     if (consuming) return;
-    setConfirming(false);
+    setConfirming(null);
+    if (confirming !== source.id || accountResetCreditsSource(account, routes)?.id !== confirming) return;
     setConsuming(true);
     setError(null);
     try {
       const resetCreditResult = await relayCommands.consumeResetCredit(source.id);
       // Preserve partial success even when refresh removes the last-credit control.
       if (resetCreditResult.refreshError) {
-        setError(t("accounts.resetCreditsRefreshFailed", { error: errorMessage(resetCreditResult.refreshError) }));
+        setError(t("accounts.resetCreditsRefreshFailed"));
       }
       try {
         await onCompleted?.();
-      } catch (refreshError) {
-        setError(t("accounts.resetCreditsRefreshFailed", { error: errorMessage(refreshError) }));
+      } catch {
+        setError(t("accounts.resetCreditsRefreshFailed"));
         return;
       }
-    } catch (resetError) {
-      setError(t("accounts.resetCreditsFailed", { error: errorMessage(resetError) }));
+    } catch {
+      setError(t("accounts.resetCreditsFailed"));
     } finally {
       setConsuming(false);
     }
@@ -75,15 +71,15 @@ export function ResetCreditsControl({ account, onCompleted }: ResetCreditsContro
       disabled={consuming}
       aria-label={`${t("accounts.resetCreditsAvailable", { count: availableFromQuota })} · ${title}`}
       data-relay-tooltip={title}
-      onClick={() => setConfirming(true)}
+      onClick={() => setConfirming(source.id)}
     >
       <span className="reset-credits-copy">
-        {consuming ? <Loader2 className="reset-credits-status-icon spin" aria-hidden /> : <RotateCcw className="reset-credits-status-icon" aria-hidden />}
+        {consuming ? <Loader className="reset-credits-status-icon spin" /> : <History className="reset-credits-status-icon" />}
         <span className="reset-credits-action-label">{t("accounts.resetCreditsExecute")}</span>
         <span className="reset-credits-count" aria-hidden>{availableFromQuota}</span>
       </span>
     </button>
-    {confirming ? <ResetQuotaDialog onClose={() => setConfirming(false)} onConfirm={() => void consume()} /> : null}
+    {confirming === source.id ? <ResetQuotaDialog onClose={() => setConfirming(null)} onConfirm={() => void consume()} /> : null}
     {feedback}
   </>;
 }

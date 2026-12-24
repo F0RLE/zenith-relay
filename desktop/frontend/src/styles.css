@@ -1,8 +1,12 @@
+@import "../../../shared/frontend/styles/tap-feedback.css";
 @import "./styles/platform.css";
+@import "../../../shared/frontend/ui/icons.css";
 @import "./styles/tokens.css";
 @import "./styles/base.css";
 @import "../../../shared/frontend/styles/shell.css";
+@import "../../../shared/frontend/styles/tooltip.css";
 @import "../../../shared/frontend/styles/pages/overview.css";
+@import "./styles/pages/overview.css";
 @import "./styles/pages/pool.css";
 @import "../../../shared/frontend/styles/controls.css";
 @import "../../../shared/frontend/styles/tables.css";
@@ -10,7 +14,8 @@
 @import "../../../shared/frontend/styles/pages/settings.css";
 @import "../../../shared/frontend/styles/pages/connections.css";
 @import "./styles/dialogs.css";
-@import "./styles/pages/setup.css";
+@import "../../../shared/frontend/sources/source-sheet.css";
+@import "../../../shared/frontend/sources/api-provider-setup.css";
 @import "./styles/pages/models.css";
 @import "./styles/pages/connections-workspace.css";
 @import "./styles/responsive.css";
@@ -19,6 +24,11 @@
 @import "./styles/pages/sources.css";
 @import "./styles/quota-limits.css";
 @import "./styles/localization.css";
+@import "./styles/page-header.css";
+@import "./styles/pages/preferences.css";
+@import "./styles/pages/recovery.css";
+@import "./styles/sidebar.css";
+@import "../../../shared/frontend/styles/failures.css";
 
 :root {
   --desktop-focus-outline: 2px solid var(--relay-accent);
@@ -42,6 +52,7 @@
   box-shadow: none !important;
 }
 
+[data-setup-highlight]:focus,
 :focus-visible:not([role="dialog"]):not([role="alertdialog"]):not(:where(.model-rule-actions .pool-context-token-input, .member-model-search > input, .transfer-search > input)) {
   outline: var(--desktop-focus-outline) !important;
   outline-offset: 3px;

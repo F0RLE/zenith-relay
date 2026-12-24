@@ -1,0 +1,68 @@
+import { providerDefaults, type ApiProviderKind } from "@shared/sources/apiProviderPresets";
+import type { SourceWireApi } from "@/features/relay/api/types";
+
+export { providerDefaults, providerOrder, type ApiProviderKind } from "@shared/sources/apiProviderPresets";
+
+export type ApiProviderValue = {
+  kind: ApiProviderKind | null;
+  name: string;
+  baseUrl: string;
+  wireApi: SourceWireApi;
+  apiKey: string;
+  /** Explicit LiteLLM namespace used for source pricing, when confirmed. */
+  pricingProvider?: string | null;
+  /** Explicit official family allowed as a canonical pricing fallback. */
+  officialProviderFamily?: string | null;
+};
+
+export function defaultApiProviderValue(): ApiProviderValue {
+  return {
+    kind: null,
+    name: "",
+    baseUrl: "",
+    wireApi: "responses",
+    apiKey: "",
+    pricingProvider: null,
+    officialProviderFamily: null,
+  };
+}
+
+export function selectApiProvider(providerValue: ApiProviderValue, kind: ApiProviderKind): ApiProviderValue {
+  const definition = providerDefaults[kind];
+  return {
+    ...definition,
+    apiKey: providerValue.apiKey,
+    pricingProvider: definition.pricingProvider ?? null,
+    officialProviderFamily: definition.officialProviderFamily ?? null,
+  };
+}
+
+export function apiProviderReady(providerValue: ApiProviderValue) {
+  return Boolean(
+    providerValue.kind
+      && providerValue.apiKey.trim()
+      && providerValue.name.trim()
+      && providerValue.baseUrl.trim(),
+  );
+}
+
+export function apiProviderSourceInput(providerValue: ApiProviderValue) {
+  return {
+    name: providerValue.name.trim(),
+    baseUrl: providerValue.baseUrl.trim(),
+    apiKey: providerValue.apiKey.trim(),
+    pricingProvider: providerValue.pricingProvider?.trim() || null,
+    officialProviderFamily: providerValue.officialProviderFamily?.trim() || null,
+    wireApi: providerValue.wireApi,
+    // New sources rely on endpoint/service discovery. Persisted bindings are
+    // accepted only as migration hints for existing or mixed-protocol sources.
+    protocolBindings: [],
+    models: [],
+    allowedModels: [],
+    excludedModels: [],
+    draining: false,
+    priority: 0,
+    weight: 1,
+    recoveryDelaySeconds: 0,
+  };
+}

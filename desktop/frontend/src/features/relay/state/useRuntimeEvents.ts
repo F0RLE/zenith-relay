@@ -1,28 +1,59 @@
-import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useState, type MutableRefObject } from "react";
 import { relayCommands } from "../api/commands";
 import { subscribeToEvent } from "../api/eventSubscription";
-import type { PageId, RelayMode, RuntimeActivitySnapshot, RuntimeActivityState, RuntimeSnapshot } from "../api/types";
-import { applyRuntimeActivities, compareRuntimeActivity } from "../routingOrder";
+import type { PageId, RelayMode, RuntimeActivitySnapshot } from "../api/types";
 import {
   RUNTIME_EVENT_REFRESH_DEBOUNCE_MS,
   isRuntimeRefreshPage,
-  isUsageRefreshPage,
   usageRefreshDebounceMs,
 } from "./refreshPolicy";
 
-type RuntimeRoutingOrder = NonNullable<RuntimeSnapshot["gateway"]["routingOrder"]>;
+// A report may already be reading behind the previous screen during navigation.
+// Track its lifetime, not the selected sidebar item.
+function reportUpdates(page: "overview" | "usage") {
+  const listeners = new Set<() => void>();
+  let revision = 0;
+  let latest = 0;
+  let timer: number | undefined;
+  const resume = () => {
+    if (revision === latest || timer !== undefined || document.visibilityState !== "visible") return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      if (document.visibilityState !== "visible") return;
+      revision = latest;
+      listeners.forEach(notify => notify());
+    }, usageRefreshDebounceMs(page));
+  };
+  return {
+    snapshot: () => revision,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+        if (listeners.size) return;
+        // Cancel the read, not the invalidation. Re-entry can still have a
+        // warm preview or an unfinished read from the previous revision.
+        revision = latest;
+        window.clearTimeout(timer);
+        timer = undefined;
+      };
+    },
+    record() {
+      latest++;
+      if (listeners.size) resume();
+      else revision = latest;
+    },
+    resume,
+  };
+}
 
 export function useRuntimeEvents({
   requestRoutingRefresh,
   modeRef,
   pageRef,
   stateRevision,
-  runtimeActivityOverlay,
-  runtimeActivityRuntimeId,
-  runtimeRoutingOrderBase,
-  setRuntime,
-  setRuntimeActivity,
-  setUsageRevision,
+  recordRuntimeActivity,
+  publishActivityRouting,
   invalidateUsageCache,
   runBackgroundRefresh,
 }: {
@@ -30,86 +61,40 @@ export function useRuntimeEvents({
   modeRef: MutableRefObject<RelayMode>;
   pageRef: MutableRefObject<PageId>;
   stateRevision: MutableRefObject<number>;
-  runtimeActivityOverlay: MutableRefObject<Map<string, RuntimeActivitySnapshot>>;
-  runtimeActivityRuntimeId: MutableRefObject<number>;
-  runtimeRoutingOrderBase: MutableRefObject<RuntimeRoutingOrder>;
-  setRuntime: Dispatch<SetStateAction<RuntimeSnapshot | null>>;
-  setRuntimeActivity: Dispatch<SetStateAction<RuntimeActivityState>>;
-  setUsageRevision: Dispatch<SetStateAction<number>>;
+  recordRuntimeActivity: (activity: RuntimeActivitySnapshot) => boolean;
+  publishActivityRouting: () => void;
   invalidateUsageCache: () => void;
   runBackgroundRefresh: (force?: boolean) => void;
 }) {
+  const [reports] = useState(() => ({ overview: reportUpdates("overview"), usage: reportUpdates("usage") }));
   useEffect(() => {
     let active = true;
-    let runtimeRefreshQueued = false;
     let runtimeRefreshTimer: number | undefined;
-    let usageRefreshTimer: number | undefined;
-    let usageDirty = false;
     let runtimeActivityFrame: number | undefined;
-    let runtimeActivityFlushQueued = false;
-    let pendingRuntimeActivity: RuntimeActivityState | null = null;
+    let activityDirty = false;
     const flushRuntimeActivity = () => {
       runtimeActivityFrame = undefined;
-      runtimeActivityFlushQueued = false;
-      if (!active || modeRef.current !== "local") {
-        pendingRuntimeActivity = null;
-        return;
-      }
-      const pending = pendingRuntimeActivity;
-      pendingRuntimeActivity = null;
-      if (pending) {
-        const candidates = Object.fromEntries(runtimeActivityOverlay.current);
-        setRuntimeActivity((previousActivitySnapshot) => {
-          // A late event can still be new for a different candidate.
-          const latestActivity = compareRuntimeActivity(pending, previousActivitySnapshot) > 0
-            ? pending
-            : previousActivitySnapshot;
-          return { ...latestActivity, candidates };
-        });
-      }
-      if (document.visibilityState !== "visible" || !isRuntimeRefreshPage(pageRef.current)) return;
-      setRuntime((snapshot) => {
-        if (!snapshot) return snapshot;
-        const currentOrder = snapshot.gateway.routingOrder ?? [];
-        const baseOrder = runtimeRoutingOrderBase.current.length
-          ? runtimeRoutingOrderBase.current
-          : currentOrder;
-        const nextOrder = applyRuntimeActivities(baseOrder, runtimeActivityOverlay.current.values());
-        return nextOrder === currentOrder
-          ? snapshot
-          : { ...snapshot, gateway: { ...snapshot.gateway, routingOrder: nextOrder } };
-      });
+      if (!active || modeRef.current !== "local"
+        || document.visibilityState !== "visible" || !isRuntimeRefreshPage(pageRef.current)) return;
+      activityDirty = false;
+      publishActivityRouting();
     };
     const scheduleRuntimeActivityFlush = () => {
-      if (runtimeActivityFlushQueued || document.visibilityState !== "visible") return;
-      runtimeActivityFlushQueued = true;
+      if (!activityDirty || runtimeActivityFrame !== undefined || document.visibilityState !== "visible"
+        || !isRuntimeRefreshPage(pageRef.current)) return;
       runtimeActivityFrame = window.requestAnimationFrame(flushRuntimeActivity);
     };
     const handleActivityVisibilityChange = () => {
       if (document.visibilityState !== "visible") {
         if (runtimeActivityFrame !== undefined) window.cancelAnimationFrame(runtimeActivityFrame);
         runtimeActivityFrame = undefined;
-        runtimeActivityFlushQueued = false;
         return;
       }
-      // Publish the latest per-candidate overlay once the window becomes visible.
-      if (pendingRuntimeActivity) scheduleRuntimeActivityFlush();
-      if (usageDirty) scheduleUsageRefresh();
+      scheduleRuntimeActivityFlush();
+      reports.overview.resume();
+      reports.usage.resume();
     };
     document.addEventListener("visibilitychange", handleActivityVisibilityChange);
-    const scheduleUsageRefresh = () => {
-      if (!active) return;
-      invalidateUsageCache();
-      usageDirty = true;
-      const targetPage = pageRef.current;
-      if (document.visibilityState !== "visible" || !isUsageRefreshPage(targetPage) || usageRefreshTimer !== undefined) return;
-      usageRefreshTimer = window.setTimeout(() => {
-        usageRefreshTimer = undefined;
-        if (!active || document.visibilityState !== "visible" || !isUsageRefreshPage(pageRef.current)) return;
-        setUsageRevision((previousRevision) => previousRevision + 1);
-        usageDirty = false;
-      }, usageRefreshDebounceMs(targetPage));
-    };
     const stopState = subscribeToEvent(relayCommands.onStateChanged, () => {
       stateRevision.current += 1;
       // Settings can change labels/pricing on the next visit, but quota,
@@ -117,41 +102,23 @@ export function useRuntimeEvents({
       // usage notification should reload an already displayed report.
       invalidateUsageCache();
       if (document.visibilityState !== "visible") return;
-      if (runtimeRefreshQueued || !isRuntimeRefreshPage(pageRef.current)) return;
-      runtimeRefreshQueued = true;
+      if (runtimeRefreshTimer !== undefined || !isRuntimeRefreshPage(pageRef.current)) return;
       runtimeRefreshTimer = window.setTimeout(() => {
-        if (!active) return;
-        runBackgroundRefresh();
-        runtimeRefreshQueued = false;
+        runtimeRefreshTimer = undefined;
+        if (active) runBackgroundRefresh();
       }, RUNTIME_EVENT_REFRESH_DEBOUNCE_MS);
     });
     const stopActivity = subscribeToEvent(relayCommands.onRuntimeActivity, (activity) => {
-      if (modeRef.current !== "local") return;
-      const runtimeId = activity.runtimeId ?? 0;
-      if (runtimeId < Math.max(runtimeActivityRuntimeId.current, runtimeRoutingOrderBase.current[0]?.runtimeId ?? 0)) return;
-      if (runtimeId > runtimeActivityRuntimeId.current) {
-        runtimeActivityOverlay.current.clear();
-        runtimeActivityRuntimeId.current = runtimeId;
-      }
-      const previousActivity = runtimeActivityOverlay.current.get(activity.candidateId);
-      if (previousActivity && compareRuntimeActivity(activity, previousActivity) <= 0) return;
-      // Keep both active and zero-count snapshots. A zero-count snapshot is a
-      // tombstone for an older live poll state and must be applied to the next
-      // base order as well as the current one.
-      runtimeActivityOverlay.current.set(activity.candidateId, activity);
-      if (!pendingRuntimeActivity || compareRuntimeActivity(activity, pendingRuntimeActivity) > 0) {
-        pendingRuntimeActivity = {
-          ...(activity.runtimeId == null ? {} : { runtimeId: activity.runtimeId }),
-          revision: activity.revision,
-          lastCandidateId: activity.candidateId,
-          candidates: {},
-        };
-      }
+      if (modeRef.current !== "local" || !recordRuntimeActivity(activity)) return;
+      activityDirty = true;
       scheduleRuntimeActivityFlush();
       requestRoutingRefresh();
     });
     const stopUsage = subscribeToEvent(relayCommands.onUsageRecorded, () => {
-      if (modeRef.current === "local") scheduleUsageRefresh();
+      if (modeRef.current !== "local") return;
+      invalidateUsageCache();
+      reports.usage.record();
+      reports.overview.record();
     });
     return () => {
       active = false;
@@ -159,10 +126,9 @@ export function useRuntimeEvents({
       stopActivity();
       stopUsage();
       if (runtimeRefreshTimer !== undefined) window.clearTimeout(runtimeRefreshTimer);
-      if (usageRefreshTimer !== undefined) window.clearTimeout(usageRefreshTimer);
       if (runtimeActivityFrame !== undefined) window.cancelAnimationFrame(runtimeActivityFrame);
-      pendingRuntimeActivity = null;
       document.removeEventListener("visibilitychange", handleActivityVisibilityChange);
     };
-  }, [requestRoutingRefresh, runBackgroundRefresh, invalidateUsageCache]);
+  }, [requestRoutingRefresh, runBackgroundRefresh, invalidateUsageCache, recordRuntimeActivity, publishActivityRouting, reports]);
+  return reports;
 }

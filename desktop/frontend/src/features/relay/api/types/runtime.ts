@@ -1,4 +1,6 @@
 import type { DefaultServiceTier, ToolPolicy } from "./common";
+import type { AccountConnectorDescriptor } from "@shared/accounts/sign-in/accountSignInMethods";
+import type { PoolSaleDiscounts } from "@shared/pricing/saleTypes";
 import type { PricingMetadata } from "./pricing";
 import type { SourceSummary } from "./source";
 import type { AccountSummary } from "./account";
@@ -13,9 +15,22 @@ import type { PoolRotationView, PoolRoutingPolicy } from "./pool";
 export type CodexMemoryStage = "extraction" | "consolidation";
 
 export type ModelCatalogIdentity = Pick<ModelSummary, "catalogProvider" | "catalogFamily"> & {
+  /** Resolved publisher for routing; the display provider may be an inferred label. */
+  protocolGroup?: string | null;
   /** Position across complete member inventories, including saved rules and prices. */
   catalogOrder?: number | null;
 };
+
+export type RuntimeRoutingView = {
+  routingOrder: CandidateRuntimeSnapshot[];
+  poolRotation: PoolRotationView | null;
+};
+
+export type GatewayIssue = "portInUse" | "bind" | "credentials" | "prepare" | "settings" | "accountSync" | "listenerExited";
+
+export type GatewayLifecycle =
+  | { state: "stopped" | "starting" | "running" }
+  | { state: "failed" | "degraded"; reason: GatewayIssue };
 
 export type RuntimeSnapshot = {
   schemaVersion: number;
@@ -25,6 +40,7 @@ export type RuntimeSnapshot = {
     poolRouting?: PoolRoutingPolicy;
     poolRotation?: PoolRotationView;
     running: boolean;
+    lifecycle?: GatewayLifecycle;
     baseUrl: string;
     candidateCount: number;
     visibleModelIds: string[];
@@ -33,30 +49,24 @@ export type RuntimeSnapshot = {
     models?: ModelSummary[];
     /** Display metadata for the complete inventory, independent of routing rules. */
     modelCatalog?: Record<string, ModelCatalogIdentity>;
+    accountSaleDiscounts?: PoolSaleDiscounts;
     commonProxyConfigured?: boolean;
     commonProxyAvailable?: boolean;
     commonProxyId?: string | null;
     accountProxyRequired?: boolean;
     quotaRequestTimeoutSeconds?: number;
-    chatgptInterfaceQuotaReserveBasisPoints?: number;
     codexBackgroundTasksEnabled?: boolean;
     codexMemoryExtractionEnabled?: boolean;
     codexMemoryConsolidationEnabled?: boolean;
     codexWebsocketsEnabled?: boolean;
     chatgptRetryUntilAvailable?: boolean;
-    blockDegradedRoutesEnabled?: boolean;
     codexTextModelsEnabled?: boolean;
     routingOrder?: CandidateRuntimeSnapshot[];
   };
   platform: string;
   capabilities: {
     features: string[];
-    accountConnectors?: Array<{
-      id: string;
-      providerFamily: "openai" | "anthropic" | "google" | "moonshot" | "xai" | "meta" | "cognition";
-      oauthClientKind?: "codex" | "siwc" | "excel_bps";
-      signInFlow: "authorization_code_pkce" | "dynamic_client_pkce" | "device_authorization";
-    }>;
+    accountConnectors?: AccountConnectorDescriptor[];
   };
   sources: SourceSummary[];
   accounts: AccountSummary[];

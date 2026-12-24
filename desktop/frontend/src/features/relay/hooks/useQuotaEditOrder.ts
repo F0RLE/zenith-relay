@@ -1,4 +1,5 @@
 import { createContext, useMemo, useRef, useState } from "react";
+import { useRowAction } from "@shared/hooks/useRowAction";
 
 export const QuotaEditOrder = createContext<(() => () => void) | undefined>(undefined);
 
@@ -12,10 +13,10 @@ export function useQuotaEditOrder<T>(items: readonly T[], keyOf: (item: T) => st
     return [...items].sort((left, right) => rank(left) - rank(right));
   }, [items, keyOf, ranks]);
 
-  function holdOrder() {
+  const holdOrder = useRowAction(() => {
     if (activeEdits.current++ === 0) setRanks(new Map(items.map((item, index) => [keyOf(item), index])));
     return () => { if (--activeEdits.current === 0) setRanks(null); };
-  }
+  });
 
   return { displayItems, holdOrder };
 }

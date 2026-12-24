@@ -1,60 +1,28 @@
-import { modelIdKey, reorderById } from "../../../../../../../shared/frontend/modelCatalog";
-import type { DefaultServiceTier, ModelSummary } from "../../api/types";
-import { normalizeReasoningEffort } from "../../poolFormatting";
+import { uniqueModelIds } from "@shared/models/modelCatalog";
+import type { DefaultServiceTier, ModelSummary } from "@/features/relay/api/types";
+import { normalizeReasoningEffort } from "@/features/relay/poolFormatting";
 
-export type ModelRuleGroup = {
-  id: string;
-  label: string;
-  models: ModelSummary[];
-};
-
-/** Build the render-affecting identity used to reset an optimistic order. */
+/** Reset optimistic ordering for visible rule changes, not unrelated pricing refreshes. */
 export function modelSignature(models: ModelSummary[]) {
-  return models.map((model) => [
+  return JSON.stringify(models.map((model) => [
     model.id,
+    model.hasApiSource,
     model.enabled,
     model.speedSupported,
-    model.speedTiers?.join(","),
+    model.speedTiers,
     model.speedTier,
     model.speedConfigurable,
-    model.codexVisible,
     model.codexDisplayName,
     model.catalogProvider,
-    model.catalogSourceModelId,
-    JSON.stringify(model.catalogCapabilities),
     model.catalogFamily,
     model.catalogName,
-    model.catalogReleaseDate,
-    model.catalogLastUpdated,
-    model.catalogStatus,
-    model.catalogReasoningMethod,
-    model.catalogReasoning,
-    model.catalogReasoningEffortLevels?.join(","),
-    model.contextPolicy?.mode,
-    model.contextPolicy?.mode === "custom" ? model.contextPolicy.tokens : undefined,
-    model.catalogContextLimit,
-    model.contextWindows != null,
-    model.contextWindows?.defaultTokens,
-    model.contextWindows?.maximumTokens,
-    model.catalogOutputModalities?.join(","),
-    model.contextConfigurable,
-    model.inputMicroUsdPerMillion,
-    model.cachedInputMicroUsdPerMillion,
-    model.cacheWrite5mMicroUsdPerMillion,
-    model.cacheWrite1hMicroUsdPerMillion,
-    model.cacheWriteMicroUsdPerMillion,
-    model.outputMicroUsdPerMillion,
-    model.customPrice,
-    model.reasoningLevels?.join(","),
-    model.reasoningSupportedLevels?.join(","),
-    model.reasoningAllowedLevels?.join(","),
+    model.context,
+    model.catalogOutputModalities,
+    model.reasoningLevels,
+    model.reasoningSupportedLevels,
+    model.reasoningAllowedLevels,
     model.reasoningConfigurable,
-  ].join(":" )).join("\u0000");
-}
-
-/** Flatten groups after moving a complete provider block to another block. */
-export function reorderModelGroups(groups: readonly ModelRuleGroup[], sourceId: string, targetId: string) {
-  return reorderById(groups, sourceId, targetId)?.flatMap((group) => group.models) ?? null;
+  ]));
 }
 
 /** Keep every current pool model in the persisted order. */
@@ -62,54 +30,18 @@ export function completeModelDisplayOrder(
   reordered: readonly ModelSummary[],
   catalog: readonly ModelSummary[],
 ) {
-  const included = new Set<string>();
-  const order: string[] = [];
-  const add = (model: ModelSummary) => {
-    const modelId = model.id.trim();
-    const key = modelIdKey(modelId);
-    if (!modelId || included.has(key)) return;
-    included.add(key);
-    order.push(modelId);
-  };
-  reordered.forEach(add);
-  catalog.forEach(add);
-  return order;
+  return uniqueModelIds([...reordered, ...catalog].map(model => model.id.trim()));
 }
 
 export function supportedReasoningLevels(model: Pick<ModelSummary, "reasoningSupportedLevels" | "reasoningLevels">) {
   const levels = model.reasoningSupportedLevels ?? model.reasoningLevels ?? [];
-  const seen = new Set<string>();
-  return levels
-    .map((level) => normalizeReasoningEffort(level))
-    .filter((level) => Boolean(level) && !seen.has(level) && seen.add(level));
+  return [...new Set(levels.map(normalizeReasoningEffort).filter(Boolean))];
 }
 
 /** Image generation has no effort selector. Other models show one only when levels exist. */
 export function modelShowsReasoningControl(model: Pick<ModelSummary, "id" | "catalogFamily" | "catalogOutputModalities" | "reasoningLevels" | "reasoningSupportedLevels">) {
   if (isImageGenerationModel(model)) return false;
   return supportedReasoningLevels(model).length > 0;
-}
-
-/** Context windows apply only to models that produce text output. */
-export function modelShowsContextControl(model: Pick<ModelSummary, "id" | "catalogFamily" | "catalogOutputModalities" | "contextConfigurable">) {
-  if (model.contextConfigurable === false) return false;
-  const family = model.catalogFamily?.toLowerCase() ?? "";
-  const familyTokens = family.split(/[^a-z0-9]+/).filter(Boolean);
-  if (familyTokens.some((token) => ["audio", "dalle", "embed", "embedding", "image", "moderation", "speech", "tts", "video"].includes(token))) {
-    return false;
-  }
-  const modelId = model.id.toLowerCase();
-  if (["audio", "dall-e", "dalle", "embed", "embedding", "gpt-image", "moderation", "tts", "video", "whisper"]
-    .some((token) => modelId.startsWith(token) || modelId.includes(`-${token}`))) {
-    return false;
-  }
-  const outputs = (model.catalogOutputModalities ?? [])
-    .map((modality) => modality.trim().toLowerCase())
-    .filter(Boolean);
-  if (outputs.length > 0) {
-    return outputs.some((modality) => modality === "text" || modality.includes("text"));
-  }
-  return true;
 }
 
 export function isImageGenerationModel(model: Pick<ModelSummary, "id" | "catalogFamily" | "catalogOutputModalities">) {

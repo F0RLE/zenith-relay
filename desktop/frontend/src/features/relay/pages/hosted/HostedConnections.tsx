@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Button, CopyButton, EmptyState, StatusBadge } from "../../components/Ui";
-import type { HostedDevicePage, HostedPoolChange, HostedPoolReview } from "../../api/types/hostedDevice";
+import { hostedDesktopAccessPath } from "@shared/hosted/hostedOwnerWorkspace";
+import { Button, CopyButton, EmptyState, StatusBadge } from "@/features/relay/components/Ui";
+import type { HostedDevicePage, HostedPoolChange, HostedPoolReview } from "@/features/relay/api/types/hostedDevice";
 import { useHostedFormatting } from "./HostedObservations";
 
 function ReviewCode({ review, focus }: { review: HostedPoolReview; focus: boolean }) {
@@ -20,7 +21,7 @@ function ReviewCode({ review, focus }: { review: HostedPoolReview; focus: boolea
   if (expired || Date.now() >= expiry) return <small role="status">{t("hostedPool.expired")}</small>;
   return <div className="hosted-pool-review">
     <label className="relay-field">
-      <span>{t("hostedPool.paste")}</span>
+      <span>{t("hostedPool.paste", { path: hostedDesktopAccessPath })}</span>
       <input readOnly ref={ref} value={review.operation_id} onFocus={e => e.target.select()} />
     </label>
     <div className="hosted-device-actions">

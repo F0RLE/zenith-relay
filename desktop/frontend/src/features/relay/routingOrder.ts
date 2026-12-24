@@ -1,5 +1,6 @@
 import type { CandidateRuntimeSnapshot, PoolRotationView, RuntimeActivitySnapshot, RuntimeSnapshot } from "./api/types";
-import { modelIdKey } from "../../../../../shared/frontend/modelCatalog";
+import { modelIdKey } from "@shared/models/modelCatalog";
+import { poolMemberKey } from "@shared/pool/poolRotation";
 
 export function preferNewerPoolRotation(
   current: PoolRotationView | undefined,
@@ -22,7 +23,7 @@ export function applyPoolRotation(
   const project = <T extends { id: string; operationalStatus: string }>(members: T[], kind: "account" | "source") => {
     let changed = false;
     const projected = members.map((member) => {
-      const status = statuses?.[`${kind}:${member.id}`];
+      const status = statuses?.[poolMemberKey({ kind, id: member.id })];
       if (status == null || status === member.operationalStatus) return member;
       changed = true;
       return { ...member, operationalStatus: status };
@@ -41,17 +42,23 @@ export function sameRuntimeOrder(
   left: readonly CandidateRuntimeSnapshot[],
   right: readonly CandidateRuntimeSnapshot[],
 ) {
-  return left.length === right.length && left.every((candidate, index) => sameRuntimeCandidate(candidate, right[index]));
+  return left === right || (left.length === right.length
+    && left.every((candidate, index) => sameRuntimeCandidate(candidate, right[index])));
 }
 
 function sameRuntimeCandidate(left: CandidateRuntimeSnapshot | undefined, right: CandidateRuntimeSnapshot | undefined) {
   if (!left || !right) return false;
   return left.candidateId === right.candidateId
+    && left.memberKey === right.memberKey
     && left.kind === right.kind
     && left.available === right.available
     && left.quotaWait === right.quotaWait
     && left.linkedQuotaWait === right.linkedQuotaWait
+    && left.balanceWait === right.balanceWait
     && left.capacityWait === right.capacityWait
+    && left.dispatchSlots === right.dispatchSlots
+    && left.minuteWait === right.minuteWait
+    && left.runtimeWait === right.runtimeWait
     && left.nextForNewRequest === right.nextForNewRequest
     && left.selectionRank === right.selectionRank
     && left.resourceHeadroom?.quotaRemainingBasisPoints === right.resourceHeadroom?.quotaRemainingBasisPoints
@@ -64,6 +71,7 @@ function sameRuntimeCandidate(left: CandidateRuntimeSnapshot | undefined, right:
     && left.lastUsedAtMs === right.lastUsedAtMs
     && left.nextRetryAtMs === right.nextRetryAtMs
     && left.halfOpen === right.halfOpen
+    && left.allModelsHaveRetry === right.allModelsHaveRetry
     && left.dispatches === right.dispatches
     && sameCounts(left.activeModels, right.activeModels)
     && sameRetries(left.modelRetries, right.modelRetries);
@@ -75,6 +83,7 @@ function sameCounts(
 ) {
   const leftModels = left ?? [];
   const rightModels = right ?? [];
+  if (left === right) return true;
   return leftModels.length === rightModels.length
     && leftModels.every((leftModel, index) => leftModel.model === rightModels[index]?.model
       && leftModel.requestCount === rightModels[index]?.requestCount);
@@ -91,35 +100,8 @@ function sameRetries(
       && leftRetry.retryAtMs === rightRetries[index]?.retryAtMs);
 }
 
-export function routingOrderPositions(order: CandidateRuntimeSnapshot[]) {
-  const positions = new Map<string, number>();
-  const sourcePositions = new Map<string, { index: number; active: boolean }>();
-  for (const [index, candidate] of order.entries()) {
-    positions.set(candidate.candidateId, index);
-    if (candidate.kind !== "api_source") continue;
-    const separator = candidate.candidateId.indexOf("::");
-    if (separator > 0) {
-      const sourceId = candidate.candidateId.slice(0, separator);
-      // A source card combines protocol candidates: prefer its active route,
-      // then the first route supplied by the scheduler.
-      const active = activeRequestCount(candidate) > 0;
-      const previousSourcePosition = sourcePositions.get(sourceId);
-      if (!previousSourcePosition
-        || (active && !previousSourcePosition.active)
-        || (active === previousSourcePosition.active && index < previousSourcePosition.index)) {
-        sourcePositions.set(sourceId, { index, active });
-      }
-    }
-  }
-  for (const [sourceId, { index }] of sourcePositions) positions.set(sourceId, index);
-  return positions;
-}
-
-export function compareRoutingOrder(leftId: string, rightId: string, order: ReadonlyMap<string, number>, fallback?: ReadonlyMap<string, number>) {
-  const left = order.get(leftId);
-  const right = order.get(rightId);
-  if (left != null || right != null) return (left ?? Number.MAX_SAFE_INTEGER) - (right ?? Number.MAX_SAFE_INTEGER);
-  return (fallback?.get(leftId) ?? Number.MAX_SAFE_INTEGER) - (fallback?.get(rightId) ?? Number.MAX_SAFE_INTEGER);
+export function compareRoutingOrder(leftKey: string, rightKey: string, order: ReadonlyMap<string, number>) {
+  return (order.get(leftKey) ?? Number.MAX_SAFE_INTEGER) - (order.get(rightKey) ?? Number.MAX_SAFE_INTEGER);
 }
 
 export function activeRequestCount(candidate: CandidateRuntimeSnapshot | undefined) {
@@ -139,14 +121,6 @@ export function compareRuntimeActivity(
   return (left.runtimeId ?? 0) - (right.runtimeId ?? 0) || left.revision - right.revision;
 }
 
-export function currentRuntimeActivities(
-  order: readonly CandidateRuntimeSnapshot[],
-  activities: Iterable<RuntimeActivitySnapshot>,
-) {
-  const runtimeId = order[0]?.runtimeId;
-  return [...activities].filter((activity) => runtimeId == null || activity.runtimeId == null || activity.runtimeId >= runtimeId);
-}
-
 /** A late poll must not resurrect activity already retired by a newer snapshot. */
 export function preferNewerRuntimeOrder(currentOrder: CandidateRuntimeSnapshot[], incomingOrder: CandidateRuntimeSnapshot[]) {
   const currentSnapshot = currentOrder[0];
@@ -159,74 +133,130 @@ export function preferNewerRuntimeOrder(currentOrder: CandidateRuntimeSnapshot[]
   ) > 0 ? currentOrder : incomingOrder;
 }
 
-export function applyRuntimeActivities(
-  order: CandidateRuntimeSnapshot[],
-  activities: Iterable<RuntimeActivitySnapshot>,
-) {
-  const latestActivityByCandidate = new Map<string, RuntimeActivitySnapshot>();
-  for (const activity of currentRuntimeActivities(order, activities)) {
-    const previousActivity = latestActivityByCandidate.get(activity.candidateId);
-    if (!previousActivity || compareRuntimeActivity(activity, previousActivity) > 0) {
-      latestActivityByCandidate.set(activity.candidateId, activity);
+type RuntimeInventory = Pick<RuntimeSnapshot, "accounts" | "sources">;
+const NO_ACTIVITY = { inFlight: 0, activeRequestCount: 0, activeModels: [] };
+
+/** The renderer's only buffer of events not yet acknowledged by a native read. */
+export class RuntimeActivityOverlay {
+  private readonly pending = new Map<string, RuntimeActivitySnapshot>();
+  private runtimeId = 0;
+  private latest: RuntimeActivitySnapshot | undefined;
+
+  reset() {
+    this.pending.clear();
+    this.runtimeId = 0;
+    this.latest = undefined;
+  }
+
+  get lastMemberKey() {
+    return this.latest?.memberKey ?? null;
+  }
+
+  record(activity: RuntimeActivitySnapshot) {
+    const runtimeId = activity.runtimeId ?? 0;
+    if (!activity.memberKey || runtimeId < this.runtimeId) return false;
+    this.advanceRuntime(runtimeId);
+    const previous = this.pending.get(activity.candidateId);
+    if (previous && activity.revision <= previous.revision) return false;
+    // Retain releases too, so a read captured before release cannot revive work.
+    this.pending.set(activity.candidateId, activity);
+    if (!this.latest || activity.revision > this.latest.revision) this.latest = activity;
+    return true;
+  }
+
+  acknowledge(order: readonly CandidateRuntimeSnapshot[]) {
+    const first = order[0];
+    if (!first) return; // An empty, unversioned read cannot acknowledge activity.
+    this.advanceRuntime(first.runtimeId ?? 0);
+    if (this.pending.size === 0 || (first.runtimeId ?? 0) < this.runtimeId) return;
+    const candidates = new Map(order.map((candidate) => [candidate.candidateId, candidate]));
+    for (const [id, activity] of this.pending) {
+      const match = candidates.get(id);
+      const candidate = match?.memberKey === activity.memberKey ? match : undefined;
+      const revision = candidate?.activityRevision ?? first.activityRevision;
+      if (revision != null ? revision >= activity.revision
+        : activeRequestCount(candidate) > 0 && activity.activeRequestCount === 0) {
+        this.pending.delete(id);
+      }
     }
   }
-  if (!latestActivityByCandidate.size) return order;
 
-  const snapshotRevision = order.reduce((revision, candidate) => Math.min(revision, candidate.activityRevision ?? 0), Infinity);
-  const activityAheadOfSnapshot = [...latestActivityByCandidate.values()].some((activity) =>
-    (activity.runtimeId ?? 0) > (order[0]?.runtimeId ?? 0) || activity.revision > snapshotRevision);
-  let orderChanged = false;
-  const updatedOrder = order.map((candidate) => {
-    const activity = latestActivityByCandidate.get(candidate.candidateId);
-    const candidateWithReset = activityAheadOfSnapshot && (candidate.nextForNewRequest || candidate.selectionRank != null)
-      ? { ...candidate, nextForNewRequest: false, selectionRank: null }
-      : candidate;
-    orderChanged ||= candidateWithReset !== candidate;
-    if (!activity || compareRuntimeActivity(activity, { runtimeId: candidate.runtimeId, revision: candidate.activityRevision ?? -1 }) <= 0) return candidateWithReset;
-    orderChanged = true;
-    return {
-      ...candidateWithReset,
-      inFlight: activity.inFlight,
-      activeRequestCount: activity.activeRequestCount,
-      activeModels: activity.activeModels,
+  project(order: CandidateRuntimeSnapshot[], inventory?: RuntimeInventory) {
+    const runtimeId = order[0]?.runtimeId;
+    const retired = runtimeId != null && runtimeId < this.runtimeId;
+    if (this.pending.size === 0 && !retired) return order;
+
+    const snapshot = {
+      runtimeId,
+      revision: order.reduce((oldest, candidate) => Math.min(oldest, candidate.activityRevision ?? -1), order.length ? Infinity : -1),
     };
-  });
-  if (!orderChanged) return order;
+    let invalidateRank = retired;
+    for (const activity of this.pending.values()) {
+      if (compareRuntimeActivity(activity, snapshot) > 0) {
+        invalidateRank = true;
+        break;
+      }
+    }
+    const matched = inventory ? new Set<string>() : undefined;
+    let changed = false;
+    const projected = order.map((candidate) => {
+      const event = this.pending.get(candidate.candidateId);
+      const matching = event?.memberKey === candidate.memberKey ? event : undefined;
+      if (matching) matched?.add(candidate.candidateId);
+      const activity = matching && compareRuntimeActivity(matching, {
+        runtimeId: candidate.runtimeId, revision: candidate.activityRevision ?? -1,
+      }) > 0 ? matching : retired ? NO_ACTIVITY : undefined;
+      const resetRank = invalidateRank && (candidate.nextForNewRequest || candidate.selectionRank != null);
+      const updateCounts = activity && (activity.inFlight !== candidate.inFlight
+        || activity.activeRequestCount !== activeRequestCount(candidate)
+        || !sameCounts(candidate.activeModels, activity.activeModels));
+      if (!resetRank && !updateCounts) return candidate;
+      changed = true;
+      return {
+        ...candidate,
+        ...(resetRank ? { nextForNewRequest: false, selectionRank: null } : {}),
+        ...(updateCounts ? { inFlight: activity.inFlight, activeRequestCount: activity.activeRequestCount, activeModels: activity.activeModels } : {}),
+      };
+    });
 
-  // `PoolScheduler::runtime_order` puts leased candidates first. Apply the
-  // whole burst before one stable sort, preserving order within each group
-  // without allocating a wrapper object for every candidate.
-  return updatedOrder
-    .sort((left, right) => Number(activeRequestCount(right) > 0) - Number(activeRequestCount(left) > 0));
+    if (inventory) {
+      let owners: Map<string, CandidateRuntimeSnapshot["kind"]> | undefined;
+      for (const event of this.pending.values()) {
+        if (matched?.has(event.candidateId) || (event.activeRequestCount <= 0 && event.inFlight <= 0)
+          || compareRuntimeActivity(event, snapshot) <= 0) continue;
+        owners ??= pooledRuntimeOwners(inventory);
+        const kind = owners.get(event.memberKey);
+        if (!kind) continue;
+        const { candidateId, memberKey, runtimeId, inFlight, activeRequestCount, activeModels } = event;
+        // Observed work can precede a route snapshot; it cannot grant readiness.
+        projected.push({ candidateId, memberKey, kind, inFlight, activeRequestCount, activeModels, available: false,
+          ...(runtimeId == null ? {} : { runtimeId }),
+          lastUsedAtMs: null, nextRetryAtMs: null, halfOpen: false, dispatches: 0 });
+        changed = true;
+      }
+    }
+    // Preserve the scheduler's active-first grouping without moving idle ties.
+    return changed
+      ? projected.sort((left, right) => Number(activeRequestCount(right) > 0) - Number(activeRequestCount(left) > 0))
+      : order;
+  }
+
+  private advanceRuntime(runtimeId: number) {
+    if (runtimeId <= this.runtimeId) return;
+    this.reset();
+    this.runtimeId = runtimeId;
+  }
 }
 
-/**
- * Reconcile activity tombstones with a fresh runtime snapshot.
- *
- * A release event is kept as a tombstone so a stale lightweight poll cannot
- * resurrect a completed request. Once a newer full snapshot reports that the
- * same candidate is active again, that old tombstone must be discarded or it
- * would hide the new request until another activity event arrives.
- */
-export function reconcileRuntimeActivityOverlay(
-  order: readonly CandidateRuntimeSnapshot[],
-  overlay: Map<string, RuntimeActivitySnapshot>,
-) {
-  const candidates = new Map(order.map((candidate) => [candidate.candidateId, candidate]));
-  for (const [candidateId, activity] of overlay) {
-    const candidate = candidates.get(candidateId);
-    const runtimeId = candidate?.runtimeId ?? order[0]?.runtimeId;
-    if (runtimeId != null && activity.runtimeId != null && runtimeId !== activity.runtimeId) {
-      if (runtimeId > activity.runtimeId) overlay.delete(candidateId);
-      continue;
-    }
-    const revision = candidate?.activityRevision ?? order[0]?.activityRevision;
-    if (revision != null) {
-      if (revision >= activity.revision) overlay.delete(candidateId);
-    } else if (!candidate || (activeRequestCount(candidate) > 0 && activity.activeRequestCount === 0)) {
-      overlay.delete(candidateId);
-    }
+function pooledRuntimeOwners(inventory: RuntimeInventory) {
+  const owners = new Map<string, CandidateRuntimeSnapshot["kind"]>();
+  for (const { id, inPool, routeInactive } of inventory.accounts) {
+    if (inPool && !routeInactive) owners.set(poolMemberKey({ kind: "account", id }), "oauth_account");
   }
+  for (const { id, inPool } of inventory.sources) {
+    if (inPool) owners.set(poolMemberKey({ kind: "source", id }), "api_source");
+  }
+  return owners;
 }
 
 export function activeModelCounts(candidates: Iterable<Pick<CandidateRuntimeSnapshot, "activeModels">>) {

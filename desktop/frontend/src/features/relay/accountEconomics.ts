@@ -1,12 +1,13 @@
 import type { AccountEconomics, AccountSummary, ApiEquivalentSummary } from "./api/types";
-import { formatAccountUsageValue, formatAccountValueMicroUsd, type RemainingApiEquivalentEstimate } from "../../../../../shared/frontend/accountEconomics";
-import type { FormatText } from "../../../../../shared/frontend/formatText";
-import { formatNumber } from "../../../../../shared/frontend/numberFormatting";
+import { formatAccountUsageValue, formatAccountValueMicroUsd, liveWeeklyUsage, type RemainingApiEquivalentEstimate } from "@shared/accounts/accountEconomics";
+import { needsLinkedQuota } from "@shared/quota/accountQuotaReference";
+import type { FormatText } from "@shared/formatting/formatText";
+import { formatNumber } from "@shared/formatting/numberFormatting";
 
 export {
   buildAccountValueProjection, estimateRemainingApiEquivalent, formatAccountPayback, formatAccountUsageValue,
   formatRemainingApiEquivalent, remainingValueDeadlines, type RemainingApiEquivalentEstimate,
-} from "../../../../../shared/frontend/accountEconomics";
+} from "@shared/accounts/accountEconomics";
 
 export function accountLifetimeEconomics(account: Pick<AccountSummary, "id" | "economics" | "apiEquivalent" | "purchaseCostMicroUsd" | "oauthClientKind">): AccountEconomics {
   return account.economics ?? {
@@ -17,8 +18,11 @@ export function accountLifetimeEconomics(account: Pick<AccountSummary, "id" | "e
   };
 }
 
-export function accountWeeklyValueUsage(account: Pick<AccountSummary, "quotaWindowUsage" | "weeklyCapacityCoverage">) {
-  return account.weeklyCapacityCoverage?.mixedUsage ? undefined : account.quotaWindowUsage;
+export function accountWeeklyUsage(account: AccountSummary, source: AccountSummary, nowMs: number) {
+  const linked = needsLinkedQuota(account.oauthClientKind, account.quota);
+  return liveWeeklyUsage(account.quotaWindowUsage, nowMs,
+    !!source.quota.error || source.quotaRefreshStatus === "failed" || (source.subscription.activeUntilMs ?? Infinity) <= nowMs,
+    linked ? (source.id === account.id ? null : source.quota) : undefined);
 }
 
 export function accountPaybackHint(usage: ApiEquivalentSummary, purchaseCost: number | null, locale: string, t: FormatText) {

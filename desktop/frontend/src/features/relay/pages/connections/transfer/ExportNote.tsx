@@ -1,8 +1,8 @@
 import { useRef, useState, type ChangeEvent } from "react";
-import { Eye, FileText, Pencil, Upload } from "lucide-react";
+import { Eye, Pencil, Upload } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { MarkdownPreview } from "../../../components/MarkdownPreview";
-import { IconButton } from "../../../components/Ui";
+import { MarkdownPreview } from "@/features/relay/components/MarkdownPreview";
+import { IconButton } from "@/features/relay/components/Ui";
 import { TransferDisclosure } from "./TransferControls";
 
 const maxLength = 2_000;
@@ -30,7 +30,7 @@ export function ExportNote({ value, onChange }: { value: string; onChange: (valu
       setError(t("accounts.exportDescriptionReadFailed"));
     }
   };
-  return <TransferDisclosure label={t("accounts.importPackageDescription")} icon={<FileText aria-hidden />}>
+  return <TransferDisclosure label={t("accounts.importPackageDescription")}>
     <div className="relay-field account-export-description-field">
       <div className="account-export-description-toolbar">
         <label htmlFor="zenith-export-description">{t("accounts.exportDescription")}</label>

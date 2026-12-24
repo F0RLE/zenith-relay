@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
+import { readRelayPreference } from "@/features/relay/state/relayPreferences";
 
 export const REQUEST_COLUMN_IDS = ["time", "status", "model", "reasoning", "connection", "timing", "speed", "tokens", "equivalent", "request"] as const;
 export type RequestColumnId = typeof REQUEST_COLUMN_IDS[number];
@@ -8,7 +9,7 @@ export const REQUEST_TABLE_LAYOUT_KEY = "relay.usageRequestTableLayout";
 export function loadRequestTableLayout(): RequestTableLayout {
   const fallback = { order: [...REQUEST_COLUMN_IDS] } satisfies RequestTableLayout;
   try {
-    const parsed = JSON.parse(localStorage.getItem(REQUEST_TABLE_LAYOUT_KEY) ?? "null") as { order?: unknown } | null;
+    const parsed = JSON.parse(readRelayPreference(REQUEST_TABLE_LAYOUT_KEY, "null")) as { order?: unknown } | null;
     const storedOrder = parsed?.order;
     if (!Array.isArray(storedOrder) || !storedOrder.every((columnId) => typeof columnId === "string") || new Set(storedOrder).size !== storedOrder.length) return fallback;
     const order = storedOrder.filter((columnId): columnId is RequestColumnId => REQUEST_COLUMN_IDS.includes(columnId as RequestColumnId));

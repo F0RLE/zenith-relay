@@ -1,242 +1,87 @@
-import { lazy, Suspense, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { ArrowDown, ArrowUp, CalendarClock, CircleHelp, Cloud, GripVertical, ListOrdered, ShieldCheck, Sparkles, UserRound } from "lucide-react";
+import { Suspense, useState } from "react";
+import { CircleHelp } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { Dialog, IconButton, ToggleSwitch } from "../../components/Ui";
-import { operationalStatusTone } from "../../accountStatus";
-import { memberName } from "../../poolHelpers";
-import { usePointerDragListeners, type PointerDragPosition } from "../../hooks/usePointerDragListeners";
-import { useRelayState } from "../../state/RelayStateProvider";
+import { RotationEditor } from "@shared/pool/RotationEditor";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { poolMemberKey, poolSupplyOptions, usesManualOrder, type RotationLoad } from "@shared/pool/poolRotation";
+import type { CandidateRuntimeSnapshot } from "@/features/relay/api/types";
+import { activeRequestCount } from "@/features/relay/routingOrder";
+import { indexRuntimeCandidates } from "@/features/relay/runtimeCandidateIndex";
+import { Dialog, IconButton, OptionMenu, ToggleSwitch } from "@/features/relay/components/Ui";
+import { operationalStatusTone } from "@/features/relay/accountStatus";
+import { HelpTopicDialog } from "@/features/relay/help/loadHelp";
+import { memberName } from "@/features/relay/poolHelpers";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
 import { orderedPoolMembers, poolMembersFromRuntime } from "./poolMembersModel";
-import { routingMemberKey } from "./poolRoutingEdits";
 import { usePoolRoutingEditor } from "./usePoolRoutingEditor";
-import { rotationModeName, rotationStrategies, usesManualOrder, usesRequestShares, type PoolRotationStrategy } from "./rotationModes";
-import { RotationNumberInput } from "./RotationNumberInput";
 
-const HelpTopicDialog = lazy(async () => ({ default: (await import("../../help/HelpCenter")).HelpTopicDialog }));
-const STRATEGY_ICONS = {
-  automatic: Sparkles,
-  subscription_expiry: CalendarClock,
-  round_robin: ListOrdered,
-  failover: ShieldCheck,
-} satisfies Record<PoolRotationStrategy, typeof Sparkles>;
+function memberLoad(row: CandidateRuntimeSnapshot | undefined, kind: "source" | "account"): RotationLoad | undefined {
+  if (row?.dispatchSlots == null) return;
+  const load = { active: activeRequestCount(row), slots: row.dispatchSlots };
+  if (row.available) return load;
+  if (row.minuteWait) return { ...load, pressure: "minute" };
+  if (row.quotaWait || row.linkedQuotaWait || row.allModelsHaveRetry) return { ...load, pressure: "provider" };
+  if (row.runtimeWait) return { ...load, pressure: "server" };
+  return row.capacityWait ? { ...load, pressure: kind } : load;
+}
 
 export function RoutingPolicyDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const { runtime } = useRelayState();
   const { policy, memberOrder, edit, saving, errorKey, available, close } = usePoolRoutingEditor(onClose);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [dragged, setDragged] = useState<string | null>(null);
-  const [dropTarget, setDropTarget] = useState<string | null>(null);
-  const dragRef = useRef<(PointerDragPosition & { member: string }) | null>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  const members = new Map((runtime ? poolMembersFromRuntime(runtime) : []).map((member) => [`${member.kind}:${member.id}`, member]));
-  const modes = rotationStrategies.filter((mode) => mode !== "subscription_expiry" || runtime?.capabilities.features.includes("rotation_subscription_expiry"));
-  const manualOrder = usesManualOrder(policy.mode);
-  const shares = usesRequestShares(policy.mode);
-  const selectedMode = rotationModeName(policy.mode);
-  const rules = manualOrder ? policy.members : orderedPoolMembers(policy.members, memberOrder);
-  const rows = rules.map((rule, index) => ({ rule, index, member: members.get(`${rule.kind}:${rule.id}`) }));
-  const listLabel = t(manualOrder ? "pool.memberOrder" : "pool.rotationMembers");
-  const chooseModeWithKeyboard = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const offset = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
-    if (offset === undefined && event.key !== "Home" && event.key !== "End") return;
-    event.preventDefault();
-    const nextModeIndex = event.key === "Home" ? 0 : event.key === "End" ? modes.length - 1 : (index + (offset ?? 0) + modes.length) % modes.length;
-    const option = modes[nextModeIndex];
-    if (!option) return;
-    edit({ type: "mode", mode: option });
-    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextModeIndex]?.focus();
-  };
-  const move = (sourceIndex: number, targetIndex: number) => {
-    const member = policy.members[sourceIndex];
-    const target = policy.members[targetIndex];
-    if (saving || !manualOrder || sourceIndex === targetIndex || !member || !target) return;
-    edit({ type: "move", member: routingMemberKey(member), target: routingMemberKey(target), placement: sourceIndex < targetIndex ? "after" : "before" });
-  };
-  const clearDrag = () => { dragRef.current = null; setDragged(null); setDropTarget(null); };
-  const targetAt = (x: number, y: number) => {
-    const row = document.elementFromPoint(x, y)?.closest<HTMLElement>(".pool-routing-member");
-    return row && listRef.current?.contains(row) ? row.dataset["memberId"] : undefined;
-  };
-  usePointerDragListeners({
-    dragRef,
-    activeKey: dragged,
-    onMove: (drag, x, y) => { const target = targetAt(x, y); setDropTarget(target && target !== drag.member ? target : null); },
-    onDrop: (drag, x, y) => {
-      const target = targetAt(x, y);
-      move(policy.members.findIndex((member) => routingMemberKey(member) === drag.member), policy.members.findIndex((member) => routingMemberKey(member) === target));
-      clearDrag();
-    },
-    onCancel: clearDrag,
+  const members = new Map(poolMembersFromRuntime(runtime).map(member => [poolMemberKey(member), member]));
+  const candidates = indexRuntimeCandidates(runtime?.gateway.routingOrder);
+  const queued = runtime?.gateway.poolRotation?.queuedRequests;
+  const rules = usesManualOrder(policy.mode) ? policy.members : orderedPoolMembers(policy.members, memberOrder);
+  const rows = rules.map(rule => {
+    const member = members.get(poolMemberKey(rule));
+    const status = member?.operationalStatus ?? "unavailable";
+    return { ...rule, name: member ? memberName(member) : rule.id, status,
+      load: memberLoad(candidates.get(poolMemberKey(rule)), rule.kind),
+      tone: operationalStatusTone(status), statusLabel: t(`pool.memberStatus.${status}`) };
   });
-  const startDrag = (event: PointerEvent<HTMLButtonElement>, member: string) => {
-    if (event.button !== 0 || saving || !manualOrder) return;
-    event.preventDefault();
-    event.currentTarget.focus();
-    dragRef.current = { member, pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY };
-    setDragged(member);
-  };
-  const updateMember = (memberKey: string, field: "weight" | "maxConcurrency", numericValue: number) => {
-    const min = field === "weight" ? 1 : 0;
-    const max = field === "weight" ? 100 : 1024;
-    if (!Number.isFinite(numericValue)) return;
-    edit({ type: "member", member: memberKey, field, value: Math.min(max, Math.max(min, Math.trunc(numericValue))) });
-  };
-  return <><Dialog wide className="pool-routing-dialog" title={t("pool.routingSettingsTitle")}
-    headerActions={<IconButton label={t("pool.routingSettingsHelp")} icon={<CircleHelp aria-hidden />} onClick={() => setHelpOpen(true)} />}
-    onClose={() => { if (dragRef.current) clearDrag(); else void close(); }}>
-    <div
-      className="pool-routing-editor"
-      data-manual-order={manualOrder}
-      data-request-shares={shares}
-      aria-busy={saving}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && dragRef.current) {
-          event.preventDefault();
-          clearDrag();
-        }
-      }}
-    >
-        <aside className="pool-routing-strategy" aria-label={t("pool.routingStrategy")}>
-          <h3>{t("pool.routingStrategy")}</h3>
-          <div className="pool-routing-modes" role="radiogroup" aria-label={t("pool.routingStrategy")} aria-orientation="vertical">
-            {modes.map((policyMode, index) => {
-              const modeId = rotationModeName(policyMode);
-              const Icon = STRATEGY_ICONS[policyMode];
-              return <button
-                key={modeId}
-                type="button"
-                role="radio"
-                aria-label={t(`pool.rotationModes.${modeId}`)}
-                data-mode={modeId}
-                aria-checked={modeId === selectedMode}
-                tabIndex={modeId === selectedMode ? 0 : -1}
-                disabled={!available}
-                onKeyDown={(event) => chooseModeWithKeyboard(event, index)}
-                onClick={() => edit({ type: "mode", mode: policyMode })}
-              >
-                <Icon aria-hidden /><span>{t(`pool.rotationModes.${modeId}`)}</span>
-              </button>;
-            })}
-          </div>
-          {selectedMode === "roundRobin" ? <div className="pool-routing-shares">
-            <span>{t("pool.weightedRoundRobin")}</span>
-            <ToggleSwitch
-              label={t("pool.weightedRoundRobin")}
-              checked={policy.mode === "weighted_round_robin"}
-              disabled={!available}
-              onChange={(checked) => edit({ type: "mode", mode: checked ? "weighted_round_robin" : "round_robin" })}
-            />
-          </div> : null}
-        </aside>
-      <div className="pool-routing-content">
-        {errorKey ? <p role="alert" className="form-error">{t(errorKey)}</p> : null}
-        {!available ? <p role="alert" className="form-error">{t("common.unsupported")}</p> : null}
-        <section className="pool-routing-members">
-          <div className="pool-routing-columns">
-            <div className="pool-routing-members-heading"><h3>{listLabel}</h3><span>{rows.length}</span></div>
-            {shares ? <span aria-hidden>{t("pool.rotationWeight")}</span> : null}
-            <span aria-hidden>{t("pool.rotationConcurrency")}</span>
-            {manualOrder ? <span aria-hidden /> : null}
-          </div>
-          <div className="pool-routing-order" ref={listRef} role="list" aria-label={listLabel}>
-            {rows.map(({ rule, index, member }) => {
-              const key = `${rule.kind}:${rule.id}`;
-              const label = member ? memberName(member) : rule.id;
-              const status = member?.operationalStatus ?? "unavailable";
-              const kindLabel = t(rule.kind === "account" ? "pool.accountMember" : "pool.apiMember");
-              const statusLabel = t(`pool.memberStatus.${status}`);
-              const Icon = rule.kind === "account" ? UserRound : Cloud;
-              return <div
-                className="pool-routing-member"
-                key={key}
-                role="listitem"
-                data-member-id={key}
-                data-status={status}
-                data-dragging={dragged === key || undefined}
-                data-drop-target={dropTarget === key || undefined}
-              >
-                <span
-                  className="pool-routing-avatar"
-                  data-status={operationalStatusTone(status)}
-                  role="img"
-                  aria-label={statusLabel}
-                  aria-description={kindLabel}
-                  data-relay-tooltip={`${kindLabel} · ${statusLabel}`}
-                  tabIndex={0}
-                ><Icon aria-hidden /></span>
-                <div className="pool-routing-identity">
-                  {manualOrder ? (
-                    <>
-                      <button
-                        type="button"
-                        className="pool-routing-handle"
-                        disabled={!available || saving}
-                        aria-label={t("pool.reorderMember", { name: label })}
-                        data-relay-tooltip={t("pool.reorderMember", { name: label })}
-                        onPointerDown={(event) => startDrag(event, key)}
-                      >
-                        <GripVertical aria-hidden />
-                      </button>
-                      <span className="pool-routing-rank">{index + 1}</span>
-                    </>
-                  ) : null}
-                  <span className="pool-routing-name">
-                    <strong data-relay-tooltip={label}>{label}</strong>
-                  </span>
-                </div>
-                {shares ? (
-                  <label className="pool-routing-number">
-                    <span>{t("pool.rotationWeight")}</span>
-                    <RotationNumberInput
-                      aria-label={t("pool.memberWeight", { name: label })}
-                      saving={saving}
-                      disabled={!available}
-                      min={1}
-                      max={100}
-                      value={rule.weight}
-                      onChange={(value) => updateMember(key, "weight", value)}
-                    />
-                  </label>
-                ) : null}
-                <label className="pool-routing-number">
-                  <span>{t("pool.rotationConcurrency")}</span>
-                  <RotationNumberInput
-                    aria-label={t("pool.memberConcurrency", { name: label })}
-                    aria-valuetext={rule.maxConcurrency === 0 ? t("pool.unlimitedConcurrency") : undefined}
-                    placeholder={t("pool.unlimitedConcurrency")}
-                    saving={saving}
-                    emptyZero
-                    disabled={!available}
-                    min={1}
-                    max={1024}
-                    value={rule.maxConcurrency}
-                    onChange={(value) => updateMember(key, "maxConcurrency", value)}
-                  />
-                </label>
-                {manualOrder ? (
-                  <div className="inline-actions">
-                    <IconButton
-                      label={t("pool.moveMemberUp", { name: label })}
-                      icon={<ArrowUp aria-hidden />}
-                      disabled={!available || saving || index === 0}
-                      onClick={() => move(index, index - 1)}
-                    />
-                    <IconButton
-                      label={t("pool.moveMemberDown", { name: label })}
-                      icon={<ArrowDown aria-hidden />}
-                      disabled={!available || saving || index === policy.members.length - 1}
-                      onClick={() => move(index, index + 1)}
-                    />
-                  </div>
-                ) : null}
-              </div>;
-            })}
-          </div>
-        </section>
-      </div>
-    </div>
-  </Dialog>
-    {helpOpen ? <Suspense fallback={null}><HelpTopicDialog topic="pool-rotation" onClose={() => setHelpOpen(false)} /></Suspense> : null}
+  return <>
+    <Dialog wide className="pool-routing-dialog" title={t("pool.routingSettingsTitle")} onClose={() => void close()}
+      headerActions={<IconButton label={t("pool.routingSettingsHelp")} icon={<CircleHelp aria-hidden />} onClick={() => setHelpOpen(true)} />}>
+      <RotationEditor mode={policy.mode} rows={rows} onEdit={edit} saving={saving} disabled={!available}
+        orderActionsClass="inline-actions" OrderButton={IconButton} ShareSwitch={ToggleSwitch}
+        strategyControls={runtime?.capabilities.features.includes("rotation_supply") && <>
+          <h3>{t("pool.supply.title")}</h3>
+          <OptionMenu label={t("pool.supply.title")} align="start" fitContent
+            value={policy.supply ?? "mixed"} disabled={!available || saving}
+            hint={t("pool.supply.hint")}
+            options={poolSupplyOptions.map(value => ({ value, label: t(`pool.supply.${value}`) }))}
+            onChange={value => {
+              const supply = poolSupplyOptions.find(item => item === value);
+              if (supply) edit({ type: "supply", supply });
+            }} />
+        </>}
+        capabilities={{
+          strategies: {
+            automatic: "enabled", round_robin: "enabled", failover: "enabled",
+            subscription_expiry: runtime?.capabilities.features.includes("rotation_subscription_expiry") ? "enabled" : "hidden",
+          },
+          requestShares: true, concurrencyLimits: true,
+          minuteLimits: runtime?.capabilities.features.includes("rotation_rpm") === true,
+        }}
+        labels={{
+          strategy: t("pool.routingStrategy"), mode: id => t(`pool.rotationModes.${id}`), weighted: t("pool.weightedRoundRobin"),
+          order: t("pool.memberOrder"), members: t("pool.rotationMembers"), weight: t("pool.rotationWeight"),
+          maxConcurrency: t("pool.rotationConcurrency"), unlimited: t("pool.unlimitedConcurrency"),
+          requestsPerMinute: t("pool.requestsPerMinute"), noMinuteLimit: t("pool.noMinuteLimit"),
+          minuteHeading: t("pool.minuteHeading"),
+          memberRpm: name => t("pool.memberRpm", { name }),
+          load: (active, slots) => t("pool.rotationLoad", { active, slots }),
+          pressure: id => t(`pool.rotationPressure.${id}`),
+          account: t("pool.accountMember"), source: t("pool.apiMember"),
+          memberWeight: name => t("pool.memberWeight", { name }), memberConcurrency: name => t("pool.memberConcurrency", { name }),
+          reorder: name => t("pool.reorderMember", { name }), moveUp: name => t("pool.moveMemberUp", { name }),
+          moveDown: name => t("pool.moveMemberDown", { name }),
+        }}
+        feedback={errorKey || !available ? <FailureNotice message={t(errorKey || "common.unsupported")} />
+          : queued ? <small>{t("pool.rotationPressure.queue")}: {queued}</small> : null} />
+    </Dialog>
+    {helpOpen && <Suspense fallback={null}><HelpTopicDialog topic="pool-rotation" onClose={() => setHelpOpen(false)} /></Suspense>}
   </>;
 }

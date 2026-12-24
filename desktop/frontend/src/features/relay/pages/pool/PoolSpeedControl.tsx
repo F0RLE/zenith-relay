@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
-import { Gauge, Rocket, Zap } from "lucide-react";
+import { Gauge, Rocket, Zap } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import type { DefaultServiceTier } from "../../api/types";
+import type { DefaultServiceTier } from "@/features/relay/api/types";
 
 const SPEED_MODES = [
   { tier: "standard", icon: Gauge },

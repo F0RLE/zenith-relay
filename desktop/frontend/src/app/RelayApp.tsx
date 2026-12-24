@@ -1,23 +1,16 @@
-import { lazy, Suspense } from "react";
-import { ConfirmProvider } from "../features/relay/components/Ui";
+import { ConfirmProvider } from "../features/relay/components/ui/confirm";
+import { AccountSignInProvider } from "../features/relay/hooks/useAccountSignIn";
 import { RelayShell } from "../features/relay/shell/RelayShell";
-import { RelayStateProvider, useRelayState } from "../features/relay/state/RelayStateProvider";
-
-const QuickSetupWizard = lazy(async () => ({
-  default: (await import("../features/relay/onboarding/QuickSetupWizard")).QuickSetupWizard,
-}));
+import { RelayStateProvider } from "../features/relay/state/RelayStateProvider";
 
 export function RelayApp() {
   return (
     <ConfirmProvider>
       <RelayStateProvider>
-        <RelaySurface />
+        <AccountSignInProvider>
+          <RelayShell />
+        </AccountSignInProvider>
       </RelayStateProvider>
     </ConfirmProvider>
   );
-}
-
-function RelaySurface() {
-  const { onboardingComplete } = useRelayState();
-  return onboardingComplete ? <RelayShell /> : <Suspense fallback={null}><QuickSetupWizard /></Suspense>;
 }

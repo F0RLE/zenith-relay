@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { relayCommands } from "../api/commands";
 import type { RelayMode, SourceStats, SourceSummary } from "../api/types";
 import { projectedSourceStats, settledSourceStats, type SourceStatsState } from "../sourceStatsModel";
+import { refreshSourceCatalogs, requireCompleteSourceCatalog } from "./sourceRefresh";
 
 type ScopedSourceStats = { scope: string; state: SourceStatsState };
 
@@ -52,7 +53,7 @@ export function useSourceStats(mode: RelayMode, sources: readonly SourceSummary[
     }
     update((previous) => settledSourceStats(previous.stats, sourceStats));
     if (settledSourceStats(null, sourceStats).failed) {
-      throw Object.assign(new Error("Source balance could not be refreshed"), { code: "upstream_error" });
+      throw { code: "source_stats_unavailable" };
     }
   }, [mode]);
 
@@ -90,5 +91,17 @@ export function useSourceStats(mode: RelayMode, sources: readonly SourceSummary[
   const stats = useMemo(() => Object.fromEntries(Object.entries(snapshot)
     .filter(([sourceId, entry]) => sourceScopes[sourceId] === entry.scope)
     .map(([sourceId, entry]) => [sourceId, entry.state])), [snapshot, sourceScopes]);
-  return { stats, refresh };
+  const refreshSources = useCallback(async (selected: readonly SourceSummary[], replaceManual = false) => {
+    const report = await refreshSourceCatalogs({ mode, sources: selected, executor: {
+      async testLocal(id) {
+        const [models, balance] = await Promise.allSettled([
+          relayCommands.refreshSourceData(id, replaceManual), refresh(id, true),
+        ]);
+        if (models.status === "rejected") throw models.reason;
+        return { ...models.value, statsFailed: balance.status === "rejected" };
+      },
+    } });
+    requireCompleteSourceCatalog(report);
+  }, [mode, refresh]);
+  return { stats, refreshSources };
 }

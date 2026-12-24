@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { checkForUpdate, installUpdate, type AppUpdate } from "../../../platform/desktop";
+import { checkForUpdate, installUpdate, type AppUpdate } from "@/platform/desktop";
 import { readRelayPreference, writeRelayPreference } from "../state/relayPreferences";
 
 export const SKIPPED_UPDATE_KEY = "relay.skippedUpdate";

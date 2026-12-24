@@ -1,7 +1,8 @@
 import { useTranslation } from "react-i18next";
+import { RequestFields } from "@shared/usage/RequestReceipt";
 import type { UsageRow } from "./usageData";
 import {
-  formatReasoningEffort, formatReasoningSummary, formatRequestOrigin,
+  formatReasoningEffort, formatReasoningSummary,
   formatServiceTier, formatTransport, formatWireApi,
 } from "./usageReportFormat";
 
@@ -15,7 +16,7 @@ export function RequestParameters({ row }: { row: UsageRow }) {
   const effectiveEffort = row.effectiveReasoningEffort;
   const reasoningChanged = requestedEffort && effectiveEffort && requestedEffort !== effectiveEffort;
   if (!hasRequestParameters(row)) return null;
-  return <dl className="request-details-parameters" aria-label={t("usage.requestSections.parameters")}>
+  return <RequestFields className="request-details-parameters" title={t("usage.requestSections.parameters")}>
     {row.wireApi ? <div><dt>{t("usage.protocol")}</dt><dd>{row.imageUsage ? "Images API" : formatWireApi(row.wireApi, t)}</dd></div> : null}
     {row.transport ? <div><dt>{t("usage.transport")}</dt><dd>{formatTransport(row.transport, t)}</dd></div> : null}
     {row.serviceTier ? <div><dt>{t("usage.serviceTier")}</dt><dd>{formatServiceTier(row, t)}</dd></div> : null}
@@ -27,6 +28,6 @@ export function RequestParameters({ row }: { row: UsageRow }) {
           : formatReasoningEffort(effectiveEffort ?? requestedEffort, t)}
       </dd>
     </div> : null}
-    {row.requestOrigin ? <div><dt>{t("usage.requestOrigin")}</dt><dd>{formatRequestOrigin(row.requestOrigin, t)}</dd></div> : null}
-  </dl>;
+    {row.requestOrigin ? <div><dt>{t("usage.requestOrigin")}</dt><dd>{t(row.requestOrigin.labelKey)}</dd></div> : null}
+  </RequestFields>;
 }

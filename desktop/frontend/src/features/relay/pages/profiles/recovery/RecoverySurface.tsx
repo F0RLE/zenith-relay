@@ -1,139 +1,129 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { Camera, CircleAlert } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { History, Plus, RotateCcw, Trash } from "@shared/ui/Icons";
+import { FailureNotice } from "@shared/ui/FailureNotice";
 import { useTranslation } from "react-i18next";
-import { Button, Dialog } from "../../../components/Ui";
-import { useRelayState } from "../../../state/RelayStateProvider";
+import { Button, Dialog, IconButton } from "@/features/relay/components/Ui";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
+import type { RecoveryApplication, Snapshot } from "./applications";
 
-type RecoverySurfaceProps = {
-  className?: string;
-  isEmpty: boolean;
-  notice?: ReactNode;
-  composer: ReactNode;
-  children: ReactNode;
-};
+type Selection = { snapshot: Snapshot; deleting: boolean };
 
-export function RecoverySurface({ className = "", isEmpty, notice, composer, children }: RecoverySurfaceProps) {
-  return <section className={`profile-recovery${isEmpty ? " is-empty" : ""}${className ? ` ${className}` : ""}`}>
-    {notice}
-    <div className="profile-recovery-panel">{composer}</div>
-    {children}
-  </section>;
-}
-
-type RecoverySnapshotFormProps = {
-  operation: string;
-  placeholder: string;
-  create: (name: string) => Promise<unknown>;
-  onCreated: () => void;
-  unavailable?: boolean;
-  className?: string;
-  buttonLabel?: string;
-  successKey?: string;
-};
-
-export function RecoverySnapshotForm({
-  operation, placeholder, create, onCreated, unavailable, className,
-  buttonLabel, successKey = "feedback.snapshotCreated",
-}: RecoverySnapshotFormProps) {
-  const { t } = useTranslation();
-  const { busy, perform } = useRelayState();
+export function RecoverySurface({ app }: { app: RecoveryApplication }) {
+  const { t, i18n } = useTranslation();
+  const { busy, perform, runtimeRevision } = useRelayState();
   const [name, setName] = useState("");
-  const snapshotName = name.trim();
-  const creating = busy === operation;
-  const disabled = !snapshotName || unavailable || creating;
+  const [snapshots, setSnapshots] = useState<Snapshot[]>();
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [selection, select] = useState<Selection | null>(null);
+  const date = useMemo(() => new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }), [i18n.language]);
+  const singleUse = !app.remove;
+  const empty = snapshots?.length === 0 && !failed;
+  const refresh = () => setRevision((value) => value + 1);
+  // Only the single-use slots can change on a background attachment.
+  const slotRevision = singleUse ? runtimeRevision : 0;
+  useEffect(() => {
+    let active = true;
+    void app.read().then(({ snapshots: list, invalidCount }) => {
+      if (!active) return;
+      setSnapshots(list);
+      setFailed(Boolean(invalidCount));
+      select((current) => current && list.some((item) =>
+        item.id === current.snapshot.id && item.createdAtMs === current.snapshot.createdAtMs && item.name === current.snapshot.name
+      ) ? current : null);
+    }).catch(() => {
+      if (!active) return;
+      select(null);
+      setSnapshots(undefined);
+      setFailed(true);
+    });
+    return () => { active = false; };
+  }, [app, revision, slotRevision]);
 
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (disabled) return;
-    if (await perform(operation, () => create(snapshotName), successKey, { backgroundRefresh: true })) {
-      setName("");
-      onCreated();
+  const operation = `${app.id}-snapshot-${selection ? selection.deleting ? "delete" : "restore" : "create"}`;
+  const pending = busy === operation;
+  const save = async () => {
+    const action = selection?.deleting ? app.remove : selection ? app.restore : app.create;
+    if (!action || busy || (!selection && !name.trim())) return;
+    const success = selection?.deleting ? "feedback.deleted" : selection ? "feedback.snapshotRestored" : "feedback.snapshotCreated";
+    const ok = await perform(operation, async () => {
+      if (await action(selection?.snapshot.id ?? name.trim()) === false) {
+        select(null);
+        refresh();
+        throw new Error(t("profiles.snapshotChanged"));
+      }
+    }, success, { backgroundRefresh: true });
+    if (ok) {
+      if (!selection) setName("");
+      select(null);
+      refresh();
     }
   };
+  const close = () => { if (!pending) select(null); };
 
-  return <form className={`profile-snapshot-create${className ? ` ${className}` : ""}`} onSubmit={(event) => void submit(event)}>
-    <label className="relay-field">
-      <span>{t("profiles.snapshotName")}</span>
-      <input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder={placeholder} />
-    </label>
-    <Button type="submit" variant="primary" icon={<Camera aria-hidden />} busy={creating} disabled={disabled}>
-      {buttonLabel ?? t("profiles.createSnapshot")}
-    </Button>
-  </form>;
-}
-
-export function RecoveryLoadWarning({ retry }: { retry: () => void }) {
-  const { t } = useTranslation();
-  return <div className="profile-recovery-warning" role="alert">
-    <CircleAlert aria-hidden />
-    <span>{t("profiles.loadFailed")}</span>
-    <Button variant="secondary" onClick={retry}>{t("common.retry")}</Button>
-  </div>;
-}
-
-export type RecoverySnapshotRow = {
-  id: string;
-  name: string;
-  detail?: string;
-  createdAtMs: number | null | undefined;
-  contents: ReactNode;
-  actions: ReactNode;
-};
-
-export function RecoverySnapshotTable({ rows }: { rows: RecoverySnapshotRow[] }) {
-  const { t, i18n } = useTranslation();
-  const locale = i18n.language;
-  const date = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }), [locale]);
-  return (
-    <div className="relay-table-wrap profile-snapshot-table-wrap">
-      <table className="relay-table profile-snapshot-table">
-        <thead>
-          <tr>
-            <th>{t("common.name")}</th>
-            <th>{t("profiles.created")}</th>
-            <th>{t("profiles.contents")}</th>
-            <th><span className="sr-only">{t("common.actions")}</span></th>
-          </tr>
+  return <section className={`profile-recovery profile-recovery-${app.id}${empty ? " is-empty" : ""}`} aria-busy={!snapshots && !failed}>
+    {failed ? <FailureNotice warning={!!snapshots} message={t(snapshots ? "profiles.partialRead" : "profiles.loadFailed")}>
+      <Button variant="secondary" onClick={refresh}>{t("common.retry")}</Button>
+    </FailureNotice> : null}
+    {snapshots && (empty || !singleUse) ? <div className="profile-recovery-panel">
+      <div className="profile-recovery-intro">
+        {empty ? <History aria-hidden /> : null}
+        <div>
+          <h2>{t(empty ? "profiles.noSnapshots" : "profiles.currentConnection")}</h2>
+          <p>{t(app.scope)}</p>
+        </div>
+      </div>
+      <form className="profile-snapshot-create" onSubmit={(event) => { event.preventDefault(); if (!selection) void save(); }}>
+        <label className="relay-field">
+          <span className="sr-only">{t("profiles.snapshotName")}</span>
+          <input value={name} maxLength={80} disabled={pending} onChange={(event) => setName(event.target.value)} placeholder={t("profiles.snapshotName")} />
+        </label>
+        <Button type="submit" variant="primary" icon={<Plus aria-hidden />} busy={pending && !selection} disabled={!name.trim() || Boolean(busy)}>
+          {t("profiles.createSnapshot")}
+        </Button>
+      </form>
+    </div> : null}
+    {snapshots?.length ? <div className="profile-snapshot-list">
+      <h2>{t(singleUse ? "profiles.savedSnapshot" : "profiles.savedSnapshots")}</h2>
+      <table className="profile-snapshot-table">
+        <thead className="sr-only">
+          <tr><th>{t("common.name")}</th><th>{t("profiles.contents")}</th><th>{t("common.actions")}</th></tr>
         </thead>
         <tbody>
-          {rows.map((row) => (
-            <tr key={row.id}>
-              <td><strong>{row.name}</strong>{row.detail ? <small>{row.detail}</small> : null}</td>
-              <td>{row.createdAtMs == null ? "-" : date.format(row.createdAtMs)}</td>
-              <td>{row.contents}</td>
-              <td><div className="inline-actions">{row.actions}</div></td>
-            </tr>
-          ))}
+          {snapshots.map((snapshot) => {
+            const [Icon, label] = snapshot.connection;
+            const name = snapshot.name || t("profiles.snapshotDefaultName");
+            return <tr key={snapshot.id}>
+              <th scope="row">
+                <strong dir="auto">{name}</strong>
+                {snapshot.createdAtMs != null ? <time>{date.format(snapshot.createdAtMs)}</time> : null}
+              </th>
+              <td className="profile-snapshot-connection"><Icon aria-hidden />{t(label)}</td>
+              <td><div className="inline-actions">
+                <Button variant="secondary" icon={<RotateCcw aria-hidden />} disabled={Boolean(busy)}
+                  aria-label={singleUse ? t(app.id === "opencode" ? "profiles.openCodeRestore" : "profiles.restoreAction") : t("profiles.restoreSnapshot", { name })}
+                  onClick={() => select({ snapshot, deleting: false })}>{t("profiles.restoreAction")}</Button>
+                {app.remove ? <IconButton className="danger" label={t("profiles.deleteSnapshot", { name })} disabled={Boolean(busy)}
+                  icon={<Trash />} onClick={() => select({ snapshot, deleting: true })} /> : null}
+              </div></td>
+            </tr>;
+          })}
         </tbody>
       </table>
-    </div>
-  );
-}
-
-type RecoveryConfirmationDialogProps = {
-  title: string;
-  confirmation: ReactNode;
-  hint?: ReactNode;
-  busy: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-};
-
-export function RecoveryConfirmationDialog({ title, confirmation, hint, busy, onCancel, onConfirm }: RecoveryConfirmationDialogProps) {
-  const { t } = useTranslation();
-  return (
-    <Dialog
-      title={title}
-      onClose={() => { if (!busy) onCancel(); }}
-      footer={
-        <>
-          <Button variant="secondary" disabled={busy} onClick={onCancel}>{t("common.no")}</Button>
-          <Button variant="danger" busy={busy} disabled={busy} onClick={onConfirm}>{t("common.yes")}</Button>
-        </>
-      }
+      {singleUse ? <p>{t("profiles.singleUse")}</p> : null}
+    </div> : null}
+    {selection ? <Dialog
+      title={t(selection.deleting ? "profiles.snapshotDeleteTitle" : app.title)}
+      onClose={close}
+      footer={<>
+        <Button variant="secondary" disabled={pending} onClick={close}>{t("common.no")}</Button>
+        <Button variant="danger" disabled={pending} busy={pending} onClick={() => void save()}>{t("common.yes")}</Button>
+      </>}
     >
-      <p className="confirm-dialog-message">{confirmation}</p>
-      {hint ? <p className="confirm-dialog-message">{hint}</p> : null}
-    </Dialog>
-  );
+      <p className="confirm-dialog-message">{t(selection.deleting ? "profiles.snapshotDeleteConfirm" : app.confirmation, {
+        name: selection.snapshot.name, connection: t(selection.snapshot.connection[1]),
+      })}</p>
+      {!selection.deleting ? <p className="confirm-dialog-message">{t(singleUse ? "profiles.singleUse" : "profiles.snapshotFullRestoreHint")}</p> : null}
+    </Dialog> : null}
+  </section>;
 }

@@ -20,26 +20,22 @@ export function isRuntimeRefreshPage(page: PageId) {
   return page === "overview" || page === "pool" || page === "connections";
 }
 
-export function isUsageRefreshPage(page: PageId) {
-  return page === "overview" || page === "usage";
-}
-
 export function usageRefreshDebounceMs(page: PageId) {
-  return page === "overview"
-    ? OVERVIEW_USAGE_EVENT_REFRESH_DEBOUNCE_MS
-    : USAGE_EVENT_REFRESH_DEBOUNCE_MS;
+  if (page === "overview") return OVERVIEW_USAGE_EVENT_REFRESH_DEBOUNCE_MS;
+  if (page === "usage") return USAGE_EVENT_REFRESH_DEBOUNCE_MS;
+  return undefined;
 }
 
-/**
- * Detect the only startup snapshots that should be retried. An intentionally
- * stopped gateway has no warning and must not cause a polling loop. A running
- * gateway with configured candidates but no serialized order indicates that
- * the renderer observed it during the auto-start race.
- */
-export function startupSnapshotNeedsRetry(snapshot: RuntimeSnapshot | null) {
+export function startupSnapshotNeedsRetry(snapshot: RuntimeSnapshot | null, hasNativeOrder: boolean) {
   if (!snapshot) return false;
-  if (snapshot.warnings.includes("gateway_configured_but_not_running")) return true;
+  const lifecycle = snapshot.gateway.lifecycle;
+  if (lifecycle) {
+    if (lifecycle.state !== "running") return lifecycle.state === "starting";
+  } else if (snapshot.warnings.includes("gateway_configured_but_not_running")) {
+    // Older snapshots cannot distinguish a pending launch from a bind failure.
+    return true;
+  }
   return snapshot.gateway.running
     && snapshot.gateway.candidateCount > 0
-    && (snapshot.gateway.routingOrder?.length ?? 0) === 0;
+    && !hasNativeOrder;
 }

@@ -1,6 +1,6 @@
 import type { FeedbackError } from "./feedback";
 
-export type Feedback = { kind: "success" | "error"; key: string; error?: FeedbackError } | null;
+export type Feedback = { kind: "success" | "error"; key: string; error?: FeedbackError; refreshCardId?: string } | null;
 
 /** A user-cancelled action settles without feedback, follow-up work or refresh. */
 export const OPERATION_CANCELLED = Symbol("relay-operation-cancelled");
@@ -8,14 +8,18 @@ export const OPERATION_CANCELLED = Symbol("relay-operation-cancelled");
 export type PerformOptions = {
   /** Finish a dependent step before refreshing, only while the operation is current. */
   afterWork?: () => Promise<unknown>;
+  /** Describe the completed step separately from the failed follow-up. */
+  afterWorkFailureKey?: string;
   /** Report the command result immediately. The snapshot refreshes afterwards and cannot undo that result. */
   backgroundRefresh?: boolean;
-  /** Skip runtime reads for actions that do not change Relay state. */
+  /** Skip runtime reads for stateless actions or when a dependent step owns the refresh. */
   skipRefresh?: boolean;
   /** Read committed partial changes after failure, preserving the original error. */
   refreshOnError?: boolean;
   /** Keep other controls usable. The command still runs and reports its own result. */
   uiLock?: boolean;
+  /** Track this read on its own card instead of taking the global UI lock. */
+  refreshCardId?: string;
   /** Keep an operation error local to the surface that initiated it. */
   reportError?: boolean;
   onError?: (error: FeedbackError, key: string) => void;
@@ -52,13 +56,30 @@ export async function runRelayOperation({
   setFeedback,
   settle,
 }: RelayOperationInput): Promise<boolean> {
+  let phase: "work" | "followUp" | "refresh" = "work";
+  const report = (cause: unknown) => {
+    const resolved = resolveError(cause);
+    const key = phase === "refresh" ? "feedback.completedRefreshFailed"
+      : phase === "followUp" ? options?.afterWorkFailureKey ?? "feedback.followUpFailed" : resolved.key;
+    try {
+      options?.onError?.(resolved.error, key);
+    } catch {
+      // Optional UI callbacks cannot change the command result.
+    }
+    // The initiating dialog may have closed after a successful background write.
+    if (options?.reportError !== false || (phase === "refresh" && options.backgroundRefresh)) {
+      setFeedback({ kind: "error", key, error: resolved.error });
+    }
+  };
   try {
     const result = await work();
     if (!isCurrent() || result === OPERATION_CANCELLED) return false;
     if (options?.afterWork) {
+      phase = "followUp";
       await options.afterWork();
       if (!isCurrent()) return false;
     }
+    phase = "refresh";
     if (options?.skipRefresh || options?.backgroundRefresh) {
       if (successKey) setFeedback({ kind: "success", key: successKey });
       // The command result must not wait for the snapshot. A failed refresh
@@ -69,16 +90,7 @@ export async function runRelayOperation({
           if (isCurrent()) return refresh();
           return undefined;
         }).then(() => undefined, (cause: unknown) => {
-          if (!isCurrent()) return;
-          const resolved = resolveError(cause);
-          try {
-            options.onError?.(resolved.error, resolved.key);
-          } catch {
-            // Optional UI callbacks cannot change the command result.
-          }
-          if (options.reportError !== false) {
-            setFeedback({ kind: "error", key: resolved.key, error: resolved.error });
-          }
+          if (isCurrent()) report(cause);
         });
       }
       return true;
@@ -89,15 +101,11 @@ export async function runRelayOperation({
     return true;
   } catch (cause) {
     if (!isCurrent()) return false;
-    if (options?.refreshOnError && !options.skipRefresh) {
-      await refresh().catch(() => undefined);
+    if (phase !== "refresh" && options?.refreshOnError && !options.skipRefresh) {
+      try { await refresh(); } catch { /* Keep the original failure even if the read throws synchronously. */ }
       if (!isCurrent()) return false;
     }
-    const resolved = resolveError(cause);
-    options?.onError?.(resolved.error, resolved.key);
-    if (options?.reportError !== false) {
-      setFeedback({ kind: "error", key: resolved.key, error: resolved.error });
-    }
+    report(cause);
     return false;
   } finally {
     if (isCurrent()) settle();

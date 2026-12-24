@@ -1,4 +1,4 @@
-import { knownTokenTotal, uncachedInputTokens } from "../../../../../../../shared/frontend/usageMath";
+import { requestTokenCounts } from "@shared/usage/usageMath";
 
 type UsageBreakdownInput = {
   inputTokens: number | null;
@@ -36,14 +36,15 @@ export function usageBreakdown(input: UsageBreakdownInput): UsageBreakdown {
     ? nonNegativeTokenCount(input.reasoningTokens)
     : Math.min(outputTotal, nonNegativeTokenCount(input.reasoningTokens) ?? 0);
 
+  const counts = requestTokenCounts({ input: inputTotal, output: outputTotal, cacheRead, cacheWrite, reasoning });
   return {
     inputTotal,
-    uncachedInput: uncachedInputTokens(inputTotal, cacheRead, cacheWrite),
+    uncachedInput: counts.input,
     cacheRead,
     cacheWrite,
     outputTotal,
     reasoning,
-    visibleOutput: outputTotal == null ? null : outputTotal - (reasoning ?? 0),
-    total: nonNegativeTokenCount(input.totalTokens) ?? knownTokenTotal(inputTotal, outputTotal),
+    visibleOutput: reasoning === null ? outputTotal : counts.visible,
+    total: nonNegativeTokenCount(input.totalTokens) ?? counts.total,
   };
 }

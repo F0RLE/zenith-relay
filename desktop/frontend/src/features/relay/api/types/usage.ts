@@ -4,6 +4,8 @@ import type {
   ToolPolicyMode,
 } from "./common";
 import type { ApiEquivalentBreakdown, ApiEquivalentSummary, PricingMetadata } from "./pricing";
+import type { SourceWireApi } from "./source";
+import type recoveryGroups from "@relay/request-recovery";
 
 /** Local prefix comparisons and, when reported, separate provider diagnostics. */
 export type CacheContextDiagnostics = {
@@ -76,6 +78,33 @@ export type CacheAffinityMember = {
 export type CacheAffinityDiagnostics = {
   selection: "preferred" | "warm_alternative" | "other";
   reason: "retained" | "no_binding" | "routing_policy" | "response_owner" | "owner_unavailable" | "recovery_probe" | "parallel_load" | "quota_headroom" | "provider_credits" | "health";
+  healthFilter?: "failure_score" | "first_output_latency" | null;
+  warmAlternatives?: number | null;
+  readyWarmAlternatives?: number | null;
+  /** Candidate counts, not request counts or provider cache hits. */
+  warmRanking?: {
+    measured: number;
+    removedByFailure: number;
+    removedByLatency: number;
+    latencyOverrides?: number | null;
+    passedWithMargin: number;
+    removedByLoad: number;
+    removedByResources: number;
+  } | null;
+  /** Cache evidence defeated the latency cutoff, not necessarily load or quota. */
+  latencyOverride?: {
+    readUnits: number;
+    bestMs: number;
+    preferredMs: number;
+  } | null;
+  /** Older records used a bounded latency margin. */
+  latencyMargin?: {
+    readUnits: number;
+    bestMs: number;
+    preferredMs: number;
+    extraMs: number;
+    passed: boolean;
+  } | null;
   ownerBlockReason?: "already_tried" | "not_allowed" | "owner_mismatch" | "disabled" | "draining" | "route_unavailable" | "model_unavailable" | "operation_unavailable" | "auth_required" | "auth_blocked" | "quota_exhausted" | "linked_quota_exhausted" | "account_quota_limit" | "rate_limited" | "circuit_open" | "recovery_busy" | "capacity_busy" | null;
   preferred: CacheAffinityMember | null;
   selected: CacheAffinityMember;
@@ -101,8 +130,16 @@ export type RouteLatencyDiagnostics = {
   p95Ms: number | null;
 };
 
+type SocketToolChanges = {
+  tools: boolean;
+  toolChoice: boolean;
+  parallelToolCalls: boolean;
+};
+
 export type RoutingDiagnostics = {
-  reason: "response_affinity" | "prompt_cache_affinity" | "only_eligible" | "routing_tier" | "source_role" | "parallel_load" | "source_load" | "pool_policy" | "quota_headroom" | "provider_credits" | "subscription_expiry" | "subscription_plan" | "fair_rotation" | "fallback_attempt" | "manual_priority" | "stable_tie_break";
+  reason: "response_affinity" | "prompt_cache_affinity" | "only_eligible" | "routing_tier" | "source_role" | "parallel_load" | "source_load" | "pool_policy" | "quota_headroom" | "provider_credits" | "subscription_expiry" | "subscription_plan" | "resource_pace" | "stability" | "purchase_cost" | "fair_rotation" | "recovery_probe" | "fallback_attempt" | "manual_priority" | "stable_tie_break";
+  recoveryProbe?: "circuit" | "siwc_internal_close" | null;
+  attemptTransition?: "route_switch" | "same_route_retry" | "discovery_followup" | null;
   eligibleCandidates: number;
   quotaRemainingBasisPoints: number | null;
   inFlightBefore: number;
@@ -122,6 +159,20 @@ export type RoutingDiagnostics = {
     connectionReused?: boolean | null;
     connectionResetReason?: "new_session" | "missing_context" | "session_unavailable" | "session_wait_timeout" | "session_capacity_exceeded" | "session_expired" | "credential_changed" | "authorization_changed" | "connection_expired" | "connection_closed" | "web_search_activated" | "pending_frame" | "heartbeat_failed" | "response_interrupted" | "response_failed" | "unproven_output" | null;
     sessionWaitMs?: number | null;
+    websocketSendToTerminalMs?: number | null;
+    /** SIWC decoded messages, measured from send, before SSE conversion. */
+    websocketReads?: {
+      eventCount: number;
+      firstEventMs?: number | null;
+      textDeltaCount: number;
+      textDeltaBytes: number;
+      largestTextDeltaBytes: number;
+      firstTextMs?: number | null;
+      lastTextMs?: number | null;
+      maxTextGapMs?: number | null;
+      maxReadWaitMs: number;
+      maxReadPauseMs?: number | null;
+    } | null;
     reauth?: boolean | null;
     responseHeadersMs?: number | null;
     /** Stream parser/reasoning offsets; not raw wire or CPU measurements. */
@@ -139,6 +190,24 @@ export type RoutingDiagnostics = {
     requestPreparationMs?: number | null;
     requestPayload?: {
       mode: "full" | "continuation";
+      socketPriorTurnOmissions?: number | null;
+      socketRestoredTools?: number | null;
+      socketPreparationRefreshed?: boolean | null;
+      socketCacheBaseline?: {
+        previousInputTokens: number;
+        previousCachedInputTokens: number;
+        previousPrefixMismatchCount?: number | null;
+        ageMs: number;
+        suffixItems: number;
+        firstSuffixKind: string;
+        secondSuffixKind?: string | null;
+        lookupRound: boolean;
+        previousLookupRound: boolean;
+        comparisonMatchesCheckpoint?: boolean | null;
+        outputTurnOmissions?: number | null;
+        catalogWireChanges?: SocketToolChanges | null;
+        catalogFrameRewrites?: SocketToolChanges | null;
+      } | null;
       fullRequestReason?: "bps_transport" | "basis_points_transport" | "protocol_conversion" | "stateless_image_request" | "no_previous_response_id" | "socket_checkpoint_unavailable" | "socket_settings_changed" | "socket_history_changed" | "socket_output_changed" | "socket_no_new_input" | null;
       /** Fixed field labels only; no item values, arbitrary keys or fingerprints. */
       socketOutputMismatch?: {
@@ -166,6 +235,18 @@ export type RoutingDiagnostics = {
         | "omitted_allowlisted_output_fields"
         | null;
       webSearchDeclared?: boolean | null;
+      socketRuntime?: {
+        start: "first_listener" | "listener_restart" | "runtime_replacement";
+        generation: number;
+        ageMs: number;
+        priorSessionGeneration?: number | null;
+        /** Snapshot at replacement, not permission to resume the previous socket. */
+        priorTurnParked?: boolean | null;
+      } | null;
+      /** Disjoint JSON bytes before compression; input catalogs and instructions count in their own buckets. */
+      socketFrameBytes?: { tools: number; input: number; instructions: number; other: number } | null;
+      /** Unchanged root declarations on a continuation, already counted in socketFrameBytes.tools. */
+      socketRepeatedToolsBytes?: number | null;
       jsonBytes: number;
       /** Encoded body bytes, excluding HTTP/WebSocket framing and TLS. */
       bodyBytes: number;
@@ -181,6 +262,14 @@ export type RoutingDiagnostics = {
       httpSendToHeadersMs?: number | null;
     } | null;
     requestPreparation?: {
+      /** Protocols and counts only; catalog names and payloads stay private. */
+      conversion?: {
+        from: SourceWireApi;
+        to: SourceWireApi;
+        restoredNativeTurns: number;
+        callableFunctions: number;
+        deferredMessageTools: number;
+      } | null;
       /** Explicit SIWC compatibility mode omitted the client's output-token cap. */
       siwcOutputLimitOmitted?: boolean | null;
       bodyMs?: number | null;
@@ -219,7 +308,7 @@ export type RoutingDiagnostics = {
   } | null;
   cacheContext?: CacheContextDiagnostics | null;
   cacheAffinity?: CacheAffinityDiagnostics | null;
-  /** Successful attempts for this candidate/route, captured before selection. */
+  /** Same candidate, route and requested reasoning level, before selection. */
   routeLatency?: RouteLatencyDiagnostics | null;
   /** Normalized provider clock evidence, separate from local recovery delays. */
   providerBackoff?: {
@@ -240,6 +329,8 @@ export type RoutingDiagnostics = {
       poolEvent?: { count: number; durationMs: number } | null;
       /** Scheduler delay, not a raw provider Retry-After header. */
       lastRecoveryDelayMs?: number | null;
+      /** Proposed quota delay that exceeded the request window; not elapsed time. */
+      skippedQuotaDelayMs?: number | null;
       stopReason?: "queue_full" | "wait_expired" | null;
     } | null;
   } | null;
@@ -321,6 +412,13 @@ export type UpstreamErrorDetails = {
   errorType: string | null;
   parameter?: string | null;
   requestId?: string | null;
+  websocketStreamFailure?: "eof_before_terminal" | "close_before_terminal" | "read_failed"
+    | "unexpected_frame" | "heartbeat_timeout" | "heartbeat_failed" | "invalid_event_json"
+    | "invalid_event_type" | "invalid_response_id" | "response_id_changed" | "unexpected_text_only_output" | null;
+  websocketStreamDetail?: "close_normal_or_unspecified" | "close_going_away" | "close_protocol"
+    | "close_policy" | "close_too_large" | "close_internal" | "close_restart" | "close_try_later"
+    | "close_other" | "read_reset" | "read_aborted" | "read_eof" | "read_timeout" | "read_io"
+    | "read_protocol" | "read_too_large" | "read_encoding" | "read_other" | null;
   message: string | null;
   redacted: boolean;
   truncated: boolean;
@@ -337,7 +435,7 @@ type UsageEventRecord = {
   resolvedModel: string | null;
   requestedReasoningEffort?: ReasoningEffort | null;
   effectiveReasoningEffort?: ReasoningEffort | null;
-  wireApi: "responses" | "chat_completions" | "messages" | "gemini" | "gemini_interactions";
+  wireApi: SourceWireApi;
   transport: UsageTransport;
   serviceTier?: DefaultServiceTier;
   appliedServiceTier?: ObservedServiceTier | null;
@@ -380,6 +478,7 @@ type UsageEventRecord = {
 };
 
 export type LocalUsage = UsageEventRecord & {
+  categoryRecovery?: keyof typeof recoveryGroups;
   apiEquivalentBreakdown?: ApiEquivalentBreakdown;
   createdAt: string;
   sourceId: string;
@@ -387,6 +486,8 @@ export type LocalUsage = UsageEventRecord & {
   clientContextId?: string | null;
   ttftMs: number | null;
   generationMs: number | null;
+  /** Estimated tokens per second only when distinct text deltas were observed. */
+  textOutputSpeed?: number;
 };
 
 export type UsageTotals = {
@@ -462,31 +563,6 @@ export type LocalUsagePage = {
   pricing?: PricingMetadata;
 };
 
-export type UsageExportRow = {
-  time: string;
-  success: boolean;
-  model: string | null;
-  requestedReasoningEffort?: ReasoningEffort | null;
-  effectiveReasoningEffort?: ReasoningEffort | null;
-  connection: string;
-  transport: UsageTransport;
-  latencyMs: number;
-  ttftMs: number | null;
-  inputTokens: number | null;
-  cachedInputTokens: number | null;
-  cacheWriteInputTokens?: number | null;
-  cacheWriteTtl?: string | null;
-  reasoningTokens: number | null;
-  outputTokens: number | null;
-  tokens: number | null;
-  requestId: string | null;
-  httpStatus: number | null;
-  errorCategory: string | null;
-  errorOrigin?: ErrorOrigin | null;
-  serviceTier?: DefaultServiceTier;
-  appliedServiceTier?: ObservedServiceTier | null;
-};
-
 /** Explicit task markers; unmarked requests remain in the conversation scope. */
 export type UsageWorkload = "conversation" | "memory" | "background";
 
@@ -501,9 +577,11 @@ export type UsageQuery = {
   bucketMs?: number;
   modelQuery?: string;
   sourceOrAccountQuery?: string;
+  /** Exact Desktop card membership, not the usage log's substring search. */
+  accountCardId?: string;
   /** Omitted includes all usage, including memory and other background work. */
   workload?: UsageWorkload;
-  wireApi?: "responses" | "chat_completions" | "messages" | "gemini" | "gemini_interactions";
+  wireApi?: SourceWireApi;
   transport?: UsageTransport;
   success?: boolean;
   errorCategory?: string;

@@ -1,17 +1,14 @@
 import type { TFunction } from "i18next";
-import type { ErrorOrigin, ToolUseDiagnostics } from "../../api/types";
-import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
-import { normalizeReasoningEffort } from "../../poolFormatting";
-import type { CodexRequestOrigin, UsageRow } from "./usageData";
+import type { ErrorOrigin, ToolUseDiagnostics } from "@/features/relay/api/types";
+import type { MessageKey } from "@/i18n/contract";
+import { formatNumber } from "@shared/formatting/numberFormatting";
+import { normalizeReasoningEffort } from "@/features/relay/poolFormatting";
+import { providerLimit } from "@/features/relay/providerLimits";
+import type { UsageRow } from "./usageData";
 
 export function formatTiming(ttft: number | null, duration: number, locale: string, t: TFunction) {
   const first = ttft == null ? "—" : formatDurationMs(ttft, locale, t);
   return `${first} / ${formatDurationMs(duration, locale, t)}`;
-}
-
-export function compactRequestId(requestId: string | null): string {
-  if (!requestId) return "—";
-  return requestId.length > 20 ? `${requestId.slice(0, 6)}…${requestId.slice(-10)}` : requestId;
 }
 
 export { formatModelId } from "./usageModelIdentity";
@@ -28,12 +25,13 @@ export function formatDurationMs(elapsedMs: number | null, locale: string, t: TF
 }
 
 type RequestStatusRow = Pick<UsageRow, "success" | "requestOrigin">
-  & Partial<Pick<UsageRow, "routing" | "errorCategory" | "httpStatus">>;
+  & Partial<Pick<UsageRow, "routing" | "errorCategory" | "categoryRecovery" | "httpStatus" | "upstreamError">>;
 
 export function requestStatusKind(row: RequestStatusRow) {
-  if (row.requestOrigin?.startsWith("blocked_")) return "warning";
+  if (row.requestOrigin?.blocked) return "warning";
   if (row.success) return "success";
-  if (row.errorCategory === "client_cancelled" || row.routing?.attemptOutcome === "client_disconnected") return "cancelled";
+  if (row.errorCategory === "client_cancelled" || row.errorCategory === "client_websocket"
+    || row.routing?.attemptOutcome === "client_disconnected") return "cancelled";
   if (row.routing?.attemptOutcome === "tool_discovery" && !row.errorCategory
     && row.httpStatus != null && row.httpStatus >= 200 && row.httpStatus < 300) return "pending";
   return "error";
@@ -43,27 +41,21 @@ export function requestStatusLabel(row: RequestStatusRow, t: TFunction): string 
   const status = requestStatusKind(row);
   if (status === "warning") return t("codex.backgroundBlocked");
   if (status === "pending") return t("usage.execution.decisions.tool_discovery");
-  if (status === "cancelled") return t("usage.errorCategories.client_cancelled");
+  if (status === "cancelled") return t(row.errorCategory === "client_websocket"
+    ? "usage.errorCategories.client_websocket" : "usage.errorCategories.client_cancelled");
   return status === "success" ? t("common.success") : t("common.failed");
 }
 
 export function requestStatusHint(row: RequestStatusRow, t: TFunction): string {
   const status = requestStatusKind(row);
   const label = requestStatusLabel(row, t);
-  const error = status === "error" && row.errorCategory ? formatErrorCategory(row.errorCategory, t) : null;
+  const error = status === "error" ? requestFailureTitle(row, t) : null;
   if (!row.requestOrigin) return error ?? label;
   return [
     label,
-    formatRequestOrigin(row.requestOrigin, t),
+    t(row.requestOrigin.labelKey),
     error,
   ].filter(Boolean).join(" · ");
-}
-
-export function formatRequestOrigin(origin: Exclude<CodexRequestOrigin, null>, t: TFunction): string {
-  if (origin === "memory_extraction" || origin === "blocked_memory_extraction") return t("codex.memoryExtractionTitle");
-  if (origin === "memory_consolidation" || origin === "blocked_memory_consolidation") return t("codex.memoryConsolidationTitle");
-  if (origin === "activity_summary" || origin === "blocked_activity_summary") return t("codex.activitySummary");
-  return t("codex.taskTitle");
 }
 
 export function formatReasoningEffort(effort: string | null, t: TFunction): string {
@@ -105,8 +97,48 @@ export function formatTransport(transportKind: string | null | undefined, t: TFu
 }
 
 export function formatErrorCategory(category: string | null, t: TFunction): string {
-  if (!category) return t("common.unknown");
-  return t(`usage.errorCategories.${category}`, { defaultValue: category.replace(/_/g, " ") });
+  const fallback = t("usage.unknownFailure");
+  if (!category || !/^[a-z][a-z0-9_]*$/.test(category)) return fallback;
+  return t(`usage.errorCategories.${category}`, { defaultValue: fallback });
+}
+
+// Only a confirmed connection failure distinguishes a pre-send timeout from a lost reply.
+function connectionTimedOut(row: RequestStatusRow) {
+  return row.errorCategory === "upstream_transport_timeout"
+    && row.routing?.transport?.failureKind === "connection"
+    && row.routing.attemptOutcome !== "execution_uncertain";
+}
+
+export function requestFailureTitle(row: RequestStatusRow, t: TFunction): string {
+  const failure = row.upstreamError?.websocketStreamFailure;
+  const detail = row.upstreamError?.websocketStreamDetail;
+  if (failure) {
+    if (failure === "close_before_terminal" && detail === "close_restart") return t("usage.socketFailure.close_restart");
+    if (failure === "close_before_terminal" && detail === "close_try_later") return t("usage.socketFailure.close_try_later");
+    if (failure === "read_failed" && detail === "read_timeout") return t("usage.socketFailure.read_timeout");
+    if (failure === "read_failed" && detail === "read_reset") return t("usage.socketFailure.read_reset");
+    return t(`usage.socketFailure.${failure}`, { defaultValue: t("usage.errorCategories.upstream_stream") });
+  }
+  if (connectionTimedOut(row)) return t("accounts.errors.connectionTimeout");
+  return formatErrorCategory(row.errorCategory ?? null, t);
+}
+
+/** A failed response is not proof that the provider did not execute the request. */
+export function requestRecoveryKey(row: RequestStatusRow) {
+  const status = requestStatusKind(row);
+  if (status === "cancelled") return "usage.execution.stops.client_disconnected";
+  if (status !== "error") return null;
+  if (row.routing?.attemptOutcome === "execution_uncertain") return "usage.execution.stops.execution_uncertain";
+  if (row.upstreamError?.websocketStreamFailure) return "usage.recovery.partial";
+  const action = row.categoryRecovery;
+  if (action === "connection" || connectionTimedOut(row)) return "sources.recovery.connection";
+  if (action === "cancelled") return "usage.execution.stops.client_disconnected";
+  if (action) return `usage.recovery.${action}` satisfies MessageKey;
+  return providerLimit(row.errorCategory)?.hint ?? "usage.recovery.unknown";
+}
+
+export function isTransportDiagnostic(error: UsageRow["upstreamError"]) {
+  return error?.errorType === "relay_stream_transport" && error.code === "upstream_stream";
 }
 
 export function formatErrorOrigin(origin: ErrorOrigin | null, t: TFunction): string {

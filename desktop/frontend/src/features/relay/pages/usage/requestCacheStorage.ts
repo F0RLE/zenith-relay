@@ -1,5 +1,5 @@
-import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
-import type { ToolUseDiagnostics } from "../../api/types";
+import { formatNumber } from "@shared/formatting/numberFormatting";
+import type { ToolUseDiagnostics } from "@/features/relay/api/types";
 
 const units = {
   ms: ["millisecond", 1], s: ["second", 1_000], m: ["minute", 60_000],

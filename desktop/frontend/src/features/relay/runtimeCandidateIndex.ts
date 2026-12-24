@@ -1,95 +1,86 @@
 import type { CandidateRuntimeSnapshot } from "./api/types";
 import { activeModelCounts, activeRequestCount } from "./routingOrder";
-import { modelIdKey } from "../../../../../shared/frontend/modelCatalog";
+import { modelIdKey } from "@shared/models/modelCatalog";
 
-type CandidateKind = CandidateRuntimeSnapshot["kind"];
-type CandidateIdentity = { candidateId: string; kind?: CandidateKind };
+type MemberRuntime = {
+  candidates: CandidateRuntimeSnapshot | [CandidateRuntimeSnapshot, ...CandidateRuntimeSnapshot[]];
+  active: boolean;
+  busy: boolean;
+};
 
-const activeIdsByOrder = new WeakMap<readonly CandidateRuntimeSnapshot[], ReadonlySet<string>>();
+type RuntimeCandidateIndex = {
+  positions: ReadonlyMap<string, number>;
+  get(key: string): CandidateRuntimeSnapshot | undefined;
+  isBusy(key: string): boolean;
+};
 
-/** Share activity checks across cards in one immutable routing snapshot. */
-export function activeRuntimeCandidateIds(order: readonly CandidateRuntimeSnapshot[]): ReadonlySet<string> {
-  const cached = activeIdsByOrder.get(order);
+const EMPTY_ORDER: readonly CandidateRuntimeSnapshot[] = [];
+const indexByOrder = new WeakMap<readonly CandidateRuntimeSnapshot[], RuntimeCandidateIndex>();
+
+/** Share one member index across readers of an immutable routing order. */
+export function indexRuntimeCandidates(order = EMPTY_ORDER): RuntimeCandidateIndex {
+  const cached = indexByOrder.get(order);
   if (cached) return cached;
-  const activeIds = new Set<string>();
-  for (const candidate of order) {
-    if (activeRequestCount(candidate) > 0 || candidate.inFlight > 0) activeIds.add(candidate.candidateId);
-  }
-  activeIdsByOrder.set(order, activeIds);
-  return activeIds;
-}
 
-/** Index one snapshot, preserving candidate order and source/protocol grouping. */
-export function indexCandidatesByMember<T extends CandidateIdentity>(candidates: Iterable<T>) {
-  const accounts = new Map<string, T[]>();
-  const sources = new Map<string, T[]>();
-  const empty: T[] = [];
-  const append = (index: Map<string, T[]>, id: string, candidate: T) => {
-    const group = index.get(id);
-    if (group) group.push(candidate);
-    else index.set(id, [candidate]);
-  };
-  for (const candidate of candidates) {
-    const kind = candidate.kind;
-    // Activity events lack kind; exact account IDs and source prefixes still
-    // follow the same membership rules as their eventual runtime snapshot.
-    if (kind !== "api_source") append(accounts, candidate.candidateId, candidate);
-    if (kind === "oauth_account") continue;
-    let id = candidate.candidateId;
-    while (true) {
-      append(sources, id, candidate);
-      const separator = id.lastIndexOf("::");
-      if (separator < 0) break;
-      id = id.slice(0, separator);
+  const members = new Map<string, MemberRuntime>();
+  const positions = new Map<string, number>();
+  for (const [position, candidate] of order.entries()) {
+    const { memberKey } = candidate;
+    if (!memberKey) continue;
+    const active = activeRequestCount(candidate) > 0;
+    // Reservations block route changes even without a displayed request.
+    const busy = active || candidate.inFlight > 0;
+    const member = members.get(memberKey);
+    if (!member) {
+      members.set(memberKey, { candidates: candidate, active, busy });
+      positions.set(memberKey, position);
+      continue;
     }
+    if (active && !member.active) positions.set(memberKey, position);
+    member.active ||= active;
+    member.busy ||= busy;
+    if (Array.isArray(member.candidates)) member.candidates.push(candidate);
+    else member.candidates = [member.candidates, candidate];
   }
-  return (memberId: string, kind: CandidateKind) => (kind === "oauth_account" ? accounts : sources).get(memberId) ?? empty;
+  const index: RuntimeCandidateIndex = {
+    positions,
+    get(key) {
+      const member = members.get(key);
+      if (!member) return undefined;
+      if (Array.isArray(member.candidates)) member.candidates = combineMemberCandidates(member.candidates);
+      return member.candidates;
+    },
+    isBusy: (key) => members.get(key)?.busy ?? false,
+  };
+  indexByOrder.set(order, index);
+  return index;
 }
 
-/** Aggregate only the indexed candidates belonging to this member. */
-export function createRuntimeCandidateLookup(order: readonly CandidateRuntimeSnapshot[]) {
-  const candidatesFor = indexCandidatesByMember(order);
-  return (
-    memberId: string,
-    kind: CandidateKind,
-    protocolFilter: Parameters<typeof runtimeCandidateForMember>[3] = "all",
-    sourceWireApi?: Parameters<typeof runtimeCandidateForMember>[4],
-  ) => runtimeCandidateForMember(memberId, kind, candidatesFor(memberId, kind), protocolFilter, sourceWireApi);
-}
-
-/** Resolve account or source/protocol state for the lazy member-card pages. */
-export function runtimeCandidateForMember(
-  memberId: string,
-  memberKind: "api_source" | "oauth_account",
-  runtimeCandidates: CandidateRuntimeSnapshot[],
-  protocolFilter: "responses" | "all" = "all",
-  sourceWireApi?: "responses" | "chat_completions" | "messages" | "gemini" | "gemini_interactions",
-): CandidateRuntimeSnapshot | undefined {
-  const memberCandidates = runtimeCandidates.filter((candidate) => candidate.kind === memberKind && (
-    memberKind === "oauth_account"
-      ? candidate.candidateId === memberId
-      : (candidate.candidateId === memberId || candidate.candidateId.startsWith(`${memberId}::`))
-        && (protocolFilter === "all" || isResponsesCandidate(candidate.candidateId, sourceWireApi))
-  ));
-  if (!memberCandidates.length) return undefined;
+function combineMemberCandidates(memberCandidates: [CandidateRuntimeSnapshot, ...CandidateRuntimeSnapshot[]]): CandidateRuntimeSnapshot {
   const firstCandidate = memberCandidates[0];
-  if (memberCandidates.length === 1 && firstCandidate?.candidateId === memberId) return firstCandidate;
-  const memberActiveRequestCount = memberCandidates.reduce((total, candidate) => total + activeRequestCount(candidate), 0);
+  const available = memberCandidates.some((candidate) => candidate.available);
   const selectionRanks = memberCandidates.flatMap((candidate) => candidate.selectionRank == null ? [] : [candidate.selectionRank]);
   return {
-    candidateId: memberId,
-    kind: memberKind,
-    available: memberCandidates.some((candidate) => candidate.available),
-    quotaWait: memberCandidates.every((candidate) => !candidate.available) && memberCandidates.some((candidate) => candidate.quotaWait),
-    capacityWait: memberCandidates.every((candidate) => !candidate.available) && memberCandidates.some((candidate) => candidate.capacityWait),
+    candidateId: firstCandidate.candidateId,
+    memberKey: firstCandidate.memberKey,
+    kind: firstCandidate.kind,
+    available,
+    quotaWait: !available && memberCandidates.some((candidate) => candidate.quotaWait),
+    balanceWait: !available && memberCandidates.every((candidate) => candidate.balanceWait === true),
+    linkedQuotaWait: !available && memberCandidates.some((candidate) => candidate.linkedQuotaWait),
+    capacityWait: !available && memberCandidates.some((candidate) => candidate.capacityWait),
+    ...(firstCandidate.dispatchSlots == null ? {} : { dispatchSlots: firstCandidate.dispatchSlots }),
+    minuteWait: !available && memberCandidates.some((candidate) => candidate.minuteWait),
+    runtimeWait: !available && memberCandidates.some((candidate) => candidate.runtimeWait),
     nextForNewRequest: memberCandidates.some((candidate) => candidate.nextForNewRequest),
     selectionRank: selectionRanks.length ? Math.min(...selectionRanks) : null,
-    ...(firstCandidate?.activityRevision == null ? {} : { activityRevision: firstCandidate.activityRevision }),
-    ...(firstCandidate?.runtimeId == null ? {} : { runtimeId: firstCandidate.runtimeId }),
-    inFlight: memberActiveRequestCount,
-    activeRequestCount: memberActiveRequestCount,
+    ...(firstCandidate.activityRevision == null ? {} : { activityRevision: firstCandidate.activityRevision }),
+    ...(firstCandidate.runtimeId == null ? {} : { runtimeId: firstCandidate.runtimeId }),
+    inFlight: memberCandidates.reduce((total, candidate) => total + candidate.inFlight, 0),
+    activeRequestCount: memberCandidates.reduce((total, candidate) => total + activeRequestCount(candidate), 0),
     activeModels: activeModelCounts(memberCandidates),
     modelRetries: aggregateModelRetries(memberCandidates),
+    allModelsHaveRetry: !available && memberCandidates.every((candidate) => candidate.allModelsHaveRetry === true),
     lastUsedAtMs: memberCandidates.reduce<number | null>((latestUsageAtMs, candidate) =>
       candidate.lastUsedAtMs != null && (latestUsageAtMs == null || candidate.lastUsedAtMs > latestUsageAtMs) ? candidate.lastUsedAtMs : latestUsageAtMs, null),
     nextRetryAtMs: memberCandidates.reduce<number | null>((earliestRetryAtMs, candidate) =>
@@ -97,13 +88,6 @@ export function runtimeCandidateForMember(
     halfOpen: memberCandidates.some((candidate) => candidate.halfOpen),
     dispatches: memberCandidates.reduce((total, candidate) => total + candidate.dispatches, 0),
   };
-}
-
-function isResponsesCandidate(candidateId: string, sourceWireApi?: "responses" | "chat_completions" | "messages" | "gemini" | "gemini_interactions") {
-  const separator = candidateId.indexOf("::");
-  if (separator < 0) return sourceWireApi == null || sourceWireApi === "responses";
-  const suffix = candidateId.slice(separator + 2);
-  return suffix === "responses" || suffix.startsWith("responses_");
 }
 
 function aggregateModelRetries(candidates: CandidateRuntimeSnapshot[]) {

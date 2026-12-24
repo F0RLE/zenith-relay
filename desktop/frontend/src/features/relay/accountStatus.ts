@@ -1,20 +1,27 @@
 import type { AccountSummary, CandidateRuntimeSnapshot, OperationalStatus } from "./api/types";
-import { accountConnectionStatus, type AccountDisplayStatus } from "../../../../../shared/frontend/connectionStatus";
-import { hasBaseQuotaCounters } from "../../../../../shared/frontend/quotaFormatting";
+import type { MessageKey } from "@/i18n/contract";
+import { accessMode, catalog, catalogConnection, credentials, limit, refresh, restore, signIn, storage, update } from "@relay/request-recovery";
+import { accountCheckAccess } from "@shared/accounts/providerFailure";
+import { providerLimit } from "./providerLimits";
+import { accountCardAccess, accountConnectionStatus, type AccountDisplayStatus, type AccountQuotaStatus, type ConnectionStatusTone } from "@shared/connections/connectionStatus";
+import { fullQuotaBasisPoints, quotaComplement, quotaReserveReached } from "@shared/quota/quota";
+import { visibleQuotaLimit } from "@shared/quota/quotaLimitControls";
+import { poolStatusRank } from "@shared/pool/poolStatus";
+import { accountQuotaMonitoring, hasOwnQuotaMonitoring, sharedQuotaWaitLabel } from "@shared/quota/accountQuotaReference";
 
-export { operationalStatusTone } from "../../../../../shared/frontend/connectionStatus";
+export { operationalStatusTone } from "@shared/pool/poolStatus";
+
+function accountCardQuotaStatus(account: AccountSummary) {
+  if (account.oauthClientKind === "siwc" && !account.recoveryRequired
+    && account.credentialDiagnostics?.recovery === "sign_in") return "requires_reauth";
+  return accountQuotaRefreshState(account);
+}
 
 export function canDisplayAccountQuota(account: AccountSummary): boolean {
   return account.authState.state === "active" && account.secretAvailable
-    && !account.recoveryRequired && account.routingBlockReason !== "reauth_required";
+    && !account.recoveryRequired && accountCardAccess(accountCardQuotaStatus(account)).showQuota;
 }
 
-const operationalStatusOrder: Record<OperationalStatus, number> = {
-  rotation: 0,
-  quotaWait: 1,
-  unavailable: 2,
-  disabled: 3,
-};
 const terminalBlockReasons = new Set([
   "disabled",
   "secret_unavailable",
@@ -26,17 +33,18 @@ const terminalBlockReasons = new Set([
   "account_unhealthy",
 ]);
 
-type RuntimeWaitStatus = "quotaWait" | "cooldown" | "busy";
+type RuntimeWaitStatus = "quotaWait" | "cooldown" | "busy" | "paymentRequired";
 export type MemberDisplayStatus = AccountDisplayStatus;
 
 /** Presentation groups only; dispatch priority stays owned by the scheduler. */
 export function compareOperationalStatus(left: OperationalStatus, right: OperationalStatus) {
-  return operationalStatusOrder[left] - operationalStatusOrder[right];
+  return poolStatusRank(left) - poolStatusRank(right);
 }
 
 /** A bare unavailable preview does not imply a specific wait. */
 export function candidateWaitStatus(candidate?: CandidateRuntimeSnapshot): RuntimeWaitStatus | undefined {
   if (candidate?.available !== false) return undefined;
+  if (candidate.balanceWait) return "paymentRequired";
   if (candidate.quotaWait) return "quotaWait";
   if (candidate.nextRetryAtMs != null) return "cooldown";
   return candidate.capacityWait ? "busy" : undefined;
@@ -60,23 +68,47 @@ export function accountDisplayStatus(account: AccountSummary, candidate?: Candid
   return account.operationalStatus;
 }
 
-export function accountStatusLabelKey(account: Pick<AccountSummary, "oauthClientKind">, status: ReturnType<typeof accountDisplayStatus>, candidate?: CandidateRuntimeSnapshot) {
-  return status === "quotaWait" && account.oauthClientKind === "siwc" && !candidate?.linkedQuotaWait
-    ? "pool.memberStatus.siwcQuotaWait"
-    : `pool.memberStatus.${status}` as const;
-}
-
-/** Shared account indicator; monitoring errors never override routing blocks. */
-export function accountSurfaceTone(account: AccountSummary, recoveryRequired = Boolean(account.recoveryRequired), candidate?: CandidateRuntimeSnapshot) {
-  const quotaStatus = accountQuotaRefreshState(account);
-  const error = currentAccountErrorCode(account);
-  const monitoringError = error?.startsWith("models_")
-    || (quotaStatus === "failed" && error === account.quota.error?.code.trim());
-  return accountConnectionStatus({
-    status: accountDisplayStatus(account, candidate), quotaStatus, recoveryRequired,
-    failure: error ? (monitoringError ? "monitoring" : "account") : undefined,
-    clientAuthRequired: account.clientAuthStatus === "login_required",
-  }).tone;
+/** Shared display state for account cards and the pool picker. */
+export function accountStatusPresentation(account: AccountSummary, candidate?: CandidateRuntimeSnapshot,
+  reader?: AccountSummary | null, nowMs = Date.now()) {
+  const status = accountDisplayStatus(account, candidate);
+  const source = reader ?? account;
+  const matches = source.id === (account.quotaLimitSourceAccountId ?? account.id);
+  const limits = (account.quotaLimitControls ?? []).flatMap(control =>
+    visibleQuotaLimit(control, matches, nowMs) ?? []);
+  const waiting = status === "quotaWait" && !candidate?.linkedQuotaWait;
+  const runtimeWait = candidate?.available === false && candidate.quotaWait;
+  const retryAtMs = runtimeWait ? candidate.nextRetryAtMs : null;
+  const exhausted = account.quota.limitReached || account.routingBlockReason === "quota_exhausted";
+  // A manual limit can cause a wait, but never schedules a provider retry.
+  const localWait = waiting && retryAtMs == null && !exhausted && limits.some(limit => limit.basisPoints < fullQuotaBasisPoints);
+  const manualLimit = localWait && limits.some(limit => limit.fresh && limit.slot
+    && quotaReserveReached(quotaComplement(limit.basisPoints), source.quota[limit.slot]?.availableBasisPoints));
+  const siwcLimit = waiting && account.oauthClientKind === "siwc" && !localWait && (runtimeWait || exhausted) ? { retryAtMs } : null;
+  const sharedLimit = status === "quotaWait" && candidate?.linkedQuotaWait && account.oauthClientKind === "siwc"
+    && reader?.oauthClientKind === "excel_bps" && !reader.quota.error
+    && (reader.subscription.activeUntilMs == null || reader.subscription.activeUntilMs > nowMs)
+    ? sharedQuotaWaitLabel(reader.quota, nowMs) : null;
+  const quotaStatus = accountCardQuotaStatus(account);
+  const errorCode = currentAccountErrorCode(account);
+  const monitoringError = errorCode?.startsWith("models_")
+    || (quotaStatus === "failed" && errorCode === account.quota.error?.code.trim());
+  const recoveryRequired = Boolean(account.recoveryRequired);
+  const clientAuthRequired = account.clientAuthStatus === "login_required";
+  const { tone } = accountConnectionStatus({
+    status, quotaStatus, recoveryRequired, clientAuthRequired,
+    failure: errorCode ? (monitoringError ? "monitoring" : "account") : undefined,
+  });
+  const displayedErrorCode = recoveryRequired || quotaStatus === "refreshing" ? null : errorCode;
+  return {
+    status, tone, quotaStatus, recoveryRequired, clientAuthRequired, errorCode, siwcLimit, limits,
+    statusLabelKey: `pool.memberStatus.${siwcLimit ? "siwcQuotaWait" : manualLimit ? "quotaLimitReached" : sharedLimit ?? status}` as const,
+    displayedErrorCode,
+    issueLabelKey: displayedErrorCode && !monitoringError && accountCardAccess(quotaStatus).showQuota
+      ? "accounts.connectionError" as const : null,
+    quotaStatusLabelKey: quotaStatus === "updated" || quotaStatus === "not_available"
+      ? null : `accounts.quotaRefreshStatus.${quotaStatus}` as const,
+  };
 }
 
 export function transientCandidateTone(
@@ -91,8 +123,20 @@ export function transientCandidateTone(
   return null;
 }
 
+/** Only a ready card can be narrowed by a recovery probe or individual model retries. */
+export function cardIndicatorTone(
+  tone: ConnectionStatusTone,
+  candidate: CandidateRuntimeSnapshot | undefined,
+  nowMs: number,
+  hasModelRetries: boolean,
+): ConnectionStatusTone {
+  if (tone !== "ready") return tone;
+  return transientCandidateTone(candidate, nowMs, false) ?? (hasModelRetries ? "warning" : tone);
+}
+
 export function isCodexOauthAccountEligible(account: AccountSummary) {
-  return !account.draining && canLaunchCodexAccount(account) && account.authState.state === "active";
+  return account.oauthClientKind === "codex" && !account.draining
+    && canLaunchCodexAccount(account) && ["active", "degraded_access_only"].includes(account.authState.state);
 }
 
 function requiresAccountReauthentication(account: Pick<AccountSummary, "authState" | "routingBlockReason">) {
@@ -116,16 +160,17 @@ export function canLaunchCodexAccount(account: Pick<AccountSummary, "oauthClient
   return !terminalBlockReasons.has(account.routingBlockReason ?? "");
 }
 
-function hasOwnQuotaMonitoring(account: Pick<AccountSummary, "oauthClientKind" | "quota">) {
-  return account.oauthClientKind !== "siwc" || account.quota.limitReached || hasBaseQuotaCounters(account.quota);
+/** A rejected model request can warrant another sign-in without proving the grant is revoked. */
+export function shouldOfferSiwcSignIn(account: AccountSummary) {
+  return account.oauthClientKind === "siwc" && !account.routeInactive
+    && account.secretAvailable && account.proxyAvailable !== false && !account.recoveryRequired
+    && account.authState.state === "error" && account.lastErrorCode === "models_unauthorized";
 }
 
 /** A selected route's sign-in requirement always takes precedence over monitoring. */
-export function accountQuotaRefreshState(account: Pick<AccountSummary, "oauthClientKind" | "authState" | "routingBlockReason" | "quota" | "quotaRefreshStatus">): AccountSummary["quotaRefreshStatus"] | "not_available" {
+export function accountQuotaRefreshState(account: Pick<AccountSummary, "oauthClientKind" | "authState" | "routingBlockReason" | "quota" | "quotaRefreshStatus">): AccountQuotaStatus {
   if (requiresAccountReauthentication(account)) return "requires_reauth";
-  // SIWC executes requests but does not expose a quota-polling endpoint.
-  // Linked counters retain their own reader/freshness in AccountQuotaPanel.
-  if (!hasOwnQuotaMonitoring(account)) return "not_available";
+  if (!hasOwnQuotaMonitoring(account.oauthClientKind, account.quota)) return "not_available";
   const status = account.quotaRefreshStatus ?? (
     account.quota.error
       ? "failed"
@@ -140,50 +185,75 @@ export function currentAccountErrorCode(account: AccountSummary) {
   if (requiresAccountReauthentication(account)) {
     return account.authState.reason ? `auth_${account.authState.reason}` : "auth_requires_reauth";
   }
-  const savedQuotaError = account.quota.error?.code.trim();
-  const unsupportedQuotaError = !hasOwnQuotaMonitoring(account) && savedQuotaError?.startsWith("quota_");
-  const quotaError = unsupportedQuotaError ? undefined : savedQuotaError;
-  const savedAccountError = account.lastErrorCode?.trim();
-  const accountError = unsupportedQuotaError && savedAccountError === savedQuotaError ? undefined : savedAccountError;
+  const { error, accountCode: accountError } = accountQuotaMonitoring(account.oauthClientKind, account.quota, account.lastErrorCode);
+  const quotaError = error?.code.trim();
   if (accountError && (account.operationalStatus === "unavailable" || accountError.startsWith("models_") || accountError === "siwc_plan_use_disabled")) return accountError;
   if (account.quotaRefreshStatus === "failed" && quotaError) return quotaError;
   if (account.operationalStatus !== "unavailable") return null;
-  // Runtime availability can be false for a route, capacity or a protected
-  // quota reserve even when the account itself is healthy. Do not invent an
-  // account failure when no account-owned error has been observed.
+  // Route or capacity blocks do not necessarily indicate an account failure.
   return accountError || quotaError || (account.routingBlockReason === "subscription_expired" ? null : account.routingBlockReason) || null;
 }
 
+function accountIssue(title: MessageKey, hint?: MessageKey) {
+  return { title, hint };
+}
+
+// Account checks have no usage row. Import only the relevant groups from the core catalog.
+const accountActions = { accessMode, catalog, catalogConnection, credentials, limit, refresh, restore, signIn, storage, update };
+const actionNames = Object.keys(accountActions) as (keyof typeof accountActions)[];
+
+export function checkAction(code: string) {
+  return actionNames.find(key => accountActions[key].includes(code));
+}
+
+export function accountErrorDetails(code: string) {
+  const reason = code.trim().toLowerCase();
+  const signInHint = "accounts.recovery.signIn";
+  if (reason === "credential_persist_failed") return accountIssue("usage.errorCategories.account_token_persistence", "usage.recovery.storage");
+  if (reason === "credential_refresh_retryable") return accountIssue("usage.errorCategories.account_refresh", "usage.recovery.refresh");
+  if (reason === "siwc_rotation_store_unavailable" || reason === "account_credential_store_unavailable")
+    return accountIssue("accounts.errors.rotationStorageUnavailable", "accounts.recovery.storage");
+  if (reason === "account_rotation_recovery_required") return accountIssue("accounts.errors.tokenRotationRecovery", "usage.recovery.signIn");
+  const access = accountCheckAccess(reason);
+  if (access) {
+    const title = reason.startsWith("quota_") ? `accounts.errors.${access}` : `usage.errorCategories.${reason}`;
+    return { title, hint: access.endsWith("Forbidden") ? "accounts.recovery.permissions" : "usage.recovery.credentials" };
+  }
+  if (reason === "models_endpoint_not_found") return accountIssue("accounts.errors.modelsEndpointNotFound");
+  if (reason === "models_http_status") return accountIssue("accounts.importFailureReasons.modelsHttpStatus");
+  if (reason === "models_timeout") return accountIssue("accounts.errors.modelsTimeout", "accounts.recovery.models");
+  if (reason === "models_transport") return accountIssue("accounts.errors.modelsConnection", "accounts.recovery.models");
+  const action = checkAction(reason);
+  if (action) return { title: `usage.errorCategories.${reason}`, hint: `usage.recovery.${action}` satisfies MessageKey };
+  if (/token_rotation_recovery_required|siwc_rotation_(outcome_unknown|checkpoint_invalid|recovery_required)/.test(reason))
+    return accountIssue("accounts.errors.tokenRotationRecovery");
+  if (reason === "siwc_plan_use_disabled") return accountIssue("accounts.errors.siwcPlanUseDisabled");
+  if (/reused_refresh_token|refresh_token_reused/.test(reason)) return accountIssue("accounts.errors.reusedRefreshToken", "usage.recovery.refresh");
+  if (/expired_refresh_token|refresh_token_expired/.test(reason)) return accountIssue("accounts.errors.expiredRefreshToken", signInHint);
+  if (/invalidated_refresh_token|refresh_token_invalidated|token_invalidated/.test(reason)) return accountIssue("accounts.errors.invalidatedRefreshToken", signInHint);
+  if (/invalid_grant/.test(reason)) return accountIssue("accounts.errors.invalidGrant", signInHint);
+  if (/requires_reauth|refresh_token/.test(reason)) return accountIssue("accounts.errors.requiresReauth", signInHint);
+  if (/verification|verify.*account|phone|^checkpoint$|^captcha$/.test(reason)) return accountIssue("accounts.errors.verificationRequired", "usage.recovery.verify");
+  if (/credential|secret/.test(reason)) return accountIssue("accounts.errors.credentialsMissing", "accounts.recovery.storage");
+  if (reason === "upstream_invalid_workspace") return accountIssue("usage.errorCategories.upstream_invalid_workspace", signInHint);
+  if (reason === "upstream_forbidden" || reason === "upstream_account_disabled") return accountIssue(`usage.errorCategories.${reason}`, "usage.recovery.access");
+  if (/deactivated|disabled.*workspace|workspace.*(?:disabled|expired|terminated)|forbidden|blocked/.test(reason))
+    return accountIssue("accounts.errors.blocked", "usage.recovery.access");
+  if (/rate.?limit|too_many/.test(reason)) return accountIssue("accounts.errors.rateLimited", "usage.recovery.limit");
+  if (reason === "quota_timeout") return accountIssue("accounts.errors.quotaTimeout", "accounts.recovery.quota");
+  if (reason === "quota_transport") return accountIssue("accounts.errors.quotaConnection", "accounts.recovery.quota");
+  if (/timeout/.test(reason)) return accountIssue("accounts.errors.connectionTimeout", "accounts.connectionErrorHint");
+  if (/transport|network|connect|proxy/.test(reason)) return accountIssue("accounts.errors.connection", "accounts.connectionErrorHint");
+  if (reason.startsWith("models_")) return accountIssue("accounts.errors.models", "accounts.recovery.models");
+  if (reason === "quota_exhausted" || reason === "upstream_quota_exhausted") return accountIssue("accounts.errors.quotaExhausted", "usage.recovery.quota");
+  const budget = providerLimit(reason);
+  if (budget) return budget;
+  if (/quota/.test(reason)) return accountIssue("accounts.errors.quota", "accounts.recovery.quota");
+  if (/auth_error|unauthorized|authentication/.test(reason)) return accountIssue("accounts.errors.authorization", signInHint);
+  if (/response|parse|decode|malformed/.test(reason)) return accountIssue("accounts.errors.invalidResponse", "accounts.recovery.check");
+  return accountIssue("accounts.errors.unknown", "accounts.recovery.check");
+}
+
 export function accountErrorTranslationKey(code: string) {
-  const normalized = code.toLowerCase();
-  if (normalized === "siwc_rotation_store_unavailable" || normalized === "account_credential_store_unavailable") return "accounts.errors.rotationStorageUnavailable";
-  if (/token_rotation_recovery_required|account_rotation_recovery_required|siwc_rotation_(outcome_unknown|checkpoint_invalid|recovery_required)/.test(normalized)) return "accounts.errors.tokenRotationRecovery";
-  if (normalized === "siwc_plan_use_disabled") return "accounts.errors.siwcPlanUseDisabled";
-  if (/reused_refresh_token|refresh_token_reused/.test(normalized)) return "accounts.errors.reusedRefreshToken";
-  if (/expired_refresh_token|refresh_token_expired/.test(normalized)) return "accounts.errors.expiredRefreshToken";
-  if (/invalidated_refresh_token|refresh_token_invalidated|token_invalidated/.test(normalized)) return "accounts.errors.invalidatedRefreshToken";
-  if (/invalid_grant/.test(normalized)) return "accounts.errors.invalidGrant";
-  if (/requires_reauth|refresh_token/.test(normalized)) return "accounts.errors.requiresReauth";
-  if (/verification|verify.*account|phone/.test(normalized)) return "accounts.errors.verificationRequired";
-  if (normalized === "checkpoint" || normalized === "captcha") return "accounts.errors.verificationRequired";
-  if (/credential|secret/.test(normalized)) return "accounts.errors.credentialsMissing";
-  if (/deactivated|disabled.*workspace|workspace.*(?:disabled|expired|terminated)/.test(normalized)) return "accounts.errors.blocked";
-  if (normalized === "upstream_forbidden") return "usage.errorCategories.upstream_forbidden";
-  if (normalized === "models_forbidden") return "accounts.importFailureReasons.modelsForbidden";
-  if (normalized === "models_endpoint_not_found") return "accounts.errors.modelsEndpointNotFound";
-  if (normalized === "models_http_status") return "accounts.importFailureReasons.modelsHttpStatus";
-  if (normalized !== "quota_forbidden" && /forbidden|blocked/.test(normalized)) return "accounts.errors.blocked";
-  if (/rate.?limit|too_many/.test(normalized)) return "accounts.errors.rateLimited";
-  if (normalized === "models_timeout") return "accounts.errors.modelsTimeout";
-  if (normalized === "models_transport") return "accounts.errors.modelsConnection";
-  if (normalized === "quota_timeout") return "accounts.errors.quotaTimeout";
-  if (normalized === "quota_transport") return "accounts.errors.quotaConnection";
-  if (/timeout/.test(normalized)) return "accounts.errors.connectionTimeout";
-  if (/transport|network|connect|proxy/.test(normalized)) return "accounts.errors.connection";
-  if (normalized.startsWith("models_")) return "accounts.errors.models";
-  if (normalized === "quota_exhausted" || normalized === "upstream_quota_exhausted") return "accounts.errors.quotaExhausted";
-  if (/quota/.test(normalized)) return "accounts.errors.quota";
-  if (/auth_error|unauthorized|authentication/.test(normalized)) return "accounts.errors.authorization";
-  if (/response|parse|decode|malformed/.test(normalized)) return "accounts.errors.invalidResponse";
-  return "accounts.errors.unknown";
+  return accountErrorDetails(code).title;
 }

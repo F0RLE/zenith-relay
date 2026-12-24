@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Minus, Square, X } from "lucide-react";
+import { Minus, Square, X } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
 import { closeWindow, minimizeWindow, toggleMaximizeWindow, watchWindowFullscreen, type Platform } from "../platform/desktop";
 

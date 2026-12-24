@@ -1,8 +1,12 @@
 import type { InputHTMLAttributes, ReactNode } from "react";
-import { CircleHelp } from "lucide-react";
+import { CircleHelp } from "@shared/ui/Icons";
 
 export function EmptyState({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
   return <div className="relay-empty"><CircleHelp aria-hidden /><strong>{title}</strong>{description ? <p>{description}</p> : null}{action}</div>;
+}
+
+export function SettingsGroup({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
+  return <section className="settings-group"><header>{icon}<h2>{title}</h2></header><div className="settings-group-body">{children}</div></section>;
 }
 
 export function ToggleSwitch({ label, checked, onChange, className = "", ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "checked" | "defaultChecked" | "onChange"> & {

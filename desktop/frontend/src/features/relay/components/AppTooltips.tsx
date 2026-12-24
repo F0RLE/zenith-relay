@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { useTooltip } from "./Ui";
-import { hasTooltipKeyboardFocus, isTooltipFocusSuppressed } from "./ui/focus";
+import { useTooltip } from "./ui/tooltip";
+import { isTooltipFocusSuppressed } from "./ui/focus";
+import { hasTooltipKeyboardFocus } from "@shared/ui/observeHintDismissal";
 
 const hintSelector = "[data-relay-tooltip]";
 const controlSelector = "button, input, select, textarea, a, summary, [tabindex]";
@@ -19,6 +20,8 @@ function hintTarget(target: EventTarget | null) {
 function hintLabel(anchor: HTMLElement) {
   const label = anchor.dataset["relayTooltip"]?.trim() ?? "";
   if (normalizeHintText(label) !== normalizeHintText(anchor.textContent ?? "")) return label;
+  // An icon-only button can keep its responsive label in the DOM but out of view.
+  if (anchor instanceof HTMLButtonElement && !anchor.innerText.trim()) return label;
   // Full identifiers and counters are useful only when the visible value is clipped.
   const clipped = [anchor, ...anchor.querySelectorAll<HTMLElement>("*")].some((node) =>
     node.clientWidth > 0 && (node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1),

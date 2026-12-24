@@ -1,5 +1,13 @@
+import { accountSignInMethodIds } from "@shared/accounts/sign-in/accountSignInMethods";
 import { relayCommands } from "./api/commands";
-import type { OAuthClientKind, RelayMode } from "./api/types";
+import type { AccountSummary, OAuthClientKind, RelayMode } from "./api/types";
+
+export function poolConnectionPhase(operation: string | null) {
+  if (operation === "pool-api-start") return "api";
+  if (operation === "pool-switch" || operation === "gateway-client-switch"
+    || operation === "opencode-connect" || operation === "claude-desktop-connect") return "profile";
+  return null;
+}
 
 export function canAccountJoinPool(account: {
   oauthClientKind?: OAuthClientKind;
@@ -9,11 +17,12 @@ export function canAccountJoinPool(account: {
   lastErrorCode?: string | null;
   poolEligible?: boolean;
 }) {
-  if (account.oauthClientKind !== "codex" && account.oauthClientKind !== "excel_bps" && account.oauthClientKind !== "siwc") return false;
-  if (account.recoveryRequired) return false;
-  if (account.poolEligible === false) return false;
-  if (account.lastErrorCode === "siwc_plan_use_disabled") return false;
-  return true;
+  return account.oauthClientKind !== undefined && accountSignInMethodIds.includes(account.oauthClientKind) && !account.recoveryRequired
+    && account.poolEligible !== false && account.lastErrorCode !== "siwc_plan_use_disabled";
+}
+
+export function isPoolAccountCandidate(account: AccountSummary) {
+  return !account.inPool && !account.routeInactive && canAccountJoinPool(account);
 }
 
 export type PoolMembershipInput = {

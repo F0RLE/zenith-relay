@@ -1,4 +1,4 @@
-import { ChevronDown, List } from "lucide-react";
+import { ChevronDown, List } from "@shared/ui/Icons";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 

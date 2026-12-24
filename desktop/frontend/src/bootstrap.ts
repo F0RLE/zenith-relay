@@ -1,3 +1,4 @@
+import "@shared/styles/fonts.css";
 import { revealWindowAfterBackgroundColor } from "./platform/desktop";
 import { setStartupPhase } from "./platform/startup";
 

@@ -1,14 +1,13 @@
-import { RotateCcw } from "lucide-react";
+import { ListChecks, RotateCcw } from "@shared/ui/Icons";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { localeDefinition } from "../../../i18n/registry";
-import ReactMarkdown from "react-markdown";
-import { remarkGfmReadOnly } from "../components/remarkGfmReadOnly";
-import { Button, Dialog, PageHeader } from "../components/Ui";
-import { useRelayState } from "../state/RelayStateProvider";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { localeDefinition } from "@/i18n/registry";
+import { ReadOnlyMarkdown } from "../components/ReadOnlyMarkdown";
+import { Button, Dialog } from "../components/Ui";
 import { HelpContents } from "./HelpContents";
 import { HelpErrorReference } from "./HelpErrorReference";
-import { helpMarkdownComponents } from "./HelpMarkdown";
+import { HelpHeadingAction, helpMarkdownComponents } from "./HelpMarkdown";
 
 type HelpTopic = "sign-in" | "pool-rotation";
 function helpLanguage(language: string): string {
@@ -16,14 +15,19 @@ function helpLanguage(language: string): string {
 }
 const guidePreviews = new Map<string, string>();
 
-export function HelpCenter() {
+export function HelpCenter({ onSetup }: { onSetup?: () => void }) {
   const { t, i18n } = useTranslation();
-  const { resetOnboarding } = useRelayState();
   const language = helpLanguage(i18n.language);
+  const setup = onSetup ? {
+    title: t("firstSetup.title", { lng: language }),
+    action: <Button icon={<ListChecks aria-hidden />} onClick={onSetup}>{t("firstSetup.open")}</Button>,
+  } : null;
 
   return <section className="relay-page help-page">
-    <PageHeader title={t("common.help")} actions={<Button icon={<RotateCcw aria-hidden />} onClick={resetOnboarding}>{t("helpCenter.quickSetup")}</Button>} />
-    <HelpGuide key={language} language={language} />
+    <h1 className="sr-only">{t("common.help")}</h1>
+    <HelpHeadingAction value={setup}>
+      <HelpGuide key={language} language={language} />
+    </HelpHeadingAction>
   </section>;
 }
 
@@ -50,7 +54,8 @@ function HelpGuide({ language, topic }: { language: string; topic?: HelpTopic })
   useEffect(() => {
     const abort = new AbortController();
     setFailed(false);
-    void import(`../../../../../../docs/help/${language}/README.md?url`).then(module => fetch(module.default, { signal: abort.signal })).then(async (response) => {
+    const url = new URL(`../../../../../../docs/help/${language}/README.md`, import.meta.url);
+    void fetch(url, { signal: abort.signal }).then(async (response) => {
       if (!response.ok) throw new Error("Help asset unavailable");
       const text = await response.text();
       if (!text.includes("<!-- relay:error-reference -->")) throw new Error("Invalid Help asset");
@@ -62,10 +67,12 @@ function HelpGuide({ language, topic }: { language: string; topic?: HelpTopic })
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
     return () => abort.abort();
   }, [language, topic, attempt, cacheKey]);
-  if (failed) return <div role="alert"><p>{t("helpCenter.loadFailed")}</p><Button icon={<RotateCcw aria-hidden />} onClick={() => setAttempt((attempt) => attempt + 1)}>{t("helpCenter.retry")}</Button></div>;
+  if (failed) return <FailureNotice message={t("helpCenter.loadFailed")}>
+    <Button icon={<RotateCcw aria-hidden />} onClick={() => setAttempt((attempt) => attempt + 1)}>{t("helpCenter.retry")}</Button>
+  </FailureNotice>;
   if (markdown === null) return null;
   if (topic) return <article className="help-document">
-    <ReactMarkdown skipHtml remarkPlugins={[remarkGfmReadOnly]} components={helpMarkdownComponents}>{markdown}</ReactMarkdown>
+    <ReadOnlyMarkdown components={helpMarkdownComponents}>{markdown}</ReadOnlyMarkdown>
   </article>;
   return <HelpDocument markdown={markdown} language={language} />;
 }
@@ -75,7 +82,7 @@ function HelpDocument({ markdown, language }: { markdown: string; language: stri
   const [guide, reference] = markdown.split("<!-- relay:error-reference -->");
   return <div className="help-layout">
     <article ref={documentRef} className="help-document">
-      <ReactMarkdown skipHtml remarkPlugins={[remarkGfmReadOnly]} components={helpMarkdownComponents}>{guide}</ReactMarkdown>
+      <ReadOnlyMarkdown components={helpMarkdownComponents}>{guide ?? ""}</ReadOnlyMarkdown>
       {reference ? <HelpErrorReference markdown={reference} /> : null}
     </article>
     <HelpContents documentRef={documentRef} language={language} />

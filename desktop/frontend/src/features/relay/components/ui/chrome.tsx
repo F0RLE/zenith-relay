@@ -1,12 +1,17 @@
 import type { ReactNode } from "react";
 import type { TFunction } from "i18next";
-import { useTranslation } from "react-i18next";
-import type { OAuthClientKind } from "../../api/types";
-import { accountErrorTranslationKey } from "../../accountStatus";
-import { accountPlanOption } from "../../../../../../../shared/frontend/accountPlans";
+import type { OAuthClientKind } from "@/features/relay/api/types";
+import { accountErrorTranslationKey } from "@/features/relay/accountStatus";
+import { accountPlanOption } from "@shared/accounts/accountPlans";
+import { accountSignInMethods } from "@shared/accounts/sign-in/accountSignInMethods";
+
+export { Tabs } from "@shared/ui/Tabs";
 
 export function accountErrorLabel(code: string, t: TFunction) {
-  return t(`usage.errorCategories.${code.trim().toLowerCase()}`, {
+  const category = code.trim().toLowerCase();
+  // A background model refresh has its own account guidance, not a failed generation.
+  if (category.startsWith("models_")) return t(accountErrorTranslationKey(category));
+  return t(`usage.errorCategories.${category}`, {
     defaultValue: t(accountErrorTranslationKey(code)),
   });
 }
@@ -27,49 +32,24 @@ export function AccountBadges({ planType, oauthClientKind, unknown, routeControl
   planHint?: string | undefined;
   planStale?: boolean | undefined;
 }) {
-  const { t } = useTranslation();
-  const client = oauthClientKind === "excel_bps" ? "BPS" : oauthClientKind === "siwc" ? "SIWC" : oauthClientKind === "codex" ? "Codex" : unknown;
-  const label = oauthClientKind === "excel_bps" ? "Excel · Basis Points" : oauthClientKind === "siwc" ? "ChatGPT · SIWC" : client;
+  const client = oauthClientKind ? accountSignInMethods[oauthClientKind] : unknown;
   return <div className="account-badges">
-    <AccountPlanBadge planType={planType} unknown={oauthClientKind === "siwc" ? t("accounts.siwcPlanUnavailable") : unknown} hint={planHint} stale={planStale} />
-    {routeControl ?? <span className="account-client-badge" data-relay-tooltip={label} aria-label={label}>{client}</span>}
+    {(planType || oauthClientKind !== "siwc") && <AccountPlanBadge planType={planType} unknown={unknown} hint={planHint} stale={planStale} />}
+    {routeControl ?? <span className="account-client-badge">{client}</span>}
   </div>;
 }
 
-export function PageHeader({ title, actions, navigation, workspace = false }: { title: string; actions?: ReactNode; navigation?: ReactNode; workspace?: boolean }) {
+export function PageHeader({ title, actions, controls, workspace = false }: {
+  title: string;
+  actions?: ReactNode;
+  controls?: ReactNode;
+  workspace?: boolean;
+}) {
   return (
-    <header className={`relay-page-header${navigation || workspace ? " relay-workspace-header" : ""}`}>
-      <div><h1>{title}</h1></div>
+    <header className={`relay-page-header${controls || workspace ? " relay-workspace-header" : ""}`}>
+      <h1 className="relay-page-title">{title}</h1>
+      {controls ? <div className="relay-page-controls">{controls}</div> : null}
       {actions ? <div className="relay-page-actions">{actions}</div> : null}
-      {navigation ? <div className="relay-page-navigation">{navigation}</div> : null}
     </header>
   );
-}
-
-
-export function Tabs({ value, items, onChange, label, orientation = "horizontal" }: {
-  value: string;
-  items: Array<{ id: string; label: string; icon?: ReactNode }>;
-  onChange: (itemId: string) => void;
-  label: string;
-  orientation?: "horizontal" | "vertical";
-}) {
-  const selectAdjacent = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const nextKey = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
-    const previousKey = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
-    const direction = event.key === nextKey ? 1 : event.key === previousKey ? -1 : 0;
-    const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : direction ? (index + direction + items.length) % items.length : -1;
-    if (nextIndex < 0) return;
-    event.preventDefault();
-    const nextItem = items[nextIndex];
-    if (!nextItem) return;
-    onChange(nextItem.id);
-    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIndex]?.focus();
-  };
-  return <div className="relay-tabs" role="tablist" aria-label={label} aria-orientation={orientation}>{items.map((item, index) => (
-    <button key={item.id} role="tab" aria-label={item.label} aria-selected={value === item.id} tabIndex={value === item.id ? 0 : -1} className={value === item.id ? "active" : ""} onClick={() => onChange(item.id)} onKeyDown={(event) => selectAdjacent(event, index)} type="button">
-      {item.icon}
-      {item.label}
-    </button>
-  ))}</div>;
 }

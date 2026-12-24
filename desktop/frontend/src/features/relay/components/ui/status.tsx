@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { CheckCircle2, CircleAlert, CircleHelp, CircleOff } from "lucide-react";
+import { CircleCheck, CircleAlert, CirclePause, Cloud, Info } from "@shared/ui/Icons";
+import type { ConnectionStatusTone } from "@shared/connections/connectionStatus";
 import { useTooltip } from "./tooltip";
 
-export function StatusIcon({ status, label, className = "", children, showTooltip = true }: { status: "ready" | "warning" | "error" | "info" | "disabled"; label: string; className?: string; children?: ReactNode; showTooltip?: boolean }) {
+export function StatusIcon({ status, label, className = "", children, showTooltip = true }: { status: ConnectionStatusTone; label: string; className?: string; children?: ReactNode; showTooltip?: boolean }) {
   const tooltip = useTooltip<HTMLSpanElement>(label);
   return <>
     <span
@@ -26,8 +27,9 @@ export function StatusIcon({ status, label, className = "", children, showToolti
 }
 
 
-export function StatusBadge({ status, label }: { status: "ready" | "warning" | "error" | "info" | "disabled"; label: string }) {
-  const Icon = status === "ready" ? CheckCircle2 : status === "disabled" ? CircleOff : status === "info" ? CircleHelp : CircleAlert;
+export function StatusBadge({ status, label }: { status: ConnectionStatusTone; label: string }) {
+  const Icon = status === "ready" ? CircleCheck : status === "disabled" ? CirclePause
+    : status === "info" ? Info : status === "saved" ? Cloud : CircleAlert;
   return <span className={`relay-status ${status}`}><Icon aria-hidden />{label}</span>;
 }
 

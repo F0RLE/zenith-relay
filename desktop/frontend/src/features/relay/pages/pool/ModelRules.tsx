@@ -1,33 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { BrainCircuit, ChevronDown, ChevronRight, GripVertical } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { sameRowProps } from "@shared/collections/sameSnapshot";
+import { useRowAction } from "@shared/hooks/useRowAction";
+import { BrainCircuit, ChevronDown, ChevronRight, GripVertical } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { reorderById } from "../../../../../../../shared/frontend/modelCatalog";
-import { relayCommands } from "../../api/commands";
-import type { DefaultServiceTier, ModelSummary } from "../../api/types";
-import { Dialog, EmptyState, IconButton, ToggleSwitch } from "../../components/Ui";
-import { currentPoolModelSummaries, groupModelSummaries } from "../../modelSummaries";
-import { formatReasoningEffort } from "../../poolFormatting";
-import {
-  initialReasoningLevels,
-  toggleReasoningLevel,
-} from "./modelReasoningPolicy";
+import { reorderById, reorderModelGroups } from "@shared/models/modelCatalog";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { DefaultServiceTier, ModelContextPolicy, ModelSummary } from "@/features/relay/api/types";
+import { Button, Dialog, EmptyState, IconButton, ToggleSwitch } from "@/features/relay/components/Ui";
+import { ModelProfileDialog } from "./ModelProfileDialog";
+import { currentPoolModelSummaries, groupModelSummaries } from "./modelSummaries";
+import { formatReasoningEffort } from "@/features/relay/poolFormatting";
+import { toggleReasoningLevel } from "./modelReasoningPolicy";
 import {
   completeModelDisplayOrder,
+  isImageGenerationModel,
   modelSignature,
   modelSpeedTiers,
-  modelShowsContextControl,
   modelShowsReasoningControl,
   normalizeReasoningSelection,
   pendingModelEnabled,
-  reorderModelGroups,
   supportedReasoningLevels,
 } from "./modelRulesModel";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { clearPendingValues, reconcilePendingValues } from "../../state/pendingValues";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
+import { clearPendingValues, reconcilePendingValues } from "@/features/relay/state/pendingValues";
 import { PoolSpeedControl } from "./PoolSpeedControl";
-import { PoolContextControl, type ModelContextPolicy } from "./PoolContextControl";
+import { PoolContextControl } from "./PoolContextControl";
 import { sameModelContextPolicy } from "./modelContextPolicy";
-import { usePointerDragListeners, type PointerDragPosition } from "../../hooks/usePointerDragListeners";
+import { usePointerDragListeners, type PointerDragPosition } from "@shared/hooks/usePointerDragListeners";
 
 type ModelDragItem = {
   kind: "group" | "model";
@@ -36,7 +35,7 @@ type ModelDragItem = {
 
 type ModelPointerDrag = ModelDragItem & PointerDragPosition;
 
-const DEFAULT_CONTEXT = { mode: "short" } as const satisfies ModelContextPolicy;
+const modelTitle = (model: ModelSummary) => model.catalogName || model.codexDisplayName || model.id;
 
 export function ModelRulesView() {
   const { t } = useTranslation();
@@ -45,7 +44,8 @@ export function ModelRulesView() {
   // Model Rules configures the complete pool inventory. Route health and
   // cooldowns are runtime state; they must not make a member's model vanish
   // from the policy editor while the relay can still recover or adapt it.
-  const models = useMemo(() => runtime ? currentPoolModelSummaries(runtime) : [], [runtime]);
+  const models = useMemo(() => runtime ? currentPoolModelSummaries(runtime) : [],
+    [runtime?.accounts, runtime?.sources, runtime?.gateway.models, runtime?.gateway.visibleModelIds, runtime?.gateway.modelCatalog]);
   const reasoningModel = models.find((model) => model.id === reasoningModelId);
   const [orderedModels, setOrderedModels] = useState<ModelSummary[]>(models);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -64,7 +64,7 @@ export function ModelRulesView() {
     setPendingSpeed((previous) => reconcilePendingValues(previous, latestModelsRef.current, model => model.speedTier ?? "standard"));
     setPendingContext((previous) => reconcilePendingValues(
       previous, latestModelsRef.current,
-      model => contextMutations.current.has(model.id) ? undefined : model.contextPolicy ?? DEFAULT_CONTEXT,
+      model => contextMutations.current.has(model.id) ? undefined : model.context?.policy,
       { matches: sameModelContextPolicy },
     ));
   }, [catalogSignature]);
@@ -72,7 +72,7 @@ export function ModelRulesView() {
     () => groupModelSummaries(orderedModels, runtime?.accounts ?? []),
     [orderedModels, runtime?.accounts],
   );
-  const toggleModel = (model: ModelSummary) => {
+  const toggleModel = useRowAction((model: ModelSummary) => {
     const enabled = !pendingModelEnabled(pendingEnabled, model);
     setPendingEnabled((previousPendingEnabled) => ({ ...previousPendingEnabled, [model.id]: enabled }));
     let saved = false;
@@ -88,15 +88,15 @@ export function ModelRulesView() {
       if (saved || ok) return;
       setPendingEnabled((previous) => clearPendingValues(previous, [model.id], enabled));
     });
-  };
-  const setModelSpeed = (model: ModelSummary, nextTier: DefaultServiceTier) => {
+  });
+  const setModelSpeed = useRowAction((model: ModelSummary, nextTier: DefaultServiceTier) => {
     setPendingSpeed((previous) => ({ ...previous, [model.id]: nextTier }));
     void perform(`model-speed-${model.id}`, () => relayCommands.setModelServiceTier(model.id, nextTier),
       "feedback.saved", { backgroundRefresh: true, uiLock: false },
     ).then((ok) => {
       if (!ok) setPendingSpeed((previous) => clearPendingValues(previous, [model.id], nextTier));
     });
-  };
+  });
   const persistModelOrder = (orderedModelsToSave: ModelSummary[]) => perform(
     "model-order",
     () => relayCommands.setModelDisplayOrder(completeModelDisplayOrder(orderedModelsToSave, models)),
@@ -125,7 +125,7 @@ export function ModelRulesView() {
     if (!reorderedModels) return;
     void saveModelOrder(reorderedModels);
   };
-  const setModelContext = (model: ModelSummary, nextPolicy: ModelContextPolicy) => {
+  const setModelContext = useRowAction((model: ModelSummary, nextPolicy: ModelContextPolicy) => {
     setPendingContext((previous) => ({ ...previous, [model.id]: nextPolicy }));
     const existing = contextMutations.current.get(model.id);
     if (existing) { existing.next = nextPolicy; return; }
@@ -145,13 +145,13 @@ export function ModelRulesView() {
       } finally {
         contextMutations.current.delete(model.id);
         if (!lastSaved) setContextReset((previous) => ({ ...previous, [model.id]: (previous[model.id] ?? 0) + 1 }));
-        const saved = latestModelsRef.current.find((item) => item.id === model.id)?.contextPolicy ?? DEFAULT_CONTEXT;
+        const saved = latestModelsRef.current.find((item) => item.id === model.id)?.context?.policy;
         if (!lastSaved || sameModelContextPolicy(saved, submitted)) {
           setPendingContext((previous) => clearPendingValues(previous, [model.id], submitted, sameModelContextPolicy));
         }
       }
     })();
-  };
+  });
   const { isDragging, dragRowProps } = useModelRuleDrag({ orderMutationRef: orderMutation, reorderModels, reorderGroups });
   const toggleGroup = (groupId: string) => {
     setCollapsedGroups((previousCollapsedGroups) => ({
@@ -196,17 +196,6 @@ export function ModelRulesView() {
               </tr>
               {!groupCollapsed && group.models.map((model) => {
                 const enabled = pendingModelEnabled(pendingEnabled, model);
-                const displayName = model.catalogName || model.codexDisplayName || model.id;
-                const toggleLabel = t(enabled ? "models.disable" : "models.enable", { model: model.id });
-                const hasReasoningModes = modelShowsReasoningControl(model);
-                const canEditReasoning = Boolean(model.reasoningConfigurable);
-                const speedTiers = modelSpeedTiers(model);
-                const requestedTier = pendingSpeed[model.id] ?? model.speedTier ?? "standard";
-                const speedTier = speedTiers.includes(requestedTier) ? requestedTier : speedTiers[0] ?? "standard";
-                const canEditContext = modelShowsContextControl(model);
-                const canEditSpeed = model.speedSupported === true
-                  && model.speedConfigurable === true
-                  && speedTiers.length > 1;
                 return <tr
                   key={model.id}
                   data-model-id={model.id}
@@ -214,55 +203,10 @@ export function ModelRulesView() {
                   className={isDragging("model", model.id) ? "model-dragging" : undefined}
                   {...dragRowProps("model", model.id)}
                 >
-                  <td data-column="model">
-                    <button
-                      className="model-rule-drag-handle"
-                      type="button"
-                      aria-label={t("models.dragModel", { model: displayName })}
-                      data-relay-tooltip={t("models.dragModel", { model: displayName })}
-                    >
-                      <GripVertical aria-hidden />
-                    </button>
-                    <div className="model-rule-identity">
-                      <strong data-relay-tooltip={displayName}>{displayName}</strong>
-                    </div>
-                  </td>
-                  <td data-column="actions"><div className="model-rule-actions">
-                    {canEditSpeed ? <div className="model-rule-setting" data-setting="speed">
-                      <PoolSpeedControl
-                      className="model-speed-toggle"
-                      iconsOnly
-                      modelId={model.id}
-                      value={speedTier}
-                      tiers={speedTiers}
-                      disabled={false}
-                      saving={pendingSpeed[model.id] !== undefined && pendingSpeed[model.id] !== model.speedTier}
-                      onChange={(nextTier) => setModelSpeed(model, nextTier)} /></div> : null}
-                    {canEditContext ? <div className="model-rule-setting" data-setting="context">
-                      <PoolContextControl
-                      className="model-context-toggle"
-                      value={pendingContext[model.id] ?? model.contextPolicy ?? DEFAULT_CONTEXT}
-                      maximumTokens={(model.contextWindows ? model.contextWindows.maximumTokens : model.catalogContextLimit) ?? undefined}
-                      defaultTokens={model.contextWindows?.defaultTokens ?? undefined}
-                      resetRevision={contextReset[model.id] ?? 0}
-                      disabled={false}
-                      saving={pendingContext[model.id] !== undefined && !sameModelContextPolicy(pendingContext[model.id], model.contextPolicy ?? DEFAULT_CONTEXT)}
-                      onChange={(nextPolicy) => setModelContext(model, nextPolicy)}
-                    /></div> : null}
-                    {hasReasoningModes ? <div className="model-rule-setting" data-setting="reasoning"><IconButton
-                      data-model-reasoning-edit={model.id}
-                      label={t(canEditReasoning ? "models.editReasoning" : "models.viewReasoning", { model: model.id })}
-                      icon={<BrainCircuit aria-hidden />}
-                      onClick={() => setReasoningModelId(model.id)}
-                    /></div> : null}
-                    <div className="model-rule-setting" data-setting="enabled"><ToggleSwitch
-                      data-model-toggle={model.id}
-                      label={toggleLabel}
-                      className="model-toggle"
-                      checked={enabled}
-                      onChange={() => void toggleModel(model)}
-                    /></div>
-                  </div></td>
+                  <ModelRuleCells model={model} enabled={enabled} speed={pendingSpeed[model.id]}
+                    context={pendingContext[model.id]} resetRevision={contextReset[model.id] ?? 0}
+                    toggle={toggleModel} setSpeed={setModelSpeed} setContext={setModelContext}
+                    showReasoning={setReasoningModelId} />
                 </tr>;
               })}
             </tbody>;
@@ -270,9 +214,63 @@ export function ModelRulesView() {
         </table>
       </div>
     </section>
-    {reasoningModel ? <ModelReasoningDialog key={reasoningModel.id} model={reasoningModel} onClose={() => setReasoningModelId(null)} /> : null}
+    {reasoningModel && <ModelReasoningDialog key={reasoningModel.id} model={reasoningModel} onClose={() => setReasoningModelId(null)} />}
   </>;
 }
+
+const ModelRuleCells = memo(function ModelRuleCells({
+  model, enabled, speed, context, resetRevision, toggle, setSpeed, setContext, showReasoning,
+}: {
+  model: ModelSummary;
+  enabled: boolean;
+  speed: DefaultServiceTier | undefined;
+  context: ModelContextPolicy | undefined;
+  resetRevision: number;
+  toggle: (model: ModelSummary) => void;
+  setSpeed: (model: ModelSummary, value: DefaultServiceTier) => void;
+  setContext: (model: ModelSummary, value: ModelContextPolicy) => void;
+  showReasoning: (id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const displayName = modelTitle(model);
+  const dragLabel = t("models.dragModel", { model: displayName });
+  const tiers = modelSpeedTiers(model);
+  const levels = modelShowsReasoningControl(model);
+  const requested = speed ?? model.speedTier ?? "standard";
+  const canEditSpeed = model.speedSupported === true && model.speedConfigurable === true && tiers.length > 1;
+  return <>
+    <td data-column="model">
+      <button className="model-rule-drag-handle" type="button" aria-label={dragLabel} data-relay-tooltip={dragLabel}>
+        <GripVertical aria-hidden />
+      </button>
+      <div className="model-rule-identity"><strong data-relay-tooltip={displayName}>{displayName}</strong></div>
+    </td>
+    <td data-column="actions"><div className="model-rule-actions">
+      {canEditSpeed && <div className="model-rule-setting" data-setting="speed">
+        <PoolSpeedControl className="model-speed-toggle" iconsOnly modelId={model.id}
+          value={tiers.includes(requested) ? requested : tiers[0] ?? "standard"} tiers={tiers} disabled={false}
+          saving={speed !== undefined && speed !== model.speedTier} onChange={next => setSpeed(model, next)} />
+      </div>}
+      {model.context && <div className="model-rule-setting" data-setting="context">
+        <PoolContextControl className="model-context-toggle" value={context ?? model.context.policy}
+          limits={model.context.limits} origin={model.context.origin} resetRevision={resetRevision} disabled={false}
+          saving={context !== undefined && !sameModelContextPolicy(context, model.context.policy)}
+          onChange={next => setContext(model, next)} />
+      </div>}
+      {(levels || (model.hasApiSource && !isImageGenerationModel(model))) &&
+        <div className="model-rule-setting" data-setting={levels ? "reasoning" : "profile"}>
+        <IconButton data-model-reasoning-edit={levels ? model.id : undefined} data-model-profile-edit={levels ? undefined : model.id}
+          label={levels ? t(model.reasoningConfigurable ? "models.editReasoning" : "models.viewReasoning", { model: model.id })
+            : `${t("models.profile.title")}: ${model.id}`}
+          icon={<BrainCircuit aria-hidden />} onClick={() => showReasoning(model.id)} />
+      </div>}
+      <div className="model-rule-setting" data-setting="enabled">
+        <ToggleSwitch data-model-toggle={model.id} label={t(enabled ? "models.disable" : "models.enable", { model: model.id })}
+          className="model-toggle" checked={enabled} onChange={() => toggle(model)} />
+      </div>
+    </div></td>
+  </>;
+}, (a, b) => sameRowProps(a, b, ["model", "context"]));
 
 function useModelRuleDrag({
   orderMutationRef,
@@ -313,13 +311,9 @@ function useModelRuleDrag({
   usePointerDragListeners({
     dragRef: pointerDragRef,
     activeKey: drag?.pointerId === undefined ? null : `${drag.kind}:${drag.id}:${drag.pointerId}`,
-    onMove: (item, x, y) => {
-      if (item === pointerDragRef.current) hoverTarget(item, targetAt(item, x, y));
-    },
-    onDrop: (item, x, y) => {
-      if (item === pointerDragRef.current) dropOnTarget(item, targetAt(item, x, y));
-    },
-    onCancel: (item) => { if (item === pointerDragRef.current) clearDrag(); },
+    onMove: (item, x, y) => hoverTarget(item, targetAt(item, x, y)),
+    onDrop: (item, x, y) => dropOnTarget(item, targetAt(item, x, y)),
+    onCancel: clearDrag,
   });
   const isDragControl = (target: EventTarget) => (target as Element)
     .closest(".pool-speed-control, .pool-context-control, button, input, textarea, a");
@@ -365,15 +359,12 @@ function ModelReasoningDialog({ model, onClose }: { model: ModelSummary; onClose
   // or reorder levels in the editor, and discard stale custom values from old
   // local policies before they can be sent back to the runtime.
   const supportedLevels = supportedReasoningLevels(model);
+  const [profile, setProfile] = useState(!supportedLevels.length);
+  const title = modelTitle(model);
   const editable = Boolean(model.reasoningConfigurable);
-  const normalizeToSupported = (levels: string[]) => {
-    return normalizeReasoningSelection(supportedLevels, levels);
-  };
-  const [allowedLevels, setAllowedLevels] = useState(() => normalizeToSupported(
-    initialReasoningLevels(model.reasoningAllowedLevels, model.reasoningLevels ?? []),
-  ));
+  const saved = normalizeReasoningSelection(supportedLevels, model.reasoningAllowedLevels ?? model.reasoningLevels ?? []);
+  const [allowedLevels, setAllowedLevels] = useState(saved);
   const allowedLevelsRef = useRef(allowedLevels);
-  const policyRevision = useRef(0);
   const mutationLock = useRef(false);
   const queuedLevels = useRef<string[] | null>(null);
   const operation = `model-reasoning-${model.id}`;
@@ -382,61 +373,52 @@ function ModelReasoningDialog({ model, onClose }: { model: ModelSummary; onClose
     allowedLevelsRef.current = updatedLevels;
     setAllowedLevels(updatedLevels);
   };
-  const snapshotSelection = JSON.stringify([supportedLevels, model.reasoningAllowedLevels, model.reasoningLevels]);
+  const snapshotSelection = JSON.stringify([supportedLevels, saved]);
   useEffect(() => {
     // Follow metadata refreshes without replacing an in-flight optimistic edit.
     if (mutationLock.current || queuedLevels.current) return;
-    updateAllowedLevels(normalizeToSupported(initialReasoningLevels(model.reasoningAllowedLevels, model.reasoningLevels ?? [])));
+    updateAllowedLevels(saved);
   }, [snapshotSelection]);
-  const runSerialized = async (operationId: string, work: () => Promise<unknown>, successKey?: string) => {
-    if (mutationLock.current) return false;
+  const toggleAllowedLevel = async (level: string) => {
+    let confirmed = allowedLevelsRef.current;
+    const normalized = toggleReasoningLevel(supportedLevels, confirmed, level);
+    updateAllowedLevels(normalized);
+    queuedLevels.current = normalized;
+    if (mutationLock.current) return;
+    // A second click while saving replaces the pending selection, not the
+    // last confirmed one. Keep the lock until the entire burst is committed.
     mutationLock.current = true;
     try {
-      return await perform(operationId, work, successKey, { backgroundRefresh: true, uiLock: false });
+      while (queuedLevels.current) {
+        const next = queuedLevels.current;
+        queuedLevels.current = null;
+        const ok = await perform(operation, () => relayCommands.setModelReasoning(model.id, next),
+          "feedback.saved", { backgroundRefresh: true, uiLock: false });
+        if (ok) confirmed = next;
+        else if (!queuedLevels.current) updateAllowedLevels(confirmed);
+      }
     } finally {
       mutationLock.current = false;
     }
   };
-  const saveLevels = async (levelsToSave: string[]) => {
-    const normalized = normalizeToSupported(levelsToSave);
-    const previousAllowedLevels = allowedLevelsRef.current;
-    if (normalized.join("\0") === previousAllowedLevels.join("\0")) return;
-    policyRevision.current += 1;
-    updateAllowedLevels(normalized);
-    queuedLevels.current = normalized;
-    if (mutationLock.current) return;
-    let confirmedAllowedLevels = previousAllowedLevels;
-    while (queuedLevels.current) {
-      const queuedLevelsSnapshot = queuedLevels.current;
-      const queuedPolicyRevision = policyRevision.current;
-      queuedLevels.current = null;
-      const ok = await runSerialized(operation, () => relayCommands.setModelReasoning(model.id, queuedLevelsSnapshot), "feedback.saved");
-      if (ok) confirmedAllowedLevels = queuedLevelsSnapshot;
-      else if (queuedPolicyRevision === policyRevision.current && queuedLevels.current === null) {
-        updateAllowedLevels(confirmedAllowedLevels);
-        return;
-      }
-    }
-  };
-  const toggleAllowedLevel = (level: string) => {
-    const updatedLevels = normalizeToSupported(toggleReasoningLevel(allowedLevelsRef.current, level));
-    if (updatedLevels === allowedLevelsRef.current) return;
-    void saveLevels(updatedLevels);
-  };
+  if (profile) return <ModelProfileDialog modelId={model.id} title={title} levelLabel={label} onClose={onClose} />;
   return <Dialog className="model-reasoning-dialog" title={t("models.reasoningTitle")} onClose={onClose}>
     <div className="model-reasoning-form">
-      <code className="model-reasoning-model" data-relay-tooltip={model.id}>{model.id}</code>
-      {supportedLevels.length > 0 ? <div className="model-reasoning-options" role="group" aria-label={t("models.reasoningTitle")}>
+      <strong className="model-reasoning-model" data-relay-tooltip={title}>{title}</strong>
+      <div className="model-reasoning-options" role="group" aria-label={t("models.reasoningTitle")}>
         {supportedLevels.map((level) => <button
           key={level}
           type="button"
           role="checkbox"
           aria-checked={allowedLevels.includes(level)}
-          className={allowedLevels.includes(level) ? "selected" : undefined}
+          className={allowedLevels.includes(level) ? "relay-button primary" : "relay-button"}
           disabled={!editable}
-          onClick={() => toggleAllowedLevel(level)}
+          onClick={() => void toggleAllowedLevel(level)}
         ><span>{label(level)}</span></button>)}
-      </div> : null}
+      </div>
+      {model.hasApiSource && <Button variant="ghost" data-model-profile-edit={model.id} onClick={() => setProfile(true)}>
+        {t("models.profile.title")}
+      </Button>}
     </div>
   </Dialog>;
 }

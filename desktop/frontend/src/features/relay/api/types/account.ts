@@ -1,19 +1,16 @@
+import type { AccountLoginValues } from "@shared/accounts/sign-in/loginNotes";
 import type { OperationalStatus } from "./common";
+import type { AccountSalePricing } from "@shared/pricing/saleTypes";
 import type {
   ApiEquivalentSummary,
   QuotaSnapshot,
   QuotaWindowUsage,
 } from "./pricing";
 import type { RefreshStatus } from "./source";
+import type { AccountQuotaLimitControl } from "@shared/quota/quota";
+export type { AccountQuotaLimitControl } from "@shared/quota/quota";
 
 export type OAuthClientKind = "codex" | "siwc" | "excel_bps";
-
-export type AccountQuotaLimitControl = {
-  window: "five_hours" | "week";
-  slot?: "primary" | "secondary";
-  basisPoints: number;
-  confirmedUntilMs?: number;
-};
 
 export type AccountQuotaLimitUpdate = {
   accountId: string;
@@ -39,6 +36,9 @@ export type TrashedAccountSummary = {
 export type AccountSummary = {
   routeGroupId?: string | null;
   routeInactive?: boolean;
+  /** Desktop permits using this connection's stored metadata as a linked reference. */
+  linkedMetadataEligible?: boolean;
+  gatewayBindingAvailable?: boolean;
   id: string;
   label: string;
   identityHint: string;
@@ -74,6 +74,7 @@ export type AccountSummary = {
   weeklyCapacityCoverage?: { ledgerKey: string; mixedUsage: boolean };
   quotaWindowUsage?: QuotaWindowUsage | null;
   purchaseCostMicroUsd?: number | null;
+  salePricing?: AccountSalePricing;
   subscription: { planType: string | null; activeUntilMs: number | null; status: string; updatedAtMs: number | null };
   quota: QuotaSnapshot;
   quotaLimitSourceAccountId?: string;
@@ -88,6 +89,7 @@ export type AccountSummary = {
   proxyId?: string | null;
   routingBlockReason?: "disabled" | "not_in_pool" | "draining" | "secret_unavailable" | "proxy_unavailable" | "reauth_required" | "auth_error" | "checkpoint" | "captcha" | "subscription_forbidden" | "subscription_expired" | "account_unhealthy" | "quota_exhausted" | null;
   lastErrorCode: string | null;
+  validationUrl?: string | null;
   clientAuthStatus?: "login_required" | "available" | null;
   lastClientLoginRedirectAtMs?: number | null;
 };
@@ -100,6 +102,7 @@ export type RevealedAccountIdentity = {
 export type AccountLoginDetails = {
   accountId: string;
   email: string | null;
+  emailLink: string | null;
   phone: string | null;
   password: string | null;
   totpSecret: string | null;
@@ -107,13 +110,7 @@ export type AccountLoginDetails = {
   totpExpiresAtMs: number | null;
 };
 
-export type AccountLoginUpdate = {
-  accountId: string;
-  email: string;
-  phone: string;
-  password: string;
-  totpSecret: string;
-};
+export type AccountLoginUpdate = AccountLoginValues & { accountId: string };
 
 export type AccountTotpPreview = {
   code: string | null;
@@ -128,6 +125,7 @@ export type AccountExportInput = {
   destination: "copy" | "download";
   description?: string;
   includeProxies?: boolean;
+  includeNotes?: boolean;
   filePassword?: string;
 };
 
@@ -213,11 +211,14 @@ export type OAuthFlow = {
   pageState?: OAuthPageState;
   automaticLogin?: boolean;
   loginId: string;
-  authorizationUrl: string;
   redirectUri: string;
   expiresAtMs: number;
   status: OAuthFlowStatus;
   diagnostic?: OAuthFlowDiagnostic | undefined;
+  signInPage?: {
+    generation: number;
+    issue: "account_deactivated" | "account_diactivated" | "deactivated_workspace" | null;
+  } | undefined;
   targetAccountId?: string;
   notesAccountId?: string;
   clientKind?: OAuthClientKind;
@@ -226,8 +227,9 @@ export type OAuthFlow = {
 
 export type OAuthViewBounds = { x: number; y: number; width: number; height: number };
 
-export type OAuthFlowEvent = Pick<OAuthFlow, "loginId" | "status" | "automaticLogin" | "diagnostic">;
+export type OAuthFlowEvent = Pick<OAuthFlow, "loginId" | "status" | "automaticLogin" | "diagnostic" | "signInPage">;
 
 export type OAuthCompletion = {
   account: { id: string };
+  notesSaveFailed?: boolean;
 };

@@ -1,8 +1,9 @@
 import { useTranslation } from "react-i18next";
-import { ChevronDown } from "lucide-react";
-import { isHostedModelId, maxHostedModelIdLength } from "../../../../../../../shared/frontend/hostedModels";
-import type { HostedHours, HostedUsage, HostedUsageFilter } from "../../api/types/hostedDevice";
-import { Button, CopyButton, OptionMenu } from "../../components/Ui";
+import { ChevronDown } from "@shared/ui/Icons";
+import { isHostedModelId, maxHostedModelIdLength } from "@shared/hosted/hostedModels";
+import { getNumberFormatter } from "@shared/formatting/numberFormatting";
+import type { HostedHours, HostedUsage, HostedUsageFilter } from "@/features/relay/api/types/hostedDevice";
+import { Button, CopyButton, OptionMenu } from "@/features/relay/components/Ui";
 
 const periods = { 24: "usage.daily", 168: "usage.weekly", 720: "usage.monthly" } as const;
 const periodOptions = [24, 168, 720] as const;
@@ -11,9 +12,10 @@ const states = ["reserved", "dispatched", "completed", "incomplete", "failed", "
 export function useHostedFormatting() {
   const { i18n } = useTranslation();
   const locale = i18n.resolvedLanguage;
+  const number = getNumberFormatter(locale);
   return {
     date: (ms: number) => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(ms),
-    count: (n: string) => new Intl.NumberFormat(locale).format(BigInt(n)),
+    count: (n: string) => number.format(BigInt(n)),
   };
 }
 

@@ -1,0 +1,175 @@
+.source-price-content {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+}
+
+.source-price-groups {
+  display: grid;
+  gap: 8px;
+}
+
+.source-price-group {
+  overflow: hidden;
+  border: 1px solid var(--relay-border);
+  border-radius: 7px;
+  background: var(--relay-surface);
+}
+
+.source-price-group > summary {
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.source-price-group > summary:hover {
+  background: var(--relay-subtle);
+}
+
+.source-price-group > summary span {
+  margin-left: auto;
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+
+.source-price-group > summary > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--relay-muted);
+  transition: transform 120ms ease;
+}
+
+.source-price-group[open] > summary > svg {
+  transform: rotate(180deg);
+}
+
+.source-price-group[open] > summary {
+  border-bottom: 1px solid var(--relay-border);
+}
+
+.source-price-table {
+  overflow-x: auto;
+}
+
+.source-price-row {
+  min-width: calc(284px + var(--source-price-columns, 3) * 112px);
+  display: grid;
+  grid-template-columns: minmax(178px, 1.45fr) repeat(var(--source-price-columns, 3), minmax(104px, 1fr)) 34px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.source-price-table > .source-price-row + .source-price-row {
+  border-top: 1px solid var(--relay-border);
+}
+
+.source-price-row {
+  min-height: 54px;
+  transition: background 120ms ease;
+}
+
+.source-price-row:hover,
+.source-price-row:focus-within {
+  background: var(--relay-subtle);
+}
+
+.source-price-row[data-custom-price="true"] {
+  background: color-mix(in srgb, var(--relay-accent) 4%, var(--relay-surface));
+}
+
+.source-price-model {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.source-price-model > code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-price-field {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.source-price-fields {
+  display: contents;
+}
+
+.source-price-caption {
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+
+.source-price-input {
+  min-width: 0;
+  height: 36px;
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  align-items: center;
+  border: 1px solid var(--relay-border);
+  border-radius: 8px;
+  background: var(--relay-surface);
+  cursor: text;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+}
+
+.source-price-input:hover {
+  border-color: transparent;
+}
+
+.source-price-currency {
+  border-right: 1px solid var(--relay-border);
+  color: var(--relay-muted);
+  text-align: center;
+  font-size: 12px;
+  line-height: 16px;
+  user-select: none;
+}
+
+.source-price-input > input,
+.source-price-input > input:focus-visible {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: 34px;
+  margin: 0;
+  padding: 0 10px 0 6px;
+  border: 0;
+  border-radius: 0 7px 7px 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--relay-text);
+  font: inherit;
+  text-align: right;
+}
+
+.source-price-input > input::placeholder {
+  color: var(--relay-muted);
+  opacity: 1;
+}
+
+.source-price-input:has(input[aria-invalid="true"]) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--relay-error-soft) 72%, var(--relay-surface));
+}
+
+.source-price-action {
+  width: 34px;
+  height: 34px;
+}

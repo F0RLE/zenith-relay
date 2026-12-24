@@ -1,11 +1,13 @@
 import type { RelayMode } from "../api/types";
+import { preferenceStorage as browserStorage } from "@/platform/appearance";
 
 export type RelayStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 export const RELAY_STORAGE_KEYS = {
   mode: "relay.mode",
-  onboarding: "relay.onboarding",
   theme: "relay.theme",
+  sidebarCollapsed: "relay.sidebarCollapsed",
+  hostedAdminAddress: "relay.hosted.adminAddress",
   profileSwitchBackupPrompt: "relay.profileSwitchBackupPrompt",
   codexPoolOauthSelection: "relay.codexPoolOauthSelection",
   legacyCodexPoolOauthSelection: "relay.codexPoolOauthAccountId",
@@ -13,6 +15,7 @@ export const RELAY_STORAGE_KEYS = {
   accountValueVisible: "relay.accountValueVisible",
   legacyPoolEconomicsVisible: "relay.poolEconomicsVisible",
   launchApplicationAfterConnect: "relay.launchApplicationAfterConnect",
+  lastClientStartSelection: "relay.lastClientStartSelection",
   pendingAccountImportConfirmation: "relay.pendingAccountImportConfirmation",
 } as const;
 
@@ -173,12 +176,4 @@ export function consumeInterruptedAccountImportConfirmation(storage: RelayStorag
   const pending = readRelayPreference(RELAY_STORAGE_KEYS.pendingAccountImportConfirmation, "", storage) === "1";
   if (pending) finishAccountImportConfirmation(storage);
   return pending;
-}
-
-function browserStorage(): RelayStorage | undefined {
-  try {
-    return globalThis.localStorage;
-  } catch {
-    return undefined;
-  }
 }

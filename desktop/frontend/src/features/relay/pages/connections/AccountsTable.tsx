@@ -1,54 +1,54 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { readRelayPreference, writeRelayPreference } from "@/features/relay/state/relayPreferences";
 import {
   Check,
-  CircleAlert,
-  CircleCheck,
-  CirclePause,
-  Coins,
+  ChevronDown,
+  CloudUpload,
   DollarSign,
   Download,
-  Eye,
-  EyeOff,
-  Layers3,
+  GroupByPlan,
   ListMinus,
   ListPlus,
-  Loader2,
+  Loader,
   Network,
   RefreshCw,
-  Trash2,
+  Trash,
   UserRound,
   X,
-} from "lucide-react";
+} from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import type { AccountSummary, CandidateRuntimeSnapshot } from "../../api/types";
+import type { AccountSummary, CandidateRuntimeSnapshot } from "@/features/relay/api/types";
 import {
   refreshAllAccountQuotas,
   type AccountQuotaRefreshReport,
-} from "../../accountQuotaRefresh";
-import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
-import { QuotaEditOrder, useQuotaEditOrder } from "../../hooks/useQuotaEditOrder";
+} from "@/features/relay/accountQuotaRefresh";
+import { QuotaEditOrder, useQuotaEditOrder } from "@/features/relay/hooks/useQuotaEditOrder";
+import { AccountIdentityToggle } from "@/features/relay/components/accounts/AccountIdentityToggle";
 import {
-  ActionMenu,
-  ActionMenuItem,
   Button,
   EmptyState,
   IconButton,
   OptionMenu,
   AccountPlanBadge,
-} from "../../components/Ui";
-import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
-import { providerCreditsSummary } from "../../providerCredits";
-import { routingOrderPositions } from "../../routingOrder";
-import { createRuntimeCandidateLookup } from "../../runtimeCandidateIndex";
-import { canAccountJoinPool, updatePoolMembership } from "../../poolMembership";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { retainSelectedIds, toggleSelectedId } from "../../state/selectionModel";
+} from "@/features/relay/components/Ui";
+import { formatProviderCreditsSummary, providerCreditsSummary } from "@/features/relay/providerCredits";
+import { indexRuntimeCandidates } from "@/features/relay/runtimeCandidateIndex";
+import { poolMemberKey } from "@shared/pool/poolRotation";
+import { canAccountJoinPool, updatePoolMembership } from "@/features/relay/poolMembership";
+import { useRelayState } from "@/features/relay/state/RelayStateProvider";
+import { hasPendingCard } from "@shared/accounts/useCardRefreshes";
+import { useIdSelection } from "@shared/hooks/useIdSelection";
+import { accountMoveTooLarge } from "@shared/accounts/transfer/accountMove";
+import { activeInventoryFilterCount } from "@shared/connections/connectionInventory";
 import { NoResults } from "./connectionHelpers";
-import { AccountErrorDialog } from "./AccountErrorDialog";
+import { ConnectionInventorySummary, ConnectionToolbar } from "./ConnectionControls";
+import { AccountErrorDialog } from "@/features/relay/components/accounts/AccountErrorDialog";
 import { AccountCard } from "./AccountCard";
-import { accountPlanCounts, accountPlanOptions, accountPlanRows, type AccountPlanRow } from "../../accountPlanModel";
-import { accountMetadataDeadlines, accountRouteNames, visibleAccounts } from "../../accountRoutes";
+import { accountCardRoutes } from "@/features/relay/components/accounts/AccountRouteSelector";
+import { accountPlanCounts, accountPlanOptions, accountPlanRows, type AccountPlanRow } from "@/features/relay/accountPlanModel";
+import { accountRouteConnections, accountRouteNames, visibleAccounts } from "@/features/relay/accountRoutes";
 import { useConnectionAccountRemoval } from "./accountRemoval";
+import { useAccountMove } from "./useAccountMove";
 import {
   accountCounts,
   accountSelectionState,
@@ -59,26 +59,23 @@ import {
 } from "./accountTableModel";
 
 const EMPTY_ACCOUNTS: AccountSummary[] = [];
-const EMPTY_RUNTIME_ORDER: CandidateRuntimeSnapshot[] = [];
 
 export function AccountsTable({
   query,
   onQuery,
   onImport,
   onSignIn,
-  onReauthenticate,
   onProxy,
   onBulkProxies,
   onExport,
 }: {
   query: string;
   onQuery: (queryText: string) => void;
-  onImport: () => void;
+  onImport: (anchor: HTMLElement) => void;
   onSignIn: () => void;
-  onReauthenticate: (account: AccountSummary, automatic?: boolean) => void;
   onProxy: (account: AccountSummary) => void;
   onBulkProxies: (accountIds: string[]) => void;
-  onExport: (accountIds: string[]) => void;
+  onExport: (accountIds: string[], anchor: HTMLElement) => void;
 }) {
   const { t, i18n } = useTranslation();
   const membershipPending = useRef(false);
@@ -86,53 +83,43 @@ export function AccountsTable({
     mode,
     runtime,
     perform,
-    refresh,
     busy,
-    accountIdentitiesVisible,
-    accountIdentitiesBusy,
-    canRevealAccountIdentities,
-    setAccountIdentitiesVisible,
+    cardRefreshes,
     accountValueVisible,
     setAccountValueVisible,
   } = useRelayState();
   const { remove, openDeleteMenu, permanentDeleteMenu } = useConnectionAccountRemoval();
-  const [selected, setSelected] = useState<string[]>([]);
+  const move = useAccountMove();
+  const { selectedIds: selectedSet, clear, replace, retain, deselect, toggle } = useIdSelection();
   const [planFilter, setPlanFilter] = useState("all");
+  const [errorsOnly, setErrorsOnly] = useState(false);
   const [participationFilter, setParticipationFilter] = useState<ParticipationFilter>("all");
   const [authFilter, setAuthFilter] = useState<AccountAuthFilter>("all");
-  const [groupByPlan, setGroupByPlan] = useState(() => localStorage.getItem("relay.accountsGroupByPlan") === "true");
+  const [groupByPlan, setGroupByPlan] = useState(() => readRelayPreference("relay.accountsGroupByPlan", "false") === "true");
   const [errorDetails, setErrorDetails] = useState<AccountSummary | null>(null);
-  const [quotaReport, setQuotaReport] = useState<{ succeeded: number; failed: number } | null>(null);
+  const [quotaReport, setQuotaReport] = useState<AccountQuotaRefreshReport | null>(null);
   const inventory = runtime?.accounts ?? EMPTY_ACCOUNTS;
   const allAccounts = useMemo(() => visibleAccounts(inventory), [inventory]);
-  const runtimeOrder = runtime?.gateway.routingOrder ?? EMPTY_RUNTIME_ORDER;
-  const runtimeFor = useMemo(() => createRuntimeCandidateLookup(runtimeOrder), [runtimeOrder]);
-  const metadataDeadlines = useMemo(() => accountMetadataDeadlines(runtime?.accounts), [runtime?.accounts]);
-  const accountTimestamps = useMemo(() => metadataDeadlines.concat((runtime?.accounts ?? EMPTY_ACCOUNTS).flatMap((account) => [
-    !account.recoveryRequired ? account.credentialDiagnostics?.expiresAtMs : null,
-    ...(account.inPool
-      ? (runtimeFor(account.id, "oauth_account")?.modelRetries ?? []).map((retry) => retry.retryAtMs)
-      : []),
-  ])), [metadataDeadlines, runtime?.accounts, runtimeFor]);
-  const nowMs = useRelativeTimeClock(accountTimestamps);
+  const { get: runtimeFor, positions: runtimePosition } = indexRuntimeCandidates(runtime?.gateway.routingOrder);
   const unknownPlanLabel = t("common.unknown");
   const rows = useMemo(() => accountPlanRows(allAccounts, inventory, unknownPlanLabel), [allAccounts, inventory, unknownPlanLabel]);
   const plans = useMemo(() => accountPlanOptions(rows), [rows]);
   const { errorCount, inPoolCount, disabledCount, authCounts } = useMemo(() => accountCounts(allAccounts), [allAccounts]);
   const providerCredits = useMemo(() => providerCreditsSummary(allAccounts), [allAccounts]);
-  const providerCreditsValue = providerCredits == null
-    ? null
-    : providerCredits.kind === "unlimited"
-      ? "∞"
-      : formatNumber(providerCredits.availableCredits, i18n.resolvedLanguage ?? i18n.language, { maximumFractionDigits: 1 });
-  const runtimePosition = useMemo(() => routingOrderPositions(runtimeOrder), [runtimeOrder]);
+  const providerCreditsValue = formatProviderCreditsSummary(providerCredits, i18n.resolvedLanguage ?? i18n.language);
   const runtimeByAccount = useMemo(() => new Map(allAccounts.map((account) => [
     account.id,
-    account.inPool ? runtimeFor(account.id, "oauth_account") : undefined,
+    account.inPool ? runtimeFor(poolMemberKey({ kind: "account", id: account.id })) : undefined,
   ])), [allAccounts, runtimeFor]);
-  const activePlan = useMemo(() => activeAccountPlan(planFilter, plans, errorCount), [errorCount, planFilter, plans]);
-  useEffect(() => setSelected((previous) => retainSelectedIds(previous, allAccounts)), [allAccounts]);
-  useEffect(() => { setSelected([]); setPlanFilter("all"); setParticipationFilter("all"); setAuthFilter("all"); }, [mode]);
+  const activePlan = useMemo(() => activeAccountPlan(planFilter, plans), [planFilter, plans]);
+  useEffect(() => retain(allAccounts), [allAccounts, retain]);
+  useEffect(() => { clear(); setPlanFilter("all"); setErrorsOnly(false); setParticipationFilter("all"); setAuthFilter("all"); }, [clear, mode]);
+  useEffect(() => {
+    if (errorsOnly && !errorCount) {
+      clear();
+      setErrorsOnly(false);
+    }
+  }, [clear, errorCount, errorsOnly]);
   const canRefreshQuota = mode === "local";
   const visibleRows = useMemo(() => filterAndSortAccountRows(
     rows,
@@ -142,20 +129,23 @@ export function AccountsTable({
     groupByPlan,
     runtimePosition,
     authFilter,
-  ), [activePlan, authFilter, groupByPlan, participationFilter, query, rows, runtimePosition]);
+    errorsOnly,
+  ), [activePlan, authFilter, errorsOnly, groupByPlan, participationFilter, query, rows, runtimePosition]);
   const accounts = useMemo(() => visibleRows.map(({ account }) => account), [visibleRows]);
-  const selectedSet = useMemo(() => new Set(selected), [selected]);
-  const filtersActive = Boolean(query.trim()) || activePlan !== "all" || participationFilter !== "all" || authFilter !== "all";
+  const activeFilters = activeInventoryFilterCount([participationFilter, activePlan, authFilter]);
+  const filtersActive = errorsOnly || Boolean(query.trim()) || activeFilters > 0;
   const filtersHideAccounts = filtersActive && accounts.length !== allAccounts.length;
   const {
     selectedAccounts,
     selectedCount,
     selectedRecoveryRequired,
-    exportIds,
+    selectedIds,
     canIncludeSelected,
     canExcludeSelected,
     allSelected,
-  } = useMemo(() => accountSelectionState(allAccounts, accounts, selectedSet), [accounts, allAccounts, selectedSet]);
+  } = useMemo(() => accountSelectionState(accounts, selectedSet), [accounts, selectedSet]);
+  const moveTooLarge = move.available && accountMoveTooLarge(selectedAccounts,
+    account => accountRouteConnections(account, inventory).length);
   const visiblePlanCounts = useMemo(() => groupByPlan ? accountPlanCounts(visibleRows) : null, [groupByPlan, visibleRows]);
   const authFilterOptions = useMemo(() => (["all", "codex", "excel_bps", "siwc"] as const).map((value) => {
     const method = value === "all" ? t("accounts.allMethods") : accountRouteNames[value];
@@ -169,9 +159,13 @@ export function AccountsTable({
   }), [allAccounts.length, inPoolCount, t]);
   const planFilterOptions = useMemo(() => [
     { value: "all", label: t("accounts.planFilterOption", { plan: t("accounts.allPlans"), count: allAccounts.length }), shortLabel: `${t("accounts.plan")}: ${t("accounts.allPlans")}` },
-    ...(errorCount ? [{ value: "errors", label: t("accounts.planFilterOption", { plan: t("accounts.errorsOnly"), count: errorCount }), shortLabel: `${t("accounts.plan")}: ${t("accounts.errorsOnly")}` }] : []),
     ...plans.map((plan) => ({ value: plan.id, label: t("accounts.planFilterOption", { plan: plan.label, count: plan.count }), shortLabel: `${t("accounts.plan")}: ${plan.label}` })),
-  ], [allAccounts.length, errorCount, plans, t]);
+  ], [allAccounts.length, plans, t]);
+  const resumeMove = move.pending ? (
+    <Button variant="secondary" disabled={Boolean(busy)} onClick={() => void (move.canResume ? move.run([]) : move.reload())}>
+      {t(move.canResume ? "accountMove.resume" : "accountMove.reconnect", { server: move.pending.origin })}
+    </Button>
+  ) : null;
   if (!runtime?.accounts.length) {
     return (
       <EmptyState
@@ -179,10 +173,12 @@ export function AccountsTable({
         description={t("accounts.emptyDescription")}
         action={(
           <div className="inline-actions">
+            {resumeMove}
             {mode === "local" ? <Button variant="primary" onClick={onSignIn}>{t("accounts.signIn")}</Button> : null}
             <Button
               variant={mode === "local" ? "secondary" : "primary"}
-              onClick={onImport}
+              aria-haspopup="menu"
+              onClick={event => onImport(event.currentTarget)}
             >
               {t("accounts.import")}
             </Button>
@@ -191,10 +187,9 @@ export function AccountsTable({
       />
     );
   }
-  const toggleSelected = (accountId: string) => setSelected((selectedIds) => toggleSelectedId(selectedIds, accountId));
-  const toggleAllVisible = (checked: boolean) => setSelected(checked ? accounts.map((account) => account.id) : []);
+  const toggleAllVisible = (checked: boolean) => replace(checked ? accounts.map(account => account.id) : []);
   const togglePlanGrouping = () => setGroupByPlan((previousGroupByPlan) => {
-    localStorage.setItem("relay.accountsGroupByPlan", String(!previousGroupByPlan));
+    writeRelayPreference("relay.accountsGroupByPlan", String(!previousGroupByPlan));
     return !previousGroupByPlan;
   });
   const updateSelectedParticipation = async (participate: boolean) => {
@@ -207,21 +202,14 @@ export function AccountsTable({
         .map((account) => account.id);
       if (!accountIds.length) return;
       const ok = await perform("pool-membership-bulk", () => updatePoolMembership(mode, { accountIds, sourceIds: [], inPool: participate }), "feedback.saved", { backgroundRefresh: true });
-      if (ok) setSelected((previous) => previous.filter((id) => !accountIds.includes(id)));
+      if (ok) deselect(accountIds);
     } finally {
       membershipPending.current = false;
     }
   };
-  const deleteAccounts = async (accountIds: string[], operation: string, permanently: boolean) => {
-    const ok = await remove(accountIds, permanently, operation, Boolean(selectedRecoveryRequired));
-    if (!ok) await refresh().catch(() => undefined);
-    if (ok) setSelected((previousSelectedAccountIds) => previousSelectedAccountIds.filter((accountId) => !accountIds.includes(accountId)));
-    return ok;
-  };
   const deleteSelected = async (permanently = false) => {
     const accountIds = selectedAccounts.map((account) => account.id);
-    if (!accountIds.length) return;
-    await deleteAccounts(accountIds, "delete-selected-accounts", permanently);
+    if (await remove(accountIds, permanently, "delete-selected-accounts", Boolean(selectedRecoveryRequired))) deselect(accountIds);
   };
   const refreshAllQuotas = async () => {
     let report: AccountQuotaRefreshReport | null = null;
@@ -232,94 +220,72 @@ export function AccountsTable({
   };
   return (
     <>
-    <div className="connections-account-controls workspace-controls">
-      <div
-        className="connections-account-summary connection-status-summary relay-status-summary"
-        data-has-provider-credits={providerCreditsValue != null ? "true" : "false"}
-        aria-label={t("accounts.summary.label")}
-      >
-        <div><UserRound aria-hidden /><strong>{allAccounts.length}</strong><span>{t("accounts.summary.total")}</span></div>
-        <div data-tone={inPoolCount ? "ready" : "muted"}><CircleCheck aria-hidden /><strong>{inPoolCount}</strong><span>{t("accounts.summary.inPool")}</span></div>
-        <div data-tone={errorCount ? "error" : "muted"}><CircleAlert aria-hidden /><strong>{errorCount}</strong><span>{t("accounts.summary.errors")}</span></div>
-        <div data-tone="muted"><CirclePause aria-hidden /><strong>{disabledCount}</strong><span>{t("accounts.summary.disabled")}</span></div>
-        {providerCreditsValue != null ? (
-          <div data-summary="provider-credits" data-relay-tooltip={t("pool.totalProviderCreditsHint")}>
-            <Coins aria-hidden />
-            <strong>{providerCreditsValue}</strong>
-            <span>{t("pool.totalProviderCredits")}</span>
-          </div>
-        ) : null}
-      </div>
-      <div className="connection-command-bar account-command-bar" data-selection={selectedCount > 0}>
-        <div className="connection-command-context account-command-context">
-          <input
-            type="checkbox"
-            aria-label={t("accounts.selectAll")}
-            data-relay-tooltip={t("accounts.selectAll")}
-            checked={allSelected}
-            disabled={!accounts.length}
-            onChange={(event) => toggleAllVisible(event.target.checked)}
-          />
-          {selectedCount
-            ? <span>{t("accounts.selectedCount", { count: selectedCount })}</span>
-            : (
-              <label className="search-field">
-                <span className="sr-only">{t("common.search")}</span>
-                <input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={t("common.search")} />
-              </label>
-            )}
-        </div>
-        {!selectedCount ? (
-          <div className="account-filter-stack">
+    <div className="connection-controls connections-account-controls" data-layout="accounts">
+      <ConnectionInventorySummary
+        className="connections-account-summary"
+        label={t("accounts.summary.label")}
+        totalIcon={<UserRound aria-hidden />}
+        totalCount={allAccounts.length}
+        inPoolCount={inPoolCount}
+        errorCount={errorCount}
+        errorFilter={{ active: errorsOnly, toggle: () => { clear(); setErrorsOnly(!errorsOnly); } }}
+        disabledCount={disabledCount}
+        credits={providerCreditsValue}
+      />
+      <ConnectionToolbar
+        query={query}
+        onQuery={onQuery}
+        selectAll={{
+          label: t("accounts.selectAll"),
+          checked: allSelected,
+          mixed: selectedCount > 0 && !allSelected,
+          disabled: !accounts.length,
+          onChange: toggleAllVisible,
+        }}
+        filterToggle={{ label: t("usage.moreFilters"), active: activeFilters }}
+        filters={
+          <>
             <OptionMenu
-              className="account-filter-menu"
+              className="account-filter-menu" fitContent
               label={t("accounts.filterByParticipation")}
               value={participationFilter}
               options={participationOptions}
               onChange={(participationValue) => {
-                setSelected([]);
+                clear();
                 setParticipationFilter(participationValue as ParticipationFilter);
               }}
             />
             {plans.length > 1 ? (
               <OptionMenu
-                className="account-filter-menu"
+                className="account-filter-menu" fitContent
                 label={t("accounts.filterByPlan")}
                 value={activePlan}
                 options={planFilterOptions}
                 onChange={(planId) => {
-                  setSelected([]);
+                  clear();
                   setPlanFilter(planId);
                 }}
               />
             ) : null}
             <OptionMenu
-              className="account-filter-menu"
+              className="account-filter-menu" fitContent
               label={t("accounts.filterByAuthMethod")}
               value={authFilter}
               options={authFilterOptions}
               onChange={(value) => {
-                setSelected([]);
+                clear();
                 setAuthFilter(value as AccountAuthFilter);
               }}
             />
-            {allAccounts.length > 1 ? (
-              <IconButton
-                className="account-group-toggle"
-                label={t("accounts.groupByPlan")}
-                icon={<Layers3 aria-hidden />}
-                aria-pressed={groupByPlan}
-                onClick={togglePlanGrouping}
-              />
-            ) : null}
-          </div>
-        ) : null}
-        <div className="connection-command-actions account-command-actions">
-          {selectedCount ? <>
+          </>
+        }
+        selection={selectedCount ? {
+          count: selectedCount,
+          actions: <>
             {canIncludeSelected ? (
               <IconButton
                 label={t("accounts.includeSelectedInPool")}
-                icon={busy === "pool-membership-bulk" ? <Loader2 className="spin" aria-hidden /> : <ListPlus aria-hidden />}
+                icon={busy === "pool-membership-bulk" ? <Loader className="spin" /> : <ListPlus aria-hidden />}
                 disabled={busy === "pool-membership-bulk"}
                 onClick={() => void updateSelectedParticipation(true)}
               />
@@ -327,68 +293,77 @@ export function AccountsTable({
             {canExcludeSelected ? (
               <IconButton
                 label={t("accounts.excludeSelectedFromPool")}
-                icon={busy === "pool-membership-bulk" ? <Loader2 className="spin" aria-hidden /> : <ListMinus aria-hidden />}
+                icon={busy === "pool-membership-bulk" ? <Loader className="spin" /> : <ListMinus aria-hidden />}
                 disabled={busy === "pool-membership-bulk"}
                 onClick={() => void updateSelectedParticipation(false)}
               />
             ) : null}
-            <IconButton
-              label={t("accounts.exportSelected", { count: selectedCount })}
+            <Button
+              className="transfer-trigger transfer-export-trigger"
+              variant="ghost"
+              aria-label={t("accounts.exportSelected", { count: selectedCount })}
               icon={<Download aria-hidden />}
-              title={t("accounts.exportSelected", { count: selectedCount })}
-              onClick={() => onExport(exportIds)}
+              aria-haspopup="menu"
+              onClick={event => onExport(selectedIds, event.currentTarget)}
+            >{t("common.export")} · {selectedCount}<ChevronDown aria-hidden /></Button>
+            {move.available && <IconButton
+              label={t("accountMove.toServer")}
+              icon={move.moving ? <Loader className="spin" /> : <CloudUpload aria-hidden />}
+              aria-haspopup="dialog"
+              title={moveTooLarge ? t("errors.account_move_invalid") : t("accountMove.toServer")}
+              disabled={Boolean(busy) || moveTooLarge || selectedRecoveryRequired}
+              onClick={() => void move.run(selectedIds).then(ok => { if (ok) deselect(selectedIds); })}
+            />}
+            <IconButton
+              label={t("proxies.assignBulk")}
+              icon={<Network aria-hidden />}
+              aria-haspopup="dialog"
+              onClick={() => onBulkProxies(selectedIds)}
             />
             <IconButton
               className="danger"
               data-relay-context-action
               label={t("accounts.deleteSelected")}
-              icon={busy === "delete-selected-accounts" ? <Loader2 className="spin" aria-hidden /> : <Trash2 aria-hidden />}
+              icon={busy === "delete-selected-accounts" ? <Loader className="spin" /> : <Trash />}
               disabled={Boolean(busy)}
               title={t("trash.deleteHint")}
               onClick={() => void deleteSelected()}
               onContextMenu={(event) => openDeleteMenu(event, () => void deleteSelected(true))}
             />
-            <IconButton label={t("accounts.clearSelection")} icon={<X aria-hidden />} onClick={() => setSelected([])} />
-          </> : <>
+            <IconButton label={t("accounts.clearSelection")} icon={<X aria-hidden />} onClick={clear} />
+          </>,
+        } : null}
+        actions={
+          <>
+            {allAccounts.length > 1 ? (
+              <IconButton
+                label={t("accounts.groupByPlan")}
+                icon={<GroupByPlan />}
+                aria-pressed={groupByPlan}
+                onClick={togglePlanGrouping}
+              />
+            ) : null}
             <IconButton
-              className="account-calculation-toggle"
               label={t(accountValueVisible ? "pool.hideCalculation" : "pool.showCalculation")}
               icon={<DollarSign aria-hidden />}
               aria-pressed={accountValueVisible}
               onClick={() => setAccountValueVisible(!accountValueVisible)}
             />
-            {canRevealAccountIdentities && allAccounts.some((account) => account.secretAvailable) ? (
-              <IconButton
-                label={t(accountIdentitiesVisible ? "accounts.hideAllIdentities" : "accounts.revealAllIdentities")}
-                icon={accountIdentitiesBusy ? <Loader2 className="spin" aria-hidden /> : accountIdentitiesVisible ? <EyeOff aria-hidden /> : <Eye aria-hidden />}
-                disabled={accountIdentitiesBusy}
-                onClick={() => setAccountIdentitiesVisible(!accountIdentitiesVisible)}
-              />
-            ) : null}
+            {allAccounts.some((account) => account.secretAvailable) ? <AccountIdentityToggle /> : null}
             {canRefreshQuota ? (
               <IconButton
                 label={t("accounts.refreshAll")}
-                icon={busy === "quota-all" ? <Loader2 className="spin" aria-hidden /> : <RefreshCw aria-hidden />}
+                icon={busy === "quota-all" ? <Loader className="spin" /> : <RefreshCw aria-hidden />}
                 aria-busy={busy === "quota-all"}
-                disabled={busy === "quota-all"}
+                disabled={Boolean(busy) || hasPendingCard(cardRefreshes)}
                 onClick={() => void refreshAllQuotas()}
               />
             ) : null}
-            <ActionMenu className="account-row-menu account-bulk-menu">
-              <ActionMenuItem icon={<Download aria-hidden />} onClick={() => onExport(exportIds)}>
-                {t("accounts.exportAll")}
-              </ActionMenuItem>
-              <ActionMenuItem
-                icon={<Network aria-hidden />}
-                onClick={() => onBulkProxies(accounts.map((account) => account.id))}
-              >
-                {t("proxies.assignBulk")}
-              </ActionMenuItem>
-            </ActionMenu>
-          </>}
-        </div>
-      </div>
+          </>
+        }
+      />
     </div>
+    {resumeMove && <div className="inline-actions">{resumeMove}</div>}
     {quotaReport ? <AccountQuotaReport report={quotaReport} onClose={() => setQuotaReport(null)} /> : null}
     {filtersHideAccounts ? (
       <div className="account-filter-summary" role="status" aria-live="polite">
@@ -396,9 +371,10 @@ export function AccountsTable({
         <button
           type="button"
           onClick={() => {
-            setSelected([]);
+            clear();
             onQuery("");
             setPlanFilter("all");
+            setErrorsOnly(false);
             setParticipationFilter("all");
             setAuthFilter("all");
           }}
@@ -412,15 +388,12 @@ export function AccountsTable({
       <AccountList
         rows={visibleRows}
         planCounts={visiblePlanCounts}
-        nowMs={nowMs}
         selected={selectedSet}
-        canRefreshQuota={canRefreshQuota}
         runtimeByAccount={runtimeByAccount}
-        onToggleSelected={toggleSelected}
+        onToggleSelected={toggle}
         onShowError={setErrorDetails}
         onProxy={onProxy}
         onExport={onExport}
-        onReauthenticate={onReauthenticate}
       />
     ) : <NoResults />}
     {permanentDeleteMenu}
@@ -429,12 +402,12 @@ export function AccountsTable({
   );
 }
 
-function AccountQuotaReport({ report, onClose }: { report: { succeeded: number; failed: number }; onClose: () => void }) {
+function AccountQuotaReport({ report, onClose }: { report: AccountQuotaRefreshReport; onClose: () => void }) {
   const { t } = useTranslation();
   return (
     <div className={`account-quota-report${report.failed ? " has-errors" : ""}`} role="status">
       <Check aria-hidden />
-      <span>{t("accounts.quotaRefreshReport", report)}</span>
+      <span>{t(report.skipped ? "accounts.quotaRefreshReportSkipped" : "accounts.quotaRefreshReport", report)}</span>
       <button type="button" aria-label={t("common.close")} onClick={onClose}>
         <X aria-hidden />
       </button>
@@ -447,30 +420,25 @@ const accountRowKey = ({ account }: AccountPlanRow) => account.id;
 function AccountList({
   rows,
   planCounts,
-  nowMs,
   selected,
-  canRefreshQuota,
   runtimeByAccount,
   onToggleSelected,
   onShowError,
   onProxy,
   onExport,
-  onReauthenticate,
 }: {
   rows: readonly AccountPlanRow[];
   planCounts: ReturnType<typeof accountPlanCounts> | null;
-  nowMs: number;
   selected: ReadonlySet<string>;
-  canRefreshQuota: boolean;
   runtimeByAccount: ReadonlyMap<string, CandidateRuntimeSnapshot | undefined>;
   onToggleSelected: (accountId: string) => void;
   onShowError: (account: AccountSummary) => void;
   onProxy: (account: AccountSummary) => void;
-  onExport: (accountIds: string[]) => void;
-  onReauthenticate: (account: AccountSummary, automatic?: boolean) => void;
+  onExport: (accountIds: string[], anchor: HTMLElement) => void;
 }) {
   const { t } = useTranslation();
   const unknownPlan = t("common.unknown");
+  const { runtime } = useRelayState();
   const { displayItems, holdOrder } = useQuotaEditOrder(rows, accountRowKey);
   return (
     <QuotaEditOrder.Provider value={holdOrder}>
@@ -485,15 +453,13 @@ function AccountList({
           ) : null}
           <AccountCard
             account={account}
-            nowMs={nowMs}
+            {...accountCardRoutes(account, runtime)}
             selected={selected.has(account.id)}
-            canRefreshQuota={canRefreshQuota}
             runtimeState={account.inPool ? runtimeByAccount.get(account.id) : undefined}
             onToggleSelected={onToggleSelected}
             onShowError={onShowError}
             onProxy={onProxy}
             onExport={onExport}
-            onReauthenticate={onReauthenticate}
           />
         </Fragment>
       ))}

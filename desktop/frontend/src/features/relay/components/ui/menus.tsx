@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, MoreHorizontal } from "lucide-react";
+import { Check, ChevronDown, MoreHorizontal } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { observeOverlayPosition } from "../../../../../../../shared/frontend/observeOverlayPosition";
+import { observeOverlayPosition } from "@shared/ui/observeOverlayPosition";
+import { nextOptionIndex, optionMenuLayout } from "@shared/ui/optionMenuLayout";
 import { mergeDescribedBy, useTooltip } from "./tooltip";
 
 export function ActionMenu({ children, className = "", label }: { children: ReactNode; className?: string; label?: string }) {
@@ -97,95 +98,65 @@ export function ActionMenuItem({ children, icon, danger = false, className = "",
   </>;
 }
 
-export function OptionMenu({ label, value, options, icon, iconOnly = false, onChange, className = "", disabled = false, align = "end", fitContent = false, listClassName = "", showSelectionIndicator = true, search }: {
+export function OptionMenu({ label, value, options, icon, iconOnly = false, hint, onChange, onOpenChange, className = "", disabled = false, align = "end", placement = "auto", fitContent = false, listClassName = "", showSelectionIndicator = true, search }: {
   label: string;
   value: string;
-  options: Array<{ value: string; label: string; shortLabel?: string; searchText?: string }>;
+  options: Array<{ value: string; label: string; shortLabel?: string; searchText?: string; lang?: string }>;
   icon?: ReactNode;
   iconOnly?: boolean;
+  hint?: string;
   onChange: (value: string) => void;
+  onOpenChange?: ((open: boolean) => void) | undefined;
   className?: string;
   disabled?: boolean;
   align?: "start" | "center" | "end";
+  placement?: "auto" | "below";
   fitContent?: boolean;
   listClassName?: string;
   showSelectionIndicator?: boolean;
-  search?: { label: string; empty: string };
+  search?: { label: string; empty: string } | undefined;
 }) {
+  const listId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const normalize = (text: string) => text.normalize("NFKD").replace(/\p{M}/gu, "").toLocaleLowerCase();
-  const terms = normalize(query).split(/\s+/).filter(Boolean);
+  const terms = search ? normalize(query).split(/\s+/).filter(Boolean) : [];
   const visibleOptions = search && terms.length ? options.filter(option => terms.every(term => normalize(`${option.label} ${option.value} ${option.searchText ?? ""}`).includes(term))) : options;
   const [position, setPosition] = useState<{ left: number; top: number; width: number; maxHeight: number } | null>(null);
   const selected: (typeof options)[number] | undefined = options.find((option) => option.value === value)
     ?? (value ? { value, label: value } : options[0]);
   const triggerLabel = `${label}: ${selected?.label ?? ""}`;
 
+  const updateOpen = (next: boolean) => { setOpen(next); onOpenChange?.(next); };
   const close = (restoreFocus = false) => {
-    setOpen(false);
+    updateOpen(false);
     setQuery("");
     setPosition(null);
-    if (restoreFocus) triggerRef.current?.focus();
+    if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
   };
 
   useLayoutEffect(() => {
     if (!open) return;
-    const trigger = triggerRef.current?.getBoundingClientRect();
+    const control = triggerRef.current;
     const list = listRef.current;
-    if (!trigger || !list) return;
-    const margin = 8;
-    const gap = 6;
-    const contentTop = 36 + margin;
+    if (!control || !list) return;
+    const trigger = control.getBoundingClientRect();
+    const layout = optionMenuLayout(trigger, 36);
     list.style.maxHeight = "";
-    const measuredWidth = () => {
-      const labels = [...list.querySelectorAll<HTMLElement>("button > span")];
-      const labelWidth = Math.max(0, ...labels.map((label) => {
-        const range = document.createRange();
-        range.selectNodeContents(label);
-        return range.getBoundingClientRect().width;
-      }));
-      const firstOptionButton = list.querySelector<HTMLElement>("button");
-      if (!firstOptionButton) return list.getBoundingClientRect().width;
-      const pixels = (cssLength: string) => Number.parseFloat(cssLength) || 0;
-      const itemStyle = window.getComputedStyle(firstOptionButton);
-      const listStyle = window.getComputedStyle(list);
-      const indicatorWidth = showSelectionIndicator ? 16 + pixels(itemStyle.columnGap) : 0;
-      return Math.ceil(
-        labelWidth
-        + pixels(itemStyle.paddingLeft)
-        + pixels(itemStyle.paddingRight)
-        + indicatorWidth
-        + pixels(listStyle.paddingLeft)
-        + pixels(listStyle.paddingRight)
-        + pixels(listStyle.borderLeftWidth)
-        + pixels(listStyle.borderRightWidth),
-      );
-    };
-    const preferredWidth = search ? Math.max(260, trigger.width) : fitContent ? measuredWidth() : trigger.width;
-    const width = Math.min(preferredWidth, window.innerWidth - margin * 2);
+    if (fitContent && !search) list.style.width = "max-content";
+    const preferredWidth = search ? 260 : fitContent ? list.getBoundingClientRect().width : trigger.width;
+    const width = Math.min(layout.maxWidth, Math.max(layout.minWidth, preferredWidth));
     // Measure wrapping at the final field width before choosing above/below.
     list.style.width = `${width}px`;
-    const logicalAlign = getComputedStyle(triggerRef.current!).direction === "rtl"
-      ? align === "start" ? "end" : align === "end" ? "start" : align
-      : align;
-    const preferredLeft = logicalAlign === "start"
-      ? trigger.left
-      : logicalAlign === "center"
-        ? trigger.left + (trigger.width - width) / 2
-        : trigger.right - width;
-    const left = Math.max(margin, Math.min(preferredLeft, window.innerWidth - width - margin));
-    const below = trigger.bottom + gap;
-    const spaceBelow = Math.max(0, window.innerHeight - margin - below);
-    const spaceAbove = Math.max(0, trigger.top - gap - contentTop);
-    const opensBelow = list.offsetHeight <= spaceBelow || spaceBelow >= spaceAbove;
-    const maxHeight = opensBelow ? spaceBelow : spaceAbove;
+    const left = layout.left(width, align, getComputedStyle(control).direction === "rtl");
+    const opensBelow = layout.opensBelow(list.offsetHeight, placement);
+    const maxHeight = opensBelow ? layout.below : layout.above;
     const height = Math.min(list.offsetHeight, maxHeight);
-    const top = opensBelow ? below : trigger.top - height - gap;
-    setPosition({ left, top: Math.max(contentTop, top), width, maxHeight });
-  }, [align, fitContent, open, options.length, showSelectionIndicator, query]);
+    const top = opensBelow ? layout.belowTop : trigger.top - height - layout.gap;
+    setPosition({ left, top: Math.max(layout.contentTop, top), width, maxHeight });
+  }, [align, fitContent, open, options.length, placement, showSelectionIndicator, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -217,32 +188,24 @@ export function OptionMenu({ label, value, options, icon, iconOnly = false, onCh
       if (target instanceof Node && listRef.current?.contains(target)) return;
       close();
     };
-    document.addEventListener("pointerdown", onPointerDown);
+    const controller = new AbortController();
+    const { signal } = controller;
+    document.addEventListener("pointerdown", onPointerDown, { signal });
     // Capture Escape before a containing Dialog's document listener sees it.
     // The Dialog then observes defaultPrevented and stays open while the
     // listbox closes.
-    document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("resize", dismiss);
-    window.addEventListener("wheel", dismissOnScroll, true);
-    window.addEventListener("scroll", dismissOnScroll, true);
+    document.addEventListener("keydown", onKeyDown, { capture: true, signal });
+    window.addEventListener("resize", dismiss, { signal });
+    window.addEventListener("wheel", dismissOnScroll, { capture: true, signal });
+    window.addEventListener("scroll", dismissOnScroll, { capture: true, signal });
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("resize", dismiss);
-      window.removeEventListener("wheel", dismissOnScroll, true);
-      window.removeEventListener("scroll", dismissOnScroll, true);
+      controller.abort();
       window.cancelAnimationFrame(openingFrame);
     };
   }, [open]);
 
   const moveFocus = (event: React.KeyboardEvent<HTMLElement>, index: number) => {
-    const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-    const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? visibleOptions.length - 1 : direction && visibleOptions.length ? (index + direction + visibleOptions.length) % visibleOptions.length : -1;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      close(true);
-      return;
-    }
+    const nextIndex = nextOptionIndex(event.key, index, visibleOptions.length);
     if (nextIndex < 0) return;
     event.preventDefault();
     listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')[nextIndex]?.focus();
@@ -255,20 +218,16 @@ export function OptionMenu({ label, value, options, icon, iconOnly = false, onCh
       className="relay-option-trigger"
       aria-label={triggerLabel}
       aria-haspopup="listbox"
+      aria-controls={open ? listId : undefined}
       aria-expanded={open}
       data-value={value}
-      data-relay-tooltip={iconOnly ? triggerLabel : undefined}
+      data-relay-tooltip={open ? undefined : hint ?? (iconOnly ? triggerLabel : undefined)}
       disabled={disabled}
-      onClick={() => setOpen((previousOpen) => !previousOpen)}
+      onClick={() => open ? close() : updateOpen(true)}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          event.preventDefault();
-          close(true);
-          return;
-        }
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
         event.preventDefault();
-        setOpen(true);
+        updateOpen(true);
       }}
     >
       {icon}
@@ -277,6 +236,7 @@ export function OptionMenu({ label, value, options, icon, iconOnly = false, onCh
     {open && typeof document !== "undefined" ? createPortal(
       <div
         ref={listRef}
+        id={listId}
         className={`relay-option-list relay-popover-panel ${listClassName}`.trim()}
         role={search ? undefined : "listbox"}
         aria-label={label}
@@ -291,7 +251,7 @@ export function OptionMenu({ label, value, options, icon, iconOnly = false, onCh
               listRef.current?.querySelector<HTMLElement>('[role="option"]')?.focus();
             }
           }} /> : null}
-        <div className={search ? "relay-language-results" : "relay-option-items"} role={search ? "listbox" : undefined} aria-label={search ? label : undefined}>
+        <div className={search ? "relay-language-results relay-language-rows" : "relay-option-items"} role={search ? "listbox" : undefined} aria-label={search ? label : undefined}>
         {visibleOptions.map((option, index) => <button
           key={option.value}
           type="button"
@@ -305,7 +265,7 @@ export function OptionMenu({ label, value, options, icon, iconOnly = false, onCh
           }}
           onKeyDown={(event) => moveFocus(event, index)}
         >
-          <span>{option.label}</span>
+          <span lang={option.lang}>{option.label}</span>
           {showSelectionIndicator && option.value === value ? <Check aria-hidden /> : null}
         </button>)}
         </div>
@@ -315,4 +275,3 @@ export function OptionMenu({ label, value, options, icon, iconOnly = false, onCh
     ) : null}
   </div>;
 }
-

@@ -14,6 +14,13 @@
     "moduleDetection": "force",
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {
+      "react-i18next": ["./src/i18n/useTranslation.ts"],
+      "@/*": ["./src/*"],
+      "@shared/*": ["../../shared/frontend/*"],
+      "@relay/request-recovery": ["../../crates/relay-core/src/usage/request-recovery.json"]
+    },
+    "typeRoots": ["./node_modules/@types", "./node_modules"],
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
@@ -33,5 +40,5 @@
     "jsx": "react-jsx",
     "tsBuildInfoFile": ".build/tsconfig.tsbuildinfo"
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src", "vite.config.ts", "../../shared/frontend/test-fixtures"]
 }

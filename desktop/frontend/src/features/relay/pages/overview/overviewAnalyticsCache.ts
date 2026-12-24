@@ -4,8 +4,8 @@ import { createAnalyticsPersistence } from "./analyticsPersistence";
 const MAX_CACHED_ANALYTICS = 8;
 const ANALYTICS_REVALIDATION_COOLDOWN_MS = 1_000;
 const ANALYTICS_STORAGE_KEY = "relay.overviewAnalyticsCache.v1";
-type AnalyticsCacheEntry = { analytics: Analytics; updatedAt: number };
-type AnalyticsRead = { scope: string; generation: number; promise: Promise<Analytics | null> };
+type AnalyticsCacheEntry = { analytics: Analytics; updatedAt: number; revision: number };
+type AnalyticsRead = { scope: string; generation: number; revision: number; promise: Promise<Analytics | null> };
 const analyticsCache = new Map<string, AnalyticsCacheEntry>();
 let analyticsInFlight: AnalyticsRead | undefined;
 let cacheHydrated = false;
@@ -36,7 +36,7 @@ function hydrateCache() {
       const { scope, value } = storedEntryRecord;
       if (typeof scope !== "string" || !isOverviewAnalytics(value)) return;
       // Display persisted snapshots immediately and revalidate after each restart.
-      analyticsCache.set(scope, { analytics: value, updatedAt: 0 });
+      analyticsCache.set(scope, { analytics: value, updatedAt: 0, revision: -1 });
     });
   } catch {
     // A corrupt or unavailable browser store must not block the Overview.
@@ -61,10 +61,10 @@ export function getCachedOverviewAnalytics(scope: string) {
   return analyticsCache.get(scope)?.analytics ?? null;
 }
 
-export function rememberOverviewAnalytics(scope: string, analytics: Analytics) {
+export function rememberOverviewAnalytics(scope: string, analytics: Analytics, revision = 0) {
   hydrateCache();
   analyticsCache.delete(scope);
-  analyticsCache.set(scope, { analytics, updatedAt: Date.now() });
+  analyticsCache.set(scope, { analytics, updatedAt: Date.now(), revision });
   while (analyticsCache.size > MAX_CACHED_ANALYTICS) {
     const oldestScope = analyticsCache.keys().next().value;
     if (oldestScope === undefined) break;
@@ -83,38 +83,39 @@ export function clearOverviewAnalytics() {
   persistence.flush();
 }
 
-export function isOverviewAnalyticsFresh(scope: string, now = Date.now()) {
+export function isOverviewAnalyticsFresh(scope: string, revision = 0, now = Date.now()) {
   hydrateCache();
   const cacheEntry = analyticsCache.get(scope);
-  const age = cacheEntry ? now - cacheEntry.updatedAt : Infinity;
+  if (cacheEntry?.revision !== revision) return false;
+  const age = now - cacheEntry.updatedAt;
   return age >= 0 && age < ANALYTICS_REVALIDATION_COOLDOWN_MS;
 }
 
 /** Shares one native read and skips scopes abandoned while it is running. */
-export function loadOverviewAnalytics(scope: string, loader: () => Promise<Analytics | null>, force = false, signal?: AbortSignal): Promise<Analytics | null> {
-  return readAnalytics(scope, loader, force, cacheGeneration, signal);
+export function loadOverviewAnalytics(scope: string, loader: () => Promise<Analytics | null>, revision = 0, signal?: AbortSignal): Promise<Analytics | null> {
+  return readAnalytics(scope, loader, revision, cacheGeneration, signal);
 }
 
-function readAnalytics(scope: string, loader: () => Promise<Analytics | null>, force: boolean, generation: number, signal?: AbortSignal): Promise<Analytics | null> {
+function readAnalytics(scope: string, loader: () => Promise<Analytics | null>, revision: number, generation: number, signal?: AbortSignal): Promise<Analytics | null> {
   if (signal?.aborted) return Promise.reject(signal.reason);
   if (generation !== cacheGeneration) return Promise.resolve(null);
   const existing = analyticsInFlight;
   if (existing) {
-    if (!force && existing.scope === scope && existing.generation === generation) return existing.promise;
+    if (existing.revision === revision && existing.scope === scope && existing.generation === generation) return existing.promise;
     // SQLite serializes reports; wait here rather than queue an uncancellable
     // native call for a scope the user may already have abandoned.
-    const reload = () => readAnalytics(scope, loader, false, generation, signal);
+    const reload = () => readAnalytics(scope, loader, revision, generation, signal);
     return existing.promise.then(reload, reload);
   }
   const analyticsRequest = loader()
     .then((loadedAnalytics) => {
       if (generation !== cacheGeneration) return null;
-      if (loadedAnalytics) rememberOverviewAnalytics(scope, loadedAnalytics);
+      if (loadedAnalytics) rememberOverviewAnalytics(scope, loadedAnalytics, revision);
       return loadedAnalytics;
     })
     .finally(() => {
       if (analyticsInFlight?.promise === analyticsRequest) analyticsInFlight = undefined;
     });
-  analyticsInFlight = { scope, generation, promise: analyticsRequest };
+  analyticsInFlight = { scope, generation, revision, promise: analyticsRequest };
   return analyticsRequest;
 }

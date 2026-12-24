@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { applyLanguagePresentation, synchronizeNativeLanguage } from "../../../i18n/presentation";
-import { setWindowBackgroundColor } from "../../../platform/desktop";
+import { applyLanguagePresentation, synchronizeNativeLanguage } from "@/i18n/presentation";
+import { setWindowBackgroundColor } from "@/platform/desktop";
 import { relayCommands } from "../api/commands";
-import type { ProfileActivation } from "../api/types";
-import { useConfirm } from "../components/Ui";
+import { useConfirm } from "../components/ui/confirm";
 import { buildAccountIdentityIndex, displayAccountIdentity } from "./accountIdentity";
 import { useAccountIdentityReveal } from "./useAccountIdentityReveal";
 import { useRelayOperations } from "./useRelayOperations";
@@ -24,7 +23,9 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
   const [revealedAccountIdentities, setRevealedAccountIdentities] = useState<Record<string, string>>({});
   const {
     busy,
+    cardRefreshes,
     feedback,
+    poolConnectionFailed,
     performOperation,
     cancelOperations,
     clearFeedback,
@@ -46,9 +47,10 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     setPage,
     runtime,
     runtimeReady,
-    runtimeActivity,
+    runtimeStale,
+    lastActivityMemberKey,
     runtimeRevision,
-    usageRevision,
+    reports,
     loading,
     refresh,
   } = useRelayRuntime({
@@ -58,9 +60,6 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     reportErrorFeedback,
   });
   const {
-    onboardingComplete,
-    finishOnboarding,
-    resetOnboarding,
     theme,
     setTheme,
     profileSwitchBackupPrompt,
@@ -73,11 +72,7 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     setAccountIdentitiesVisible,
     accountValueVisible,
     setAccountValueVisible,
-  } = useRelayPreferences({
-    setMode,
-    setPage,
-    setRevealedAccountIdentities,
-  });
+  } = useRelayPreferences(setRevealedAccountIdentities);
   const canRevealAccountIdentities = mode === "local" && runtimeReady;
   const accountIdentitiesBusy = useAccountIdentityReveal({
     accounts: runtime?.accounts ?? [],
@@ -95,27 +90,30 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     options?: PerformOptions,
   ) => performOperation(operationId, work, refresh, successKey, options), [performOperation, refresh]);
 
-  const activateCodexProfile = useCallback(async (
-    profileOperationId: string,
-    work: () => Promise<ProfileActivation>,
-    launchAfter = false,
+  const activateCodexProfile = useCallback<RelayContextValue["activateCodexProfile"]>(async (
+    profileOperationId, work, launchAfter = false, afterConfirmation,
   ) => {
     if (profileSwitchBackupPrompt && !await confirm(t("profiles.switchBackupMessage"), {
       title: t("profiles.switchBackupTitle"),
       confirmLabel: t("profiles.switchBackupAction"),
     })) return false;
-    return perform(profileOperationId, work, launchAfter ? "feedback.launched" : "feedback.profileAttached",
-      { backgroundRefresh: true, ...(launchAfter ? { afterWork: relayCommands.launchManagedCodex } : {}) });
+    if (afterConfirmation && !await afterConfirmation()) return false;
+    return perform(profileOperationId, work, launchAfter ? "feedback.launched" : "feedback.profileAttached", {
+      backgroundRefresh: true,
+      refreshOnError: Boolean(afterConfirmation),
+      ...(launchAfter ? { afterWork: relayCommands.launchManagedCodex, afterWorkFailureKey: "feedback.launchFailed" } : {}),
+    });
   }, [confirm, perform, profileSwitchBackupPrompt, t]);
 
   const saveLocalSetting = useCallback((
     operationId: string,
     unavailableKey: string,
     save: () => Promise<unknown>,
+    { reportSuccess = true } = {},
   ) => perform(
     operationId,
     mode === "local" ? save : () => Promise.reject(new Error(t(unavailableKey))),
-    "feedback.saved",
+    reportSuccess ? "feedback.saved" : undefined,
     { backgroundRefresh: true, uiLock: false },
   ), [mode, perform, t]);
 
@@ -131,18 +129,18 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setCodexWebsocketsEnabled = useCallback(async (enabled: boolean) => {
-    const saved = await perform("codex-websockets", async () => {
-      if (mode === "local") {
-        return relayCommands.setCodexWebsockets(enabled);
-      }
-      throw new Error(t("errors.chatgpt_websockets_unavailable"));
-    }, undefined, { backgroundRefresh: true, uiLock: false });
+    const saved = await saveLocalSetting(
+      "codex-websockets",
+      "errors.chatgpt_websockets_unavailable",
+      () => relayCommands.setCodexWebsockets(enabled),
+      { reportSuccess: false },
+    );
     if (!saved) return false;
     // Restart failure must not undo a setting already saved in the local runtime and profile.
     await perform("codex-websockets-restart", restartManagedCodexIfRunning,
       "feedback.saved", { skipRefresh: true, uiLock: false });
     return true;
-  }, [mode, perform, restartManagedCodexIfRunning, t]);
+  }, [perform, restartManagedCodexIfRunning, saveLocalSetting]);
 
   const setRouteRecoveryEnabled = useCallback((enabled: boolean) => saveLocalSetting(
     "route-recovery",
@@ -150,13 +148,7 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     () => relayCommands.setChatgptRetryUntilAvailable(enabled),
   ), [saveLocalSetting]);
 
-  const setBlockDegradedRoutesEnabled = useCallback((enabled: boolean) => saveLocalSetting(
-    "block-degraded-routes",
-    "errors.block_degraded_routes_unavailable",
-    () => relayCommands.setBlockDegradedRoutes(enabled),
-  ), [saveLocalSetting]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
     const applyTheme = () => {
       document.documentElement.dataset["theme"] = theme;
@@ -193,6 +185,7 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     setPage,
     runtime: displayRuntime,
     runtimeReady,
+    runtimeStale,
     runtimeRevision,
     accountIdentitiesVisible,
     accountIdentitiesBusy,
@@ -203,14 +196,13 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     accountDisplayName,
     loading,
     busy,
+    cardRefreshes,
     feedback,
+    poolConnectionFailed,
     refresh,
     perform,
     activateCodexProfile,
     clearFeedback,
-    onboardingComplete,
-    finishOnboarding,
-    resetOnboarding,
     theme,
     setTheme,
     profileSwitchBackupPrompt,
@@ -225,8 +217,6 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     codexWebsocketsEnabled: displayRuntime?.gateway.codexWebsocketsEnabled ?? true,
     routeRecoveryEnabled: displayRuntime?.gateway.chatgptRetryUntilAvailable ?? false,
     setRouteRecoveryEnabled,
-    blockDegradedRoutesEnabled: displayRuntime?.gateway.blockDegradedRoutesEnabled ?? true,
-    setBlockDegradedRoutesEnabled,
   }), [
     mode,
     setMode,
@@ -234,6 +224,7 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     setPage,
     displayRuntime,
     runtimeReady,
+    runtimeStale,
     runtimeRevision,
     accountIdentitiesVisible,
     accountIdentitiesBusy,
@@ -244,14 +235,13 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     accountDisplayName,
     loading,
     busy,
+    cardRefreshes,
     feedback,
+    poolConnectionFailed,
     refresh,
     perform,
     activateCodexProfile,
     clearFeedback,
-    onboardingComplete,
-    finishOnboarding,
-    resetOnboarding,
     theme,
     setTheme,
     profileSwitchBackupPrompt,
@@ -263,7 +253,6 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     setCodexBackgroundTasksEnabled,
     setCodexWebsocketsEnabled,
     setRouteRecoveryEnabled,
-    setBlockDegradedRoutesEnabled,
   ]);
 
   const usage = useMemo<RelayUsageContextValue>(() => ({
@@ -272,13 +261,13 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     getCachedLocalUsage,
     loadLocalUsage,
     invalidateLocalUsage,
-    usageRevision,
-  }), [getCachedLocalUsage, invalidateLocalUsage, loadLocalUsage, localUsagePage, localUsageQueryKey, usageRevision]);
+    reports,
+  }), [getCachedLocalUsage, invalidateLocalUsage, loadLocalUsage, localUsagePage, localUsageQueryKey, reports]);
 
   useEffect(() => {
     const { language, messages } = applyLanguagePresentation(i18n);
     void synchronizeNativeLanguage(() => relayCommands.setUiLanguage(language, messages)).catch(() => undefined);
   }, [i18n.language]);
 
-  return <RelayStateContexts contextValue={relayContextValue} activity={runtimeActivity} usage={usage}>{children}</RelayStateContexts>;
+  return <RelayStateContexts contextValue={relayContextValue} lastActivityMemberKey={lastActivityMemberKey} usage={usage}>{children}</RelayStateContexts>;
 }

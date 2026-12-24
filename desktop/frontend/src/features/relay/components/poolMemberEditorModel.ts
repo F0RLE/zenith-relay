@@ -1,7 +1,7 @@
 import type { PoolMember } from "../poolHelpers";
-import { uniqueModelIds } from "../../../../../../shared/frontend/modelCatalog";
-import { enabledMemberModels } from "../../../../../../shared/frontend/modelSelection";
-import { sourcePriceModels } from "./sourcePriceEditorModel";
+import { uniqueModelIds } from "@shared/models/modelCatalog";
+import { enabledMemberModels } from "@shared/models/modelSelection";
+import { sourcePriceModels } from "./sources/sourcePriceEditorModel";
 
 export type ModelSelection = {
   modelIds: string[];

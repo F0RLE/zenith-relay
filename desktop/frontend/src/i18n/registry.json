@@ -5,8 +5,7 @@
     "englishName": "English",
     "direction": "ltr",
     "fallbacks": [],
-    "helpLocale": "en",
-    "format": "ts"
+    "helpLocale": "en"
   },
   {
     "code": "ru",
@@ -14,7 +13,15 @@
     "englishName": "Russian",
     "direction": "ltr",
     "fallbacks": ["en"],
-    "helpLocale": "ru",
-    "format": "ts"
+    "helpLocale": "ru"
+  },
+  {
+    "code": "zh-CN",
+    "nativeName": "简体中文",
+    "englishName": "Simplified Chinese",
+    "direction": "ltr",
+    "aliases": ["zh-Hans", "zh-SG"],
+    "fallbacks": ["en"],
+    "helpLocale": "zh-CN"
   }
 ]

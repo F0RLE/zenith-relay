@@ -1,17 +1,15 @@
 import { useEffect, useId, useRef } from "react";
 import type { ReactNode } from "react";
-import { Check, CircleAlert, Copy, X } from "lucide-react";
+import { X } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import type { FeedbackError } from "../../state/feedback";
-import { useTransientFlag } from "../../hooks/useTransientFlag";
-import { Button, IconButton } from "./buttons";
-import { copyText } from "./secret";
+import { IconButton } from "./buttons";
 import { focusWithoutTooltip } from "./focus";
 
 let focusRestoreGeneration = 0;
 
 export function Dialog({
   title,
+  subject,
   titleIcon,
   subtitle,
   children,
@@ -21,12 +19,14 @@ export function Dialog({
   wide = false,
   className = "",
   backdropClassName = "",
+  dismissible = true,
   closeOnBackdrop = true,
   restoreFocus = "immediate",
   layer = "default",
   nativeEditMenu = false,
 }: {
   title: string;
+  subject?: string | undefined;
   titleIcon?: ReactNode;
   subtitle?: ReactNode;
   children: ReactNode;
@@ -36,6 +36,7 @@ export function Dialog({
   wide?: boolean;
   className?: string;
   backdropClassName?: string;
+  dismissible?: boolean;
   closeOnBackdrop?: boolean;
   restoreFocus?: "immediate" | "after-paint";
   layer?: "default" | "top";
@@ -47,7 +48,7 @@ export function Dialog({
   // Capture the opener before descendant autoFocus runs; restore it on cleanup.
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
-  onCloseRef.current = onClose;
+  onCloseRef.current = () => { if (dismissible) onClose(); };
   if (returnFocusRef.current === null && typeof document !== "undefined") {
     returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   }
@@ -85,7 +86,8 @@ export function Dialog({
     const focusInitial = () => {
       const dialog = dialogRef.current;
       if (!dialog || dialog.contains(document.activeElement)) return;
-      dialog.focus({ preventScroll: true });
+      dialog.querySelector<HTMLElement>("[data-initial-focus]")?.focus({ preventScroll: true });
+      if (!dialog.contains(document.activeElement)) dialog.focus({ preventScroll: true });
     };
     focusInitial();
     const onKey = (event: KeyboardEvent) => {
@@ -151,7 +153,7 @@ export function Dialog({
         if (event.target !== event.currentTarget || (nativeEditMenu && event.button !== 0)) return;
         // Preserve focus in the dialog or on its restored opener.
         event.preventDefault();
-        if (closeOnBackdrop) onClose();
+        if (dismissible && closeOnBackdrop) onClose();
       }}
     >
       <section
@@ -161,61 +163,25 @@ export function Dialog({
         className={`relay-dialog ${wide ? "wide" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
+        aria-label={subject ? title : undefined}
+        aria-labelledby={subject ? undefined : titleId}
+        aria-describedby={subject ? titleId : undefined}
         tabIndex={-1}
       >
         <header>
           {subtitle ? (
             <div className="relay-dialog-heading">
-              <h2 id={titleId}>{titleIcon}{title}</h2>
+              <h2 id={titleId}>{titleIcon}{subject || title}</h2>
               {subtitle}
             </div>
-          ) : <h2 id={titleId}>{titleIcon}{title}</h2>}
+          ) : <h2 id={titleId}>{titleIcon}{subject || title}</h2>}
           {headerActions ? <div className="relay-dialog-header-actions">{headerActions}</div> : null}
-          <IconButton label={t("common.close")} icon={<X aria-hidden />} onClick={onClose} />
+          <IconButton label={t("common.close")} icon={<X aria-hidden />} disabled={!dismissible} onClick={onClose} />
         </header>
         <div className="relay-dialog-body">{children}</div>
         {footer != null ? <footer>{footer}</footer> : null}
       </section>
     </div>
   );
-}
-
-export function ErrorDetailsDialog({ error, message, onClose }: { error: FeedbackError; message: string; onClose: () => void }) {
-  const { t } = useTranslation();
-  const [copied, showCopied, clearCopied] = useTransientFlag(1_500);
-  const errorDetailsJson = JSON.stringify(error, null, 2);
-  const copyError = async () => {
-    try {
-      await copyText(errorDetailsJson);
-      showCopied();
-    } catch {
-      clearCopied();
-    }
-  };
-  return <Dialog
-    title={t("feedback.errorDetails")}
-    onClose={onClose}
-    layer="top"
-    className="global-feedback-error-dialog"
-    footer={(
-      <div className="global-feedback-dialog-actions">
-        <span className="global-feedback-dialog-copy-state" role="status" aria-live="polite">
-          {copied ? t("feedback.copied") : ""}
-        </span>
-        <Button
-          variant="secondary"
-          icon={copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-          onClick={() => void copyError()}
-        >
-          {copied ? t("feedback.copied") : t("feedback.copyError")}
-        </Button>
-        <Button variant="primary" onClick={onClose}>{t("common.close")}</Button>
-      </div>
-    )}
-  >
-    <div className="global-feedback-dialog-summary"><CircleAlert aria-hidden /><div><strong>{message}</strong></div></div>
-    <div className="config-preview global-feedback-error-json"><pre><code>{errorDetailsJson}</code></pre></div>
-  </Dialog>;
 }
 

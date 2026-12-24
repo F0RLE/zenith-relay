@@ -1,6 +1,7 @@
-import { Download } from "lucide-react";
+import { Download } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import type { AppUpdate } from "../../../platform/desktop";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import type { AppUpdate } from "@/platform/desktop";
 import { MarkdownPreview } from "../components/MarkdownPreview";
 import { Button, Dialog } from "../components/Ui";
 import type { UpdateInstallError, UpdateProgress } from "../hooks/useAppUpdates";
@@ -19,7 +20,8 @@ type UpdateDialogProps = {
 export function UpdateDialog({ update, installing, progress, installError, onInstall, onSkip, onClose }: UpdateDialogProps) {
   const { i18n, t } = useTranslation();
   const percent = progress?.total ? Math.min(100, Math.round(progress.downloaded / progress.total * 100)) : null;
-  const date = update.date ? new Intl.DateTimeFormat(i18n.language, { dateStyle: "long" }).format(new Date(update.date)) : null;
+  const timestamp = update.date ? Date.parse(update.date) : NaN;
+  const date = Number.isFinite(timestamp) ? new Intl.DateTimeFormat(i18n.language, { dateStyle: "long" }).format(timestamp) : null;
   const notes = prepareReleaseNotes(update.body, i18n.language, update.version);
   return (
     <Dialog
@@ -57,7 +59,7 @@ export function UpdateDialog({ update, installing, progress, installError, onIns
         <progress max={100} value={percent ?? undefined} />
       </div>
     ) : null}
-    {installError ? <p className="warning-box" role="alert">{t(installError === "write" ? "updates.portableWriteFailed" : "updates.installFailed")}</p> : null}
+    {installError ? <FailureNotice message={t(installError === "write" ? "updates.portableWriteFailed" : "updates.installFailed")} /> : null}
     </Dialog>
   );
 }

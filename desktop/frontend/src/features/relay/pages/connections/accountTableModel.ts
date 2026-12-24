@@ -1,10 +1,12 @@
-import type { AccountSummary, OAuthClientKind } from "../../api/types";
-import { matchesAccountPlanRow, type AccountPlanRow } from "../../accountPlanModel";
-import { compareOperationalStatus, currentAccountErrorCode } from "../../accountStatus";
-import { compareAccountPlans } from "../../../../../../../shared/frontend/accountPlans";
-import { compareRoutingOrder } from "../../routingOrder";
-import { compareStableText, createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
-import { canAccountJoinPool } from "../../poolMembership";
+import type { AccountSummary, OAuthClientKind } from "@/features/relay/api/types";
+import { matchesAccountPlanRow, type AccountPlanRow } from "@/features/relay/accountPlanModel";
+import { compareOperationalStatus, currentAccountErrorCode } from "@/features/relay/accountStatus";
+import { compareAccountPlans } from "@shared/accounts/accountPlans";
+import { inventoryCounts } from "@shared/connections/connectionInventory";
+import { poolMemberKey } from "@shared/pool/poolRotation";
+import { compareRoutingOrder } from "@/features/relay/routingOrder";
+import { compareStableText, createQueryMatcher, rowsInScope, selectionState } from "@shared/collections/collectionHelpers";
+import { canAccountJoinPool } from "@/features/relay/poolMembership";
 
 export type ParticipationFilter = "all" | "included" | "excluded";
 export type AccountAuthFilter = "all" | OAuthClientKind;
@@ -14,26 +16,17 @@ export function accountParticipates(account: Pick<AccountSummary, "inPool">) {
 }
 
 export function accountCounts(accounts: readonly AccountSummary[]) {
-  let errorCount = 0;
-  let inPoolCount = 0;
-  let disabledCount = 0;
   const authCounts = new Map<OAuthClientKind, number>();
-  for (const account of accounts) {
-    if (currentAccountErrorCode(account)) errorCount += 1;
-    if (accountParticipates(account)) inPoolCount += 1;
-    if (!account.enabled) disabledCount += 1;
+  const counts = inventoryCounts(accounts, account => {
     const method = account.oauthClientKind;
     if (method) authCounts.set(method, (authCounts.get(method) ?? 0) + 1);
-  }
-  return { errorCount, inPoolCount, disabledCount, authCounts };
+    return { error: !!currentAccountErrorCode(account), inPool: accountParticipates(account), paused: !account.enabled };
+  });
+  return { errorCount: counts.withErrors, inPoolCount: counts.inPool, disabledCount: counts.disabled, authCounts };
 }
 
-export function activeAccountPlan(planFilter: string, plans: readonly { id: string }[], errorCount: number) {
-  return planFilter === "all"
-    || plans.some((plan) => plan.id === planFilter)
-    || (planFilter === "errors" && errorCount > 0)
-    ? planFilter
-    : "all";
+export function activeAccountPlan(planFilter: string, plans: readonly { id: string }[]) {
+  return plans.some((plan) => plan.id === planFilter) ? planFilter : "all";
 }
 
 export function filterAndSortAccountRows(
@@ -44,6 +37,7 @@ export function filterAndSortAccountRows(
   groupByPlan: boolean,
   runtimePosition: ReadonlyMap<string, number>,
   authFilter: AccountAuthFilter = "all",
+  errorsOnly = false,
 ) {
   const matches = createQueryMatcher(query);
   const visible: AccountPlanRow[] = [];
@@ -51,7 +45,8 @@ export function filterAndSortAccountRows(
     const { account, plan } = row;
     if (authFilter !== "all" && account.oauthClientKind !== authFilter) continue;
     if (participationFilter !== "all" && (participationFilter === "included") !== accountParticipates(account)) continue;
-    if (activePlan !== "all" && (activePlan === "errors" ? !currentAccountErrorCode(account) : plan.id !== activePlan)) continue;
+    if (activePlan !== "all" && plan.id !== activePlan) continue;
+    if (errorsOnly && !currentAccountErrorCode(account)) continue;
     if (!matchesAccountPlanRow(row, matches, account.models)) continue;
     visible.push(row);
   }
@@ -59,17 +54,16 @@ export function filterAndSortAccountRows(
   return visible.sort(({ account: left, plan: leftPlan }, { account: right, plan: rightPlan }) =>
     (groupByPlan ? compareAccountPlans(leftPlan, rightPlan) : 0)
     || compareOperationalStatus(left.operationalStatus, right.operationalStatus)
-    || compareRoutingOrder(left.id, right.id, runtimePosition)
+    || compareRoutingOrder(poolMemberKey({ kind: "account", id: left.id }), poolMemberKey({ kind: "account", id: right.id }), runtimePosition)
     || compareStableText(left.identityHint || left.label, right.identityHint || right.label),
   );
 }
 
 export function accountSelectionState(
-  allAccounts: readonly AccountSummary[],
   visibleAccounts: readonly AccountSummary[],
   selected: ReadonlySet<string>,
 ) {
-  const selectedAccounts = visibleAccounts.filter((account) => selected.has(account.id));
+  const selectedAccounts = rowsInScope(visibleAccounts, selected, account => account.id);
   const selectedAccountIds = selectedAccounts.map((account) => account.id);
   const selectedCount = selectedAccounts.length;
   const selectedRecoveryRequired = selectedAccounts.some((account) => Boolean(account.recoveryRequired));
@@ -78,9 +72,8 @@ export function accountSelectionState(
     selectedIds: selectedAccountIds,
     selectedCount,
     selectedRecoveryRequired,
-    exportIds: selectedCount ? selectedAccountIds : allAccounts.map((account) => account.id),
     canIncludeSelected: !selectedRecoveryRequired && selectedAccounts.some((account) => canAccountJoinPool(account) && !accountParticipates(account)),
     canExcludeSelected: selectedAccounts.some(accountParticipates),
-    allSelected: selectedCount > 0 && selectedCount === visibleAccounts.length,
+    allSelected: selectionState(visibleAccounts.length, selectedCount).checked,
   };
 }

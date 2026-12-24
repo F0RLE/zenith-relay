@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { relayCommands } from "../../api/commands";
-import type { LocalUsagePage, UsageQuery } from "../../api/types";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { LocalUsagePage, UsageQuery } from "@/features/relay/api/types";
 
 /** History-wide choices are read only when a filter is actually opened. */
 export function useLazyUsageFilterOptions(query: UsageQuery, revision: number, supplied: LocalUsagePage["filterOptions"], onError: () => void) {

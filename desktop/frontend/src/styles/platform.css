@@ -1,18 +1,3 @@
-:root {
-  color-scheme: light;
-  font-family:
-    Inter,
-    "Segoe UI",
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    sans-serif;
-  background: var(--relay-bg);
-  color: var(--relay-text);
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-}
-
 * {
   box-sizing: border-box;
 }
@@ -24,16 +9,6 @@ body,
   height: 100%;
   margin: 0;
   overflow: hidden;
-}
-
-body {
-  background: var(--relay-bg);
-}
-
-button,
-input {
-  font: inherit;
-  letter-spacing: 0;
 }
 
 button {
@@ -57,7 +32,7 @@ button {
   display: contents;
 }
 
-.app :is(input, textarea, [contenteditable="true"], .config-preview pre, .markdown-description) {
+.app :is(input, textarea, [contenteditable="true"], .markdown-description) {
   user-select: text;
   -webkit-user-select: text;
 }
@@ -82,10 +57,26 @@ button {
 }
 
 .titlebar-drag {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 var(--space-3);
   min-width: 0;
   height: 100%;
   flex: 1 1 auto;
   -webkit-app-region: drag;
+}
+
+.titlebar-logo {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  border-radius: 4px;
+}
+
+.titlebar-drag strong {
+  font-size: 12px;
+  font-weight: 650;
 }
 
 .window-controls {
@@ -115,30 +106,19 @@ button {
   color: var(--relay-text);
 }
 
-.window-controls button.close:hover {
-  background: #d83b3b;
-  color: #ffffff;
-}
-
-.window-controls svg {
+.window-controls .relay-icon {
   width: 12px;
   height: 12px;
 }
 
 .window-controls-windows button {
-  width: 46px;
-  height: 100%;
   margin: 0;
-  border-radius: 0;
-  color: #d5dce8;
-  transition:
-    background-color 120ms ease,
-    color 120ms ease;
+  transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 
-.window-controls-windows button:hover {
-  background: rgba(255, 255, 255, 0.11);
-  color: #ffffff;
+.window-controls-windows button:active {
+  background: var(--relay-border);
+  color: var(--relay-text);
 }
 
 .window-controls-windows button.close:hover {
@@ -146,12 +126,9 @@ button {
   color: #ffffff;
 }
 
-.window-controls-windows button:active {
-  background: rgba(255, 255, 255, 0.16);
-}
-
 .window-controls-windows button.close:active {
-  background: #f1707a;
+  background: #c50f1f;
+  color: #ffffff;
 }
 
 .titlebar-macos {
@@ -164,31 +141,23 @@ button {
   padding-right: 14px;
 }
 
+.titlebar-macos .titlebar-logo {
+  order: 1;
+}
+
 .titlebar-macos.titlebar-fullscreen .titlebar-native-controls {
   display: none;
 }
 
-/* Keep the setup screens free of a title strip while retaining their window controls. */
-html:not([data-startup-ready="true"]) .app > .titlebar,
-.app:has(.setup-shell) > .titlebar {
+/* Keep window controls above the startup splash. */
+html:not([data-startup-ready="true"]) .app > .titlebar {
   position: relative;
   z-index: 1001;
   border-color: transparent;
   background: transparent;
 }
 
-.app:has(.setup-shell) {
-  grid-template-rows: minmax(0, 1fr);
-}
-
-.app:has(.setup-shell) > .titlebar {
-  position: absolute;
-  inset: 0 0 auto;
-  height: 34px;
-}
-
-html:not([data-startup-ready="true"]) .app > .titlebar .titlebar-drag > *,
-.app:has(.setup-shell) > .titlebar .titlebar-drag > * {
+html:not([data-startup-ready="true"]) .app > .titlebar .titlebar-drag > * {
   display: none;
 }
 
@@ -211,6 +180,7 @@ html:not([data-startup-ready="true"]) .app > .titlebar .titlebar-drag > *,
 
 .window-controls-linux button.close:hover {
   background: #d14f45;
+  color: #ffffff;
 }
 
 button:disabled {
@@ -238,7 +208,8 @@ svg {
   }
 }
 
-.sr-only {
+.sr-only,
+:where(.relay-shell:not(.sidebar-collapsed) > .relay-sidebar:has([aria-current="page"] > span) + .relay-content) .relay-page-title {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -249,28 +220,6 @@ svg {
   clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
-}
-
-.platform-macos {
-  font-family:
-    -apple-system,
-    BlinkMacSystemFont,
-    "SF Pro Text",
-    "Helvetica Neue",
-    sans-serif;
-}
-
-.platform-windows {
-  font-family: "Segoe UI", system-ui, sans-serif;
-}
-
-.platform-linux {
-  font-family:
-    Ubuntu,
-    Cantarell,
-    "Noto Sans",
-    system-ui,
-    sans-serif;
 }
 
 @media (max-width: 620px) {

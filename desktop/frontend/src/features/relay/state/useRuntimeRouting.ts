@@ -1,26 +1,20 @@
-import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { relayCommands } from "../api/commands";
-import type { PageId, RelayMode, RuntimeActivitySnapshot, RuntimeSnapshot } from "../api/types";
-import { applyPoolRotation, applyRuntimeActivities, preferNewerPoolRotation, preferNewerRuntimeOrder, reconcileRuntimeActivityOverlay, sameRuntimeOrder } from "../routingOrder";
+import type { PageId, RelayMode } from "../api/types";
+import type { RuntimeRoutingView } from "../api/types/runtime";
 import { ROUTING_REFRESH_INTERVAL_MS, RUNTIME_EVENT_REFRESH_DEBOUNCE_MS } from "./refreshPolicy";
-
-type RuntimeRoutingOrder = NonNullable<RuntimeSnapshot["gateway"]["routingOrder"]>;
 
 /** Refresh scheduler preferences after activity, with polling as a fallback. */
 export function useRuntimeRouting({
   mode,
   page,
   gatewayRunning,
-  runtimeRoutingOrderBase,
-  runtimeActivityOverlay,
-  setRuntime,
+  applyRouting,
 }: {
   mode: RelayMode;
   page: PageId;
   gatewayRunning: boolean | undefined;
-  runtimeRoutingOrderBase: MutableRefObject<RuntimeRoutingOrder>;
-  runtimeActivityOverlay: MutableRefObject<Map<string, RuntimeActivitySnapshot>>;
-  setRuntime: Dispatch<SetStateAction<RuntimeSnapshot | null>>;
+  applyRouting: (routing: RuntimeRoutingView) => void;
 }) {
   const scheduleRefreshRef = useRef<() => void>(() => {});
   const requestRoutingRefresh = useCallback(() => scheduleRefreshRef.current(), []);
@@ -59,19 +53,7 @@ export function useRuntimeRouting({
       pending = true;
       try {
         const result = await relayCommands.localRuntimeOrder();
-        if (!active || result == null) return;
-        const { routingOrder, poolRotation } = result;
-        runtimeRoutingOrderBase.current = preferNewerRuntimeOrder(runtimeRoutingOrderBase.current, routingOrder);
-        const accepted = runtimeRoutingOrderBase.current === routingOrder;
-        reconcileRuntimeActivityOverlay(runtimeRoutingOrderBase.current, runtimeActivityOverlay.current);
-        const visibleRoutingOrder = applyRuntimeActivities(runtimeRoutingOrderBase.current, runtimeActivityOverlay.current.values());
-        setRuntime((snapshot) => {
-          if (!snapshot) return snapshot;
-          const rotation = preferNewerPoolRotation(snapshot.gateway.poolRotation, poolRotation, accepted);
-          if (sameRuntimeOrder(snapshot.gateway.routingOrder ?? [], visibleRoutingOrder)
-            && JSON.stringify(rotation) === JSON.stringify(snapshot.gateway.poolRotation)) return snapshot;
-          return applyPoolRotation(snapshot, rotation, visibleRoutingOrder);
-        });
+        if (active && result != null) applyRouting(result);
       } catch {
         // The full refresh keeps the last known order if the lightweight probe fails.
       } finally {
@@ -101,6 +83,6 @@ export function useRuntimeRouting({
       clearTimers();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [observing]);
+  }, [applyRouting, observing]);
   return requestRoutingRefresh;
 }

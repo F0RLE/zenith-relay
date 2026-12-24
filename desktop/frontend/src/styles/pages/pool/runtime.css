@@ -1,0 +1,114 @@
+.pool-runtime-strip {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  grid-template-rows: 18px minmax(18px, auto);
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.pool-route-summary {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.pool-current-route {
+  min-width: 0;
+  flex: 1;
+  color: var(--relay-muted);
+  font-weight: 500;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pool-current-route[data-active="true"] {
+  color: var(--relay-accent-hover);
+}
+
+.pool-active-models {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--relay-muted);
+}
+
+.pool-active-models[aria-hidden="true"] {
+  display: none;
+}
+
+.pool-active-models > svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+}
+
+.pool-active-models > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@container (max-width: 680px) {
+  .pool-member-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pool-quota-actions {
+    width: 100%;
+    justify-content: space-between;
+    margin-left: 0;
+    gap: 8px;
+  }
+}
+
+@container (max-width: 380px) {
+  .pool-selection-context:has(> .pool-runtime-strip) {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 4px;
+  }
+
+  .pool-member-toolbar[data-selection="true"] .pool-selection-context {
+    gap: 4px;
+  }
+
+  .pool-member-toolbar[data-selection="true"] .relay-selection-control {
+    --selection-control-size: 32px;
+  }
+
+  .pool-selected-count-full {
+    display: none;
+  }
+
+  .pool-selected-count-short {
+    display: inline;
+  }
+
+  .pool-selection-actions .relay-icon-button {
+    width: 32px;
+    min-width: 32px;
+  }
+
+  .pool-control-group[data-toolbar-group="routing"] {
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .pool-control-group[data-toolbar-group="refresh"] {
+    margin-left: auto;
+  }
+}
+
+@container relay-page (max-width: 252px) {
+  .pool-controls .pool-control-group[data-toolbar-group="routing"] { display: contents; }
+  .pool-quota-actions .pool-speed-control { flex: 1 0 100%; }
+}

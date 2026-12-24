@@ -1,4 +1,4 @@
-@import "../../../../shared/frontend/styles/quota-limit-caption.css";
+@import "../../../../shared/frontend/quota/quota-limit-caption.css";
 
 .quota-limit-hit {
   position: relative;
@@ -18,7 +18,7 @@
   appearance: none;
   background: transparent;
   opacity: 0;
-  cursor: ew-resize;
+  cursor: default;
   touch-action: pan-y;
   --desktop-focus-outline: none;
 }
@@ -43,10 +43,11 @@
   outline-offset: 2px;
 }
 
+.quota-limit-input[data-hover-ready] { cursor: ew-resize; }
 .quota-limit-input[aria-disabled="true"] { cursor: progress; }
 .quota-cap-label[data-reached] { color: var(--relay-warning); }
 
-.quota-meter.is-adjustable:is(:hover, :has(.quota-limit-input:focus-visible), [data-editing]) {
+.quota-meter.is-adjustable:is([data-editing], :has(.quota-limit-input:is([data-hover-ready], :focus-visible))) {
   --quota-gauge-opacity: 0;
   --quota-input-opacity: 1;
 }

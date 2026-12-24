@@ -1,27 +1,25 @@
 import type { AccountSummary } from "../api/types";
-import { accountLifetimeEconomics, accountWeeklyValueUsage, buildAccountValueProjection, remainingValueDeadlines } from "../accountEconomics";
+import { accountLifetimeEconomics, accountWeeklyUsage, buildAccountValueProjection, remainingValueDeadlines } from "../accountEconomics";
 import { canDisplayAccountQuota } from "../accountStatus";
-import { useRelativeTimeClock } from "./useRelativeTimeClock";
+import { useRelativeTimeClock } from "@shared/hooks/useRelativeTimeClock";
 
-export function useAccountValueProjection(account: AccountSummary, { showQuotaResets = false } = {}) {
-  const { apiEquivalent, purchaseCostMicroUsd } = accountLifetimeEconomics(account);
+export function useAccountValueProjection(account: AccountSummary, { showQuotaResets = false, quotaSource = account } = {}) {
+  const { apiEquivalent, purchaseCostMicroUsd, methods } = accountLifetimeEconomics(account);
   const showQuota = canDisplayAccountQuota(account);
-  const showRemaining = showQuota
-    && (!account.weeklyCapacityCoverage?.mixedUsage || account.quota.directBalanceMicroUsd != null);
-  const weeklyUsage = showQuota ? accountWeeklyValueUsage(account) : undefined;
+  const weeklyUsage = showQuota ? account.quotaWindowUsage : undefined;
   const deadlines = remainingValueDeadlines(weeklyUsage);
   const nowMs = useRelativeTimeClock(showQuota && showQuotaResets
-    ? [account.quota.primary?.resetAtMs, account.quota.secondary?.resetAtMs, ...deadlines]
-    : deadlines);
+    ? [account.quota.primary?.resetAtMs, account.quota.secondary?.resetAtMs]
+    : [], deadlines);
   return {
     apiEquivalent,
+    methods,
     showQuota,
-    showRemaining,
     nowMs,
     ...buildAccountValueProjection(
       apiEquivalent,
-      showRemaining ? account.quota : undefined,
-      weeklyUsage,
+      showQuota ? account.quota : undefined,
+      showQuota ? accountWeeklyUsage(account, quotaSource, nowMs) : null,
       purchaseCostMicroUsd,
       nowMs,
     ),

@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
-import { formatMicroUsd } from "../../../../../shared/frontend/currencyFormatting";
-import { formatDetailedRemainingTime } from "../../../../../shared/frontend/quotaFormatting";
+import { formatMicroUsd } from "@shared/formatting/currencyFormatting";
+import { formatDetailedRemainingTime } from "@shared/quota/quotaFormatting";
 import type { CandidateRuntimeSnapshot } from "./api/types";
 
 export function candidateRetryHint(
@@ -9,12 +9,23 @@ export function candidateRetryHint(
   nowMs: number,
   t: TFunction,
 ) {
+  if (candidate?.linkedQuotaWait) return undefined;
+  const allModels = candidate?.allModelsHaveRetry
+    && modelRetries.length > 0 && modelRetries.length === candidate.modelRetries?.length;
+  if (candidate?.balanceWait) {
+    return modelRetries.length > 0
+      ? t("pool.paymentRequiredHint", { models: allModels ? t("pool.allModels") : modelRetries.map(({ model }) => model).join(", ") })
+      : t("pool.checkSourceBilling");
+  }
   if (candidate?.halfOpen) return t("pool.recoveryProbe");
   const first = modelRetries[0];
-  if (first) return t("pool.modelRetryAt", {
-    models: modelRetries.map(({ model }) => model).join(", "),
-    time: formatDetailedRemainingTime(first.retryAtMs, nowMs, t),
-  });
+  if (first) {
+    const differentDeadlines = allModels && modelRetries.at(-1)?.retryAtMs !== first.retryAtMs;
+    return t(differentDeadlines ? "pool.firstModelRetryAt" : "pool.modelRetryAt", {
+      models: allModels ? t("pool.allModels") : modelRetries.map(({ model }) => model).join(", "),
+      time: formatDetailedRemainingTime(first.retryAtMs, nowMs, t),
+    });
+  }
   const retryAtMs = candidate?.nextRetryAtMs;
   return retryAtMs != null && retryAtMs > nowMs
     ? t("pool.retryAt", { time: formatDetailedRemainingTime(retryAtMs, nowMs, t) })
@@ -33,26 +44,12 @@ export function formatReasoningEffort(effort: string) {
   return normalized === "xhigh" ? "Very high" : normalized.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+const reasoningOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 export function sortReasoningEfforts(levels: string[]) {
-  const rank = (level: string) => {
-    switch (level.replace(/-/g, "_")) {
-      case "none": return 0;
-      case "minimal": return 1;
-      case "low": return 2;
-      case "medium": return 3;
-      case "high": return 4;
-      case "xhigh": return 5;
-      case "max": return 6;
-      case "ultra": return 7;
-      default: return 8;
-    }
-  };
-  return levels
-    .map((level, index) => ({ level: normalizeReasoningEffort(level), index }))
-    .filter(({ level }) => Boolean(level))
-    .filter(({ level }, index, values) => values.findIndex((candidate) => candidate.level === level) === index)
-    .sort((left, right) => rank(left.level) - rank(right.level) || left.index - right.index)
-    .map(({ level }) => level);
+  const remaining = new Set(levels.map(normalizeReasoningEffort).filter(Boolean));
+  // Keep unrecognized provider controls in discovery order after the known modes.
+  return [...reasoningOrder.filter(level => remaining.delete(level)), ...remaining];
 }
 
 export function normalizeReasoningEffort(effortText: string) {

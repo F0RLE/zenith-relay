@@ -20,5 +20,5 @@ export function rememberSignInProxyId(proxyId: string) {
 }
 
 export function isHttpProxyEndpoint(endpoint: string) {
-  return endpoint.startsWith("http://");
+  return endpoint.startsWith("http://") || endpoint.startsWith("https://");
 }

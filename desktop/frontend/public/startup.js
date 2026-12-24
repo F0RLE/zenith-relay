@@ -6,7 +6,8 @@
   try {
     var storedTheme = localStorage.getItem("relay.theme");
     if (storedTheme === "light" || storedTheme === "dark") theme = storedTheme;
-    language = localStorage.getItem("relay.language") || language;
+    var preference = localStorage.getItem("relay.language");
+    if (preference && preference !== "system") language = preference;
   } catch (_) {
     // Storage can be unavailable on the first WebView load.
   }

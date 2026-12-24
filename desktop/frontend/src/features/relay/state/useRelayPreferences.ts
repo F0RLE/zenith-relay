@@ -1,38 +1,25 @@
 import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
-import type { PageId, RelayMode } from "../api/types";
+import { flushSync } from "react-dom";
+import { useThemeTransition } from "@shared/hooks/useThemeTransition";
 import {
   RELAY_STORAGE_KEYS,
   readAccountValueVisibility,
   readCodexPoolOauthSelection,
   readLaunchApplicationAfterConnect,
   readRelayPreference,
-  removeRelayPreference,
   writeAccountValueVisibility,
   writeCodexPoolOauthSelection,
   writeLaunchApplicationAfterConnect,
   writeRelayPreference,
 } from "./relayPreferences";
 
-type RelayPreferencesInput = {
-  setMode: (mode: RelayMode) => void;
-  setPage: (page: PageId) => void;
-  setRevealedAccountIdentities: Dispatch<SetStateAction<Record<string, string>>>;
-};
-
 /** Own persisted UI preferences so the runtime provider only coordinates data. */
-export function useRelayPreferences({
-  setMode,
-  setPage,
-  setRevealedAccountIdentities,
-}: RelayPreferencesInput) {
-  const [onboardingComplete, setOnboardingComplete] = useState(
-    () => readRelayPreference(RELAY_STORAGE_KEYS.onboarding, "0") === "1",
-  );
+export function useRelayPreferences(setRevealedAccountIdentities: Dispatch<SetStateAction<Record<string, string>>>) {
   const [theme, setThemeState] = useState<"system" | "light" | "dark">(
     () => readRelayPreference(RELAY_STORAGE_KEYS.theme, "system") as "system" | "light" | "dark",
   );
   const [profileSwitchBackupPrompt, setProfileSwitchBackupPromptState] = useState(
-    () => readRelayPreference(RELAY_STORAGE_KEYS.profileSwitchBackupPrompt, "1") !== "0",
+    () => readRelayPreference(RELAY_STORAGE_KEYS.profileSwitchBackupPrompt, "0") === "1",
   );
   const [launchApplicationAfterConnect, setLaunchApplicationAfterConnectState] = useState(readLaunchApplicationAfterConnect);
   const [codexPoolOauthSelection, setCodexPoolOauthSelectionState] = useState(
@@ -43,22 +30,19 @@ export function useRelayPreferences({
   );
   const [accountValueVisible, setAccountValueVisibleState] = useState(readAccountValueVisibility);
 
-  const finishOnboarding = useCallback((nextMode: RelayMode) => {
-    writeRelayPreference(RELAY_STORAGE_KEYS.onboarding, "1");
-    setOnboardingComplete(true);
-    setMode(nextMode);
-  }, [setMode]);
-
-  const resetOnboarding = useCallback(() => {
-    removeRelayPreference(RELAY_STORAGE_KEYS.onboarding);
-    setOnboardingComplete(false);
-    setPage("overview");
-  }, [setPage]);
-
-  const setTheme = useCallback((themeMode: "system" | "light" | "dark") => {
-    writeRelayPreference(RELAY_STORAGE_KEYS.theme, themeMode);
-    setThemeState(themeMode);
-  }, []);
+  const transition = useThemeTransition();
+  const setTheme = useCallback((next: typeof theme, origin?: Element) => {
+    const system = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    const palette = (choice: typeof theme) => choice === "system" ? system : choice;
+    transition({
+      origin,
+      immediate: !origin || palette(theme) === palette(next),
+      apply() {
+        writeRelayPreference(RELAY_STORAGE_KEYS.theme, next);
+        flushSync(() => setThemeState(next));
+      },
+    });
+  }, [theme, transition]);
 
   const setProfileSwitchBackupPrompt = useCallback((enabled: boolean) => {
     writeRelayPreference(RELAY_STORAGE_KEYS.profileSwitchBackupPrompt, enabled ? "1" : "0");
@@ -87,9 +71,6 @@ export function useRelayPreferences({
   }, []);
 
   return {
-    onboardingComplete,
-    finishOnboarding,
-    resetOnboarding,
     theme,
     setTheme,
     profileSwitchBackupPrompt,

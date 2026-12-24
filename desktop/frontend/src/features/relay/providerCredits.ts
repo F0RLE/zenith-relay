@@ -1,8 +1,16 @@
+import { formatNumber } from "@shared/formatting/numberFormatting";
 import type { AccountSummary } from "./api/types";
 
 export type ProviderCreditsSummary =
   | { kind: "finite"; availableCredits: number }
   | { kind: "unlimited" };
+
+export function formatProviderCreditsSummary(summary: ProviderCreditsSummary | null, locale: string): string | null {
+  if (!summary) return null;
+  return summary.kind === "unlimited"
+    ? "∞"
+    : formatNumber(summary.availableCredits, locale, { maximumFractionDigits: 1 });
+}
 
 const PROVIDER_CREDIT_MICRO_UNITS = 1_000_000;
 

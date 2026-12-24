@@ -1,9 +1,10 @@
-import { CheckCheck, ClipboardPaste, Copy, Scissors } from "lucide-react";
+import { CheckCheck, ClipboardPaste, Copy, Scissors } from "@shared/ui/Icons";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { copyText } from "./ui/clipboard";
+import { focusWithoutTooltip } from "./ui/focus";
 
 type TextField = HTMLInputElement | HTMLTextAreaElement;
 
@@ -45,29 +46,52 @@ function replaceSelection(field: TextField, start: number, end: number, value: s
   field.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
-export function ContextMenu({ position, children, onClose }: {
-  position: { x: number; y: number };
+export function ContextMenu({ position, label, className = "", children, onClose }: {
+  position: { x: number; y: number } | HTMLElement;
+  label?: string;
+  className?: string;
   children: ReactNode;
   onClose: (restoreFocus?: boolean) => void;
 }) {
   const { t } = useTranslation();
   const menuRef = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<{ left: number; top: number } | null>(null);
+  const anchor = position instanceof HTMLElement ? position : null;
 
   useLayoutEffect(() => {
     if (!menuRef.current) return;
     const margin = 8;
     const rect = menuRef.current.getBoundingClientRect();
+    const right = window.innerWidth - margin;
+    const bottom = window.innerHeight - margin;
+    let point = position;
+    if (point instanceof HTMLElement) {
+      const trigger = point.getBoundingClientRect();
+      point = {
+        x: trigger.left + rect.width <= right ? trigger.left : trigger.right - rect.width,
+        y: trigger.bottom + 6 + rect.height <= bottom ? trigger.bottom + 6 : trigger.top - 6 - rect.height,
+      };
+    }
     setPlacement({
-      left: Math.max(margin, Math.min(position.x, window.innerWidth - rect.width - margin)),
-      top: Math.max(margin + 36, Math.min(position.y, window.innerHeight - rect.height - margin)),
+      left: Math.max(margin, Math.min(point.x, right - rect.width)),
+      top: Math.max(margin + 36, Math.min(point.y, bottom - rect.height)),
     });
-    menuRef.current.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
   }, [position]);
 
+  useLayoutEffect(() => {
+    const first = menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    if (placement && first) focusWithoutTooltip(first);
+  }, [placement]);
+
   useEffect(() => {
-    const outside = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) onClose();
+    const dismiss = (event: Event) => {
+      if (!menuRef.current) return;
+      const target = event.target;
+      if (target instanceof Node) {
+        if (menuRef.current.contains(target)) return;
+        if (anchor?.contains(target) && (event.type === "focusin" || anchor instanceof HTMLButtonElement)) return;
+      }
+      onClose();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -78,20 +102,21 @@ export function ContextMenu({ position, children, onClose }: {
         onClose(true);
       }
     };
-    const dismiss = () => onClose();
-    document.addEventListener("pointerdown", outside);
+    document.addEventListener("pointerdown", dismiss);
+    if (anchor) document.addEventListener("focusin", dismiss);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("resize", dismiss);
     window.addEventListener("scroll", dismiss, true);
     window.addEventListener("blur", dismiss);
     return () => {
-      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("focusin", dismiss);
       document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("scroll", dismiss, true);
       window.removeEventListener("blur", dismiss);
     };
-  }, [onClose]);
+  }, [anchor, onClose]);
 
   const focusMenuItem = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const menuItems = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
@@ -106,9 +131,9 @@ export function ContextMenu({ position, children, onClose }: {
 
   return createPortal(<div
     ref={menuRef}
-    className="app-context-menu relay-popover-panel"
+    className={`app-context-menu relay-popover-panel ${className}`.trim()}
     role="menu"
-    aria-label={t("common.contextMenu")}
+    aria-label={label ?? t("common.contextMenu")}
     data-positioned={Boolean(placement)}
     style={placement ?? undefined}
     onKeyDown={focusMenuItem}

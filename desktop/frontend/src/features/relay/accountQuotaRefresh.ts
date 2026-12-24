@@ -3,31 +3,35 @@ import type { RelayMode } from "./api/types";
 
 export type AccountQuotaRefreshReport = {
   succeeded: number;
+  skipped: number;
   failed: number;
 };
 
 type LocalQuotaRefreshResult = {
-  status: "succeeded" | "failed";
+  status: "succeeded" | "skipped" | "failed";
 };
 
 export type AccountQuotaRefreshExecutor = {
-  refreshOneLocal: (accountId: string) => Promise<unknown>;
+  refreshOneLocal: typeof relayCommands.refreshAccountQuota;
   refreshAllLocal: () => Promise<readonly LocalQuotaRefreshResult[]>;
 };
 
 const relayAccountQuotaRefreshExecutor: AccountQuotaRefreshExecutor = {
   refreshOneLocal: relayCommands.refreshAccountQuota,
-  refreshAllLocal: relayCommands.refreshAllAccountQuotas,
+  refreshAllLocal: relayCommands.refreshAccountQuotas,
 };
 
 /** Refreshes one account through the runtime that owns its credential. */
-export function refreshOneAccountQuota(
+export async function refreshOneAccountQuota(
   mode: RelayMode,
   accountId: string,
   executor: AccountQuotaRefreshExecutor = relayAccountQuotaRefreshExecutor,
 ) {
-  if (mode !== "local") return Promise.reject(new Error("Account quotas require the local pool"));
-  return executor.refreshOneLocal(accountId);
+  if (mode !== "local") throw new Error("Account quotas require the local pool");
+  const { quota, modelsUpdated } = await executor.refreshOneLocal(accountId);
+  if (quota.status === "failed") throw { code: "quota_refresh_failed" };
+  if (!modelsUpdated) throw { code: "account_models_refresh_failed" };
+  return quota.status;
 }
 
 /** Refreshes local account quotas and normalizes the report. */
@@ -39,6 +43,7 @@ export async function refreshAllAccountQuotas(
   const results = await executor.refreshAllLocal();
   return {
     succeeded: results.filter((result) => result.status === "succeeded").length,
+    skipped: results.filter((result) => result.status === "skipped").length,
     failed: results.filter((result) => result.status === "failed").length,
   };
 }

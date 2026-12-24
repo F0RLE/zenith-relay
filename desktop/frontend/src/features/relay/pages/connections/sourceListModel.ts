@@ -1,10 +1,11 @@
-import type { SourceSummary } from "../../api/types";
-import { compareStableText, createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
-import { compareRoutingOrder } from "../../routingOrder";
-import { sourceProtocolCapabilities } from "../../../../../../../shared/frontend/sourceProtocolBindings";
-import { sourceHost } from "../../sourceUrl";
+import type { SourceSummary } from "@/features/relay/api/types";
+import { compareStableText, createQueryMatcher } from "@shared/collections/collectionHelpers";
+import { compareRoutingOrder } from "@/features/relay/routingOrder";
+import { sourceProtocolCapabilities } from "@shared/sources/sourceProtocolBindings";
+import { poolMemberKey } from "@shared/pool/poolRotation";
+import { sourceHost } from "@/features/relay/sourceUrl";
 
-export { sourceStatus } from "../../../../../../../shared/frontend/connectionStatus";
+export { sourceStatus } from "@shared/connections/connectionStatus";
 
 export type SourceSortKey = "runtime" | "status" | "name" | "server" | "models";
 export type SourceSortDirection = "asc" | "desc";
@@ -33,7 +34,9 @@ function sourceComparator(
   runtimePosition: ReadonlyMap<string, number>,
 ): (left: SourceSummary, right: SourceSummary) => number {
   switch (key) {
-    case "runtime": return (left, right) => compareRoutingOrder(left.id, right.id, runtimePosition);
+    case "runtime": return (left, right) => compareRoutingOrder(
+      poolMemberKey({ kind: "source", id: left.id }), poolMemberKey({ kind: "source", id: right.id }), runtimePosition,
+    );
     case "status": return (left, right) => sourceStatusRank[left.operationalStatus] - sourceStatusRank[right.operationalStatus];
     case "models": return (left, right) => left.models.length - right.models.length;
     case "name": return (left, right) => compareStableText(left.name, right.name);

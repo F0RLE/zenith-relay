@@ -1,53 +1,51 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Failure = { phase: "load" } | { phase: "save"; code?: string };
+type Action = "save" | "check";
+type Failure = { phase: "load" | Action; code?: string };
 type SaveResult<Setting> = { ok: boolean; value: Setting | undefined };
-type SettingState<Setting> = { setting?: Setting; failure?: Failure; saving?: boolean };
+type SettingState<Setting> = { setting?: Setting; failure?: Failure; action?: Action };
 
 export function useApplicationSetting<Application extends string, Setting>(
-  application: Application | null,
+  application: Application,
   read: (application: Application) => Promise<Setting>,
 ) {
-  const [{ setting, failure, saving = false }, setState] = useState<SettingState<Setting>>({});
-  const [reloadVersion, setReloadVersion] = useState(0);
+  const [{ setting, failure, action }, setState] = useState<SettingState<Setting>>({});
   const scope = useRef<{ saving: boolean } | null>(null);
 
-  useEffect(() => {
+  const reload = useCallback(() => {
+    if (scope.current?.saving) return false;
     setState({});
-    if (application === null) return;
     const current = { saving: false };
     scope.current = current;
     void read(application).then(
       (setting) => { if (scope.current === current) setState({ setting }); },
       () => { if (scope.current === current) setState({ failure: { phase: "load" } }); },
     );
-    return () => { scope.current = null; };
-  }, [application, read, reloadVersion]);
-
-  const reload = useCallback(() => {
-    if (!scope.current || scope.current.saving) return false;
-    scope.current = null;
-    setReloadVersion((value) => value + 1);
     return true;
-  }, []);
+  }, [application, read]);
 
-  const saveSetting = async (save: () => Promise<SaveResult<Setting>>) => {
+  useEffect(() => {
+    reload();
+    return () => { scope.current = null; };
+  }, [reload]);
+
+  const saveSetting = async (save: () => Promise<SaveResult<Setting>>, phase: Action = "save") => {
     const current = scope.current;
     if (!current || current.saving || setting === undefined) return;
     current.saving = true;
-    setState({ setting, saving: true });
+    setState({ setting, action: phase });
     try {
       const { ok, value = setting } = await save();
       if (scope.current !== current) return;
-      setState(ok ? { setting: value } : { setting: value, failure: { phase: "save" } });
+      setState(ok ? { setting: value } : { setting: value, failure: { phase } });
     } catch (error) {
       if (scope.current !== current) return;
-      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
-      setState({ setting, failure: { phase: "save", code } });
+      const code = String((error as { code?: unknown } | null)?.code ?? "");
+      setState({ setting, failure: { phase, code } });
     } finally {
       current.saving = false;
     }
   };
 
-  return { setting, failure, saving, reload, saveSetting };
+  return { setting, failure, saving: !!action, action, reload, saveSetting };
 }

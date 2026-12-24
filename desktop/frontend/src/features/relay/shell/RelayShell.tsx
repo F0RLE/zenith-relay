@@ -1,83 +1,140 @@
-import { Activity, ArchiveRestore, Cable, Check, CheckCircle2, ChevronDown, CircleAlert, CircleHelp, Cloud, Download, Laptop, LayoutDashboard, PanelLeftClose, PanelLeftOpen, Plug, Settings, SlidersHorizontal, Upload, X } from "lucide-react";
+import { Bell, ChartColumn, Check, ChevronDown, CircleHelp, Cloud, CreditCard, History, Laptop, Layers, LayoutDashboard, Link, Plug, Settings, Upload, UserRound, Users } from "@shared/ui/Icons";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { APP_VERSION } from "../../../platform/desktop";
-import { revealStartupShell } from "../../../platform/startup";
+import { revealStartupShell } from "@/platform/startup";
+import { useWorkspaceMotion } from "@shared/hooks/useWorkspaceMotion";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import type { HostedOwnerSection } from "@shared/hosted/hostedOwnerWorkspace";
+import { SidebarGrip } from "@shared/ui/SidebarGrip";
+import { lazyNamed } from "@shared/ui/lazyNamed";
 import type { PageId, RelayMode } from "../api/types";
 import type { HostedGrant } from "../pages/hosted/HostedServerPage";
 import { OverviewPage } from "../pages/overview/OverviewPage";
-import { useRelayState, type Feedback } from "../state/RelayStateProvider";
-import { Button, EmptyState, ErrorDetailsDialog, IconButton } from "../components/Ui";
+import { loadHelp } from "../help/loadHelp";
+import { useRelayState } from "../state/RelayStateProvider";
+import { readRelayPreference, RELAY_STORAGE_KEYS, writeRelayPreference } from "../state/relayPreferences";
+import { Button } from "../components/ui/buttons";
 import { useAppUpdates, type UpdateCheckState } from "../hooks/useAppUpdates";
-
-function lazyNamed<P extends object>(load: () => Promise<ComponentType<P>>) {
-  let pending: Promise<{ default: ComponentType<P> }> | undefined;
-  let ready: ComponentType<P> | undefined;
-  const run = () => (pending ??= load().then((component) => {
-    ready = component;
-    return { default: component };
-  }).catch((error: unknown) => { pending = undefined; throw error; }));
-  const Lazy = lazy(run);
-  return {
-    // React.lazy suspends even on its first read of an already-resolved promise.
-    // Render a prepared module directly so the first click has no empty frame.
-    Component: (props: P) => { const Component = ready ?? Lazy; return <Component {...props} />; },
-    prepare: run,
-    preload: () => {
-      void run().catch(() => undefined);
-    },
-  };
-}
+import type { HostedAdmin } from "./useHostedAdmin";
+import type { SetupTarget } from "./setupNavigation";
 
 const connectionsPage = lazyNamed(async () => (await import("../pages/connections/ConnectionsPage")).ConnectionsPage);
-const hostedPage = lazyNamed(async () => (await import("../pages/hosted/HostedServerPage")).HostedServerPage);
+const loadHostedWorkspace = () => import("../pages/hosted/HostedServerPage");
+const hostedPage = lazyNamed(async () => (await loadHostedWorkspace()).HostedServerPage);
+const hostedController = lazyNamed(async () => (await loadHostedWorkspace()).HostedAdminController);
 const importDialog = lazyNamed(async () => (await import("../pages/connections/ImportDialog")).ImportDialog);
 const poolPage = lazyNamed(async () => (await import("../pages/pool/PoolPage")).PoolPage);
 const integrationsPage = lazyNamed(async () => (await import("../pages/integrations/IntegrationsPage")).IntegrationsPage);
 const usagePage = lazyNamed(async () => (await import("../pages/usage/UsagePage")).UsagePage);
 const profilesPage = lazyNamed(async () => (await import("../pages/profiles/ProfilesPage")).ProfilesPage);
 const settingsPage = lazyNamed(async () => (await import("../pages/settings/SettingsPage")).SettingsPage);
-const helpCenter = lazyNamed(async () => (await import("../help/HelpCenter")).HelpCenter);
+const helpCenter = lazyNamed(async () => (await loadHelp()).HelpCenter);
 const updateDialog = lazyNamed(async () => (await import("./UpdateDialog")).UpdateDialog);
+const appearanceDialog = lazyNamed(async () => (await import("../pages/settings/AppearanceSettings")).AppearanceSettings);
+const SidebarNotices = lazy(() => import("./SidebarNotices"));
+const SidebarSetup = lazy(() => import("./SidebarSetup"));
 const pageModules = { connections: connectionsPage, pool: poolPage, usage: usagePage, integrations: integrationsPage, profiles: profilesPage, settings: settingsPage, help: helpCenter };
 
-type SidebarEntry = { id: PageId; icon: typeof LayoutDashboard };
-const mainPages: SidebarEntry[] = [
-  { id: "overview", icon: LayoutDashboard },
-  { id: "connections", icon: Cable },
-  { id: "pool", icon: SlidersHorizontal },
-  { id: "integrations", icon: Plug },
-  { id: "usage", icon: Activity },
-];
-const utilityPages: SidebarEntry[] = [
-  { id: "profiles", icon: ArchiveRestore },
-  { id: "settings", icon: Settings },
-];
+const mainPages: PageId[] = ["overview", "connections", "pool", "integrations", "usage"];
+const utilityPages: PageId[] = ["profiles", "settings"];
+const sidebarItems = {
+  overview: ["nav.overview", LayoutDashboard],
+  connections: ["nav.connections", Link],
+  pool: ["nav.pool", Layers],
+  integrations: ["nav.integrations", Plug],
+  usage: ["nav.usage", ChartColumn],
+  profiles: ["nav.profiles", History],
+  settings: ["nav.settings", Settings],
+  appearance: ["settings.appearance", Settings],
+  help: ["common.help", CircleHelp],
+  notifications: ["hosted.notifications", Bell],
+  "payment-methods": ["hosted.paymentMethods", CreditCard],
+  referrals: ["hosted.referrals", Users],
+  profile: ["hosted.profile", UserRound],
+} as const;
 
 const pageModule = (mode: RelayMode, page: PageId) =>
   mode === "hosted" && page !== "help" ? hostedPage : page === "overview" ? undefined : pageModules[page];
 
+function useSidebar() {
+  const [compact, setCompact] = useState(() => {
+    const saved = readRelayPreference(RELAY_STORAGE_KEYS.sidebarCollapsed, "");
+    // Never restore a wide sidebar below Desktop's minimum window width.
+    return saved === "true" ? null : window.matchMedia(saved === "false" ? "(max-width: 839px)" : "(max-width: 1023px)");
+  });
+  const [collapsed, setCollapsed] = useState(compact?.matches ?? true);
+  useEffect(() => {
+    if (!compact) return;
+    compact.onchange = () => setCollapsed(compact.matches);
+    return () => { compact.onchange = null; };
+  }, [compact]);
+  const toggle = () => {
+    setCompact(null);
+    setCollapsed(!collapsed);
+    writeRelayPreference(RELAY_STORAGE_KEYS.sidebarCollapsed, String(!collapsed));
+  };
+  return { collapsed, toggle };
+}
+
 export function RelayShell() {
   const { t } = useTranslation();
-  const { mode, setMode, page, setPage, feedback, clearFeedback, loading, runtime, runtimeReady } = useRelayState();
+  const { mode, setMode, page, setPage, feedback, loading, runtime, runtimeReady, runtimeStale } = useRelayState();
   const [hostedGrant, setHostedGrant] = useState<HostedGrant>();
-  const showMainNavigation = mode === "local" || (hostedGrant !== undefined && hostedGrant.expires > Date.now());
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [hostedPanel, setHostedPanel] = useState<"connection" | "workspace" | "navigation">("connection");
+  const [hosted, setHosted] = useState<HostedAdmin>();
+  const [keepHostedController, setKeepHostedController] = useState(mode === "hosted");
+  const ownerWorkspace = mode === "hosted" ? hosted?.workspace : undefined;
+  const hasDeviceAccess = hostedGrant !== undefined && hostedGrant.expires > Date.now();
+  const showOwnerPane = mode === "hosted" && hostedPanel === "workspace" && (!!ownerWorkspace || !!hosted?.signInPage);
+  const showHostedConnection = mode === "hosted" && !showOwnerPane
+    && (hostedPanel !== "navigation" || (page !== "help" && !hasDeviceAccess));
+  const showMainNavigation = mode === "local" || !!ownerWorkspace || hasDeviceAccess;
+  const displayedPage = showOwnerPane ? ownerWorkspace?.section : showHostedConnection ? "server" : page;
   const pageNeedsRuntime = mode === "local" && page !== "settings" && page !== "help";
   const navigationRevision = useRef(0);
-  const [navigationFailure, setNavigationFailure] = useState<PageId | null>(null);
-  const navigate = useCallback((target: PageId) => {
-    const revision = ++navigationRevision.current;
+  const [openUsage, setOpenUsage] = useState<() => void>();
+  const [setupRequest, setSetupRequest] = useState<number | null>(0);
+  const dismissSetup = useCallback(() => setSetupRequest(null), []);
+  const [setupTarget, setSetupTarget] = useState<SetupTarget>();
+  const [navigationFailure, setNavigationFailure] = useState<PageId | "server" | null>(null);
+  const showWorkspace = useCallback(() => {
+    navigationRevision.current += 1;
     setNavigationFailure(null);
+    setHostedPanel("workspace");
+  }, []);
+  const showConnection = useCallback(() => {
+    navigationRevision.current += 1;
+    setNavigationFailure(null);
+    setHostedPanel("connection");
+  }, []);
+  const navigate = useCallback((target: PageId, highlight?: SetupTarget) => {
+    const revision = ++navigationRevision.current;
+    setOpenUsage(undefined);
+    setNavigationFailure(null);
+    const showPage = () => {
+      setSetupTarget(highlight);
+      setPage(target);
+      if (mode === "hosted") setHostedPanel("navigation");
+    };
     const module = pageModule(mode, target);
-    if (!module) { setPage(target); return; }
+    if (!module) { showPage(); return; }
     // Keep the actual current screen until both the target JS and CSS are ready.
-    void module.prepare().then(() => {
-      if (navigationRevision.current === revision) setPage(target);
-    }).catch(() => {
-      if (navigationRevision.current === revision) setNavigationFailure(target);
-    });
-  }, [mode, setPage]);
+    void module.prepare().then(
+      () => {
+        if (navigationRevision.current !== revision) return;
+        if (mode === "local" && target === "usage" && page !== "usage" && runtimeReady) {
+          setOpenUsage(() => () => {
+            if (navigationRevision.current !== revision) return;
+            setOpenUsage(undefined);
+            showPage();
+          });
+        } else showPage();
+      },
+      () => { if (navigationRevision.current === revision) setNavigationFailure(target); },
+    );
+  }, [mode, page, runtimeReady, setPage]);
   useEffect(() => () => { navigationRevision.current += 1; }, [mode, page]);
   useEffect(() => {
     let secondFrame = 0;
@@ -89,16 +146,11 @@ export function RelayShell() {
       cancelAnimationFrame(secondFrame);
     };
   }, []);
-  const sidebarPreference = useRef<boolean | null>(null);
-  const [collapsed, setCollapsed] = useState(() => window.matchMedia?.("(max-width: 1023px)").matches ?? false);
-  useEffect(() => {
-    const compact = window.matchMedia?.("(max-width: 1023px)");
-    const syncSidebarWithViewport = () => setCollapsed(sidebarPreference.current ?? compact?.matches ?? false);
-    compact?.addEventListener("change", syncSidebarWithViewport);
-    return () => compact?.removeEventListener("change", syncSidebarWithViewport);
-  }, []);
+  const { collapsed, toggle } = useSidebar();
+  const shellRef = useRef<HTMLDivElement>(null);
+  useWorkspaceMotion(shellRef, displayedPage ?? undefined);
   const [modeOpen, setModeOpen] = useState(false);
-  const [importRequest, setImportRequest] = useState<{ id: number; paths?: string[] } | null>(null);
+  const [importRequest, setImportRequest] = useState<{ id: number; source: HTMLElement | string[] } | null>(null);
   const [importDragActive, setImportDragActive] = useState(false);
   const nextImportRequest = useRef(0);
   const modePickerRef = useRef<HTMLDivElement>(null);
@@ -116,33 +168,64 @@ export function RelayShell() {
     openUpdateDialog,
     closeUpdateDialog,
   } = useAppUpdates();
-  const navigationButton = ({ id: pageId, icon: Icon }: SidebarEntry) => {
-    if (mode === "hosted" && (pageId === "integrations" || pageId === "profiles")) return null;
-    const preload = pageModule(mode, pageId)?.preload;
+  const sidebarButton = (id: PageId | HostedOwnerSection | "appearance", onClick: () => void, preload?: () => void) => {
+    const [key, Icon] = sidebarItems[id === "pools" ? "pool" : id];
+    const label = t(key);
     return <button
-      key={pageId}
+      key={id}
       type="button"
-      className={page === pageId ? "active" : ""}
-      aria-label={t(`nav.${pageId}`)}
-      aria-current={page === pageId ? "page" : undefined}
-      data-relay-tooltip={collapsed ? t(`nav.${pageId}`) : undefined}
-      onClick={() => navigate(pageId)}
+      className="sidebar-link"
+      aria-label={label}
+      aria-current={displayedPage === id ? "page" : undefined}
+      data-relay-tooltip={label}
+      onClick={onClick}
       onPointerEnter={preload}
       onFocus={preload}
     >
       <Icon aria-hidden />
-      <span>{t(`nav.${pageId}`)}</span>
+      <span>{label}</span>
     </button>;
   };
+  const navigationButton = (id: PageId) => mode === "hosted" && id === "integrations"
+    ? null : sidebarButton(id, () => navigate(id), pageModule(mode, id)?.preload);
+  const ownerButton = (id: HostedOwnerSection) => sidebarButton(id, () => hosted?.navigate(id));
   const focusModePicker = useCallback(() => {
     modePickerRef.current?.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
   }, []);
-  const openImport = useCallback((paths?: string[]) => {
+  const selectMode = async (next: RelayMode) => {
+    const revision = ++navigationRevision.current;
+    setOpenUsage(undefined);
+    setNavigationFailure(null);
+    setModeOpen(false);
+    focusModePicker();
+    if (next === mode) {
+      if (next === "hosted") showConnection();
+      return;
+    }
+    if (next === "hosted") {
+      try {
+        await Promise.all([hostedPage.prepare(), hostedController.prepare()]);
+      } catch {
+        if (navigationRevision.current === revision) setNavigationFailure("server");
+        return;
+      }
+      if (navigationRevision.current !== revision) return;
+      setKeepHostedController(true);
+    }
+    setHostedGrant(undefined);
+    setHostedPanel("connection");
+    setSetupTarget(undefined);
+    setMode(next);
+    setImportRequest(null);
+    setImportDragActive(false);
+  };
+  const openImport = useCallback((source: HTMLElement | string[]) => {
     if (mode === "hosted") return;
     navigationRevision.current += 1;
     importDialog.preload();
     navigate("connections");
-    setImportRequest({ id: ++nextImportRequest.current, ...(paths ? { paths } : {}) });
+    const id = ++nextImportRequest.current;
+    setImportRequest(previous => previous?.source === source ? null : { id, source });
   }, [mode, navigate]);
 
   useEffect(() => {
@@ -150,26 +233,25 @@ export function RelayShell() {
       contentRef.current.scrollTop = 0;
       contentRef.current.scrollLeft = 0;
     }
-  }, [mode, page]);
+  }, [mode, displayedPage]);
 
   useEffect(() => {
     if (!modeOpen) return;
-    const closePopovers = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!modePickerRef.current?.contains(target)) setModeOpen(false);
-    };
-    const closeWithEscape = (event: KeyboardEvent) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const closeMenu = () => setModeOpen(false);
+    // A click inside the native Hosted view does not bubble to the shell DOM.
+    window.addEventListener("blur", closeMenu, { signal });
+    document.addEventListener("pointerdown", (event) => {
+      if (!modePickerRef.current?.contains(event.target as Node)) closeMenu();
+    }, { signal });
+    document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
-      setModeOpen(false);
+      closeMenu();
       focusModePicker();
-    };
-    document.addEventListener("pointerdown", closePopovers);
-    document.addEventListener("keydown", closeWithEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closePopovers);
-      document.removeEventListener("keydown", closeWithEscape);
-    };
+    }, { signal });
+    return () => controller.abort();
   }, [modeOpen, focusModePicker]);
 
   useEffect(() => {
@@ -205,125 +287,100 @@ export function RelayShell() {
     };
   }, [mode, openImport]);
 
+  const modeLabel = `${t("common.mode")}: ${t(`modes.${mode}`)}`;
   return (
-    <div className={`relay-shell ${collapsed ? "sidebar-collapsed" : ""}`} data-mode={mode} data-page={page}>
-      <aside className="relay-sidebar">
-        <div className="mode-picker" ref={modePickerRef}>
+    <div ref={shellRef} className={`relay-shell ${collapsed ? "sidebar-collapsed" : ""}`} data-mode={mode} data-page={displayedPage}>
+      {(mode === "hosted" || keepHostedController) && <Suspense fallback={null}>
+        <hostedController.Component sidebarCollapsed={collapsed} connectionVisible={showHostedConnection} showWorkspace={showWorkspace}
+          showConnection={showConnection} onChange={setHosted} />
+      </Suspense>}
+      <aside id="desktop-sidebar" className="relay-sidebar">
+        <div className="sidebar-header mode-picker" ref={modePickerRef}>
           <button
             type="button"
             className="mode-picker-trigger"
-            aria-label={`${t("common.mode")}: ${t(`modes.${mode}`)}`}
+            aria-label={modeLabel}
+            data-relay-tooltip={collapsed && !modeOpen ? modeLabel : undefined}
             aria-haspopup="menu"
             aria-expanded={modeOpen}
-            onClick={() => {
-              if (!modeOpen) hostedPage.preload();
-              setModeOpen(!modeOpen);
-            }}
+            onClick={() => setModeOpen(!modeOpen)}
           >
             <ModeIcon mode={mode} />
             <span className="mode-picker-label">{t(`modes.${mode}`)}</span>
             <ChevronDown aria-hidden />
           </button>
-          {modeOpen ? (
+          {modeOpen && (
             <div className="mode-menu relay-popover-panel" role="menu">
-              {(["local", "hosted"] as RelayMode[]).map((modeOption) => (
-                <button
-                  className="relay-popover-item"
-                  role="menuitemradio"
-                  aria-checked={mode === modeOption}
-                  key={modeOption}
-                  type="button"
-                  onClick={() => {
-                    navigationRevision.current += 1;
-                    setNavigationFailure(null);
-                    if (modeOption !== mode) setHostedGrant(undefined);
-                    setMode(modeOption);
-                    setImportRequest(null);
-                    setImportDragActive(false);
-                    setModeOpen(false);
-                  }}
-                >
-                  <ModeIcon mode={modeOption} />
-                  <span>{t(`modes.${modeOption}`)}</span>
-                  {mode === modeOption ? <Check className="mode-check" aria-hidden /> : null}
-                </button>
-              ))}
+              {(["local", "hosted"] as const).map((option) => {
+                const label = t(`modes.${option}`);
+                const selected = mode === option;
+                return <button className="relay-popover-item" role="menuitemradio" aria-label={label}
+                  aria-checked={selected} data-relay-tooltip={collapsed ? label : undefined} key={option} type="button"
+                  onClick={() => void selectMode(option)}>
+                  <ModeIcon mode={option} />
+                  <span>{label}</span>
+                  {selected && <Check className="mode-check" aria-hidden />}
+                </button>;
+              })}
             </div>
-          ) : null}
+          )}
         </div>
         {showMainNavigation && <div className="sidebar-navigation">
-          <nav className="sidebar-main-nav" aria-label={t("nav.label")}>
-            <div className="sidebar-nav-group">{mainPages.map(navigationButton)}</div>
+          <nav className="sidebar-main-nav sidebar-nav-group" aria-label={t("nav.label")}>
+            {ownerWorkspace
+              ? ownerWorkspace.sections.filter(section => section !== "profile").map(ownerButton) : mainPages.map(navigationButton)}
           </nav>
         </div>}
         <div className="sidebar-bottom">
-          {feedback ? <div className="sidebar-feedback"><GlobalFeedback feedback={feedback} clearFeedback={clearFeedback} focusAfterClose={focusModePicker} /></div> : null}
-          {availableUpdate ? (
-            <div className="sidebar-update-row">
-              <button
-                className="sidebar-update"
-                type="button"
-                aria-label={t("updates.open", { version: availableUpdate.version })}
-                onClick={openUpdateDialog}
-                onPointerEnter={updateDialog.preload}
-                onFocus={updateDialog.preload}
-              >
-                <Download aria-hidden />
-                <span>{t("updates.available")}</span>
-              </button>
-            </div>
-          ) : null}
+          {feedback || availableUpdate ? <Suspense fallback={null}>
+            <SidebarNotices focusAfterClose={focusModePicker} version={availableUpdate?.version}
+              onUpdate={openUpdateDialog} preload={updateDialog.preload} />
+          </Suspense> : null}
+          {mode === "local" && runtimeReady && runtime && setupRequest !== null && <Suspense fallback={null}>
+            <SidebarSetup request={setupRequest} runtime={runtime} navigate={navigate}
+              onDismiss={dismissSetup} />
+          </Suspense>}
           <div className="sidebar-bottom-actions">
-            <nav className="sidebar-nav-utilities" aria-label={t("nav.utilities")}>
-              {utilityPages.map(navigationButton)}
-            </nav>
-            <button
-              className={`sidebar-help ${page === "help" ? "active" : ""}`}
-              type="button"
-              aria-label={t("common.help")}
-              aria-current={page === "help" ? "page" : undefined}
-              data-relay-tooltip={collapsed ? t("common.help") : undefined}
-              onClick={() => navigate("help")}
-              onPointerEnter={helpCenter.preload}
-              onFocus={helpCenter.preload}
-            >
-              <CircleHelp aria-hidden />
-              <span className="sidebar-help-copy">{t("common.help")}</span>
-            </button>
-          </div>
-          <div className="sidebar-footer">
-            <small className="sidebar-version">v{APP_VERSION}</small>
-            <IconButton
-              label={collapsed ? t("shell.expand") : t("shell.collapse")}
-              icon={collapsed ? <PanelLeftOpen aria-hidden /> : <PanelLeftClose aria-hidden />}
-              onClick={() => {
-                sidebarPreference.current = !collapsed;
-                setCollapsed(!collapsed);
-              }}
-            />
+            {(mode === "local" || ownerWorkspace?.sections.includes("profile")) &&
+              <nav className="sidebar-nav-utilities" aria-label={t("nav.utilities")}>
+                {mode === "local" ? utilityPages.map(navigationButton) : ownerButton("profile")}
+              </nav>}
+            {mode === "hosted" && sidebarButton("appearance", () => setAppearanceOpen(true), appearanceDialog.preload)}
+            {navigationButton("help")}
           </div>
         </div>
+        <SidebarGrip shell={shellRef} sidebarId="desktop-sidebar"
+          label={t(collapsed ? "shell.expand" : "shell.collapse")} expanded={!collapsed} onToggle={toggle} />
       </aside>
       <div className="relay-content" ref={contentRef}>
-        {navigationFailure ? <div className="form-note error-text" role="alert">
-          {t("feedback.refreshFailed")} <Button variant="secondary" onClick={() => navigate(navigationFailure)}>{t("common.retry")}</Button>
-        </div> : null}
+        {runtimeStale && <FailureNotice warning message={t("feedback.runtimeStale")} />}
+        {navigationFailure ? <FailureNotice message={t("feedback.pageFailed")}>
+          <Button variant="secondary"
+            onClick={() => navigationFailure === "server" ? void selectMode("hosted") : navigate(navigationFailure)}>{t("common.retry")}</Button>
+        </FailureNotice> : null}
         {/* Keep the Hosted grant in memory across sidebar pages, not across mode switches. */}
         {pageNeedsRuntime && !runtime && page !== "overview" ? (
           loading ? null : <RuntimeUnavailable />
         ) : (
           <div inert={pageNeedsRuntime && !runtimeReady} style={{ display: "contents" }}>
             <Suspense key={mode === "hosted" ? mode : page} fallback={null}>
-              {mode === "hosted" ? <hostedPage.Component grant={hostedGrant} onGrantChange={setHostedGrant}>
-                {page === "help" && <helpCenter.Component />}
-              </hostedPage.Component> : <LocalPage
+              {mode === "hosted" ? <hostedPage.Component grant={hostedGrant} onGrantChange={setHostedGrant} admin={hosted}
+                showOwnerPane={showOwnerPane} showConnection={showHostedConnection} onOpenConnection={showConnection}
+                onOpenDevicePage={navigate} coverPane={updateDialogOpen || appearanceOpen}>
+                {displayedPage === "help" && <helpCenter.Component />}
+              </hostedPage.Component> : page !== "usage" && <LocalPage
                 page={page}
-                onImport={() => openImport()}
+                setupTarget={setupTarget}
+                onSetup={() => setSetupRequest(previous => (previous ?? 0) + 1)}
+                onImport={openImport}
                 updateCheckState={updateCheckState}
                 updateVersion={availableUpdate?.version ?? null}
                 onCheckUpdates={() => checkUpdates({ openWhenAvailable: true, includeSkipped: true })}
               />}
             </Suspense>
+            {mode === "local" && (page === "usage" || openUsage) && <Suspense fallback={null}>
+              <usagePage.Component onReady={openUsage} />
+            </Suspense>}
           </div>
         )}
         {pageNeedsRuntime && (runtime || page === "overview") && !runtimeReady && !loading ? <RuntimeUnavailable /> : null}
@@ -338,11 +395,14 @@ export function RelayShell() {
         <Suspense fallback={null}>
           <importDialog.Component
             key={importRequest.id}
-            {...(importRequest.paths ? { initialPaths: importRequest.paths } : {})}
+            initialSource={importRequest.source}
             onClose={() => setImportRequest(null)}
           />
         </Suspense>
       ) : null}
+      {appearanceOpen && <Suspense fallback={null}>
+        <appearanceDialog.Component onClose={() => setAppearanceOpen(false)} />
+      </Suspense>}
       {updateDialogOpen && availableUpdate ? (
         <Suspense fallback={null}>
           <updateDialog.Component
@@ -375,65 +435,29 @@ function RuntimeUnavailable() {
       setRetrying(false);
     }
   };
-  return <div className="relay-page"><EmptyState
-    title={t("feedback.refreshFailed")}
-    action={<Button variant="secondary" busy={retrying} onClick={() => void retry()}>{t("common.retry")}</Button>}
-  /></div>;
+  return <div className="relay-page"><FailureNotice message={t("feedback.refreshFailed")}>
+    <Button variant="secondary" busy={retrying} onClick={() => void retry()}>{t("common.retry")}</Button>
+  </FailureNotice></div>;
 }
 
 function ModeIcon({ mode }: { mode: RelayMode }) {
   return mode === "local" ? <Laptop aria-hidden /> : <Cloud aria-hidden />;
 }
 
-function GlobalFeedback({ feedback, clearFeedback, focusAfterClose }: { feedback: Exclude<Feedback, null>; clearFeedback: () => void; focusAfterClose: () => void }) {
-  const { t } = useTranslation();
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const error = feedback.error;
-  const message = t(feedback.key);
-  const toastMessage = error ? t("feedback.errorPrompt") : message;
-  const accessibleLabel = error ? toastMessage : message;
-
-  useEffect(() => {
-    setDetailsOpen(false);
-  }, [feedback]);
-  const closeDetails = () => {
-    setDetailsOpen(false);
-    window.requestAnimationFrame(() => {
-      focusAfterClose();
-      clearFeedback();
-    });
-  };
-
-  return <>
-    {!detailsOpen ? <div className={`global-feedback ${feedback.kind}`} role="status" aria-label={accessibleLabel}>
-      {error ? <button
-        className="global-feedback-copy global-feedback-error-trigger"
-        type="button"
-        aria-label={t("feedback.showDetails")}
-        aria-haspopup="dialog"
-        onClick={() => setDetailsOpen(true)}
-      >
-        <span className="global-feedback-status-icon" aria-hidden="true"><CircleAlert /></span>
-        <span className="global-feedback-message"><span>{toastMessage}</span></span>
-      </button> : <div className="global-feedback-copy">
-        <span className="global-feedback-status-icon" aria-hidden="true"><CheckCircle2 /></span>
-        <span className="global-feedback-message"><span>{message}</span></span>
-      </div>}
-      <div className="global-feedback-actions">
-        {!error ? <IconButton label={t("common.close")} icon={<X aria-hidden />} onClick={clearFeedback} /> : null}
-      </div>
-    </div> : null}
-    {detailsOpen && error ? <ErrorDetailsDialog error={error} message={message} onClose={closeDetails} /> : null}
-  </>;
-}
-
-function LocalPage({ page, onImport, updateCheckState, updateVersion, onCheckUpdates }: { page: PageId; onImport: () => void; updateCheckState: UpdateCheckState; updateVersion: string | null; onCheckUpdates: () => Promise<UpdateCheckState> }) {
+function LocalPage({ page, setupTarget, onSetup, onImport, updateCheckState, updateVersion, onCheckUpdates }: {
+  page: PageId;
+  setupTarget: SetupTarget | undefined;
+  onSetup: () => void;
+  onImport: (anchor: HTMLElement) => void;
+  updateCheckState: UpdateCheckState;
+  updateVersion: string | null;
+  onCheckUpdates: () => Promise<UpdateCheckState>;
+}) {
   if (page === "overview") return <OverviewPage />;
-  if (page === "connections") return <connectionsPage.Component onImport={onImport} />;
-  if (page === "pool") return <poolPage.Component />;
+  if (page === "connections") return <connectionsPage.Component onImport={onImport} setupTarget={setupTarget} />;
+  if (page === "pool") return <poolPage.Component setupTarget={setupTarget} />;
   if (page === "integrations") return <integrationsPage.Component />;
-  if (page === "usage") return <usagePage.Component />;
   if (page === "profiles") return <profilesPage.Component />;
-  if (page === "help") return <helpCenter.Component />;
+  if (page === "help") return <helpCenter.Component onSetup={onSetup} />;
   return <settingsPage.Component updateCheckState={updateCheckState} updateVersion={updateVersion} onCheckUpdates={onCheckUpdates} />;
 }

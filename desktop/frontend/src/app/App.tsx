@@ -38,7 +38,7 @@ export function App() {
   }, []);
 
   return (
-    <main className={`app platform-${platform}`}>
+    <main className="app">
       <TitleBar platform={platform} />
       <div className="app-workspace" inert={starting}>
         <RelayApp />

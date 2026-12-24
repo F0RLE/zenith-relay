@@ -1,0 +1,77 @@
+.model-rule-actions .pool-speed-control {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 200px;
+}
+
+.model-rule-actions .pool-speed-control.icons-only {
+  width: 100%;
+  flex: 0 0 auto;
+  max-width: none;
+}
+
+.model-rule-actions .pool-speed-control.icons-only button,
+.model-rule-actions .pool-speed-control.icons-only button.active {
+  flex: 1;
+  width: auto;
+}
+
+.model-rule-actions .pool-context-control {
+  width: 100%;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 900px) {
+  .model-rules-table tbody tr[data-model-id] td {
+    padding: 5px 6px;
+  }
+
+  .model-rules-table thead th {
+    padding: 9px 6px 8px;
+  }
+
+}
+
+@container (max-width: 600px) {
+  .model-rules-table { display: block; }
+  .model-rules-table colgroup,
+  .model-rules-table thead { display: none; }
+  .model-rules-table tbody,
+  .model-rules-table tbody tr,
+  .model-rules-table .model-group-row th { display: block; min-height: 0; }
+  .model-rules-table tbody tr[data-model-id] { margin-bottom: 4px; }
+  .model-rules-table tbody tr[data-model-id] td {
+    display: block;
+    height: auto;
+    min-height: 0;
+    padding: 10px 12px;
+  }
+  .model-rules-table tbody tr[data-model-id] td:first-child {
+    border-inline: 1px solid transparent;
+    border-bottom: 0;
+    border-radius: 8px 8px 0 0;
+  }
+  .model-rules-table tbody tr[data-model-id] td:last-child {
+    padding-top: 0;
+    border-inline: 1px solid transparent;
+    border-top: 0;
+    border-radius: 0 0 8px 8px;
+  }
+  .model-rule-actions {
+    grid-template-columns: minmax(0, 1fr) 44px 52px;
+    justify-content: stretch;
+    padding-left: 0;
+    border-top: 1px solid var(--relay-border);
+  }
+  .model-rule-setting[data-setting="speed"],
+  .model-rule-setting[data-setting="context"] { border-inline-start: 0; }
+}
+
+@container (max-width: 340px) {
+  .model-rule-actions { grid-template-columns: minmax(0, 1fr) 52px; }
+  .model-rule-setting[data-setting="speed"],
+  .model-rule-setting[data-setting="context"] { grid-column: 1 / -1; }
+  .model-rule-setting:is([data-setting="reasoning"], [data-setting="profile"]) { grid-column: 1; grid-row: 3; border-inline-start: 0; border-top: 1px solid var(--relay-border); }
+  .model-rule-setting[data-setting="enabled"] { grid-column: 2; grid-row: 3; border-top: 1px solid var(--relay-border); }
+}

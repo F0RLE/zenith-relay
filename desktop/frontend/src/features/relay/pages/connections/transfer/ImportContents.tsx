@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AccountPlanBadge } from "../../../components/Ui";
-import { accountRouteNames } from "../../../accountRoutes";
+import { AccountPlanBadge } from "@/features/relay/components/Ui";
+import { accountRouteNames } from "@/features/relay/accountRoutes";
 import { importGroups, isImportable, type ImportRow } from "./transferModel";
-import { SelectionBar, SelectionCheck, TransferSearch } from "./TransferControls";
+import { SelectionCheck, SelectionControl, TransferSearch } from "./TransferControls";
 
 type CheckRows = {
   checked: ReadonlySet<string>;
@@ -14,6 +14,9 @@ type CheckRows = {
 const methodName = (row: ImportRow) =>
   row.oauthClientKind ? accountRouteNames[row.oauthClientKind] : row.authMode === "api_key" ? row.sourceName : "";
 const available = (rows: readonly ImportRow[]) => rows.filter(isImportable).map((row) => row.itemId);
+const importStatus = (row: ImportRow) => row.restoreNotes ? "notes"
+  : row.oauthClientKind === "siwc" && !row.existing && isImportable(row) ? "needs_sign_in"
+  : row.status === "ready" && !isImportable(row) ? "warning" : row.status;
 
 export function ImportContents({ rows, ...controls }: CheckRows & { rows: ImportRow[] }) {
   const { t } = useTranslation();
@@ -23,23 +26,30 @@ export function ImportContents({ rows, ...controls }: CheckRows & { rows: Import
   const visible = groups.filter(({ methods }) => !query || methods.some((row) =>
     [row.label, row.identity, methodName(row)].some((value) => value.toLocaleLowerCase().includes(query))));
   const visibleIds = available(visible.flatMap(({ methods }) => methods));
+  const bulk = groups.length > 2 && rows.some(isImportable);
+  const selectLabel = t(query ? "accounts.selectVisibleConnections" : "accounts.selectAllImport");
   return <section className="transfer-contents" aria-label={t("accounts.importReady")}>
-    <SelectionBar title={t("accounts.importReady")} selected={controls.checked} ids={available(rows)} visibleIds={visibleIds}
-      search={(rows.length > 6 || !!search) && <TransferSearch value={search} onChange={setSearch} />}
-      label={t(query ? "accounts.selectVisibleConnections" : "accounts.selectAllImport")} disabled={controls.busy}
-      onChange={(on) => controls.onChange(visibleIds, on)} />
+    {(bulk || rows.length > 6) && <div className="transfer-list-heading">
+      {bulk && <label className="transfer-select-all">
+        <SelectionCheck label={selectLabel} ids={visibleIds} selected={controls.checked} disabled={controls.busy}
+          onChange={(on) => controls.onChange(visibleIds, on)} />
+        {selectLabel}
+      </label>}
+      {rows.length > 6 && <TransferSearch value={search} onChange={setSearch} />}
+    </div>}
     <ul className="transfer-list import-account-list">
       {visible.map(({ key, account, methods }) => {
         if (methods.length === 1) {
           return <li key={key}><ImportConnection row={account} {...controls} /></li>;
         }
         const ids = available(methods);
+        const name = account.label || t("accounts.importUnknownAccount");
         return <li key={key} className="transfer-import-group">
-          <div role="group" aria-label={account.label}>
+          <div role="group" aria-label={name}>
             <label className="transfer-import-group-heading">
-              <SelectionCheck label={t("accounts.selectImportRow", { name: account.label })}
+              <SelectionCheck label={t("accounts.selectImportRow", { name })}
                 ids={ids} selected={controls.checked} disabled={controls.busy} onChange={(on) => controls.onChange(ids, on)} />
-              <strong className="transfer-account-label">{account.label}</strong>
+              <strong className="transfer-account-label">{name}</strong>
               {account.plan && <AccountPlanBadge planType={account.plan} unknown={t("common.unknown")} />}
             </label>
             <div className="transfer-import-methods">
@@ -55,33 +65,33 @@ export function ImportContents({ rows, ...controls }: CheckRows & { rows: Import
 
 function ImportConnection({ row, methodOnly = false, checked, busy, onChange }: CheckRows & { row: ImportRow; methodOnly?: boolean }) {
   const { t } = useTranslation();
+  const details = useId();
   const selectable = isImportable(row);
+  const selected = selectable && checked.has(row.itemId);
   const method = methodName(row);
-  const title = methodOnly ? method || row.label : row.label;
-  const status = row.restoreNotes ? "notes"
-    : row.oauthClientKind === "siwc" && !row.existing && selectable ? "needs_sign_in"
-    : row.status;
-  const note = row.error ? t(`accounts.importIssues.${row.error.code}`, { defaultValue: t("accounts.importIssue", { code: row.error.code }) })
-    : row.warnings.map(({ code }) => t(`accounts.importWarnings.${code}`, { defaultValue: code })).join("; ");
+  const title = (methodOnly && method) || row.label || t("accounts.importUnknownAccount");
+  const status = importStatus(row);
+  const note = row.error ? t(`accounts.importIssues.${row.error.code}`, { defaultValue: t("accounts.importIssue") })
+    : row.warnings.map(({ code }) => t(`accounts.importWarnings.${code}`, { defaultValue: t("accounts.importWarning") })).join("; ");
   return <label className="transfer-import-row" data-method={methodOnly || undefined} data-blocked={!selectable || undefined}>
-    <input type="checkbox" aria-label={t("accounts.selectImportRow", { name: title })}
-      checked={selectable && checked.has(row.itemId)} disabled={busy || !selectable}
-      onChange={(event) => onChange([row.itemId], event.target.checked)} />
+    <SelectionControl as="span" label={t("accounts.selectImportRow", { name: title })}
+      describedBy={status === "ready" ? details : `${details}-status ${details}`}
+      checked={selected} disabled={busy || !selectable}
+      onChange={(on) => onChange([row.itemId], on)} />
     <span className="transfer-record">
       <span className="transfer-record-title">
         <strong>{title}</strong>
-        {row.bundleRoute?.selected && <small className="transfer-row-preferred">{t("accounts.importPreferredMethod")}</small>}
+        {status !== "ready" && <small id={`${details}-status`} className="transfer-row-state" data-status={status}>
+          {t(`accounts.importStatus.${status}`, { defaultValue: t("accounts.importStatus.warning") })}
+        </small>}
       </span>
-      {!methodOnly && <span className="transfer-record-meta">
-        {method && <span>{method}</span>}
-        {row.identity && row.identity !== row.label && row.identity !== "unknown" && <span>{row.identity}</span>}
-        {row.plan && <AccountPlanBadge planType={row.plan} unknown={t("common.unknown")} />}
-      </span>}
-      {row.bundleProxyEndpoint && !row.existing && <small>{t("accounts.importProxyEndpoint", { endpoint: row.bundleProxyEndpoint })}</small>}
-      {note && <small>{note}</small>}
+      <span id={details} className="transfer-record-meta">
+        {methodOnly && row.bundleRoute?.selected && <span>{t("accounts.importPreferredMethod")}</span>}
+        {!methodOnly && method && <span>{method}</span>}
+        {!methodOnly && row.identity && row.identity !== row.label && row.identity !== "unknown" && <span>{row.identity}</span>}
+        {!methodOnly && row.plan && <AccountPlanBadge planType={row.plan} unknown={t("common.unknown")} />}
+        {note && <small>{note}</small>}
+      </span>
     </span>
-    {status !== "ready" && <small className="transfer-row-state" data-status={status}>
-      {t(`accounts.importStatus.${status}`, { defaultValue: status })}
-    </small>}
   </label>;
 }

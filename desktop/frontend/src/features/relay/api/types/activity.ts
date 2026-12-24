@@ -1,11 +1,17 @@
 export type CandidateRuntimeSnapshot = {
   candidateId: string;
+  memberKey: string;
   kind: "api_source" | "oauth_account";
   available: boolean;
   /** Runtime quota/rate wait, distinct from unavailable credentials or routes. */
   quotaWait?: boolean;
   linkedQuotaWait?: boolean;
+  /** Payment action is required; waiting for a rate-limit reset will not help. */
+  balanceWait?: boolean;
   capacityWait?: boolean;
+  dispatchSlots?: number;
+  minuteWait?: boolean;
+  runtimeWait?: boolean;
   nextForNewRequest?: boolean;
   /** Common scheduler fallback preference; absent when model routes disagree. */
   selectionRank?: number | null;
@@ -27,6 +33,7 @@ export type CandidateRuntimeSnapshot = {
     model: string;
     retryAtMs: number;
   }>;
+  allModelsHaveRetry?: boolean;
   lastUsedAtMs: number | null;
   nextRetryAtMs: number | null;
   halfOpen: boolean;
@@ -37,33 +44,13 @@ export type RuntimeActivitySnapshot = {
   runtimeId?: number;
   revision: number;
   candidateId: string;
-  memberKey?: string;
+  memberKey: string;
   inFlight: number;
   activeRequestCount: number;
   activeModels: Array<{
     model: string;
     requestCount: number;
   }>;
-};
-
-/**
- * Ephemeral routing facts maintained by the local runtime event stream.
- *
- * The persisted runtime snapshot is still the source of truth for policy and
- * availability. This small overlay bridges the interval between a
- * reserve/release event and the next snapshot refresh; its latest release
- * marker also prevents a stale poll from bringing a completed route back.
- */
-export type RuntimeActivityState = {
-  runtimeId?: number;
-  revision: number;
-  lastCandidateId: string | null;
-  /**
-   * The latest event for every touched candidate. The runtime order is
-   * eventually consistent, so the pool needs these facts while its next
-   * snapshot is still in flight.
-   */
-  candidates: Readonly<Record<string, RuntimeActivitySnapshot>>;
 };
 
 export type WakeTask = {
@@ -89,6 +76,7 @@ export type WakeHistory = {
   taskId: string;
   accountId: string;
   windowKind: "primary" | "secondary";
+  trigger?: WakeTask["trigger"];
   modelId: string | null;
   outcome: string;
   startedAtMs: number;

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { preparePoolChange, readConnections, readOverview, readUsage } from "../../api/hostedDevice";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { preparePoolChange, readConnections, readOverview, readUsage } from "@/features/relay/api/hostedDevice";
 import type {
   HostedDevicePage, HostedDeviceReview, HostedOverview, HostedPoolChange, HostedUsage, HostedUsageFilter,
-} from "../../api/types/hostedDevice";
-import { Button, IconButton, PageHeader } from "../../components/Ui";
+} from "@/features/relay/api/types/hostedDevice";
+import { Button, IconButton, PageHeader } from "@/features/relay/components/Ui";
 import { HostedConnections } from "./HostedConnections";
 import { HostedUsagePanel } from "./HostedObservations";
 import { HostedOverviewPanel } from "./HostedOverview";
@@ -61,7 +62,7 @@ export function HostedDataPage({ page, device, expires, onReadFailure, children 
     let active = true;
     const accept = (reply: { expires_at_s: number }, data: Snapshot) => {
       if (!active) return;
-      if (Math.min(expires, reply.expires_at_s * 1000) <= Date.now()) throw "device_not_authorized";
+      if (Math.min(expires, reply.expires_at_s * 1000) <= Date.now()) throw "device_access_expired";
       setSettled({ query, data });
     };
     async function load() {
@@ -99,7 +100,7 @@ export function HostedDataPage({ page, device, expires, onReadFailure, children 
     try {
       const result = await preparePoolChange(invitation, change);
       if (!mounted.current) return;
-      if (Date.now() >= expires) throw "device_not_authorized";
+      if (Date.now() >= expires) throw "device_access_expired";
       setSettled({ query, data: { kind: "inventory", value: { ...inventory, pool_review: result } } });
       setFocusReview(result.operation_id);
     } catch (error) {
@@ -132,7 +133,7 @@ export function HostedDataPage({ page, device, expires, onReadFailure, children 
       </div>}
     </>)}
     {page !== "overview" && busy && <p className="hosted-read-state" role="status">{t("common.loading")}</p>}
-    {page !== "overview" && error && <p className="hosted-read-state error-text" role="alert">{error}</p>}
+    {page !== "overview" && error && <FailureNotice message={error} />}
     {children}
   </HostedPageFrame>;
 }

@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { EmptyState } from "../../components/Ui";
+import { EmptyState } from "@/features/relay/components/Ui";
 
 export function NoResults() {
   const { t } = useTranslation();

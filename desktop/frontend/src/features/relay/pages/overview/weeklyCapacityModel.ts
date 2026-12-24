@@ -1,5 +1,5 @@
-import type { WeeklyCapacityModel, WeeklyCapacityPoint, WeeklyCapacityReport, WeeklyCapacitySeries } from "../../api/types/weeklyCapacity";
-import { formatUsd } from "../../../../../../../shared/frontend/currencyFormatting";
+import type { WeeklyCapacityModel, WeeklyCapacityPoint, WeeklyCapacityReport, WeeklyCapacitySeries } from "@/features/relay/api/types/weeklyCapacity";
+import { formatUsd } from "@shared/formatting/currencyFormatting";
 import { DAY_MS } from "./overviewAnalyticsModel";
 
 export function formatCapacityEstimate(microUsd: number, locale: string) {

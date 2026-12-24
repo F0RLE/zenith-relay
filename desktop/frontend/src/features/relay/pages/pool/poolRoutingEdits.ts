@@ -1,17 +1,17 @@
-import { relayCommands } from "../../api/commands";
-import type { PoolRoutingEdit, PoolRoutingMember, RelayMode } from "../../api/types";
-import { supportsRotationEditing } from "./rotationModes";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { PoolRoutingEdit, PoolRoutingPolicy, RelayMode } from "@/features/relay/api/types";
 
-export type { PoolRoutingEdit } from "../../api/types";
-export const routingMemberKey = (member: Pick<PoolRoutingMember, "kind" | "id">) => `${member.kind}:${member.id}`;
+export function supportsRotationEditing(policy: PoolRoutingPolicy | undefined, features: readonly string[]): policy is PoolRoutingPolicy {
+  return policy != null && policy.version === 3 && features.includes("rotation_v3") && features.includes("rotation_edits");
+}
 
-export const readRoutingRuntime = (mode: RelayMode) => mode === "local" ? relayCommands.localState() : Promise.resolve(null);
+const readRoutingRuntime = (mode: RelayMode) => mode === "local" ? relayCommands.localState() : Promise.resolve(null);
 
 export async function persistPoolRoutingEdits(mode: RelayMode, edits: readonly PoolRoutingEdit[]) {
   for (let attempt = 0; ; attempt += 1) {
     const runtime = await readRoutingRuntime(mode);
     const currentPolicy = runtime?.gateway.poolRouting;
-    if (!runtime || !supportsRotationEditing(currentPolicy, runtime.capabilities.features)) throw { code: "unsupported_schema", message: "pool rotation editing is unavailable in this runtime" };
+    if (!runtime || !supportsRotationEditing(currentPolicy, runtime.capabilities.features)) throw { code: "pool_routing_unavailable" };
     try {
       await relayCommands.editRouting(edits, currentPolicy);
     } catch (error) {
@@ -20,8 +20,9 @@ export async function persistPoolRoutingEdits(mode: RelayMode, edits: readonly P
       if (!conflict || attempt >= 2) throw error;
       continue;
     }
-    const saved = await readRoutingRuntime(mode);
-    if (!saved?.gateway.poolRouting || !saved.gateway.poolRotation) throw { code: "unsupported_schema", message: "pool rotation projection is unavailable" };
+    // The write is confirmed. The shared snapshot can still recover a missing readback.
+    const saved = await readRoutingRuntime(mode).catch(() => null);
+    if (!saved?.gateway.poolRouting || !saved.gateway.poolRotation) return null;
     return { policy: saved.gateway.poolRouting, rotation: saved.gateway.poolRotation };
   }
 }

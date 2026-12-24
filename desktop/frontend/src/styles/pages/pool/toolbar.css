@@ -1,0 +1,137 @@
+.pool-summary-band {
+  display: grid;
+  grid-template-columns: minmax(180px, 4fr) minmax(300px, 5fr);
+  gap: 1px;
+  margin: -14px -16px 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--relay-border);
+  border-radius: 9px 9px 0 0;
+  background: var(--relay-border);
+}
+
+.pool-summary-band:has([data-has-provider-credits="true"]) {
+  grid-template-columns: minmax(240px, 11fr) minmax(320px, 9fr);
+}
+
+.pool-controls .pool-summary-band > .relay-status-summary {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.pool-summary-band .relay-status-summary > div {
+  flex-wrap: wrap;
+  align-content: center;
+  row-gap: 1px;
+  padding: 6px 2px;
+}
+
+.pool-summary-band .relay-status-summary span {
+  flex: 0 0 100%;
+  text-align: center;
+  line-height: 16px;
+  overflow-wrap: normal;
+}
+
+@container relay-page (max-width: 720px) {
+  .pool-summary-band:has(.pool-economics) .pool-summary span { display: none; }
+}
+
+@container relay-page (max-width: 600px) {
+  .pool-controls .pool-summary-band:has(.pool-economics) { grid-template-columns: minmax(0, 1fr); }
+  .pool-summary-band .pool-summary span { display: none; }
+  .pool-summary-band .pool-economics > div { align-content: start; }
+  .pool-summary-band .pool-economics svg { display: none; }
+  .pool-summary-band .pool-economics span { text-wrap: balance; }
+}
+
+.pool-summary-band > .pool-summary.relay-status-summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.pool-summary-band > .pool-summary.relay-status-summary[data-has-provider-credits="true"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.25fr);
+}
+
+.pool-summary-band > .pool-economics.relay-status-summary {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@container relay-page (max-width: 252px) {
+  .pool-summary-band > .pool-economics.relay-status-summary { grid-template-columns: 1fr; }
+  .pool-summary-band .pool-economics > div { align-content: center; justify-content: space-between; padding-inline: 10px; }
+  .pool-summary-band .pool-economics span { flex-basis: auto; order: -1; }
+}
+
+.pool-summary-band:not(:has(.pool-economics)) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pool-summary-band .relay-status-summary > [data-summary="provider-credits"] {
+  grid-column: auto;
+}
+
+.pool-summary-band [tabindex="0"]:focus-visible {
+  outline: 2px solid var(--relay-accent-hover);
+  outline-offset: -2px;
+}
+
+@container relay-page (max-width: 560px) {
+  .pool-summary-band {
+    margin: -12px -12px 8px;
+  }
+}
+
+.pool-economics > div > svg {
+  color: var(--relay-info);
+}
+
+.pool-economics > [data-paid="true"] > strong {
+  color: var(--relay-accent-hover);
+}
+
+.pool-member-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 20px;
+}
+
+.pool-selection-context {
+  min-width: 0;
+  min-height: 41px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.pool-selected-count {
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.pool-selected-count-short {
+  display: none;
+}
+
+.pool-member-toolbar[data-selection="true"] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.pool-member-toolbar .pool-selection-actions {
+  width: auto;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.pool-quota-actions {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}

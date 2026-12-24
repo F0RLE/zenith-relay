@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { MouseEvent } from "react";
-import { Trash2 } from "lucide-react";
+import { Trash } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import { relayCommands } from "../../api/commands";
-import type { RelayMode } from "../../api/types";
-import { ContextMenu } from "../../components/ContextMenu";
-import { ActionMenuItem, useConfirm } from "../../components/Ui";
-import { useRelayState } from "../../state/RelayStateProvider";
-import { expandAccountRouteIds } from "../../accountRoutes";
+import { relayCommands } from "@/features/relay/api/commands";
+import type { RelayMode } from "@/features/relay/api/types";
+import { ContextMenu } from "@/features/relay/components/ContextMenu";
+import { ActionMenuItem, useConfirm } from "@/features/relay/components/Ui";
+import { useAccountCardState } from "@/features/relay/state/relayStateContext";
+import { expandAccountRouteIds } from "@/features/relay/accountRoutes";
 
 type DeleteMenuState = {
   x: number;
@@ -19,7 +19,7 @@ type DeleteMenuState = {
 export function useConnectionAccountRemoval() {
   const { t } = useTranslation();
   const confirm = useConfirm();
-  const { mode, runtime, busy, perform } = useRelayState();
+  const { mode, accountsForAction, busy, perform } = useAccountCardState();
   const pending = useRef(false);
   const mounted = useRef(true);
   const target = mode;
@@ -40,7 +40,7 @@ export function useConnectionAccountRemoval() {
   const remove = async (accountIds: string[], permanently: boolean, operation: string, localRecovery = false) => {
     if (target !== currentTarget.current || !accountIds.length || pending.current || currentBusy.current) return false;
     if (mode !== "local") return false;
-    accountIds = expandAccountRouteIds(accountIds, runtime?.accounts ?? []);
+    accountIds = expandAccountRouteIds(accountIds, accountsForAction());
     pending.current = true;
     const revision = targetRevision.current;
     try {
@@ -49,7 +49,7 @@ export function useConnectionAccountRemoval() {
       })) return false;
       if (!mounted.current || revision !== targetRevision.current || currentBusy.current) return false;
       return await perform(operation, () => removeConnectionAccounts(mode, accountIds, permanently),
-        permanently ? "feedback.deleted" : "trash.moved", { backgroundRefresh: true });
+        permanently ? "feedback.deleted" : "trash.moved", { backgroundRefresh: true, refreshOnError: true });
     } finally {
       pending.current = false;
     }
@@ -76,7 +76,7 @@ export function useConnectionAccountRemoval() {
   };
   const permanentDeleteMenu = deleteMenu ? (
     <ContextMenu position={deleteMenu} onClose={closeDeleteMenu}>
-      <ActionMenuItem danger icon={<Trash2 aria-hidden />} onClick={() => {
+      <ActionMenuItem danger icon={<Trash />} onClick={() => {
         closeDeleteMenu(true);
         deleteMenu.onDelete();
       }}>

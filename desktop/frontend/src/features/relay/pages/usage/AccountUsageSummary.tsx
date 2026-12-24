@@ -1,20 +1,20 @@
-import { Activity, CreditCard } from "lucide-react";
+import { Activity, CreditCard } from "@shared/ui/Icons";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { AccountSummary, UsageTotals } from "../../api/types";
-import { accountPaybackHint, formatAccountPayback, formatRemainingApiEquivalent, remainingValueHint } from "../../accountEconomics";
-import { useAccountValueProjection } from "../../hooks/useAccountValueProjection";
-import { formatAccountValueMicroUsd } from "../../../../../../../shared/frontend/accountEconomics";
-import { formatDetailedRemainingTime, formatQuotaRemaining, formatWindowDuration } from "../../../../../../../shared/frontend/quotaFormatting";
-import { UsageMetric } from "./UsageMetric";
-import { formatUsageApiEquivalent } from "./usageFormatting";
+import type { AccountSummary, UsageTotals } from "@/features/relay/api/types";
+import { accountPaybackHint, formatAccountPayback, formatRemainingApiEquivalent, remainingValueHint } from "@/features/relay/accountEconomics";
+import { useAccountValueProjection } from "@/features/relay/hooks/useAccountValueProjection";
+import { formatAccountValueMicroUsd } from "@shared/accounts/accountEconomics";
+import { formatDetailedRemainingTime, formatQuotaRemaining, formatWindowDuration } from "@shared/quota/quotaFormatting";
+import { UsageMetric } from "@shared/usage/UsageSummary";
+import { formatUsageApiEquivalent } from "@/features/relay/usageFormatting";
 
 export function AccountUsageSummary({ account, totals }: { account: AccountSummary; totals: UsageTotals }) {
   const { t, i18n } = useTranslation();
   const [calculationOpen, setCalculationOpen] = useState(false);
   const calculationRef = useRef<HTMLDetailsElement>(null);
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const { apiEquivalent, showQuota, showRemaining, nowMs, purchaseCostMicroUsd: purchaseCost, remainingApiEquivalent, payback, approximate } =
+  const { apiEquivalent, showQuota, nowMs, purchaseCostMicroUsd: purchaseCost, remainingApiEquivalent, payback, approximate } =
     useAccountValueProjection(account, { showQuotaResets: true });
   const paybackTitle = accountPaybackHint(apiEquivalent, purchaseCost, locale, t);
   const windows = (["primary", "secondary"] as const)
@@ -62,7 +62,7 @@ export function AccountUsageSummary({ account, totals }: { account: AccountSumma
         value={formatUsageApiEquivalent(totals.apiEquivalent, locale)}
         title={t("accounts.accountValue.usedPeriodHint", { count: totals.apiEquivalent.unpricedTokens })}
       />
-      {showRemaining ? <UsageMetric
+      {showQuota ? <UsageMetric
         icon={<CreditCard aria-hidden />}
         label={t(remainingApiEquivalent && !remainingApiEquivalent.approximate ? "accounts.accountValue.remainingDirect" : "accounts.accountValue.remaining")}
         value={formatRemainingApiEquivalent(remainingApiEquivalent, locale)}

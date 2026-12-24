@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef } from "react";
-import { Maximize2, Minimize2, Settings2 } from "lucide-react";
+import { Maximize, Minimize, Settings } from "@shared/ui/Icons";
 import { useTranslation } from "react-i18next";
-import type { ModelContextPolicy } from "../../api/types";
-import { useRefreshSafeDraft } from "../../hooks/useRefreshSafeDraft";
-import { contextWindowTokens, customContextMaximum, knownContextMaximum, MIN_CUSTOM_CONTEXT } from "./modelContextPolicy";
-
-export type { ModelContextPolicy } from "../../api/types";
+import type { ModelContextPolicy } from "@/features/relay/api/types";
+import type { ModelContextLimits, ModelSummary } from "@/features/relay/api/types/model";
+import { useRefreshSafeDraft } from "@/features/relay/hooks/useRefreshSafeDraft";
 
 export function PoolContextControl({
   value,
-  maximumTokens,
-  defaultTokens,
+  limits,
+  origin,
   resetRevision,
   disabled,
   saving,
@@ -18,8 +16,8 @@ export function PoolContextControl({
   className = "",
 }: {
   value: ModelContextPolicy;
-  maximumTokens?: number | undefined;
-  defaultTokens?: number | undefined;
+  limits: ModelContextLimits;
+  origin?: NonNullable<ModelSummary["context"]>["origin"];
   resetRevision: number;
   disabled: boolean;
   saving: boolean;
@@ -27,21 +25,23 @@ export function PoolContextControl({
   className?: string;
 }) {
   const { t, i18n } = useTranslation();
-  const maximum = knownContextMaximum(maximumTokens);
-  const selectedTokens = contextWindowTokens(value, maximum, defaultTokens);
-  const customMaximum = customContextMaximum(maximum);
-  const customSeed = Math.min(customMaximum, Math.max(MIN_CUSTOM_CONTEXT, selectedTokens ?? MIN_CUSTOM_CONTEXT));
+  const { maximumTokens, customMinTokens, customMaxTokens, shortTokens, extendedTokens } = limits;
+  const presetTokens = { short: shortTokens, extended: extendedTokens };
+  const selectedTokens = value.mode === "custom" ? value.tokens : presetTokens[value.mode];
+  const customAvailable = customMaxTokens >= customMinTokens;
+  const customSeed = Math.min(customMaxTokens, Math.max(customMinTokens, selectedTokens ?? customMinTokens));
   const number = (tokens: number) => tokens.toLocaleString(i18n.language);
+  const maximum = maximumTokens === null ? t("pool.contextPolicies.maximumUnknown") : t("pool.contextPolicies.maximum", { tokens: number(maximumTokens) });
+  const source = origin ? ` · ${t(`models.profile.origin.${origin}`)}` : "";
   const controlRef = useRef<HTMLDivElement>(null);
   const groupRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
   const cancelBlur = useRef(false);
   const selectedKey = value.mode;
   const savedTokens = value.mode === "custom" ? value.tokens : customSeed;
   const [customTokens, setCustomTokens] = useRefreshSafeDraft(String(savedTokens), selectedKey);
   const parsedTokens = Number(customTokens);
-  const customTokensValid = Number.isInteger(parsedTokens) && parsedTokens >= MIN_CUSTOM_CONTEXT && parsedTokens <= customMaximum;
-  const range = t("pool.contextPolicies.customTokensRange", { min: number(MIN_CUSTOM_CONTEXT), max: number(customMaximum) });
+  const customTokensValid = Number.isInteger(parsedTokens) && parsedTokens >= customMinTokens && parsedTokens <= customMaxTokens;
+  const range = t("pool.contextPolicies.customTokensRange", { min: number(customMinTokens), max: number(customMaxTokens) });
   const submittedTokens = useRef(savedTokens);
   const previousReset = useRef(resetRevision);
   const onChangeRef = useRef(onChange);
@@ -66,9 +66,9 @@ export function PoolContextControl({
     return () => window.clearTimeout(timer);
   }, [selectedKey, disabled, customTokensValid, parsedTokens, commitCustomTokens]);
   const options = [
-    { policy: "short" as const, icon: Minimize2, label: t("pool.contextPolicies.short") },
-    { policy: "extended" as const, icon: Maximize2, label: t("pool.contextPolicies.extended") },
-    { policy: "custom" as const, icon: Settings2, label: t("pool.contextPolicies.custom") },
+    { policy: "short" as const, icon: Minimize, label: t("pool.contextPolicies.short") },
+    { policy: "extended" as const, icon: Maximize, label: t("pool.contextPolicies.extended") },
+    { policy: "custom" as const, icon: Settings, label: t("pool.contextPolicies.custom") },
   ];
   useEffect(() => {
     const group = groupRef.current;
@@ -79,7 +79,7 @@ export function PoolContextControl({
   const move = (offset: number) => {
     const index = options.findIndex(({ policy }) => policy === selectedKey);
     const next = options[Math.min(options.length - 1, Math.max(0, index + offset))];
-    if (next?.policy === "custom" && customMaximum < MIN_CUSTOM_CONTEXT) return;
+    if (next?.policy === "custom" && !customAvailable) return;
     if (next && next.policy !== selectedKey && !disabled) onChange(next.policy === "custom"
       ? { mode: "custom", tokens: customSeed }
       : { mode: next.policy });
@@ -102,7 +102,7 @@ export function PoolContextControl({
         else if (event.key === "Home") { event.preventDefault(); onChange({ mode: "short" }); }
         else if (event.key === "End") {
           event.preventDefault();
-          onChange(customMaximum < MIN_CUSTOM_CONTEXT ? { mode: "extended" } : { mode: "custom", tokens: customSeed });
+          onChange(customAvailable ? { mode: "custom", tokens: customSeed } : { mode: "extended" });
         }
       }}
     >
@@ -116,30 +116,25 @@ export function PoolContextControl({
           aria-checked={active}
           aria-label={label}
           tabIndex={active ? 0 : -1}
-          disabled={disabled || (policy === "custom" && customMaximum < MIN_CUSTOM_CONTEXT)}
-          data-relay-tooltip={`${label} · ${contextWindowTokens(policy === "custom" ? { mode: "custom", tokens: customSeed } : { mode: policy }, maximum, defaultTokens)?.toLocaleString(i18n.language) ?? t("pool.contextPolicies.unknown")} ${t("pool.contextPolicies.tokens")}`}
+          disabled={disabled || (policy === "custom" && !customAvailable)}
+          data-relay-tooltip={`${label} · ${(policy === "custom" ? customSeed : presetTokens[policy])?.toLocaleString(i18n.language) ?? t("pool.contextPolicies.unknown")} ${t("pool.contextPolicies.tokens")}`}
           onClick={() => {
             if (disabled || policy === selectedKey) return;
-            if (policy === "custom") {
-              onChange(value.mode === "custom" ? value : { mode: "custom", tokens: customSeed });
-            } else {
-              onChange({ mode: policy });
-            }
+            onChange(policy === "custom" ? { mode: policy, tokens: customSeed } : { mode: policy });
           }}
         ><Icon aria-hidden /></button>;
       })}
     </div>
-    <div className="pool-context-budget" data-relay-tooltip={maximum === undefined ? t("pool.contextPolicies.maximumUnknown") : t("pool.contextPolicies.maximum", { tokens: number(maximum) })}>
+    <div className="pool-context-budget" data-relay-tooltip={maximum + source}>
     {value.mode === "custom" ? <><input
-      ref={inputRef}
       aria-label={t("pool.contextPolicies.customTokens")}
-      data-relay-tooltip={range}
+      data-relay-tooltip={range + source}
       aria-invalid={!customTokensValid}
       aria-description={customTokensValid ? undefined : range}
       className="pool-context-token-input"
       type="number"
-      min={MIN_CUSTOM_CONTEXT}
-      max={customMaximum}
+      min={customMinTokens}
+      max={customMaxTokens}
       step={1}
       value={customTokens}
       disabled={disabled}
@@ -162,7 +157,7 @@ export function PoolContextControl({
           event.currentTarget.blur();
         }
       }}
-    />{customTokensValid && <strong aria-hidden="true" className="pool-context-token-value pool-context-token-preview">{number(parsedTokens)}</strong>}</> : <strong className="pool-context-token-value">{selectedTokens === undefined ? t("pool.contextPolicies.unknown") : number(selectedTokens)}</strong>}
+    />{customTokensValid && <strong aria-hidden="true" className="pool-context-token-value pool-context-token-preview">{number(parsedTokens)}</strong>}</> : <strong className="pool-context-token-value">{selectedTokens === null ? t("pool.contextPolicies.unknown") : number(selectedTokens)}</strong>}
     </div>
   </div>;
 }

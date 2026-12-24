@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { hasTooltipKeyboardFocus, isTooltipFocusSuppressed } from "./focus";
-import { positionTooltip, type TooltipPosition } from "../../../../../../../shared/frontend/tooltipPosition";
+import { isTooltipFocusSuppressed } from "./focus";
+import { positionTooltip, type TooltipPosition } from "@shared/ui/tooltipPosition";
+import { observeHintDismissal } from "@shared/ui/observeHintDismissal";
 
 export function mergeDescribedBy(...values: Array<string | undefined>) {
   const describedByIds = new Set(values.flatMap((describedByValue) => describedByValue?.split(/\s+/).filter(Boolean) ?? []));
@@ -54,25 +55,6 @@ export function useTooltip<T extends HTMLElement>(label: string) {
 
   useEffect(() => {
     if (!visible) return;
-    const onScroll = (event: Event) => {
-      const anchor = anchorRef.current;
-      if (!anchor || !hasTooltipKeyboardFocus(anchor)) {
-        hide();
-        return;
-      }
-      const rect = anchor.getBoundingClientRect();
-      const container = event.target instanceof Element && event.target.contains(anchor)
-        ? event.target.getBoundingClientRect() : null;
-      if (rect.bottom <= Math.max(0, container?.top ?? 0)
-        || rect.top >= Math.min(window.innerHeight, container?.bottom ?? window.innerHeight)
-        || rect.right <= Math.max(0, container?.left ?? 0)
-        || rect.left >= Math.min(window.innerWidth, container?.right ?? window.innerWidth)) {
-        hide();
-        return;
-      }
-      // Keyboard navigation scrolls its focused trigger into view after focusin.
-      setActivation((activation) => activation + 1);
-    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || dismissActiveTooltip !== hide) return;
       // A hint must not swallow an editor's Escape-to-cancel shortcut.
@@ -80,10 +62,10 @@ export function useTooltip<T extends HTMLElement>(label: string) {
         hide();
         return;
       }
-      // A passive hint must not make closing a dialog require a second Escape.
-      // Dialogs and inner editors/menus retain their own dismissal ordering.
-      if (anchorRef.current?.closest("[data-relay-dialog]")
-        || event.target instanceof Element && event.target.closest("[data-relay-dialog]")) {
+      // A passive hint must not make closing a dialog or menu require a second Escape.
+      const dismissible = '[data-relay-dialog], [role="menu"], [aria-haspopup="menu"][aria-expanded="true"]';
+      if (anchorRef.current?.closest(dismissible)
+        || event.target instanceof Element && event.target.closest(dismissible)) {
         hide();
         return;
       }
@@ -91,9 +73,7 @@ export function useTooltip<T extends HTMLElement>(label: string) {
       event.stopImmediatePropagation();
       hide();
     };
-    window.addEventListener("resize", hide);
-    window.addEventListener("blur", hide);
-    window.addEventListener("scroll", onScroll, true);
+    const stopDismissal = observeHintDismissal(hide, anchorRef, () => setActivation(n => n + 1));
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", hide, true);
     const observer = new MutationObserver(() => {
@@ -102,9 +82,7 @@ export function useTooltip<T extends HTMLElement>(label: string) {
     observer.observe(document.body, { childList: true, subtree: true });
     return () => {
       observer.disconnect();
-      window.removeEventListener("resize", hide);
-      window.removeEventListener("blur", hide);
-      window.removeEventListener("scroll", onScroll, true);
+      stopDismissal();
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", hide, true);
     };
@@ -120,6 +98,7 @@ export function useTooltip<T extends HTMLElement>(label: string) {
       data-positioned={Boolean(position)}
       data-instant={instant}
       style={position ? {
+        whiteSpace: label.includes("\n") ? "pre-line" : undefined,
         left: position.left,
         top: position.top,
         "--tooltip-arrow-x": `${position.arrowLeft}px`,

@@ -1,20 +1,18 @@
-const MICRO_USD_PER_USD = 1_000_000;
+import { formatMicroUsdInput, parseUsdInput } from "@shared/formatting/moneyInput";
 
-const MAX_MODEL_PRICE_USD_PER_MILLION = 1_000_000;
+const MAX_MODEL_PRICE_MICRO_USD_PER_MILLION = 1_000_000_000_000n;
 
 export function formatEditableModelPrice(microUsd: number | null | undefined) {
-  return microUsd == null ? "" : (microUsd / MICRO_USD_PER_USD).toFixed(6).replace(/\.?0+$/, "");
+  return microUsd != null && Number.isSafeInteger(microUsd) && microUsd >= 0
+    ? formatMicroUsdInput(BigInt(microUsd))
+    : "";
 }
 
 export function formatModelPricePlaceholder(microUsd: number | null | undefined) {
-  return microUsd == null ? "—" : formatEditableModelPrice(microUsd);
+  return formatEditableModelPrice(microUsd) || "—";
 }
 
 export function parseEditableModelPrice(priceText: string) {
-  const normalized = priceText.trim().replace(",", ".");
-  if (!/^\d+(?:\.\d{0,6})?$/.test(normalized)) return null;
-  const price = Number(normalized);
-  return Number.isFinite(price) && price <= MAX_MODEL_PRICE_USD_PER_MILLION
-    ? Math.round(price * MICRO_USD_PER_USD)
-    : null;
+  const microUsd = parseUsdInput(priceText, /^0*(\d{1,7})(?:[.,](\d{0,6}))?$/);
+  return microUsd !== null && microUsd <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION ? Number(microUsd) : null;
 }

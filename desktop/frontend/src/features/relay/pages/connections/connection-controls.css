@@ -1,0 +1,69 @@
+.connection-controls:not([data-selection-panel]):has(.relay-action-menu[open]) {
+  position: relative;
+  z-index: 40;
+}
+
+.connections-account-controls { margin-block-end: 16px; }
+
+.connection-controls > .relay-status-summary {
+  margin: 0;
+  border-width: 0 0 1px;
+  border-radius: 11px 11px 0 0;
+}
+
+.connection-controls .relay-status-summary strong {
+  color: var(--relay-text);
+  font-size: 16px;
+}
+
+.connection-controls .relay-status-summary > [data-summary="provider-credits"] > svg {
+  color: var(--relay-accent-hover);
+}
+
+.connections-account-summary > div:has(.connection-error-filter) { padding: 0; }
+
+.connection-error-filter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: inherit;
+  align-self: stretch;
+  width: 100%;
+  padding: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--relay-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.connection-error-filter svg { color: var(--relay-error); }
+.connection-error-filter span { text-decoration: underline dotted; text-underline-offset: 3px; }
+.connection-error-filter:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  background: color-mix(in srgb, var(--relay-error) 9%, var(--relay-surface));
+}
+.connection-error-filter[aria-pressed="true"] span { color: var(--relay-error); text-decoration-style: solid; }
+.connection-error-filter:focus-visible { outline: 2px solid var(--relay-accent-hover); outline-offset: -2px; }
+
+.account-issue {
+  align-self: center;
+  border: 0;
+  background: transparent;
+  padding: 4px 8px;
+  color: var(--relay-error);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.account-issue[data-status="warning"] { color: var(--relay-warning); }
+.account-issue:is(:hover, :focus-visible) { text-decoration: underline; }
+
+.connection-command-actions .source-order-menu .relay-option-trigger:not([data-value="runtime"]) {
+  --connection-action-color: var(--relay-accent);
+  --connection-action-bg: var(--relay-accent-soft);
+  --connection-action-hover: color-mix(in srgb, var(--relay-accent) 10%, var(--relay-accent-soft));
+}

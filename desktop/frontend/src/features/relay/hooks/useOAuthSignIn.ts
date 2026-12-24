@@ -1,90 +1,83 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { relayCommands } from "../api/commands";
-import { mergeAccountLoginDraft, type AccountLoginDraft } from "../accountLoginDraft";
+import { createSignInNotesDraft } from "../accountLoginDraft";
 import type { OAuthClientKind, OAuthCompletion, OAuthFlow, OAuthFlowEvent } from "../api/types";
 import { useRelayState } from "../state/RelayStateProvider";
+import { sanitizeFeedbackError } from "../state/feedback";
+import { OPERATION_CANCELLED } from "../state/relayOperationModel";
 import { applyOAuthFlowEvent } from "../oauthFlowEvent";
 
-export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | Promise<void>, embedded = false) {
+export type SignInAttempt = OAuthFlow & {
+  completionError?: { code: string; reason: string | undefined; status: number | undefined };
+};
+
+export function useOAuthSignIn(onComplete: (result: OAuthCompletion) => void | Promise<void>) {
   const { perform } = useRelayState();
-  const [flow, setFlow] = useState<OAuthFlow | null>(null);
+  const [flow, setFlow] = useState<SignInAttempt | null>(null);
   const [starting, setStarting] = useState(false);
-  const flowRef = useRef<OAuthFlow | null>(null);
+  const flowRef = useRef<SignInAttempt | null>(null);
   const listenerRef = useRef<ReturnType<typeof relayCommands.onOAuthStatus> | null>(null);
   const handlerRef = useRef<(event: OAuthFlowEvent) => void>(() => undefined);
-  const finishRef = useRef<(loginId: string) => Promise<boolean>>(async () => false);
   const earlyEventsRef = useRef(new Map<string, OAuthFlowEvent>());
   const onCompleteRef = useRef(onComplete);
   const startingRef = useRef(false);
   const completingRef = useRef(false);
   const mountedRef = useRef(true);
   const lifecycleRef = useRef(0);
-  const loginDraft = useRef<AccountLoginDraft | undefined>(undefined);
-  const notesTarget = useRef<string | undefined>(undefined);
+  const [loginDraft] = useState(() => createSignInNotesDraft(relayCommands));
   onCompleteRef.current = onComplete;
 
-  const ensureListener = useCallback(async () => {
-    listenerRef.current ??= relayCommands
-      .onOAuthStatus((event) => handlerRef.current(event))
-      .catch((error) => {
-        listenerRef.current = null;
-        throw error;
-      });
-    return listenerRef.current;
-  }, []);
-
   const finish = useCallback(async (loginId: string) => {
-    if (!mountedRef.current || completingRef.current || flowRef.current?.loginId !== loginId) return false;
+    if (!mountedRef.current || completingRef.current || flowRef.current?.loginId !== loginId) return;
     const lifecycle = lifecycleRef.current;
     let saved = false;
+    let completionError: SignInAttempt["completionError"];
     completingRef.current = true;
     try {
       await perform(
         "oauth-complete",
         async () => {
-          const completed = await relayCommands.completeOAuth(loginId);
-          saved = true;
-          const draft = loginDraft.current;
-          loginDraft.current = undefined;
-          const accountId = completed.account.id;
-          if (draft && accountId && (draft.email || draft.phone || draft.password || draft.totpSecret)) {
-            try {
-              const storedLogin = await relayCommands.revealLocalAccountLogin(accountId);
-              await relayCommands.updateAccountLogin({
-                accountId,
-                ...mergeAccountLoginDraft({
-                  email: storedLogin.email ?? "",
-                  phone: storedLogin.phone ?? "",
-                  password: storedLogin.password ?? "",
-                  totpSecret: storedLogin.totpSecret ?? "",
-                }, draft),
-              });
-            } catch {
-              // The account is already stored. Notes remain editable on the card.
-            }
+          let completed: OAuthCompletion;
+          const notes = await loginDraft.forCompletion();
+          try {
+            completed = await relayCommands.completeOAuth(loginId, notes.revision);
+          } catch (error) {
+            const { code, reason, status } = sanitizeFeedbackError(error);
+            // Suppress a second notification only for failures covered by
+            // the dialog. Storage, recovery and post-save errors stay global.
+            completionError = { code, reason, status };
+            if (reason === "card_identity_unconfirmed" || (code === "invalid_state"
+              && (status || flowRef.current?.diagnostic?.stage === "token_exchange"))) return OPERATION_CANCELLED;
+            throw error;
           }
+          saved = true;
+          loginDraft.detach();
           // Link a route before the snapshot can filter or unmount its original card.
-          await onCompleteRef.current?.(completed);
+          try {
+            await onCompleteRef.current(completed);
+          } catch (cause) {
+            const error = sanitizeFeedbackError(cause);
+            throw { ...error, code: "account_saved_link_failed", reason: error.reason ?? error.code };
+          }
+          if (notes.failed || completed.notesSaveFailed) throw { code: "account_saved_notes_failed" };
+          return undefined;
         },
-        "feedback.accountAdded", { backgroundRefresh: true },
+        "feedback.accountAdded", { backgroundRefresh: true, refreshOnError: true },
       );
-      return saved;
     } catch {
       // A post-save failure cannot undo the completed login or consume it again.
-      return saved;
     } finally {
       completingRef.current = false;
       const activeFlow = flowRef.current;
       if (mountedRef.current && lifecycleRef.current === lifecycle && activeFlow?.loginId === loginId) {
         // A saved login closes even when linking fails; its error remains visible.
         // Only a failed save leaves the sign-in flow open for recovery.
-        const nextFlow = saved ? null : { ...activeFlow, status: "failed" as const };
+        const nextFlow = saved ? null : { ...activeFlow, status: "failed" as const, ...(completionError && { completionError }) };
         flowRef.current = nextFlow;
         setFlow(nextFlow);
       }
     }
-  }, [perform]);
-  finishRef.current = finish;
+  }, [loginDraft, perform]);
 
   handlerRef.current = (event) => {
     if (!mountedRef.current) return;
@@ -95,36 +88,32 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
     }
     const activeFlow = flowRef.current;
     if (!activeFlow || activeFlow.loginId !== event.loginId) return;
-    const updatedFlow = applyOAuthFlowEvent(activeFlow, event);
-    flowRef.current = updatedFlow;
-    setFlow(updatedFlow);
-    if (event.automaticLogin === undefined && event.diagnostic === undefined && event.status === "callback_received") void finishRef.current(event.loginId).catch(() => undefined);
+    const updated = applyOAuthFlowEvent(activeFlow, event);
+    flowRef.current = updated;
+    setFlow(updated);
+    if (activeFlow.status !== "callback_received" && updated.status === "callback_received") void finish(event.loginId);
   };
 
-  const start = useCallback(async (openWindow = true, accountId?: string, proxyId?: string, clientKind?: OAuthClientKind, automaticLogin = false, notesAccountId?: string) => {
-    if (!mountedRef.current || startingRef.current || completingRef.current || flowRef.current?.status === "callback_received") return false;
+  const start = useCallback(async (openWindow = true, accountId?: string, proxyId?: string, clientKind?: OAuthClientKind, automaticLogin = false, routeAccountId?: string, quotaOwner?: string) => {
+    if (!mountedRef.current || startingRef.current || completingRef.current || flowRef.current?.status === "callback_received") return;
     const lifecycle = lifecycleRef.current;
     const isCurrent = () => mountedRef.current && lifecycleRef.current === lifecycle;
     const previous = flowRef.current;
-    const nextNotesTarget = accountId ?? notesAccountId;
-    if (notesTarget.current !== nextNotesTarget) loginDraft.current = undefined;
-    notesTarget.current = nextNotesTarget;
-    const requestedClientKind = clientKind ?? previous?.clientKind;
+    if (accountId || routeAccountId || quotaOwner) loginDraft.detach();
     let previousCancelled = false;
     earlyEventsRef.current.clear();
     startingRef.current = true;
     setStarting(true);
-    if (previous && requestedClientKind && requestedClientKind !== previous.clientKind) {
-      // Keep the dialog mounted and show the requested method immediately.
-      // The old flow remains blocked until the replacement is ready.
-      setFlow({ ...previous, clientKind: requestedClientKind });
-    }
     let started: OAuthFlow | undefined;
     try {
       await perform(
         "oauth-start",
         async () => {
-          await ensureListener();
+          listenerRef.current ??= relayCommands.onOAuthStatus((event) => handlerRef.current(event)).catch((error) => {
+            listenerRef.current = null;
+            throw error;
+          });
+          await listenerRef.current;
           if (!isCurrent()) return;
           if (previous) {
             await relayCommands.cancelOAuth(previous.loginId);
@@ -132,7 +121,7 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
             flowRef.current = null;
           }
           if (!isCurrent()) return;
-          const issued = await relayCommands.startOAuth(openWindow, accountId, proxyId, clientKind, automaticLogin, notesAccountId, embedded);
+          const issued = await relayCommands.startOAuth(openWindow, accountId, proxyId, clientKind, automaticLogin, routeAccountId, true, quotaOwner);
           started = automaticLogin ? { ...issued, automaticLogin: issued.automaticLogin ?? true } : issued;
         },
         undefined, { backgroundRefresh: true },
@@ -149,52 +138,52 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
       if (previous && previousCancelled && isCurrent()) {
         // The previous flow has already been cancelled, so do not present it
         // as usable again. Keep the shell mounted with an explicit failure.
-        const failedFlow = { ...previous, ...(requestedClientKind ? { clientKind: requestedClientKind } : {}), status: "failed" as const };
-        setFlow(failedFlow);
+        setFlow({ ...previous, status: "failed" });
       } else if (previous && isCurrent()) {
-        flowRef.current = previous;
-        setFlow(previous);
         const earlyEvent = earlyEvents.get(previous.loginId);
         if (earlyEvent) handlerRef.current(earlyEvent);
       }
-      return false;
+      return;
     }
     if (!isCurrent()) {
       await relayCommands.cancelOAuth(started.loginId).catch(() => undefined);
-      return false;
+      return;
     }
-    const earlyEvent = earlyEvents.get(started.loginId);
-    const startedFlow = earlyEvent
-      ? { ...started, ...earlyEvent }
-      : started;
+    const startedFlow = { ...started, ...earlyEvents.get(started.loginId) };
     flowRef.current = startedFlow;
     setFlow(startedFlow);
-    if (startedFlow.status === "callback_received") void finishRef.current(startedFlow.loginId).catch(() => undefined);
-    return true;
-  }, [embedded, ensureListener, perform]);
+    if (startedFlow.status === "callback_received") void finish(startedFlow.loginId);
+    return startedFlow;
+  }, [finish, loginDraft, perform]);
 
-  const cancel = useCallback(async () => {
-    if (completingRef.current) return;
-    lifecycleRef.current += 1;
-    loginDraft.current = undefined;
+  const cancel = useCallback((keepDraft = false, denied?: OAuthFlow) => {
+    if (completingRef.current) return false;
     const activeFlow = flowRef.current;
+    if (denied && (denied !== activeFlow || !denied.signInPage?.issue
+      || denied.status !== "pending" || denied.expiresAtMs <= Date.now())) return false;
+    lifecycleRef.current += 1;
+    if (!keepDraft) loginDraft.detach();
     flowRef.current = null;
     if (mountedRef.current) setFlow(null);
     if (activeFlow) {
-      try {
-        await perform("oauth-cancel", () => relayCommands.cancelOAuth(activeFlow.loginId));
-      } catch {
-        // Cancellation is best-effort after the dialog has already closed.
-      }
+      // Only the explicitly selected grant, never the card's group or its notes source.
+      const trashAccountId = denied?.targetAccountId;
+      void perform("oauth-cancel", () => relayCommands.cancelOAuth(activeFlow.loginId),
+        trashAccountId ? "trash.movedOne" : undefined, trashAccountId ? {
+          afterWork: () => relayCommands.trashAccounts([trashAccountId]),
+          afterWorkFailureKey: "trash.moveFailed",
+          refreshOnError: true, backgroundRefresh: true,
+        } : undefined);
     }
-  }, [perform]);
+    return true;
+  }, [loginDraft, perform]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       lifecycleRef.current += 1;
-      loginDraft.current = undefined;
+      loginDraft.detach();
       const listener = listenerRef.current;
       listenerRef.current = null;
       if (listener) void listener.then((unlisten) => unlisten()).catch(() => undefined);
@@ -204,7 +193,7 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
         void relayCommands.cancelOAuth(activeFlow.loginId).catch(() => undefined);
       }
     };
-  }, []);
+  }, [loginDraft]);
 
   return { flow, starting, start, cancel, loginDraft };
 }

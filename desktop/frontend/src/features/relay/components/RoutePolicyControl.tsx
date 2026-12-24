@@ -1,42 +1,23 @@
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { ToggleSwitch } from "./Ui";
+import { Dialog, ToggleSwitch } from "./Ui";
 import { useRelayState } from "../state/RelayStateProvider";
-import { usePendingFlag } from "../state/usePendingFlag";
+import { usePendingFlag } from "@shared/hooks/usePendingFlag";
 
-const policies = {
-  recovery: {
-    className: "gateway-api-toggle-setting",
-    state: "routeRecoveryEnabled",
-    save: "setRouteRecoveryEnabled",
-    label: "gateway.routeRecovery",
-    description: "gateway.routeRecoveryDescription",
-    hint: "gateway.routeRecoveryHint",
-  },
-  degradedRoutes: {
-    className: "integration-account-policy",
-    state: "blockDegradedRoutesEnabled",
-    save: "setBlockDegradedRoutesEnabled",
-    label: "gateway.degradedRoutes",
-    description: "gateway.degradedRoutesDescription",
-    hint: "gateway.degradedRoutesHint",
-  },
-} as const;
-
-export function RoutePolicyControl({ policy }: { policy: keyof typeof policies }) {
+export function RoutePolicyControl({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { t } = useTranslation();
   const relay = useRelayState();
   const controlId = useId();
-  const setting = policies[policy];
-  const { checked, saving, select } = usePendingFlag(relay[setting.state]);
-  if (!relay.runtime) return null;
-  const label = t(setting.label);
+  const { checked, saving, select } = usePendingFlag(relay.routeRecoveryEnabled);
+  // Closing the dialog must not drop a pending choice or allow a second write.
+  if (!open || !relay.runtime) return null;
+  const label = t("gateway.routeRecovery");
   const descriptionId = `${controlId}-description`;
-  return <div className={setting.className}>
+  return <Dialog title={t("gateway.rules")} onClose={onClose}>
     <div className="relay-toggle-setting">
-      <label htmlFor={controlId} data-relay-tooltip={t(setting.hint)}>
+      <label htmlFor={controlId} data-relay-tooltip={t("gateway.routeRecoveryHint")}>
         <strong>{label}</strong>
-        <span id={descriptionId}>{t(setting.description)}</span>
+        <span id={descriptionId}>{t("gateway.routeRecoveryDescription")}</span>
       </label>
       <ToggleSwitch
         id={controlId}
@@ -44,8 +25,8 @@ export function RoutePolicyControl({ policy }: { policy: keyof typeof policies }
         aria-describedby={descriptionId}
         checked={checked}
         disabled={saving}
-        onChange={(enabled) => select(enabled, () => relay[setting.save](enabled))}
+        onChange={(enabled) => select(enabled, () => relay.setRouteRecoveryEnabled(enabled))}
       />
     </div>
-  </div>;
+  </Dialog>;
 }

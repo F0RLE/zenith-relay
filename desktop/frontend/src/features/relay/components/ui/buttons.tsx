@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader } from "@shared/ui/Icons";
 import { mergeDescribedBy, useTooltip } from "./tooltip";
 
 type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement>;
@@ -76,7 +76,7 @@ export function Button({
     disabled={Boolean(busy || props.disabled)}
     tooltipText={title || undefined}
   >
-    {busy ? <Loader2 className="spin" aria-hidden /> : icon}<span>{children}</span>
+    {busy ? <Loader className="spin" /> : icon}<span>{children}</span>
   </TooltipButton>;
 }
 
@@ -103,6 +103,6 @@ export function IconButton({
     tooltipText={title ?? label}
     showTooltipOnClick={showTooltipOnClick ?? false}
   >
-    {busy ? <Loader2 className="spin" aria-hidden /> : icon}
+    {busy ? <Loader className="spin" /> : icon}
   </TooltipButton>;
 }

@@ -1,15 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useCardRefreshes } from "@shared/accounts/useCardRefreshes";
 import { relayCommands } from "../api/commands";
+import { poolConnectionPhase } from "../poolMembership";
 import { sanitizeFeedbackError } from "./feedback";
 import {
   runRelayOperation,
   type Feedback,
   type PerformOptions,
 } from "./relayOperationModel";
-
-const SUCCESS_FEEDBACK_TIMEOUT_MS = 4_000;
-const ERROR_FEEDBACK_TIMEOUT_MS = 60_000;
 
 type Refresh = () => Promise<void>;
 
@@ -18,28 +17,34 @@ export function useRelayOperations() {
   const { i18n, t } = useTranslation();
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
+  const [poolConnectionFailed, setPoolConnectionFailed] = useState(false);
   const operationRevision = useRef(0);
   const operationEpoch = useRef(0);
+  const { states: cardRefreshes, start, reset } = useCardRefreshes();
 
-  const performOperation = useCallback((
+  const performOperation = useCallback(async (
     operationId: string,
     work: () => Promise<unknown>,
     refresh: Refresh,
     successKey?: string,
     options?: PerformOptions,
   ) => {
-    const locksInterface = options?.uiLock !== false;
+    const card = options?.refreshCardId;
+    const finish = card ? start(card) : undefined;
+    if (card && !finish) return false;
+    const locksInterface = !card && options?.uiLock !== false;
     const epoch = operationEpoch.current;
     const revision = locksInterface ? ++operationRevision.current : operationRevision.current;
+    const isCurrent = () => operationEpoch.current === epoch
+      && (!locksInterface || revision === operationRevision.current);
     if (locksInterface) {
       setBusy(operationId);
       setFeedback(null);
     }
-    return runRelayOperation({
+    const completed = await runRelayOperation({
       work,
       refresh,
-      isCurrent: () => operationEpoch.current === epoch
-        && (!locksInterface || revision === operationRevision.current),
+      isCurrent,
       ...(successKey !== undefined ? { successKey } : {}),
       options: {
         ...options,
@@ -53,7 +58,7 @@ export function useRelayOperations() {
             // Keep the operation failure isolated from optional UI callbacks.
           }
           void relayCommands.recordFrontendDiagnostic({
-            source: "relay-operation",
+            source: `relay-operation:${key}`,
             operation: operationId,
             code: error.code,
             message: error.message,
@@ -61,29 +66,40 @@ export function useRelayOperations() {
         },
       },
       resolveError: (cause) => {
-        const code = typeof cause === "object" && cause && "code" in cause
-          ? String(cause.code)
-          : "general";
-        const key = i18n.exists(`errors.${code}`) ? `errors.${code}` : "errors.general";
-        return { key, error: sanitizeFeedbackError(cause, code, t(key)) };
+        const fallback = typeof cause === "string" && /^[a-z][a-z0-9_]*$/.test(cause) && i18n.exists(`errors.${cause}`)
+          ? cause : "general";
+        const error = sanitizeFeedbackError(cause, fallback, t("errors.general"));
+        const key = operationId === "codex-websockets-restart" ? "feedback.restartFailed"
+          : error.reason === "codex_login_missing" || error.reason === "codex_voice_conflict" ? `errors.${error.reason}`
+          : /^[a-z][a-z0-9_]*$/.test(error.code) && i18n.exists(`errors.${error.code}`)
+          ? `errors.${error.code}` : "errors.general";
+        return { key, error };
       },
-      setFeedback,
+      setFeedback: next => {
+        if (!card) setFeedback(next);
+        else if (next.kind === "error") setFeedback({ ...next, refreshCardId: card });
+      },
       settle: () => {
-        if (
-          locksInterface
-          && operationEpoch.current === epoch
-          && revision === operationRevision.current
-        ) setBusy(null);
+        if (locksInterface && isCurrent()) setBusy(null);
       },
     });
-  }, [i18n, t]);
+    finish?.(completed);
+    if (card && completed && isCurrent()) {
+      setFeedback(previous => previous?.refreshCardId === card ? null : previous);
+    }
+    // Dismissing an error cannot turn a saved profile with a failed launch into a successful setup.
+    if (isCurrent() && poolConnectionPhase(operationId) === "profile") setPoolConnectionFailed(!completed);
+    return completed;
+  }, [i18n, t, start]);
 
   const cancelOperations = useCallback(() => {
     operationEpoch.current += 1;
     operationRevision.current += 1;
+    reset();
     setBusy(null);
     setFeedback(null);
-  }, []);
+    setPoolConnectionFailed(false);
+  }, [reset]);
 
   const clearFeedback = useCallback(() => setFeedback(null), []);
 
@@ -95,18 +111,11 @@ export function useRelayOperations() {
     });
   }, [t]);
 
-  useEffect(() => {
-    if (!feedback) return;
-    const timeout = window.setTimeout(
-      clearFeedback,
-      feedback.kind === "success" ? SUCCESS_FEEDBACK_TIMEOUT_MS : ERROR_FEEDBACK_TIMEOUT_MS,
-    );
-    return () => window.clearTimeout(timeout);
-  }, [clearFeedback, feedback]);
-
   return {
     busy,
+    cardRefreshes,
     feedback,
+    poolConnectionFailed,
     performOperation,
     cancelOperations,
     clearFeedback,

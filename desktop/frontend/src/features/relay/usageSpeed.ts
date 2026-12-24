@@ -1,23 +1,23 @@
-import { formatNumber } from "../../../../../shared/frontend/numberFormatting";
-import { measuredGenerationOutputTokens, tokensPerSecond } from "../../../../../shared/frontend/usageMath";
+import { formatNumber } from "@shared/formatting/numberFormatting";
+import { tokensPerSecond } from "@shared/usage/usageMath";
+import type { UsageTotals } from "./api/types";
+import type { UsageRow } from "./pages/usage/usageData";
 
-export type TokenSpeedSample = {
-  success: boolean;
-  outputTokens: number | null;
-  reasoningTokens?: number | null;
-  durationMs: number | null;
-};
+type SpeedRow = Pick<UsageRow, "success" | "imageUsage" | "outputTokens" | "duration">;
 
-/** Throughput already aggregated from observed output and duration. */
-export function observedTokensPerSecond(outputTokens: number, durationMs: number): number | null {
-  return outputTokens > 0 ? tokensPerSecond(outputTokens, durationMs) : null;
+/** Match the report's eligible samples, using the duration of this physical send. */
+export function requestSpeed({ success, imageUsage, outputTokens, duration }: SpeedRow) {
+  if (!success || imageUsage || outputTokens == null || outputTokens <= 0 || outputTokens > duration) return null;
+  return tokensPerSecond(outputTokens, duration);
 }
 
-export function tokenSpeed(sample: TokenSpeedSample) {
-  if (!sample.success) return null;
-  const reasoning = Math.max(0, sample.reasoningTokens ?? 0);
-  const measured = measuredGenerationOutputTokens(sample.outputTokens, reasoning, sample.durationMs);
-  return tokensPerSecond(measured, sample.durationMs);
+/** Use paired logical totals, never the mean of row speeds or all billed tokens. */
+export function averageSpeed({ speedOutputTokens, speedDurationMs }: Pick<UsageTotals, "speedOutputTokens" | "speedDurationMs">) {
+  return speedOutputTokens > 0 ? tokensPerSecond(speedOutputTokens, speedDurationMs) : null;
+}
+
+export function outputSpeed({ generationOutputTokens, generationMs }: Pick<UsageTotals, "generationOutputTokens" | "generationMs">) {
+  return generationOutputTokens > 0 ? tokensPerSecond(generationOutputTokens, generationMs) : null;
 }
 
 export function formatTokenSpeed(tokensPerSecond: number | null | undefined, locale: string, unit: string) {

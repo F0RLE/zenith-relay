@@ -1,8 +1,8 @@
 import { lazy, Suspense } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader } from "@shared/ui/Icons";
 
 const MarkdownDescription = lazy(() => import("./MarkdownDescription"));
 
 export function MarkdownPreview({ content }: { content: string }) {
-  return <Suspense fallback={<div className="markdown-loading" role="status"><Loader2 className="spin" aria-hidden /></div>}><MarkdownDescription content={content} /></Suspense>;
+  return <Suspense fallback={<div className="markdown-loading" role="status"><Loader className="spin" /></div>}><MarkdownDescription content={content} /></Suspense>;
 }

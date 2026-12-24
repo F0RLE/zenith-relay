@@ -1,6 +1,6 @@
-import type { ApiEquivalentSummary, PriceContextBand, TokenRateSet } from "../../../../../../../shared/frontend/pricing";
-export { PRICE_CONTEXT_THRESHOLDS, type ApiEquivalentSummary, type PriceContextBand, type TokenRateSet } from "../../../../../../../shared/frontend/pricing";
-export type { QuotaSnapshot, QuotaWindow, QuotaWindowUsage, SupplementalQuotaWindow } from "../../../../../../../shared/frontend/quota";
+import type { ApiEquivalentSummary, PriceContextBand, TokenRateSet } from "@shared/pricing/pricing";
+export { PRICE_CONTEXT_THRESHOLDS, type ApiEquivalentSummary, type PriceContextBand, type TokenRateSet } from "@shared/pricing/pricing";
+export type { QuotaSnapshot, QuotaWindow, QuotaWindowUsage, SupplementalQuotaWindow } from "@shared/quota/quota";
 
 export type ConsumeResetCreditResponse = {
   refreshed: boolean;
@@ -56,6 +56,8 @@ export type ApiModelPriceOverride = PriceSchedules & {
   cachedInputMicroUsdPerMillion?: number | null | undefined;
   cacheWrite5mMicroUsdPerMillion?: number | null | undefined;
   cacheWrite1hMicroUsdPerMillion?: number | null | undefined;
+  cacheWrite30mMicroUsdPerMillion?: number | null | undefined;
+  cacheWrite12hMicroUsdPerMillion?: number | null | undefined;
   cacheWriteMicroUsdPerMillion?: number | null | undefined;
   outputMicroUsdPerMillion: number;
 };
